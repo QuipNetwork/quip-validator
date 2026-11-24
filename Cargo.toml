@@ -68,6 +68,7 @@ futures = { version = "0.3.31" }
 getrandom = { version = "0.2.17", default-features = false }
 hkdf = { version = "0.12", default-features = false }
 jsonrpsee = { version = "0.24.3" }
+rpassword = { version = "7.4.0" }
 pallet-transaction-payment = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "ca0eba587227d7e62bf53b866441ffaf87dbe406", default-features = false }
 pallet-utility = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "ca0eba587227d7e62bf53b866441ffaf87dbe406", default-features = false }
 pallet-transaction-payment-rpc = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "ca0eba587227d7e62bf53b866441ffaf87dbe406", default-features = false }
