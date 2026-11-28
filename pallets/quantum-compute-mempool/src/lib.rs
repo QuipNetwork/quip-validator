@@ -363,7 +363,8 @@ pub mod pallet {
         /// The commitment deposit's floor is `reward / this` (W3-001, owner
         /// decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,
         /// so filling every slot of an order locks about twice its reward.
-        /// At least 1 and at most `MaxCommitmentsPerOrder`.
+        /// At least 1 and at most `MaxCommitmentsPerOrder -
+        /// (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33).
         #[pallet::constant]
         type CommitmentDepositFloorDivisor: Get<u32>;
 
@@ -1378,15 +1379,30 @@ pub mod pallet {
 
         fn integrity_test() {
             weights::check_claim_reward_weight::<T>();
-            // W3-001 (B7): a zero divisor has no floor to take; one above the
-            // slot cap would let a full cap-fill lock less than the reward.
+            // W3-001 (B7, B7b; E1): a zero divisor has no floor to take. Up
+            // to `MAX_SOLVERS_PER_OPEN_ORDER - 1` (31) of a cap-filler's own
+            // commitments can be revealed as accepted junk and escape the
+            // burn, so the floor must still bite on the other
+            // `MaxCommitmentsPerOrder - 31`: with the divisor d at most that,
+            // they burn `(cap - 31) x floor(R / d) >= R - (d - 1)` planck --
+            // the reward, short only by integer division -- against the
+            // reward R a front-run can win.
+            let cap = T::MaxCommitmentsPerOrder::get();
+            let solvers = types::MAX_SOLVERS_PER_OPEN_ORDER;
             assert!(
-                T::CommitmentDepositFloorDivisor::get() >= 1,
+                cap >= solvers,
+                "MaxCommitmentsPerOrder must be at least the solver cap"
+            );
+            let divisor = T::CommitmentDepositFloorDivisor::get();
+            assert!(
+                divisor >= 1,
                 "the commitment deposit floor divisor must be at least 1"
             );
             assert!(
-                T::CommitmentDepositFloorDivisor::get() <= T::MaxCommitmentsPerOrder::get(),
-                "the commitment deposit floor divisor must not exceed the slot cap"
+                divisor <= cap.saturating_sub(solvers.saturating_sub(1)),
+                "the commitment deposit floor divisor must be at most MaxCommitmentsPerOrder - \
+                 (MAX_SOLVERS_PER_OPEN_ORDER - 1), or a cap-filler's escaped junk reveals leave \
+                 less than the reward burned (E1)"
             );
             assert!(
                 T::OrderRetentionBlocks::get() >= T::ResultTtlBlocks::get(),

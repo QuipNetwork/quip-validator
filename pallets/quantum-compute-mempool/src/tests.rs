@@ -5496,6 +5496,30 @@ mod w3_001_commitments {
         });
     }
 
+    /// B7b: the integrity hook accepts the divisor up to
+    /// `MaxCommitmentsPerOrder - (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33 with
+    /// the runtimes' 64 and 32) ...
+    #[test]
+    fn the_integrity_hook_accepts_a_divisor_up_to_the_escape_adjusted_bound() {
+        new_test_ext().execute_with(|| {
+            assert_eq!(MaxCommitmentsPerOrder::get(), 64);
+            for divisor in [1, 32, 33] {
+                CommitmentDepositFloorDivisor::set(divisor);
+                <QuantumComputeMempool as Hooks<u64>>::integrity_test();
+            }
+        });
+    }
+
+    /// ... and refuses one past it, naming the E1 property.
+    #[test]
+    #[should_panic(expected = "escaped junk reveals leave less than the reward burned (E1)")]
+    fn the_integrity_hook_refuses_a_divisor_past_the_escape_adjusted_bound() {
+        new_test_ext().execute_with(|| {
+            CommitmentDepositFloorDivisor::set(34);
+            <QuantumComputeMempool as Hooks<u64>>::integrity_test();
+        });
+    }
+
     /// B7: a forfeit burns exactly the floor deposit the commitment
     /// reserved -- the event's `burned`, the committer's reserve and total
     /// issuance all move by reward / 32.

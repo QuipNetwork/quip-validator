@@ -543,7 +543,8 @@ const COMMITMENT_FLOOR_DIVISOR_DOCS: &[&str] = &[
     " The commitment deposit's floor is `reward / this` (W3-001, owner",
     " decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,",
     " so filling every slot of an order locks about twice its reward.",
-    " At least 1 and at most `MaxCommitmentsPerOrder`.",
+    " At least 1 and at most `MaxCommitmentsPerOrder -",
+    " (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33).",
 ];
 const MAX_COMMITMENTS_PER_ORDER_B7_DOCS: &[&str] = &[
     " The most outstanding answer commitments one order holds (W3-001,",
