@@ -2065,8 +2065,15 @@ mod tests {
         // submission (the ranking, 256; `OrderAnswers`, counted twice, x 16 for
         // account -> `AnswerOwner`, 32; `JobSolution`, 8). B5b3 adds the
         // `NextSubmissionSeq` counter's key to the submission: max_size 28 +
-        // `TRIE_OVERHEAD_PER_KEY` (10 x 15 x 33 = 4,950) = 4,978 B. All stay
-        // under their 1 MiB floors.
+        // `TRIE_OVERHEAD_PER_KEY` (10 x 15 x 33 = 4,950) = 4,978 B. W3-001
+        // cap displacement (B8) adds one removed solver and the answer-index
+        // scan to the submission:
+        //   808,954
+        //   + the displaced `OrderSolutions` (100,206 + 4,950)       105,156
+        //   + the displaced `OrderPayees` (101 + 4,950)                5,051
+        //   + 31 more `OrderAnswers` ((120 + 4,950) x 31)            157,170
+        //   = 1,076,331, over 1 MiB, under the 1.25 MiB submission floor.
+        // The others stay under their 1 MiB floors.
         assert_eq!(claim_reward_proof_envelope::<Runtime>(), 1_008_413);
         assert_eq!(
             pallet_quantum_compute_mempool::weights::reclaim_order_proof_envelope::<Runtime>(),
@@ -2074,7 +2081,7 @@ mod tests {
         );
         let submission =
             pallet_quantum_compute_mempool::weights::submit_solution_proof_envelope::<Runtime>();
-        assert_eq!(submission, 808_954);
+        assert_eq!(submission, 1_076_331);
         let proposal =
             pallet_quantum_compute_mempool::weights::propose_job_proof_envelope::<Runtime>();
         assert_eq!(proposal, 691_400);
@@ -2096,23 +2103,19 @@ mod tests {
             SUBMIT_SOLUTION_PROOF_FLOOR,
         };
         <QuantumComputeMempool as Hooks<BlockNumber>>::integrity_test();
-        // W3-001 B5d4. Every touched key at `max_size` + `TRIE_OVERHEAD_PER_KEY`
-        // (4,950 B):
-        //   the submission envelope                                  808,954
+        // W3-001 B5d4/B8. Every touched key at `max_size` +
+        // `TRIE_OVERHEAD_PER_KEY` (4,950 B):
+        //   the submission envelope, which counts one removed solver
+        //   (displaced, or evicted by a reveal) and the answer-index scan
+        //                                                          1,076,331
         //   + `AnswerCommitments` (124 + 4,950)                        5,074
         //   + `CommitmentCount` (28 + 4,950)                           4,978
         //   + the solver's `System::Account` (128 + 4,950)             5,078
-        //   = a reveal without an eviction (B5d)                     824,084
-        //   + the evicted `OrderSolutions` (100,206 + 4,950)         105,156
-        //   + the evicted `OrderPayees` (101 + 4,950)                  5,051
-        //   + 31 more `OrderAnswers` for the rebuild ((120 + 4,950) x 31)
-        //                                                            157,170
-        //   = 1,091,461: over the 1 MiB submission floor, under the 1.25 MiB
-        //     reveal floor.
+        //   = 1,091,461, unchanged by B8, under the 1.25 MiB reveal floor.
         let envelope = reveal_solution_proof_envelope::<Runtime>();
         assert_eq!(envelope, 1_091_461);
-        assert!(envelope > SUBMIT_SOLUTION_PROOF_FLOOR);
         assert!(envelope <= REVEAL_SOLUTION_PROOF_FLOOR);
+        assert_eq!(SUBMIT_SOLUTION_PROOF_FLOOR, REVEAL_SOLUTION_PROOF_FLOOR);
         let call: RuntimeCall = pallet_quantum_compute_mempool::Call::reveal_solution {
             order_id: 0,
             solutions: Default::default(),

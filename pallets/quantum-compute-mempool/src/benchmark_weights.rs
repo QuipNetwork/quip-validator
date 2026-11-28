@@ -164,6 +164,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	// BENCHMARK-PLACEHOLDER(W3-001): the NextSubmissionSeq read and write (ordering key) added by hand to the measured counts (+1 read, +1 write); regenerate (benchmark-weights job).
+	// BENCHMARK-PLACEHOLDER(W3-001 cap displacement): at the 32-solver cap, the scan of the
+	// answer index for the worst (+32 reads), the displaced solver's answer entry, solution and
+	// payee removed (+3 writes), and the ranking rebuilt over the index (+200 us: B5e's 150 us
+	// for a removal and rebuild, plus 50 us for the scan); added by hand to the measured counts;
+	// regenerate (benchmark-weights job).
 	fn submit_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `3538 + e * (12 ±0) + n * (8 ±0)`
@@ -176,8 +181,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(Weight::from_parts(80_658, 0).saturating_mul(e.into()))
 			// Standard Error: 4_212_456
 			.saturating_add(Weight::from_parts(94_627_987, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(8_u64))
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(T::DbWeight::get().reads(41_u64))
+			.saturating_add(T::DbWeight::get().writes(11_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobSpecs` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
@@ -235,6 +241,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	// BENCHMARK-PLACEHOLDER(W3-001): the NextSubmissionSeq read and write (ordering key) added by hand to the measured counts (+1 read, +1 write); regenerate (benchmark-weights job).
+	// BENCHMARK-PLACEHOLDER(W3-001 cap displacement): at the 32-solver cap, the scan of the
+	// answer index for the worst (+32 reads), the displaced solver's answer entry, solution and
+	// payee removed (+3 writes), and the ranking rebuilt over the index (+200 us: B5e's 150 us
+	// for a removal and rebuild, plus 50 us for the scan); added by hand to the measured counts;
+	// regenerate (benchmark-weights job).
 	fn submit_solution_with_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `3591 + e * (12 ±0) + n * (8 ±0)`
@@ -247,8 +258,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(Weight::from_parts(80_768, 0).saturating_mul(e.into()))
 			// Standard Error: 4_214_491
 			.saturating_add(Weight::from_parts(94_464_281, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(9_u64))
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(T::DbWeight::get().reads(41_u64))
+			.saturating_add(T::DbWeight::get().writes(12_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -620,6 +632,11 @@ impl WeightInfo for () {
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	// BENCHMARK-PLACEHOLDER(W3-001): the NextSubmissionSeq read and write (ordering key) added by hand to the measured counts (+1 read, +1 write); regenerate (benchmark-weights job).
+	// BENCHMARK-PLACEHOLDER(W3-001 cap displacement): at the 32-solver cap, the scan of the
+	// answer index for the worst (+32 reads), the displaced solver's answer entry, solution and
+	// payee removed (+3 writes), and the ranking rebuilt over the index (+200 us: B5e's 150 us
+	// for a removal and rebuild, plus 50 us for the scan); added by hand to the measured counts;
+	// regenerate (benchmark-weights job).
 	fn submit_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `3538 + e * (12 ±0) + n * (8 ±0)`
@@ -632,8 +649,9 @@ impl WeightInfo for () {
 			.saturating_add(Weight::from_parts(80_658, 0).saturating_mul(e.into()))
 			// Standard Error: 4_212_456
 			.saturating_add(Weight::from_parts(94_627_987, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(8_u64))
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(RocksDbWeight::get().reads(41_u64))
+			.saturating_add(RocksDbWeight::get().writes(11_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobSpecs` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
@@ -691,6 +709,11 @@ impl WeightInfo for () {
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	// BENCHMARK-PLACEHOLDER(W3-001): the NextSubmissionSeq read and write (ordering key) added by hand to the measured counts (+1 read, +1 write); regenerate (benchmark-weights job).
+	// BENCHMARK-PLACEHOLDER(W3-001 cap displacement): at the 32-solver cap, the scan of the
+	// answer index for the worst (+32 reads), the displaced solver's answer entry, solution and
+	// payee removed (+3 writes), and the ranking rebuilt over the index (+200 us: B5e's 150 us
+	// for a removal and rebuild, plus 50 us for the scan); added by hand to the measured counts;
+	// regenerate (benchmark-weights job).
 	fn submit_solution_with_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `3591 + e * (12 ±0) + n * (8 ±0)`
@@ -703,8 +726,9 @@ impl WeightInfo for () {
 			.saturating_add(Weight::from_parts(80_768, 0).saturating_mul(e.into()))
 			// Standard Error: 4_214_491
 			.saturating_add(Weight::from_parts(94_464_281, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(9_u64))
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(RocksDbWeight::get().reads(41_u64))
+			.saturating_add(RocksDbWeight::get().writes(12_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)

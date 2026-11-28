@@ -535,6 +535,67 @@ fn normalize_reveal(before: &mut Value, after: &mut Value) -> Result<(), String>
     Ok(())
 }
 
+// W3-001 cap displacement (B8, owner decision E2). Exact delta: the event
+// `SolutionDisplaced { order_id, displaced, by }` appended after
+// `SolutionEvicted`, and `OrderSolverCapReached`'s docs. Undone here, first.
+const SOLUTION_DISPLACED_DOCS: &[&str] = &[
+    "The order held `MAX_SOLVERS_PER_OPEN_ORDER` solvers and a new solver",
+    "ranked strictly better than the worst of them (W3-001 cap",
+    "displacement, owner decision E2): `displaced`'s accepted solution,",
+    "payee and answer-index entry are removed and `by` takes its slot.",
+];
+const ORDER_SOLVER_CAP_REACHED_B8_DOCS: &[&str] = &[
+    "An open order already holds the maximum number of distinct solvers",
+    "(`MAX_SOLVERS_PER_OPEN_ORDER`), and this new solver does not rank",
+    "strictly better than the worst of them by the full rank key",
+    "`(energy, effective_at, seq)`; a tie goes to the incumbent (W3-001",
+    "cap displacement). A reveal refused here leaves its commitment",
+    "unrevealed, so its deposit burns when the order closes.",
+];
+const ORDER_SOLVER_CAP_REACHED_DOCS: &[&str] =
+    &["An open order already holds the maximum number of distinct solvers."];
+
+fn normalize_cap_displacement(after: &mut Value) -> Result<(), String> {
+    let events = mempool_variants(after, "event")?.clone();
+    let field_ty = |variant: &str, field: &str| -> Value {
+        events
+            .iter()
+            .find(|v| v["name"] == variant)
+            .and_then(|v| v["fields"].as_array())
+            .and_then(|fields| fields.iter().find(|f| f["name"] == field))
+            .map(|f| f["type"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let order_id_ty = field_ty("SolutionEvicted", "order_id");
+    let account_ty = field_ty("SolutionEvicted", "evicted");
+    let events = mempool_variants(after, "event")?;
+    let len = events.len();
+    let want = serde_json::json!({
+        "docs": SOLUTION_DISPLACED_DOCS,
+        "fields": [
+            {"name": "order_id", "type": order_id_ty, "typeName": "u64"},
+            {"name": "displaced", "type": account_ty.clone(), "typeName": "T::AccountId"},
+            {"name": "by", "type": account_ty, "typeName": "T::AccountId"},
+        ],
+        "index": len.saturating_sub(1),
+        "name": "SolutionDisplaced",
+    });
+    if len < 2 || events[len - 2]["name"] != "SolutionEvicted" || events.last() != Some(&want) {
+        return Err("missing, misplaced or incorrect mempool SolutionDisplaced event".into());
+    }
+    events.pop();
+    let errors = mempool_variants(after, "error")?;
+    let cap = errors
+        .iter_mut()
+        .find(|v| v["name"] == "OrderSolverCapReached")
+        .ok_or("missing candidate OrderSolverCapReached")?;
+    if cap["docs"] != serde_json::json!(ORDER_SOLVER_CAP_REACHED_B8_DOCS) {
+        return Err("unexpected mempool OrderSolverCapReached docs".into());
+    }
+    cap["docs"] = serde_json::json!(ORDER_SOLVER_CAP_REACHED_DOCS);
+    Ok(())
+}
+
 // W3-001 E1 (B7, owner decision): the commitment deposit floor's divisor is
 // its own constant. Exact delta: `CommitmentDepositFloorDivisor` (u32, 32)
 // appended after `MaxCommitmentsPerOrder`, whose docs drop the sentence that
@@ -3117,6 +3178,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     }
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
+    normalize_cap_displacement(&mut right)?;
     normalize_commitment_floor_divisor(&mut right)?;
     normalize_duplicate_answer_docs(&mut right)?;
     normalize_eviction(&mut left, &mut right)?;
@@ -4389,6 +4451,52 @@ mod tests {
             variants.swap(len - 1, len - 2);
             cases.push((format!("misplaced {name}"), misplaced));
         }
+        for (name, wrong) in cases {
+            assert!(check(&before, &wrong).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn requires_exact_mempool_cap_displacement() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut wrong = after.clone();
+        mempool_variants(&mut wrong, "event").unwrap().pop();
+        cases.push(("missing SolutionDisplaced", wrong));
+        for (field, value) in [
+            ("docs", serde_json::json!(["other"])),
+            ("index", Value::from(99)),
+            ("name", Value::from("SolutionReplaced")),
+        ] {
+            let mut wrong = after.clone();
+            mempool_variants(&mut wrong, "event")
+                .unwrap()
+                .last_mut()
+                .unwrap()[field] = value;
+            cases.push(("SolutionDisplaced field", wrong));
+        }
+        let mut wrong = after.clone();
+        mempool_variants(&mut wrong, "event")
+            .unwrap()
+            .last_mut()
+            .unwrap()["fields"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        cases.push(("SolutionDisplaced without by", wrong));
+        let mut wrong = after.clone();
+        let events = mempool_variants(&mut wrong, "event").unwrap();
+        let displaced = events.pop().unwrap();
+        events.insert(0, displaced);
+        cases.push(("misplaced SolutionDisplaced", wrong));
+        let mut wrong = after.clone();
+        mempool_variants(&mut wrong, "error")
+            .unwrap()
+            .iter_mut()
+            .find(|v| v["name"] == "OrderSolverCapReached")
+            .unwrap()["docs"] = serde_json::json!(ORDER_SOLVER_CAP_REACHED_DOCS);
+        cases.push(("OrderSolverCapReached keeps the old docs", wrong));
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
         }

@@ -134,9 +134,14 @@ fn closed_order_pruning_proof_envelope<T: crate::Config>() -> u64 {
 pub const CLAIM_REWARD_PROOF_FLOOR: u64 = 1024 * 1024;
 pub const RECLAIM_ORDER_PROOF_FLOOR: u64 = 1024 * 1024;
 pub const PROPOSE_JOB_PROOF_FLOOR: u64 = 1024 * 1024;
-pub const SUBMIT_SOLUTION_PROOF_FLOOR: u64 = 1024 * 1024;
-/// A reveal is a submission plus the commitment and, on an eviction, the
-/// evicted solver's records and a rebuild over the answer index (W3-001):
+/// A submission at the 32-solver cap may displace the worst solver (W3-001
+/// cap displacement): its records and a scan of the answer index join the
+/// envelope (see `submit_solution_proof_envelope`), which then exceeds 1 MiB:
+/// 1.25 MiB.
+pub const SUBMIT_SOLUTION_PROOF_FLOOR: u64 = 1024 * 1024 + 256 * 1024;
+/// A reveal is a submission plus the commitment (W3-001); the submission's
+/// envelope already counts one removed solver and the index scan, which
+/// covers an eviction as well as a displacement (they are exclusive):
 /// 1.25 MiB.
 pub const REVEAL_SOLUTION_PROOF_FLOOR: u64 = 1024 * 1024 + 256 * 1024;
 
@@ -229,19 +234,11 @@ pub fn submit_solution_proof_envelope<T: crate::Config>() -> u64 {
             frame_system::pallet_prelude::BlockNumberFor::<T>::max_encoded_len() as u64
                 + TRIE_OVERHEAD_PER_KEY,
         )
-}
-
-/// A reveal (W3-001): a submission's keys, plus the commitment entry and the
-/// order's commitment count (consumed), the solver's account (the deposit
-/// unreserved) and, on an eviction (B5e), the evicted solver's solution and
-/// payee (removed: write-only keys at `max_size`, like the rest of this
-/// model) and the ranking rebuild's reads of the rest of the answer index
-/// (the submission already counts two of its entries).
-pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
-    submit_solution_proof_envelope::<T>()
-        .saturating_add(storage_key_envelope::<crate::AnswerCommitments<T>>())
-        .saturating_add(storage_key_envelope::<crate::CommitmentCount<T>>())
-        .saturating_add(storage_key_envelope::<frame_system::Account<T>>())
+        // One removed solver -- displaced at the cap (W3-001 cap
+        // displacement), or evicted by a reveal (B5e); exclusive -- its
+        // solution and payee (write-only keys at `max_size`, like the rest of
+        // this model), and the scan or rebuild's reads of the rest of the
+        // answer index (two of its entries are counted above).
         .saturating_add(storage_key_envelope::<crate::OrderSolutions<T>>())
         .saturating_add(storage_key_envelope::<crate::OrderPayees<T>>())
         .saturating_add(
@@ -249,6 +246,17 @@ pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
                 crate::types::MAX_SOLVERS_PER_OPEN_ORDER.saturating_sub(1),
             )),
         )
+}
+
+/// A reveal (W3-001): a submission's keys -- which count one removed solver
+/// and the answer-index scan, covering a B5e eviction as well as a cap
+/// displacement -- plus the commitment entry and the order's commitment
+/// count (consumed) and the solver's account (the deposit unreserved).
+pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
+    submit_solution_proof_envelope::<T>()
+        .saturating_add(storage_key_envelope::<crate::AnswerCommitments<T>>())
+        .saturating_add(storage_key_envelope::<crate::CommitmentCount<T>>())
+        .saturating_add(storage_key_envelope::<frame_system::Account<T>>())
 }
 
 /// Fail runtime integrity validation if the fixed floor or normal call limit

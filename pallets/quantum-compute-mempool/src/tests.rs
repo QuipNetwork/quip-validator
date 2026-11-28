@@ -88,6 +88,21 @@ fn chain_row(n: u32, k: u32) -> crate::SolutionsOf<Test> {
     )])
 }
 
+/// The broken bonds of `chain_row(n, k)`: on `chain_params(n)` (no field,
+/// every coupling -1000) its energy is `-1000 * (n - 1 - 2 * broken)`.
+fn broken_bonds(n: u32, k: u32) -> u32 {
+    let flipped = |i: u32| i >= 1 && (k >> (i - 1)) & 1 == 1;
+    (1..n).filter(|&i| flipped(i) != flipped(i - 1)).count() as u32
+}
+
+/// Every `k < 2^(n-1)` of `chain_row(n, _)`, best (lowest energy) first;
+/// equal energies in increasing `k`.
+fn rows_by_energy(n: u32) -> Vec<u32> {
+    let mut rows: Vec<u32> = (0..1u32 << (n - 1)).collect();
+    rows.sort_by_key(|&k| (broken_bonds(n, k), k));
+    rows
+}
+
 fn register_spec() -> <Test as frame_system::Config>::Hash {
     let (name, formulation, validation_program, transform_program) = sample_spec();
     assert_ok!(QuantumComputeMempool::register_job_spec(
@@ -3063,12 +3078,16 @@ fn a6f_open_order_caps_solvers_and_prunes() {
             1,
             ResultDelivery::OnChainOnly,
         ));
-        // The first `cap` distinct solvers are admitted.
+        // The first `cap` distinct solvers are admitted, with the best
+        // `cap` answers, so any further answer is no better than the worst
+        // of them (W3-001 cap displacement admits only a strictly better
+        // one).
+        let rows = rows_by_energy(7);
         for who in first_solver..first_solver + cap {
             assert_ok!(QuantumComputeMempool::submit_solution(
                 RuntimeOrigin::signed(who),
                 0,
-                chain_row(7, (who - first_solver) as u32)
+                chain_row(7, rows[(who - first_solver) as usize])
             ));
         }
         assert_eq!(
@@ -3079,10 +3098,14 @@ fn a6f_open_order_caps_solvers_and_prunes() {
         // The (cap + 1)-th distinct solver is rejected once the cap exists.
         // On pinned source there is no cap, so this submission succeeds and the
         // assertion below fails.
+        let worse = *rows
+            .iter()
+            .find(|&&k| broken_bonds(7, k) > broken_bonds(7, rows[cap as usize - 1]))
+            .unwrap();
         let over = QuantumComputeMempool::submit_solution(
             RuntimeOrigin::signed(first_solver + cap),
             0,
-            chain_row(7, cap as u32),
+            chain_row(7, worse),
         );
         assert!(
             over.is_err(),
@@ -6513,24 +6536,42 @@ mod w3_001_eviction {
             let id = propose(chain_params(7), RewardResolution::TopNEqual { n: 2 }, 10);
             commit(2, id, &chain_row(7, 40));
             run_to_block(2);
-            for k in 1..=31u32 {
-                let who = 100 + AccountId::from(k);
+            // The 31 best other answers, then the copy (3 broken bonds): no
+            // further answer (4 or more) beats the worst, so the cap refuses
+            // it rather than displacing anyone (W3-001 cap displacement).
+            let fillers: Vec<u32> = rows_by_energy(7)
+                .into_iter()
+                .filter(|&k| k != 40)
+                .take(31)
+                .collect();
+            for (i, &k) in fillers.iter().enumerate() {
+                let who = 101 + i as AccountId;
                 register(who);
                 submit(who, id, &chain_row(7, k));
             }
             submit(3, id, &chain_row(7, 40));
             assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 32);
+            let worse = *rows_by_energy(7)
+                .iter()
+                .find(|&&k| broken_bonds(7, k) == 4)
+                .unwrap();
             assert_noop!(
                 QuantumComputeMempool::submit_solution(
                     RuntimeOrigin::signed(4),
                     id,
-                    chain_row(7, 41)
+                    chain_row(7, worse)
                 )
                 .map_err(|e| e.error),
                 crate::Error::<Test>::OrderSolverCapReached
             );
             run_to_block(3);
+            System::reset_events();
             assert_ok!(reveal(2, id, &chain_row(7, 40)));
+            // The eviction takes the copy's slot: nobody is displaced.
+            assert!(!System::events().iter().any(|r| matches!(
+                r.event,
+                RuntimeEvent::QuantumComputeMempool(crate::Event::SolutionDisplaced { .. })
+            )));
             assert!(OrderSolutions::<Test>::get(id, 3).is_none());
             assert!(OrderSolutions::<Test>::get(id, 2).is_some());
             assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 32);
@@ -6660,5 +6701,396 @@ mod w3_001_eviction {
                 assert!(!order.contains(&5));
             });
         }
+    }
+}
+
+/// W3-001 cap displacement (owner decision E2): at the 32-solver cap a new
+/// solver that ranks strictly better than the worst incumbent by the full
+/// rank key takes its slot; a tie goes to the incumbent.
+mod w3_001_cap_displacement {
+    use super::*;
+    use crate::{OrderAnswers, OrderPayees, OrderTopSolvers};
+    use frame_support::traits::Currency as _;
+
+    const SALT: [u8; 32] = [9; 32];
+    const N: u32 = 7;
+    const CAP: usize = crate::types::MAX_SOLVERS_PER_OPEN_ORDER as usize;
+    const FIRST: AccountId = 100;
+
+    fn register(who: AccountId) {
+        Balances::make_free_balance_be(&who, 1_000_000);
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(who),
+            MinerType::Cpu
+        ));
+    }
+
+    fn propose(resolution: RewardResolution) -> u64 {
+        let spec_id = match JobSpecs::<Test>::iter_keys().next() {
+            Some(spec_id) => spec_id,
+            None => register_spec(),
+        };
+        let id = NextOrderId::<Test>::get();
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec_id,
+            chain_params(N),
+            3_200,
+            JobMode::Open,
+            resolution,
+            20,
+            10,
+            ResultDelivery::OnChainOnly,
+        ));
+        id
+    }
+
+    fn submit(who: AccountId, id: u64, k: u32) -> Result<(), sp_runtime::DispatchError> {
+        QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(who), id, chain_row(N, k))
+            .map(|_| ())
+            .map_err(|e| e.error)
+    }
+
+    fn payee(who: AccountId) -> crate::types::WinnerPayee {
+        crate::types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(who as u8),
+        }
+    }
+
+    /// Fill the order with CAP junk solvers FIRST.. holding the answers with
+    /// 3 or more broken bonds, in increasing energy, each with a payee. The
+    /// worst incumbent is the last (highest energy, then latest key).
+    fn fill(id: u64) -> Vec<(AccountId, u32)> {
+        let junk: Vec<u32> = rows_by_energy(N)
+            .into_iter()
+            .filter(|&k| broken_bonds(N, k) >= 3)
+            .take(CAP)
+            .collect();
+        let mut held = Vec::new();
+        for (i, &k) in junk.iter().enumerate() {
+            let who = FIRST + i as AccountId;
+            register(who);
+            assert_ok!(QuantumComputeMempool::submit_solution_with_payee(
+                RuntimeOrigin::signed(who),
+                id,
+                chain_row(N, k),
+                payee(who)
+            ));
+            held.push((who, k));
+        }
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().solution_count as usize,
+            CAP
+        );
+        held
+    }
+
+    fn worst(held: &[(AccountId, u32)]) -> (AccountId, u32) {
+        *held.last().unwrap()
+    }
+
+    fn answer_of(who: AccountId, id: u64) -> Option<sp_core::H256> {
+        OrderSolutions::<Test>::get(id, who).map(|s| s.answer)
+    }
+
+    fn displaced_events() -> Vec<(AccountId, AccountId)> {
+        System::events()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                RuntimeEvent::QuantumComputeMempool(crate::Event::SolutionDisplaced {
+                    displaced,
+                    by,
+                    ..
+                }) => Some((displaced, by)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The displaced solver's records are gone, every other incumbent's
+    /// stay, the count is unchanged, and the index holds exactly one entry
+    /// per stored solver.
+    fn assert_displaced(id: u64, gone: AccountId, gone_answer: sp_core::H256, by: AccountId) {
+        assert!(OrderSolutions::<Test>::get(id, gone).is_none());
+        assert!(!OrderPayees::<Test>::contains_key(id, gone));
+        assert!(OrderAnswers::<Test>::get(id, gone_answer).is_none());
+        assert!(OrderSolutions::<Test>::get(id, by).is_some());
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().solution_count as usize,
+            CAP
+        );
+        assert_eq!(OrderSolutions::<Test>::iter_prefix(id).count(), CAP);
+        assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), CAP);
+        assert!(OrderAnswers::<Test>::iter_prefix(id).all(|(_, owner)| owner.solver != gone));
+        assert_eq!(displaced_events(), vec![(gone, by)]);
+    }
+
+    /// A strictly better newcomer displaces exactly the worst incumbent, in
+    /// every payout mode; the ranking (or front runner) is rebuilt without it.
+    #[test]
+    fn a_strictly_better_newcomer_displaces_the_worst() {
+        for resolution in [
+            RewardResolution::SingleBest,
+            RewardResolution::TopNEqual { n: 32 },
+            RewardResolution::TopNWeighted { n: 32 },
+        ] {
+            new_test_ext().execute_with(|| {
+                let id = propose(resolution);
+                run_to_block(2);
+                let held = fill(id);
+                let (gone, _) = worst(&held);
+                let gone_answer = answer_of(gone, id).unwrap();
+                register(2);
+                System::reset_events();
+                assert_ok!(submit(2, id, 0));
+                assert_displaced(id, gone, gone_answer, 2);
+                match resolution {
+                    RewardResolution::SingleBest => {
+                        assert_eq!(OrderFrontRunner::<Test>::get(id).unwrap().solver, 2)
+                    }
+                    _ => {
+                        let ranked: Vec<AccountId> = OrderTopSolvers::<Test>::get(id)
+                            .iter()
+                            .map(|e| e.solver)
+                            .collect();
+                        assert_eq!(ranked.len(), CAP);
+                        assert_eq!(ranked[0], 2);
+                        assert!(!ranked.contains(&gone), "{resolution:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// A tie goes to the incumbent: a plain submission at the worst's energy
+    /// (a later effective time and seq) is refused, as is a worse one; the
+    /// refusal changes nothing.
+    #[test]
+    fn an_equal_or_worse_newcomer_is_refused() {
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            run_to_block(2);
+            let held = fill(id);
+            let (_, worst_k) = worst(&held);
+            let used: Vec<u32> = held.iter().map(|&(_, k)| k).collect();
+            let rows = rows_by_energy(N);
+            let tie = *rows
+                .iter()
+                .find(|&&k| broken_bonds(N, k) == broken_bonds(N, worst_k) && !used.contains(&k))
+                .expect("an unused answer at the worst energy");
+            let worse = *rows
+                .iter()
+                .find(|&&k| broken_bonds(N, k) > broken_bonds(N, worst_k))
+                .expect("a worse answer");
+            register(2);
+            for k in [tie, worse] {
+                assert_noop!(
+                    submit(2, id, k),
+                    crate::Error::<Test>::OrderSolverCapReached
+                );
+            }
+        });
+    }
+
+    /// A reveal at the worst's energy wins on its earlier commitment block;
+    /// the same answer as a plain submission ties and is refused.
+    #[test]
+    fn a_reveal_at_equal_energy_and_an_earlier_block_displaces() {
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            let rows = rows_by_energy(N);
+            // Known before the fill: the fill's worst energy is that of its
+            // last row.
+            let junk: Vec<u32> = rows
+                .iter()
+                .copied()
+                .filter(|&k| broken_bonds(N, k) >= 3)
+                .take(CAP)
+                .collect();
+            let worst_bonds = broken_bonds(N, *junk.last().unwrap());
+            let tie = *rows
+                .iter()
+                .find(|&&k| broken_bonds(N, k) == worst_bonds && !junk.contains(&k))
+                .unwrap();
+            register(2);
+            register(3);
+            let commitment =
+                QuantumComputeMempool::answer_commitment(id, &2, &chain_row(N, tie), &None, &SALT);
+            assert_ok!(QuantumComputeMempool::commit_answer(
+                RuntimeOrigin::signed(2),
+                id,
+                commitment
+            ));
+            run_to_block(2);
+            let held = fill(id);
+            let (gone, _) = worst(&held);
+            let gone_answer = answer_of(gone, id).unwrap();
+            assert_noop!(
+                submit(3, id, tie),
+                crate::Error::<Test>::OrderSolverCapReached
+            );
+            run_to_block(3);
+            System::reset_events();
+            assert_ok!(QuantumComputeMempool::reveal_solution(
+                RuntimeOrigin::signed(2),
+                id,
+                chain_row(N, tie),
+                None,
+                SALT
+            ));
+            assert_displaced(id, gone, gone_answer, 2);
+            assert_eq!(OrderSolutions::<Test>::get(id, 2).unwrap().effective_at, 1);
+        });
+    }
+
+    /// The displaced solver may come back, but only by beating the new worst.
+    #[test]
+    fn a_displaced_solver_returns_only_by_beating_the_new_worst() {
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            run_to_block(2);
+            let held = fill(id);
+            let (gone, gone_k) = worst(&held);
+            register(2);
+            assert_ok!(submit(2, id, 0));
+            // Its old answer ties the new worst (same energy, later key).
+            assert_noop!(
+                submit(gone, id, gone_k),
+                crate::Error::<Test>::OrderSolverCapReached
+            );
+            let better = *rows_by_energy(N)
+                .iter()
+                .find(|&&k| broken_bonds(N, k) == 1)
+                .unwrap();
+            let new_worst = held[CAP - 2].0;
+            System::reset_events();
+            assert_ok!(submit(gone, id, better));
+            assert_eq!(displaced_events(), vec![(new_worst, gone)]);
+        });
+    }
+
+    /// Exclusivity: an incumbent replacing its own answer at the cap never
+    /// displaces anyone (it skips the cap), and an eviction at the cap
+    /// (`a_full_order_admits_a_reveal_that_evicts`) takes the copier's slot
+    /// without a displacement.
+    #[test]
+    fn a_same_solver_replacement_at_the_cap_displaces_nobody() {
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            run_to_block(2);
+            let held = fill(id);
+            let (incumbent, _) = held[0];
+            System::reset_events();
+            assert_ok!(submit(incumbent, id, 0));
+            assert!(displaced_events().is_empty());
+            assert_eq!(OrderSolutions::<Test>::iter_prefix(id).count(), CAP);
+            assert!(held
+                .iter()
+                .all(|&(who, _)| OrderSolutions::<Test>::get(id, who).is_some()));
+        });
+    }
+
+    /// Displacement is decided after the newcomer is fully validated, and a
+    /// failure after the decision rolls the whole dispatch back: with the
+    /// ranking rebuild made to fail (a corrupted resolution and an extra
+    /// index entry overflow the ranking bound), the worst incumbent keeps
+    /// its solution, payee and index entry, and the newcomer is absent.
+    #[test]
+    fn a_failure_after_the_decision_rolls_the_displacement_back() {
+        use sp_runtime::traits::Dispatchable;
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            run_to_block(2);
+            let held = fill(id);
+            let (gone, _) = worst(&held);
+            let gone_answer = answer_of(gone, id).unwrap();
+            JobOrders::<Test>::mutate(id, |order| {
+                order.as_mut().unwrap().resolution = RewardResolution::TopNEqual { n: 40 };
+            });
+            OrderAnswers::<Test>::insert(
+                id,
+                sp_core::H256::repeat_byte(0xEE),
+                crate::types::AnswerOwner {
+                    solver: 999,
+                    best_energy_milli: i64::MIN,
+                    effective_at: 0,
+                    seq: 0,
+                },
+            );
+            register(2);
+            let call = RuntimeCall::QuantumComputeMempool(crate::Call::submit_solution {
+                order_id: id,
+                solutions: chain_row(N, 0),
+            });
+            let result = call.dispatch(RuntimeOrigin::signed(2));
+            assert_eq!(
+                result.map_err(|e| e.error),
+                Err(crate::Error::<Test>::InvalidRewardResolution.into())
+            );
+            assert!(OrderSolutions::<Test>::get(id, gone).is_some());
+            assert!(OrderPayees::<Test>::contains_key(id, gone));
+            assert_eq!(
+                OrderAnswers::<Test>::get(id, gone_answer).unwrap().solver,
+                gone
+            );
+            assert!(OrderSolutions::<Test>::get(id, 2).is_none());
+            assert_eq!(
+                JobOrders::<Test>::get(id).unwrap().solution_count as usize,
+                CAP
+            );
+        });
+    }
+
+    /// End to end: 32 junk solvers fill a TopNEqual(32) order; an honest
+    /// solver's reveal of a better answer displaces the worst, is ranked
+    /// first, and settlement pays the 32 holders -- the honest solver
+    /// included, the displaced one never.
+    #[test]
+    fn an_honest_reveal_after_a_junk_fill_is_paid_and_the_displaced_is_not() {
+        new_test_ext().execute_with(|| {
+            let id = propose(RewardResolution::TopNEqual { n: 32 });
+            register(2);
+            let commitment =
+                QuantumComputeMempool::answer_commitment(id, &2, &chain_row(N, 0), &None, &SALT);
+            assert_ok!(QuantumComputeMempool::commit_answer(
+                RuntimeOrigin::signed(2),
+                id,
+                commitment
+            ));
+            run_to_block(2);
+            let held = fill(id);
+            let (gone, _) = worst(&held);
+            run_to_block(3);
+            assert_ok!(QuantumComputeMempool::reveal_solution(
+                RuntimeOrigin::signed(2),
+                id,
+                chain_row(N, 0),
+                None,
+                SALT
+            ));
+            assert_eq!(OrderTopSolvers::<Test>::get(id)[0].solver, 2);
+            run_to_block(13);
+            System::reset_events();
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(9),
+                id
+            ));
+            let paid: Vec<AccountId> = System::events()
+                .into_iter()
+                .filter_map(|r| match r.event {
+                    RuntimeEvent::QuantumComputeMempool(crate::Event::RewardClaimed {
+                        solver,
+                        ..
+                    }) => Some(solver),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paid.len(), CAP);
+            assert!(paid.contains(&2));
+            assert!(!paid.contains(&gone));
+            assert_eq!(Solvers::<Test>::get(gone).unwrap().rewards_earned, 0);
+            assert!(Solvers::<Test>::get(2).unwrap().rewards_earned > 0);
+        });
     }
 }

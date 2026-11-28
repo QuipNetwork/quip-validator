@@ -47,6 +47,13 @@
 //! - **The payee is part of the commitment.** The reveal must carry the
 //!   payee committed to; changing it means committing again, which restarts
 //!   the clock.
+//! - **The 32-solver cap displaces the worst.** At
+//!   `MAX_SOLVERS_PER_OPEN_ORDER` solvers a new solver's submission or reveal
+//!   that ranks strictly better than the worst by `(energy, effective_at,
+//!   seq)` takes that solver's slot (`SolutionDisplaced`); a tie goes to the
+//!   incumbent. A reveal that ranks below all 32 incumbents is refused
+//!   (`OrderSolverCapReached`), its commitment stays unrevealed, and its
+//!   deposit burns when the order closes.
 //! - **Deregistering abandons your commitments.** A reveal needs a
 //!   registered solver, so after `deregister_solver` your outstanding
 //!   commitments stay until their orders close and are then burned, unless
@@ -672,6 +679,15 @@ pub mod pallet {
             by: T::AccountId,
             answer: sp_core::H256,
         },
+        /// The order held `MAX_SOLVERS_PER_OPEN_ORDER` solvers and a new solver
+        /// ranked strictly better than the worst of them (W3-001 cap
+        /// displacement, owner decision E2): `displaced`'s accepted solution,
+        /// payee and answer-index entry are removed and `by` takes its slot.
+        SolutionDisplaced {
+            order_id: u64,
+            displaced: T::AccountId,
+            by: T::AccountId,
+        },
     }
 
     #[pallet::error]
@@ -741,7 +757,12 @@ pub mod pallet {
         VmStepLimitExceeded,
         /// The transform exceeded the per-execution memory bound.
         VmMemoryLimitExceeded,
-        /// An open order already holds the maximum number of distinct solvers.
+        /// An open order already holds the maximum number of distinct solvers
+        /// (`MAX_SOLVERS_PER_OPEN_ORDER`), and this new solver does not rank
+        /// strictly better than the worst of them by the full rank key
+        /// `(energy, effective_at, seq)`; a tie goes to the incumbent (W3-001
+        /// cap displacement). A reveal refused here leaves its commitment
+        /// unrevealed, so its deposit burns when the order closes.
         OrderSolverCapReached,
         /// The reward is not spendable from the proposer's balance: it is
         /// unavailable, frozen (for example vesting), or would leave the
@@ -2129,16 +2150,40 @@ pub mod pallet {
                 }
                 _ => None,
             };
-            // E2: the solver cap after the eviction decision, which needs the
-            // answer. `solution_count` grows only on an account's first
-            // accepted submission; improvements reuse its slot, and an
-            // eviction frees the evicted solver's.
-            ensure!(
-                previous.is_some()
-                    || evicted.is_some()
-                    || order.solution_count < types::MAX_SOLVERS_PER_OPEN_ORDER,
-                Error::<T>::OrderSolverCapReached
-            );
+            // The solver cap, after the eviction decision, which needs the
+            // answer (B5e E2). `solution_count` grows only on an account's
+            // first accepted submission; improvements reuse its slot, and an
+            // eviction takes the evicted solver's.
+            //
+            // W3-001 cap displacement (owner decision E2), CD1: at the cap a
+            // new solver -- no previous submission, no eviction -- that ranks
+            // strictly better than the worst incumbent by the full rank key
+            // takes that solver's slot; a tie goes to the incumbent. Decided
+            // here, after the submission is fully validated and its key is
+            // known; nothing is written before this point, and a failure
+            // after it rolls the dispatch back. Exclusive with eviction (an
+            // owned answer is the eviction path) and never reached by a
+            // same-solver replacement. The worst is a scan of the answer
+            // index, which holds every accepted solver's key (at most 32).
+            let displaced = if previous.is_none()
+                && evicted.is_none()
+                && order.solution_count >= types::MAX_SOLVERS_PER_OPEN_ORDER
+            {
+                let worst = OrderAnswers::<T>::iter_prefix(order_id).max_by_key(|(_, owner)| {
+                    (owner.best_energy_milli, owner.effective_at, owner.seq)
+                });
+                match worst {
+                    Some((worst_answer, owner))
+                        if (best_energy, effective_at, seq)
+                            < (owner.best_energy_milli, owner.effective_at, owner.seq) =>
+                    {
+                        Some((worst_answer, owner.solver))
+                    }
+                    _ => return Err(Error::<T>::OrderSolverCapReached.into()),
+                }
+            } else {
+                None
+            };
 
             NextSubmissionSeq::<T>::insert(order_id, seq.saturating_add(1));
 
@@ -2146,6 +2191,13 @@ pub mod pallet {
             // Keep exactly one index entry per solver: its current answer.
             if let Some(previous) = previous.as_ref() {
                 OrderAnswers::<T>::remove(order_id, previous.answer);
+            }
+            // CD2: the displaced solver's answer-index entry, solution and
+            // payee go; its slot is the newcomer's.
+            if let Some((worst_answer, worst)) = displaced.as_ref() {
+                OrderAnswers::<T>::remove(order_id, worst_answer);
+                OrderSolutions::<T>::remove(order_id, worst);
+                OrderPayees::<T>::remove(order_id, worst);
             }
             OrderAnswers::<T>::insert(
                 order_id,
@@ -2174,12 +2226,13 @@ pub mod pallet {
                 },
             );
 
-            // E3: `solution_count += is_new_solver - evicted`.
+            // E3: `solution_count += is_new_solver - evicted`; a displacement
+            // swaps one solver for another (CD3).
             if let Some(evicted) = evicted.as_ref() {
                 OrderSolutions::<T>::remove(order_id, evicted);
                 OrderPayees::<T>::remove(order_id, evicted);
             }
-            match (is_new_solver, evicted.is_some()) {
+            match (is_new_solver, evicted.is_some() || displaced.is_some()) {
                 (true, false) => order.solution_count = order.solution_count.saturating_add(1),
                 (false, true) => order.solution_count = order.solution_count.saturating_sub(1),
                 _ => {}
@@ -2213,11 +2266,11 @@ pub mod pallet {
                 });
             }
 
-            match evicted {
+            match (evicted, displaced) {
                 // N1: the evicted solver's ranking entry goes, and the next
                 // best may have been truncated away, so the ranking is rebuilt
                 // from the answer index (which already holds the evictor).
-                Some(evicted) => {
+                (Some(evicted), _) => {
                     Self::deposit_event(Event::SolutionEvicted {
                         order_id,
                         evicted,
@@ -2226,7 +2279,17 @@ pub mod pallet {
                     });
                     Self::recompute_ranking(order_id, &order.resolution)?;
                 }
-                None => Self::update_ranking(
+                // CD4: likewise for a displaced solver, which may be ranked
+                // (TopN with n = 32).
+                (None, Some((_, displaced))) => {
+                    Self::deposit_event(Event::SolutionDisplaced {
+                        order_id,
+                        displaced,
+                        by: solver.clone(),
+                    });
+                    Self::recompute_ranking(order_id, &order.resolution)?;
+                }
+                (None, None) => Self::update_ranking(
                     order_id,
                     &order.resolution,
                     &solver,
