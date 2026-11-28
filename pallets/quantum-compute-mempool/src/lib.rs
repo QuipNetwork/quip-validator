@@ -28,8 +28,14 @@
 //! (`SolutionEvicted`). A commitment never revealed into an accepted
 //! submission before the order closes forfeits its deposit, which is
 //! burned. The deposit is the larger of a storage deposit and the order's
-//! reward / `MaxCommitmentsPerOrder`, so an honest solver whose reveal is
-//! refused, or never sent, loses max(storage deposit, reward / 64).
+//! reward / `CommitmentDepositFloorDivisor` (32), so an honest solver whose
+//! reveal is refused, or never sent, loses max(storage deposit, reward / 32).
+//! Filling all `MaxCommitmentsPerOrder` (64) slots of an order therefore
+//! locks at least 2 x (reward - reward % 32). Against an attacker who fills
+//! every slot to front-run the order, that leaves a loss even after the up
+//! to 31 of its accounts that can reveal (junk, accepted, deposit refunded)
+//! escape the burn: about -0.03 x reward net (33 slots burned against the
+//! reward won), and about -1 x reward without the escapes.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
@@ -350,10 +356,16 @@ pub mod pallet {
         type MinBlockWait: Get<BlockNumberFor<Self>>;
 
         /// The most outstanding answer commitments one order holds (W3-001,
-        /// design §B5 v2 item 3): 64, twice the 32-solver cap. Also the
-        /// divisor of the commitment deposit's floor, reward / this (B5c3).
+        /// design §B5 v2 item 3): 64, twice the 32-solver cap.
         #[pallet::constant]
         type MaxCommitmentsPerOrder: Get<u32>;
+
+        /// The commitment deposit's floor is `reward / this` (W3-001, owner
+        /// decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,
+        /// so filling every slot of an order locks about twice its reward.
+        /// At least 1 and at most `MaxCommitmentsPerOrder`.
+        #[pallet::constant]
+        type CommitmentDepositFloorDivisor: Get<u32>;
 
         type WeightInfo: WeightInfo;
     }
@@ -1366,6 +1378,16 @@ pub mod pallet {
 
         fn integrity_test() {
             weights::check_claim_reward_weight::<T>();
+            // W3-001 (B7): a zero divisor has no floor to take; one above the
+            // slot cap would let a full cap-fill lock less than the reward.
+            assert!(
+                T::CommitmentDepositFloorDivisor::get() >= 1,
+                "the commitment deposit floor divisor must be at least 1"
+            );
+            assert!(
+                T::CommitmentDepositFloorDivisor::get() <= T::MaxCommitmentsPerOrder::get(),
+                "the commitment deposit floor divisor must not exceed the slot cap"
+            );
             assert!(
                 T::OrderRetentionBlocks::get() >= T::ResultTtlBlocks::get(),
                 "order retention must cover the poll-result TTL"
@@ -2507,13 +2529,14 @@ pub mod pallet {
         ///   an `AnswerCommitments` entry -- its key (the order id and the
         ///   solver, each behind a 16-byte `Blake2_128Concat` hash) and its
         ///   value -- the stored-program rate, as for job orders; and
-        /// - `reward / MaxCommitmentsPerOrder` (owner decision, B5c3): the
-        ///   divisor is the commitment slot cap, so filling every slot of an
-        ///   order locks at least `reward - (reward % MaxCommitmentsPerOrder)`
-        ///   -- exactly that when the floor binds (the reward, short by at
-        ///   most `MaxCommitmentsPerOrder - 1` planck of integer division);
-        ///   on a small reward the storage deposit binds and every slot locks
-        ///   that instead -- and an unrevealed slot burns its deposit.
+        /// - `reward / CommitmentDepositFloorDivisor` (owner decisions B5c3,
+        ///   E1/B7: 32 in the runtimes), so filling all
+        ///   `MaxCommitmentsPerOrder` (64) slots of an order locks at least
+        ///   `MaxCommitmentsPerOrder / CommitmentDepositFloorDivisor` (2) x
+        ///   `(reward - reward % CommitmentDepositFloorDivisor)` -- exactly
+        ///   that when the floor binds; on a small reward the storage deposit
+        ///   binds and every slot locks that instead. An unrevealed slot burns
+        ///   its deposit.
         pub fn commitment_deposit(reward: BalanceOf<T>) -> BalanceOf<T> {
             let bytes = 16usize
                 .saturating_add(u64::max_encoded_len())
@@ -2523,8 +2546,8 @@ pub mod pallet {
             let bytes: BalanceOf<T> = u32::try_from(bytes).unwrap_or(u32::MAX).into();
             let storage = T::OrderDepositPerItem::get()
                 .saturating_add(T::OrderDepositPerByte::get().saturating_mul(bytes));
-            let slots: BalanceOf<T> = T::MaxCommitmentsPerOrder::get().max(1).into();
-            storage.max(reward / slots)
+            let divisor: BalanceOf<T> = T::CommitmentDepositFloorDivisor::get().max(1).into();
+            storage.max(reward / divisor)
         }
 
         /// Forfeit every commitment still outstanding on a finalised order

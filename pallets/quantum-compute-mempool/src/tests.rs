@@ -5452,41 +5452,80 @@ mod w3_001_commitments {
         });
     }
 
-    /// The deposit is max(storage deposit, reward / MaxCommitmentsPerOrder),
-    /// with the divisor read from the constant: the floor binds on a large
-    /// reward and not on a small one, and follows the cap when it changes.
+    /// The deposit is max(storage deposit, reward / divisor), the divisor
+    /// `CommitmentDepositFloorDivisor` (32, B7), not the slot cap (64):
+    /// pinned at a small reward (storage binds), at the boundary where the
+    /// two meet, just past it and at a large reward (the floor binds); it
+    /// follows the divisor and ignores the slot cap.
     #[test]
-    fn the_deposit_floor_is_the_reward_over_the_commitment_cap() {
+    fn the_deposit_floor_is_the_reward_over_the_floor_divisor() {
         new_test_ext().execute_with(|| {
             rates();
             register(2);
             let storage = QuantumComputeMempool::commitment_deposit(0);
             assert!(storage > 10);
-            let cap = u128::from(MaxCommitmentsPerOrder::get());
-            assert_eq!(cap, 64);
+            let divisor = u128::from(CommitmentDepositFloorDivisor::get());
+            assert_eq!((divisor, MaxCommitmentsPerOrder::get()), (32, 64));
+            let deposit = QuantumComputeMempool::commitment_deposit;
             // Small reward: the storage deposit binds.
-            assert!(100 / cap < storage);
-            assert_eq!(QuantumComputeMempool::commitment_deposit(100), storage);
+            assert!(100 / divisor < storage);
+            assert_eq!(deposit(100), storage);
+            // The boundary: reward / 32 == storage, then one planck short of
+            // the next step, then the next step.
+            let boundary = divisor * storage;
+            assert_eq!(deposit(boundary), storage);
+            assert_eq!(deposit(boundary + divisor - 1), storage);
+            assert_eq!(deposit(boundary + divisor), storage + 1);
             // Large reward: the floor binds, and the reserve is the floor.
-            let reward = 64 * (storage + 1_000);
-            assert_eq!(
-                QuantumComputeMempool::commitment_deposit(reward),
-                reward / cap
-            );
+            let reward = divisor * (storage + 1_000) + 7;
+            assert_eq!(deposit(reward), reward / 32);
             let id = propose_with_reward(1, reward);
             let reserved = Balances::reserved_balance(2);
             assert_ok!(commit(2, id, 1));
             assert_eq!(
                 AnswerCommitments::<Test>::get(id, 2).unwrap().deposit,
-                reward / cap
-            );
-            assert_eq!(Balances::reserved_balance(2), reserved + reward / cap);
-            // The divisor is the constant, not a literal 64.
-            MaxCommitmentsPerOrder::set(32);
-            assert_eq!(
-                QuantumComputeMempool::commitment_deposit(reward),
                 reward / 32
             );
+            assert_eq!(Balances::reserved_balance(2), reserved + reward / 32);
+            // The divisor is its own constant: the slot cap does not move it,
+            // the divisor does.
+            MaxCommitmentsPerOrder::set(16);
+            assert_eq!(deposit(reward), reward / 32);
+            CommitmentDepositFloorDivisor::set(8);
+            assert_eq!(deposit(reward), reward / 8);
+        });
+    }
+
+    /// B7: a forfeit burns exactly the floor deposit the commitment
+    /// reserved -- the event's `burned`, the committer's reserve and total
+    /// issuance all move by reward / 32.
+    #[test]
+    fn a_forfeit_burns_the_floor_deposit() {
+        new_test_ext().execute_with(|| {
+            rates();
+            let committer = 60;
+            Balances::make_free_balance_be(&committer, 1_000_000);
+            register(committer);
+            let storage = QuantumComputeMempool::commitment_deposit(0);
+            let reward = 32 * (storage + 500);
+            let id = propose_with_reward(1, reward);
+            let reserved = Balances::reserved_balance(committer);
+            assert_ok!(commit(committer, id, 1));
+            let floor = reward / 32;
+            assert_eq!(
+                AnswerCommitments::<Test>::get(id, committer)
+                    .unwrap()
+                    .deposit,
+                floor
+            );
+            assert_eq!(Balances::reserved_balance(committer), reserved + floor);
+            let issuance = Balances::total_issuance();
+            System::reset_events();
+            run_to_block(3);
+            assert_eq!(forfeits(id), vec![(committer, floor)]);
+            assert_eq!(Balances::reserved_balance(committer), reserved);
+            assert_eq!(Balances::total_issuance(), issuance - floor);
+            assert_no_commitments(id);
         });
     }
 
@@ -5507,7 +5546,7 @@ mod w3_001_commitments {
             let reward = 64_000;
             let id = propose_with_reward(1, reward);
             let deposit = QuantumComputeMempool::commitment_deposit(reward);
-            assert_eq!(deposit, reward / 64);
+            assert_eq!(deposit, reward / 32);
             for &sock in &socks {
                 assert_ok!(commit(sock, id, sock as u8));
             }

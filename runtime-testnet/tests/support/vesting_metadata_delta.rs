@@ -535,6 +535,53 @@ fn normalize_reveal(before: &mut Value, after: &mut Value) -> Result<(), String>
     Ok(())
 }
 
+// W3-001 E1 (B7, owner decision): the commitment deposit floor's divisor is
+// its own constant. Exact delta: `CommitmentDepositFloorDivisor` (u32, 32)
+// appended after `MaxCommitmentsPerOrder`, whose docs drop the sentence that
+// made it the divisor. Undone here, before the B5c delta below.
+const COMMITMENT_FLOOR_DIVISOR_DOCS: &[&str] = &[
+    " The commitment deposit's floor is `reward / this` (W3-001, owner",
+    " decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,",
+    " so filling every slot of an order locks about twice its reward.",
+    " At least 1 and at most `MaxCommitmentsPerOrder`.",
+];
+const MAX_COMMITMENTS_PER_ORDER_B7_DOCS: &[&str] = &[
+    " The most outstanding answer commitments one order holds (W3-001,",
+    " design §B5 v2 item 3): 64, twice the 32-solver cap.",
+];
+
+fn normalize_commitment_floor_divisor(after: &mut Value) -> Result<(), String> {
+    let constants = mempool_constants(after)?;
+    let u32_ty = constants
+        .iter()
+        .find(|c| c["name"] == "MaxOrdersPerProposer")
+        .map(|c| c["ty"].clone())
+        .ok_or("missing candidate MaxOrdersPerProposer")?;
+    let want = serde_json::json!({
+        "deprecation_info": "NotDeprecated",
+        "docs": COMMITMENT_FLOOR_DIVISOR_DOCS,
+        "name": "CommitmentDepositFloorDivisor",
+        "ty": u32_ty,
+        "value": [32, 0, 0, 0],
+    });
+    let len = constants.len();
+    if len < 2
+        || constants[len - 2]["name"] != "MaxCommitmentsPerOrder"
+        || constants.last() != Some(&want)
+    {
+        return Err("missing, misplaced or incorrect mempool CommitmentDepositFloorDivisor".into());
+    }
+    constants.pop();
+    let cap = constants
+        .last_mut()
+        .ok_or("missing candidate MaxCommitmentsPerOrder")?;
+    if cap["docs"] != serde_json::json!(MAX_COMMITMENTS_PER_ORDER_B7_DOCS) {
+        return Err("unexpected mempool MaxCommitmentsPerOrder docs".into());
+    }
+    cap["docs"] = serde_json::json!(MAX_COMMITMENTS_PER_ORDER_DOCS);
+    Ok(())
+}
+
 // W3-001 B5c (answer commitments). Exact deltas, each appended last: the
 // `commit_answer` call (index 10), the `MaxCommitmentsPerOrder` constant
 // (u32, 64), the `AnswerCommitments` (order, solver) -> `AnswerCommitment`
@@ -3069,6 +3116,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     }
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
+    normalize_commitment_floor_divisor(&mut right)?;
     normalize_duplicate_answer_docs(&mut right)?;
     normalize_eviction(&mut left, &mut right)?;
     normalize_solution_not_improved_docs(&mut left, &mut right)?;
@@ -4340,6 +4388,38 @@ mod tests {
             variants.swap(len - 1, len - 2);
             cases.push((format!("misplaced {name}"), misplaced));
         }
+        for (name, wrong) in cases {
+            assert!(check(&before, &wrong).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn requires_exact_mempool_commitment_floor_divisor() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut wrong = after.clone();
+        mempool_constants(&mut wrong).unwrap().pop();
+        cases.push(("missing CommitmentDepositFloorDivisor", wrong));
+        for (field, value) in [
+            ("value", serde_json::json!([64, 0, 0, 0])),
+            ("docs", serde_json::json!(["other"])),
+            ("name", Value::from("FloorDivisor")),
+        ] {
+            let mut wrong = after.clone();
+            mempool_constants(&mut wrong).unwrap().last_mut().unwrap()[field] = value;
+            cases.push(("CommitmentDepositFloorDivisor field", wrong));
+        }
+        let mut wrong = after.clone();
+        let constants = mempool_constants(&mut wrong).unwrap();
+        let divisor = constants.pop().unwrap();
+        constants.insert(0, divisor);
+        cases.push(("misplaced CommitmentDepositFloorDivisor", wrong));
+        let mut wrong = after.clone();
+        let constants = mempool_constants(&mut wrong).unwrap();
+        let len = constants.len();
+        constants[len - 2]["docs"] = serde_json::json!(MAX_COMMITMENTS_PER_ORDER_DOCS);
+        cases.push(("MaxCommitmentsPerOrder keeps the divisor sentence", wrong));
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
         }
