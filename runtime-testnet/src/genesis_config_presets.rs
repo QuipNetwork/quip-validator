@@ -470,7 +470,9 @@ struct ForbiddenKeys {
 }
 
 impl ForbiddenKeys {
-    fn build() -> Self {
+    /// `relaunch` is the testnet relaunch's operator set once it is filled in: mainnet passes
+    /// it (append-only history of networks), the relaunch itself does not.
+    fn build(relaunch: Option<&[(AccountId, BabeId, GrandpaId)]>) -> Self {
         let dev_seeds: BTreeSet<_> = Sr25519Keyring::iter()
             .flat_map(|key| [key.to_seed(), format!("//{}", <&'static str>::from(key))])
             .collect();
@@ -494,6 +496,13 @@ impl ForbiddenKeys {
                 "bare development phrase",
                 sp_core::crypto::DEV_PHRASE,
             )))
+            .chain(
+                relaunch
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|(stash, babe, grandpa)| ("relaunch operator", stash, babe, grandpa)),
+            )
             .collect();
         Self { entries }
     }
@@ -570,11 +579,21 @@ fn validate_mainnet_network_keys(
     authorities: &[(AccountId, BabeId, GrandpaId)],
     accounts: &[(String, &AccountId)],
 ) -> Result<(), String> {
-    check_network_keys(&ForbiddenKeys::build(), authorities, accounts)
+    let relaunch = TESTNET_RELAUNCH_OPERATORS_TBD
+        .as_ref()
+        .map(|operators| &operators[..]);
+    check_network_keys(
+        "mainnet",
+        &ForbiddenKeys::build(relaunch),
+        authorities,
+        accounts,
+    )
 }
 
-/// The check behind `validate_mainnet_network_keys`, against a prebuilt forbidden set.
+/// The fresh-network key check shared by mainnet and the testnet relaunch (decisions 6 and 7),
+/// against a prebuilt forbidden set.
 fn check_network_keys(
+    network: &str,
     forbidden: &ForbiddenKeys,
     authorities: &[(AccountId, BabeId, GrandpaId)],
     accounts: &[(String, &AccountId)],
@@ -591,7 +610,7 @@ fn check_network_keys(
             });
         if let Some((kind, source)) = collision {
             return Err(format!(
-                "mainnet genesis blocked: Validator {} {kind} is reused from {source}",
+                "{network} genesis blocked: Validator {} {kind} is reused from {source}",
                 index + 1
             ));
         }
@@ -599,7 +618,7 @@ fn check_network_keys(
     for (role, who) in accounts {
         if let Some(source) = forbidden.account(who) {
             return Err(format!(
-                "mainnet genesis blocked: {role} is reused from {source}"
+                "{network} genesis blocked: {role} is reused from {source}"
             ));
         }
     }
@@ -1009,10 +1028,17 @@ pub const TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD: Option<AccountId> = None;
 /// Decision 1 (amendment and correction, 2026-11-30).
 pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
 
+/// The relaunch operators' authorities (stash, BABE key, GRANDPA key), supplied at release
+/// (Hacken WP2 F-2026-20542, decision 6). Export is blocked until set. They must be fresh: no
+/// key or stash of the live testnet, the dev keyring, the bare development phrase or the pinned
+/// legacy keys. Once filled in they join the forbidden set of later networks (mainnet).
+pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
+
 /// The release-time inputs of the testnet relaunch; each blocks export while unset.
 #[derive(Clone)]
 struct RelaunchInputs {
     council: Option<[AccountId; 3]>,
+    operators: Option<[(AccountId, BabeId, GrandpaId); 3]>,
     faucet_authority: Option<AccountId>,
     ising_spec_builder: Option<AccountId>,
 }
@@ -1036,7 +1062,12 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
             "testnet relaunch genesis blocked: reserved placeholder council account".into(),
         );
     }
-    let authorities = quip_testnet_authorities();
+    let authorities = inputs
+        .operators
+        .ok_or_else(|| String::from(
+            "testnet relaunch genesis blocked: TESTNET_RELAUNCH_OPERATORS_TBD needs three fresh operator authorities chosen at release",
+        ))?
+        .to_vec();
     validate_session_keys(&authorities)?;
     let operators: Vec<_> = authorities
         .iter()
@@ -1063,6 +1094,13 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
             &ising_spec_builder,
         )))
         .collect();
+    // Fresh-network guard (decision 6): no live-testnet, dev or pinned legacy key or account.
+    check_network_keys(
+        "testnet relaunch",
+        &ForbiddenKeys::build(None),
+        &authorities,
+        &privileged,
+    )?;
     validate_no_babe_derived_accounts("testnet relaunch", &authorities, &privileged)?;
     let funding = GenesisFunding {
         balances: operators
@@ -1095,6 +1133,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
 pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
     testnet_relaunch_genesis(RelaunchInputs {
         council: TESTNET_RELAUNCH_COUNCIL_TBD,
+        operators: TESTNET_RELAUNCH_OPERATORS_TBD,
         faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
         ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
     })
@@ -1958,7 +1997,7 @@ mod tests {
     /// keyring, which is slow in a debug build).
     #[test]
     fn every_forbidden_account_is_rejected_in_every_privileged_role() {
-        let forbidden = ForbiddenKeys::build();
+        let forbidden = ForbiddenKeys::build(None);
         let source_of = |who: &AccountId| {
             forbidden
                 .entries
@@ -1991,7 +2030,7 @@ mod tests {
                     source_of(who)
                 );
                 assert_eq!(
-                    check_network_keys(&forbidden, &[], &[(role.into(), who)])
+                    check_network_keys("mainnet", &forbidden, &[], &[(role.into(), who)])
                         .err()
                         .as_deref(),
                     Some(expected.as_str())
@@ -2001,7 +2040,12 @@ mod tests {
         // A fresh account passes.
         let fresh = tx_account_from_seed("//Hacken7FreshAccount");
         assert_eq!(
-            check_network_keys(&forbidden, &[], &[("council seat 1".into(), &fresh)]),
+            check_network_keys(
+                "mainnet",
+                &forbidden,
+                &[],
+                &[("council seat 1".into(), &fresh)]
+            ),
             Ok(())
         );
     }
@@ -2339,9 +2383,23 @@ mod tests {
         AccountId::new([54; 32])
     }
 
+    /// Fixture-only fresh relaunch operators (stash = BABE-derived account, the accepted
+    /// testnet design), not a claim of provisioned keys.
+    fn fresh_relaunch_operators() -> [(AccountId, BabeId, GrandpaId); 3] {
+        core::array::from_fn(|index| {
+            let seed = format!("//QUI2080//RelaunchFixture//Operator{index}");
+            (
+                tx_account_from_seed(&seed),
+                babe_authority_from_seed(&seed),
+                grandpa_authority_from_seed(&seed),
+            )
+        })
+    }
+
     fn relaunch_inputs(council: [AccountId; 3]) -> RelaunchInputs {
         RelaunchInputs {
             council: Some(council),
+            operators: Some(fresh_relaunch_operators()),
             faucet_authority: Some(relaunch_faucet_authority()),
             ising_spec_builder: Some(relaunch_spec_builder()),
         }
@@ -2353,6 +2411,83 @@ mod tests {
             AccountId::new([51; 32]),
             AccountId::new([52; 32]),
         ]
+    }
+
+    /// The relaunch operators are a release input that blocks export (decision 6 item 1).
+    #[test]
+    fn relaunch_operators_block_export_until_set() {
+        assert!(TESTNET_RELAUNCH_OPERATORS_TBD.is_none());
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.operators = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_OPERATORS_TBD"));
+    }
+
+    /// The relaunch runs the fresh-network guard (decision 6 items 2 and 4, inverted pin): a
+    /// stash, BABE key or GRANDPA key of the live testnet, the dev keyring or the bare
+    /// development phrase is refused in an operator slot; fresh keys pass (other tests).
+    #[test]
+    fn relaunch_rejects_live_testnet_and_dev_keys() {
+        let live = quip_testnet_authorities()[0].clone();
+        let alice = (
+            tx_account_from_seed("//Alice"),
+            babe_authority_from_seed("//Alice"),
+            grandpa_authority_from_seed("//Alice"),
+        );
+        let bare = sp_core::crypto::DEV_PHRASE;
+        let bare = (
+            tx_account_from_seed(bare),
+            babe_authority_from_seed(bare),
+            grandpa_authority_from_seed(bare),
+        );
+        for (source, keys) in [
+            ("testnet operator", live),
+            ("standard dev keyring", alice),
+            ("bare development phrase", bare),
+        ] {
+            for (component, kind) in [(0, "stash"), (1, "BABE key"), (2, "GRANDPA key")] {
+                let mut operators = fresh_relaunch_operators();
+                match component {
+                    0 => operators[0].0 = keys.0.clone(),
+                    1 => operators[0].1 = keys.1.clone(),
+                    _ => operators[0].2 = keys.2.clone(),
+                }
+                let mut inputs = relaunch_inputs(fixture_council());
+                inputs.operators = Some(operators);
+                let expected = format!(
+                    "testnet relaunch genesis blocked: Validator 1 {kind} is reused from {source}"
+                );
+                assert_eq!(
+                    testnet_relaunch_genesis(inputs).err().as_deref(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+    }
+
+    /// Append-only history: once the relaunch operators are filled in, mainnet refuses them.
+    #[test]
+    fn mainnet_forbids_the_relaunch_operators_once_set() {
+        let relaunch = fresh_relaunch_operators();
+        let forbidden = ForbiddenKeys::build(Some(&relaunch[..]));
+        let expected =
+            "mainnet genesis blocked: Validator 1 BABE key is reused from relaunch operator";
+        let candidate = [(
+            tx_account_from_seed("//Hacken6FreshStash"),
+            relaunch[0].1.clone(),
+            grandpa_authority_from_seed("//Hacken6Fresh"),
+        )];
+        assert_eq!(
+            check_network_keys("mainnet", &forbidden, &candidate, &[])
+                .err()
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            check_network_keys("mainnet", &ForbiddenKeys::build(None), &candidate, &[]),
+            Ok(())
+        );
     }
 
     /// The faucet authority and the Ising spec builder are release inputs that block export
@@ -2377,7 +2512,7 @@ mod tests {
     /// genesis BABE key (decision 1 item 1); operator 1's account is one.
     #[test]
     fn relaunch_rejects_babe_derived_faucet_authority_and_spec_builder() {
-        let operator = quip_testnet_authorities()[0].0.clone();
+        let operator = fresh_relaunch_operators()[0].0.clone();
         for role in ["faucet authority", "Ising spec builder"] {
             let mut inputs = relaunch_inputs(fixture_council());
             match role {
@@ -2398,7 +2533,7 @@ mod tests {
     /// BABE-derived account, and that is not refused.
     #[test]
     fn relaunch_accepts_stashes_equal_to_babe_derived_accounts() {
-        for (stash, babe, _) in quip_testnet_authorities() {
+        for (stash, babe, _) in fresh_relaunch_operators() {
             let public = HybridBabePublic::from_slice(babe.as_slice()).unwrap();
             assert_eq!(account_id_from_public(&public), stash);
         }
@@ -2441,7 +2576,7 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_fixture_builds_disjoint_council_and_preserves_operators() {
+    fn relaunch_fixture_builds_disjoint_council_with_fresh_operators() {
         // Fixture-only account IDs, not a claim of provisioned council keys.
         let council = [
             AccountId::new([50; 32]),
@@ -2450,20 +2585,17 @@ mod tests {
         ];
         let patch = testnet_relaunch_genesis(relaunch_inputs(council.clone())).unwrap();
         let legacy = quip_testnet_config_genesis();
-        let expected_operators: Vec<AccountId> = [
-            "c5c1e685e181d2939fddaf43e61455c0f00a99d2716d59b1f90674e5c0292510",
-            "40f5f2aeab073dfa95c96e48eba57b4afbdd2d118ff4acf60987a8c8bf8bf32b",
-            "d88854de054c7534450cddace65332a98d12ba06ff3adb39f9ad40f129b37aa7",
-        ]
-        .iter()
-        .map(|hex| tx_account_from_hex(hex, "pinned testnet operator"))
-        .collect();
+        let expected_operators: Vec<AccountId> = fresh_relaunch_operators()
+            .into_iter()
+            .map(|(stash, _, _)| stash)
+            .collect();
         assert_eq!(
             patch["validatorAdmission"]["approved"],
             serde_json::to_value(&expected_operators).unwrap()
         );
-        assert_eq!(patch["session"], legacy["session"]);
-        assert_eq!(patch["staking"], legacy["staking"]);
+        // Inverted (decision 6 item 4): the relaunch no longer reuses the live keys.
+        assert_ne!(patch["session"], legacy["session"]);
+        assert_ne!(patch["staking"], legacy["staking"]);
         assert_eq!(
             patch["foundationMembership"]["members"],
             serde_json::to_value(&council).unwrap()
@@ -2507,7 +2639,7 @@ mod tests {
         assert!(testnet_relaunch_genesis(relaunch_inputs(duplicate))
             .unwrap_err()
             .contains("distinct council seats"));
-        for (operator, _, _) in quip_testnet_authorities() {
+        for (operator, _, _) in fresh_relaunch_operators() {
             let mut overlapping = council.clone();
             overlapping[0] = operator;
             assert!(testnet_relaunch_genesis(relaunch_inputs(overlapping))
