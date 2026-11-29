@@ -41,6 +41,12 @@ fn main() {
         }
     };
 
+    // An empty phrase would silently derive the public development key (Hacken WP2 F-2026-0444).
+    if let Err(reason) = check_phrase(&uri) {
+        eprintln!("{reason}");
+        std::process::exit(2);
+    }
+
     // Reject a bad SURI with a fixed reason. `SecretStringError`'s Debug and Display can
     // carry the whole input (the mnemonic), so they are never printed (Hacken WP2 F-2026-20493).
     let babe = sr25519_fndsa512::Pair::from_string(&uri, None).unwrap_or_else(|e| {
@@ -71,6 +77,16 @@ fn main() {
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
 }
 
+/// Rejects a SURI whose text before the first `///` is empty or whitespace-only. Never
+/// includes the input.
+fn check_phrase(uri: &str) -> Result<(), &'static str> {
+    let phrase = uri.split("///").next().unwrap_or_default();
+    if phrase.trim().is_empty() {
+        return Err("the secret URI is empty; the secret URI is not shown");
+    }
+    Ok(())
+}
+
 /// The shared fixed-wording table (`quip_transaction_crypto::secret_uri`).
 fn reason(error: &SecretStringError) -> &'static str {
     quip_transaction_crypto::secret_uri::rejection_reason(error)
@@ -81,6 +97,16 @@ mod tests {
     use super::*;
 
     const PHRASE: &str = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+
+    #[test]
+    fn an_empty_phrase_is_rejected_and_dev_uris_are_not() {
+        for uri in ["", " ", "\n", "///pw"] {
+            assert!(check_phrase(uri).is_err(), "{uri:?}");
+        }
+        for uri in ["//Alice", "//Alice///pw", "/x", PHRASE] {
+            assert!(check_phrase(uri).is_ok(), "{uri:?}");
+        }
+    }
 
     /// Rejected SURIs whose error Debug/Display used to carry the whole input.
     #[test]

@@ -66,6 +66,7 @@ impl InsertHybridKeyCmd {
     /// Run the command.
     pub fn run<C: SubstrateCli>(&self, cli: &C) -> sc_cli::Result<()> {
         let suri = read_suri(&self.suri)?;
+        reject_empty_phrase(&suri)?;
 
         let base_path = self
             .shared_params
@@ -195,6 +196,21 @@ fn genesis_note(spec_json: Option<&str>, public: &[u8]) -> Option<&'static str> 
     (!json.contains(&hex)).then_some(NOT_IN_GENESIS_NOTE)
 }
 
+/// Rejects a SURI whose text before the first `///` is empty or whitespace-only (`""`, an
+/// empty or whitespace-only file, `"///pw"`). sp-core would resolve the empty phrase to the
+/// public development phrase and store the public dev key (Hacken WP2 F-2026-0444). `//Alice`,
+/// `//Alice///pw` and `/x` have a phrase part and are accepted (dev use; mainnet genesis is
+/// guarded by #7). The error does not show the input.
+fn reject_empty_phrase(suri: &str) -> sc_cli::Result<()> {
+    let phrase = suri.split("///").next().unwrap_or_default();
+    if phrase.trim().is_empty() {
+        return Err(Error::Input(
+            "the secret URI is empty; the secret URI is not shown".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `suri` carries an explicit `///` password, even an empty one.
 ///
 /// Parses with sp-core's own SURI grammar. A SURI that does not parse has no
@@ -277,6 +293,17 @@ mod tests {
             "gran",
         ]);
         assert!(parsed.is_err(), "--key-type must not parse");
+    }
+
+    #[test]
+    fn an_empty_phrase_is_rejected_and_dev_uris_are_not() {
+        for suri in ["", " ", "\n", "\t\r\n", "///pw", "  ///pw"] {
+            let err = reject_empty_phrase(suri).expect_err("empty phrase must be rejected");
+            assert!(!err.to_string().contains("pw"), "{err}");
+        }
+        for suri in ["//Alice", "//Alice///pw", "/x", PHRASE] {
+            assert!(reject_empty_phrase(suri).is_ok(), "{suri:?}");
+        }
     }
 
     /// A published BIP-39 test vector, standing in for a secret.

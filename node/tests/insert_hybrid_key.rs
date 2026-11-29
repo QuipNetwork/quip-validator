@@ -370,3 +370,41 @@ fn each_scheme_lands_under_its_role() {
         assert!(entries[0].starts_with(role_hex), "{scheme}: {entries:?}");
     }
 }
+
+/// An empty SURI, from a file or literal, is refused and nothing is stored (Hacken WP2
+/// F-2026-0444, decision 8); `//Alice` still inserts.
+#[test]
+fn an_empty_suri_is_refused_without_storing_a_key() {
+    let dir = scratch_dir();
+    let empty = dir.join("empty");
+    let newline = dir.join("newline");
+    let spaces = dir.join("spaces");
+    std::fs::write(&empty, "").expect("write");
+    std::fs::write(&newline, "\n").expect("write");
+    std::fs::write(&spaces, "   \t\n").expect("write");
+    for scheme in SCHEMES {
+        for (label, suri) in [
+            ("empty file", empty.to_str().unwrap()),
+            ("newline-only file", newline.to_str().unwrap()),
+            ("whitespace-only file", spaces.to_str().unwrap()),
+            ("empty literal", ""),
+            ("password only", "///pw"),
+        ] {
+            let base = dir.join(format!("empty-{scheme}-{}", label.replace(' ', "-")));
+            let out = insert(scheme, suri, &base);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{scheme}, {label}: must fail");
+            assert!(
+                err.contains("the secret URI is empty"),
+                "{scheme}, {label}: {err}"
+            );
+            assert!(
+                !base.join("chains").join("dev").join("keystore").exists()
+                    || keystore_entries(&base).is_empty(),
+                "{scheme}, {label}: nothing may be stored"
+            );
+        }
+        let ok = insert(scheme, "//Alice", &dir.join(format!("alice8-{scheme}")));
+        assert!(ok.status.success(), "{scheme}: //Alice must insert");
+    }
+}
