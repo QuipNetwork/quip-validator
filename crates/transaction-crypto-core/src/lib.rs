@@ -146,6 +146,16 @@ impl HybridTxSignatureBytes {
 
     /// Decodes a SCALE-encoded bytes-level envelope.
     pub fn decode_envelope(bytes: &[u8]) -> HybridResult<Self> {
+        // The envelope is exactly a public key and a padded signature. SCALE decodes both from
+        // the front and would ignore trailing bytes, so an off-chain caller could treat a padded
+        // envelope as valid (Hacken WP2 F-2026-20515).
+        let expected = HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN;
+        if bytes.len() != expected {
+            return Err(HybridTxCryptoError::InvalidLength {
+                expected,
+                actual: bytes.len(),
+            });
+        }
         let decoded =
             Self::decode(&mut &bytes[..]).map_err(|_| HybridTxCryptoError::InvalidLength {
                 expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
@@ -541,6 +551,22 @@ mod tests {
         assert_eq!(
             master_seed_from_secret_uri("not a real mnemonic phrase at all"),
             Err(HybridTxCryptoError::InvalidMnemonic)
+        );
+    }
+
+    #[test]
+    fn an_envelope_with_a_trailing_byte_is_refused() {
+        let seed = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        let envelope = sign_payload_from_seed(&seed, b"quip-message").unwrap();
+        let mut bytes = envelope.encode();
+        assert!(HybridTxSignatureBytes::decode_envelope(&bytes).is_ok());
+        bytes.push(0);
+        assert_eq!(
+            HybridTxSignatureBytes::decode_envelope(&bytes),
+            Err(HybridTxCryptoError::InvalidLength {
+                expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
+                actual: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN + 1,
+            })
         );
     }
 
