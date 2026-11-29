@@ -20,6 +20,22 @@ set -euo pipefail
 #                     (default: <repo>/quip-testnet-keys)
 #   QUIP_HOSTNAME     override the bootnode hostname for the multiaddr;
 #                     normally provided as positional arg
+#
+# Keystore password (read this before running the node with --password):
+#   With a keystore password, the stored key is the pair (phrase, password): the
+#   keystore re-derives the key with its password on every load. So the genesis
+#   bundle must come from the same derivation. Pass
+#     "<mnemonic>///<keystore password>"
+#   to the derive_genesis_keys example (this script derives from the bare mnemonic
+#   only, so with a keystore password run the example by hand:
+#     cargo run --example derive_genesis_keys --features std -- "<mnemonic>///<password>"
+#   ), and insert the BARE mnemonic with the node's --password option. insert-hybrid-key refuses
+#   a SURI that carries its own `///` password together with a keystore password.
+#   --password-filename is read verbatim, including a trailing newline: write the
+#   file with printf '%s' "$password" so no newline is added.
+#   The stash account then also needs "<mnemonic>///<keystore password>" in its
+#   signers, for the same reason.
+#   Without a keystore password, nothing here changes: the bare mnemonic is used.
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
 	echo "usage: $0 <operator-index> [hostname]" >&2

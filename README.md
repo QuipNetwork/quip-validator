@@ -451,3 +451,16 @@ Operator validator slots are committed in
 [`runtime/src/genesis_config_presets.rs`](runtime/src/genesis_config_presets.rs).
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
+
+**Keystore password.** If the validator's keystore has a password, the keystore
+stores the pair (phrase, password) and re-derives the key with that password on
+every load. The genesis bundle must be derived the same way: derive from
+`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example; this
+script derives from the bare mnemonic only), insert the bare mnemonic with the node's
+`--password` option, and never give `insert-hybrid-key` a `///` password together
+with `--password` (it refuses that combination). Write a `--password-filename` with
+`printf '%s'` so it has no trailing newline (the file is read verbatim). The stash
+account needs `"<mnemonic>///<keystore password>"` in its signers as well. Without
+a keystore password none of this applies. Fresh keys per network: no BABE or
+GRANDPA key or stash used on an earlier network may be reused (key-ceremony rule).
+
