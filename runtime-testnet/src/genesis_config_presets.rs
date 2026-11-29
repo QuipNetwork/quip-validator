@@ -451,7 +451,47 @@ fn resolved_float(value: Option<crate::Balance>, name: &str) -> Result<crate::Ba
     Ok(value)
 }
 
+/// Whether a validator's BABE and GRANDPA keys decode for their own schemes (H4 and H2):
+/// `to_suite_public` parses both halves (Hacken WP2 F-2026-20492, decision 9). A length check
+/// alone accepts any 929 bytes. Helper from WP2 99c4f4f.
+fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
+    if AsRef::<HybridBabePublic>::as_ref(babe)
+        .to_suite_public()
+        .is_err()
+    {
+        return Err("BABE key");
+    }
+    if AsRef::<HybridGrandpaPublic>::as_ref(grandpa)
+        .to_suite_public()
+        .is_err()
+    {
+        return Err("GRANDPA key");
+    }
+    Ok(())
+}
+
 fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Result<(), String> {
+    for (index, (_, babe, grandpa)) in authorities.iter().enumerate() {
+        session_keys_are_valid(babe, grandpa).map_err(|kind| {
+            format!(
+                "genesis blocked: Validator {} {kind} does not decode for its scheme",
+                index + 1
+            )
+        })?;
+    }
+    // Decoding alone does not catch scheme confusion: both keys are 929 bytes, an sr25519
+    // point can also decode as ed25519, and the FN-DSA half has one format in both suites.
+    for (index, (_, _, grandpa)) in authorities.iter().enumerate() {
+        if authorities
+            .iter()
+            .any(|(_, babe, _)| babe.as_slice() == grandpa.as_slice())
+        {
+            return Err(format!(
+                "genesis blocked: Validator {} GRANDPA key is also a BABE key",
+                index + 1
+            ));
+        }
+    }
     let babe: BTreeSet<_> = authorities.iter().map(|(_, key, _)| key.encode()).collect();
     let grandpa: BTreeSet<_> = authorities.iter().map(|(_, _, key)| key.encode()).collect();
     if babe.len() != authorities.len() || grandpa.len() != authorities.len() {
@@ -2413,6 +2453,160 @@ mod tests {
             AccountId::new([51; 32]),
             AccountId::new([52; 32]),
         ]
+    }
+
+    fn session_key_fixture(seed: &str) -> (AccountId, BabeId, GrandpaId) {
+        (
+            tx_account_from_seed(seed),
+            babe_authority_from_seed(seed),
+            grandpa_authority_from_seed(seed),
+        )
+    }
+
+    /// The live testnet's committed keys, and the dev keyring, pass the scheme check.
+    #[test]
+    fn committed_and_dev_session_keys_decode_for_their_schemes() {
+        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
+        assert_eq!(
+            validate_session_keys(&[session_key_fixture("//Alice"), session_key_fixture("//Bob")]),
+            Ok(())
+        );
+    }
+
+    /// A malformed FN-DSA half or a classical half that is not a curve point is refused, for
+    /// each key (decision 9 item 1). The degenerate-classical-half case is #11's test.
+    #[test]
+    fn session_keys_that_do_not_decode_are_refused() {
+        let corrupt = |bytes: &[u8], at: core::ops::Range<usize>, value: u8| {
+            let mut bytes = bytes.to_vec();
+            bytes[at].fill(value);
+            bytes
+        };
+        let valid = session_key_fixture("//Hacken9Valid");
+        // Byte 32 is the FN-DSA-512 verifying key's header (logn); 0 is not a valid header.
+        let bad_pq_babe = corrupt(valid.1.as_slice(), 32..33, 0x00);
+        let bad_point_babe = corrupt(valid.1.as_slice(), 0..32, 0xff);
+        let bad_pq_grandpa = corrupt(valid.2.as_slice(), 32..33, 0x00);
+        // Not 0xff x 32 for ed25519: that `y >= p` is non-canonical but reduces to a curve point
+        // (ZIP-215 accepts it; the canonical rule is #11). Use a small `y` that is off the curve.
+        let bad_point_grandpa = (2u8..=255)
+            .map(|y| {
+                let mut bytes = valid.2.to_raw_vec();
+                bytes[..32].fill(0);
+                bytes[0] = y;
+                bytes
+            })
+            .find(|bytes| {
+                let key = GrandpaId::from_slice(bytes).unwrap();
+                AsRef::<HybridGrandpaPublic>::as_ref(&key)
+                    .to_suite_public()
+                    .is_err()
+            })
+            .expect("some small y is off the curve");
+        for (babe, grandpa, kind) in [
+            (bad_pq_babe, valid.2.to_raw_vec(), "BABE key"),
+            (bad_point_babe, valid.2.to_raw_vec(), "BABE key"),
+            (valid.1.to_raw_vec(), bad_pq_grandpa, "GRANDPA key"),
+            (valid.1.to_raw_vec(), bad_point_grandpa, "GRANDPA key"),
+        ] {
+            let authority = (
+                valid.0.clone(),
+                BabeId::from_slice(&babe).unwrap(),
+                GrandpaId::from_slice(&grandpa).unwrap(),
+            );
+            let expected =
+                format!("genesis blocked: Validator 1 {kind} does not decode for its scheme");
+            assert_eq!(
+                validate_session_keys(&[authority]).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// A BABE key in a GRANDPA slot (its own, or another validator's) is refused even when
+    /// it decodes as an H2 key, which only the equality check catches (decision 9 item 1).
+    #[test]
+    fn a_babe_key_in_a_grandpa_slot_is_refused() {
+        // Find a seed whose BABE key also decodes as H2, so the decode check passes and the
+        // refusal must come from the equality check.
+        let swapped = (0..256)
+            .map(|i| session_key_fixture(&format!("//Hacken9Swap{i}")))
+            .find(|(_, babe, _)| {
+                let as_grandpa = GrandpaId::from_slice(babe.as_slice()).unwrap();
+                AsRef::<HybridGrandpaPublic>::as_ref(&as_grandpa)
+                    .to_suite_public()
+                    .is_ok()
+            })
+            .expect("some BABE key decodes as an H2 key");
+        let second = session_key_fixture("//Hacken9Second");
+        let own = GrandpaId::from_slice(swapped.1.as_slice()).unwrap();
+        let mut other_babe = second.clone();
+        other_babe.1 = swapped.1.clone();
+        // Own BABE key in its own GRANDPA slot.
+        let authorities = [
+            (swapped.0.clone(), swapped.1.clone(), own.clone()),
+            second.clone(),
+        ];
+        assert_eq!(
+            validate_session_keys(&authorities).err().as_deref(),
+            Some("genesis blocked: Validator 1 GRANDPA key is also a BABE key")
+        );
+        // Validator 2's BABE key used as validator 1's GRANDPA key.
+        let first = session_key_fixture("//Hacken9First");
+        let authorities = [(first.0.clone(), first.1.clone(), own), other_babe];
+        assert_eq!(
+            validate_session_keys(&authorities).err().as_deref(),
+            Some("genesis blocked: Validator 1 GRANDPA key is also a BABE key")
+        );
+    }
+
+    /// Raw-spec test (decision 9 item 3): build the genesis storage from the preset, read the
+    /// BABE and GRANDPA authorities back, and check they equal the preset's keys and pass the
+    /// scheme check. Run for the relaunch fixture (fresh keys) and the dev preset.
+    #[test]
+    fn built_genesis_authorities_equal_the_preset_keys_and_decode() {
+        let cases: [(Value, Vec<(AccountId, BabeId, GrandpaId)>); 2] = [
+            (
+                testnet_relaunch_genesis(relaunch_inputs(fixture_council())).unwrap(),
+                fresh_relaunch_operators().to_vec(),
+            ),
+            (
+                development_config_genesis(),
+                vec![(
+                    tx_account_from_seed(&Sr25519Keyring::Alice.to_seed()),
+                    babe_authority_from_seed(&Sr25519Keyring::Alice.to_seed()),
+                    grandpa_authority_from_seed(&Ed25519Keyring::Alice.to_seed()),
+                )],
+            ),
+        ];
+        for (patch, preset) in cases {
+            let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+            merge_json(&mut full, patch);
+            sp_io::TestExternalities::new_empty().execute_with(|| {
+                build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap())
+                    .unwrap();
+                let babe: Vec<BabeId> = pallet_babe::Authorities::<crate::Runtime>::get()
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect();
+                let grandpa: Vec<GrandpaId> =
+                    pallet_grandpa::Pallet::<crate::Runtime>::grandpa_authorities()
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect();
+                let expected_babe: Vec<BabeId> = preset.iter().map(|(_, b, _)| b.clone()).collect();
+                let expected_grandpa: Vec<GrandpaId> =
+                    preset.iter().map(|(_, _, g)| g.clone()).collect();
+                assert_eq!(babe, expected_babe);
+                assert_eq!(grandpa, expected_grandpa);
+                let rebuilt: Vec<_> = preset
+                    .iter()
+                    .zip(babe.into_iter().zip(grandpa))
+                    .map(|((stash, _, _), (b, g))| (stash.clone(), b, g))
+                    .collect();
+                assert_eq!(validate_session_keys(&rebuilt), Ok(()));
+            });
+        }
     }
 
     /// The relaunch operators are a release input that blocks export (decision 6 item 1).
