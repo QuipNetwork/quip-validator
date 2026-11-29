@@ -536,6 +536,33 @@ fn pinned_digest(pinned: &[[u8; 32]], public: &[u8]) -> Option<&'static str> {
         .then_some("pinned legacy dev key")
 }
 
+/// Rejects a privileged account that is the transaction account of a genesis BABE key (Hacken
+/// WP2 F-2026-20487, decision 1): whoever holds that BABE key's keystore also controls the
+/// account. Mainnet passes validator stashes too; the testnet relaunch does not, because there
+/// the stash is the BABE-derived account by design (accepted for the testnet).
+fn validate_no_babe_derived_accounts(
+    network: &str,
+    authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
+) -> Result<(), String> {
+    for (index, (_, babe, _)) in authorities.iter().enumerate() {
+        let babe_public = HybridBabePublic::from_slice(babe.as_slice()).map_err(|()| {
+            format!(
+                "{network} genesis blocked: BABE key {} is malformed",
+                index + 1
+            )
+        })?;
+        let derived = account_id_from_public(&babe_public);
+        if let Some((role, _)) = accounts.iter().find(|(_, who)| **who == derived) {
+            return Err(format!(
+                "{network} genesis blocked: {role} is the account of genesis BABE key {}",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rejects a mainnet genesis that reuses a forbidden key or account in any privileged role:
 /// validator stashes and session keys, and every account in `accounts` (council seats, the
 /// custody account, the Ising spec builder and any faucet authority).
@@ -773,6 +800,13 @@ fn mainnet_genesis(inputs: MainnetInputs) -> Result<Value, String> {
         )
         .collect();
     validate_mainnet_network_keys(&authorities, &privileged)?;
+    let with_stashes: Vec<(String, &AccountId)> = authorities
+        .iter()
+        .enumerate()
+        .map(|(index, (stash, _, _))| (format!("Validator {} stash", index + 1), stash))
+        .chain(privileged.iter().cloned())
+        .collect();
+    validate_no_babe_derived_accounts("mainnet", &authorities, &with_stashes)?;
     Ok(network_genesis(
         authorities,
         funding,
@@ -957,11 +991,27 @@ pub fn quip_testnet_config_genesis() -> Value {
 pub const QUIP_TESTNET_RELAUNCH_RUNTIME_PRESET: &str = "quip-testnet-relaunch";
 /// QUI-2080 must supply three real, independently held council account IDs.
 pub const TESTNET_RELAUNCH_COUNCIL_TBD: Option<[AccountId; 3]> = None;
+/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch faucet
+/// authority is a non-operator account, chosen at release. Export is blocked until it is set.
+/// It must not be the account of any genesis BABE key.
+pub const TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD: Option<AccountId> = None;
+/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch Ising spec
+/// builder is a non-operator account, chosen at release. Export is blocked until it is set.
+/// It must not be the account of any genesis BABE key.
+pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
+
+/// The release-time inputs of the testnet relaunch; each blocks export while unset.
+#[derive(Clone)]
+struct RelaunchInputs {
+    council: Option<[AccountId; 3]>,
+    faucet_authority: Option<AccountId>,
+    ising_spec_builder: Option<AccountId>,
+}
 /// Finite test-currency budget, intentionally the same as the legacy testnet.
 pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 1_000_000_000 * crate::UNIT;
 
-fn testnet_relaunch_genesis(council: Option<[AccountId; 3]>) -> Result<Value, String> {
-    let council = council.ok_or_else(|| String::from(
+fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
+    let council = inputs.council.ok_or_else(|| String::from(
         "testnet relaunch genesis blocked: TESTNET_RELAUNCH_COUNCIL_TBD needs three real council account IDs provisioned through QUI-2080",
     ))?.to_vec();
     if council.iter().collect::<BTreeSet<_>>().len() != 3 {
@@ -985,7 +1035,26 @@ fn testnet_relaunch_genesis(council: Option<[AccountId; 3]>) -> Result<Value, St
         .collect();
     assert_council_disjoint(&council, &operators, true)
         .map_err(|reason| format!("testnet relaunch genesis blocked: {reason}"))?;
-    let op1 = operators[0].clone();
+    let faucet_authority = inputs.faucet_authority.ok_or_else(|| String::from(
+        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD needs a non-operator faucet authority chosen at release",
+    ))?;
+    let ising_spec_builder = inputs.ising_spec_builder.ok_or_else(|| String::from(
+        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD needs a non-operator Ising spec builder chosen at release",
+    ))?;
+    let privileged: Vec<(String, &AccountId)> = council
+        .iter()
+        .enumerate()
+        .map(|(index, who)| (format!("council seat {}", index + 1), who))
+        .chain(core::iter::once((
+            String::from("faucet authority"),
+            &faucet_authority,
+        )))
+        .chain(core::iter::once((
+            String::from("Ising spec builder"),
+            &ising_spec_builder,
+        )))
+        .collect();
+    validate_no_babe_derived_accounts("testnet relaunch", &authorities, &privileged)?;
     let funding = GenesisFunding {
         balances: operators
             .iter()
@@ -995,7 +1064,7 @@ fn testnet_relaunch_genesis(council: Option<[AccountId; 3]>) -> Result<Value, St
             .collect(),
         faucet: pallet_faucet_ops::GenesisConfig {
             state: pallet_faucet_ops::FaucetState::Enabled,
-            authority: Some(op1.clone()),
+            authority: Some(faucet_authority.clone()),
         },
         faucet_budget: TESTNET_RELAUNCH_FAUCET_BUDGET,
     };
@@ -1004,8 +1073,8 @@ fn testnet_relaunch_genesis(council: Option<[AccountId; 3]>) -> Result<Value, St
         funding,
         GenesisRoles {
             foundation_members: council,
-            faucet_authority: op1.clone(),
-            ising_spec_builder: op1,
+            faucet_authority,
+            ising_spec_builder,
             require_council_disjoint: true,
         },
         pallet_evm_chain_id::TESTNET_CHAIN_ID,
@@ -1015,7 +1084,11 @@ fn testnet_relaunch_genesis(council: Option<[AccountId; 3]>) -> Result<Value, St
 
 /// Refuse export until the deferred council is supplied; no placeholder fallback.
 pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
-    testnet_relaunch_genesis(TESTNET_RELAUNCH_COUNCIL_TBD)
+    testnet_relaunch_genesis(RelaunchInputs {
+        council: TESTNET_RELAUNCH_COUNCIL_TBD,
+        faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
+        ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
+    })
 }
 
 /// Four-validator rehearsal with a safety floor of four; dev seeds are not
@@ -1396,7 +1469,9 @@ mod tests {
                 .map(|index| {
                     let seed = format!("//QUI2083//MainnetFixture//Validator{index}");
                     MainnetValidator {
-                        stash: tx_account_from_seed(&seed),
+                        // A separate stash: a stash equal to the BABE-derived account is
+                        // refused on mainnet (decision 1).
+                        stash: tx_account_from_seed(&format!("{seed}//stash")),
                         session_keys: Some((
                             babe_authority_from_seed(&seed),
                             grandpa_authority_from_seed(&seed),
@@ -2246,6 +2321,116 @@ mod tests {
         assert_eq!(panic.downcast_ref::<String>().unwrap(), &reason);
     }
 
+    /// Fixture-only non-operator accounts for the relaunch release inputs.
+    fn relaunch_faucet_authority() -> AccountId {
+        AccountId::new([53; 32])
+    }
+
+    fn relaunch_spec_builder() -> AccountId {
+        AccountId::new([54; 32])
+    }
+
+    fn relaunch_inputs(council: [AccountId; 3]) -> RelaunchInputs {
+        RelaunchInputs {
+            council: Some(council),
+            faucet_authority: Some(relaunch_faucet_authority()),
+            ising_spec_builder: Some(relaunch_spec_builder()),
+        }
+    }
+
+    fn fixture_council() -> [AccountId; 3] {
+        [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ]
+    }
+
+    /// The faucet authority and the Ising spec builder are release inputs that block export
+    /// (decision 1 item 2), like the council.
+    #[test]
+    fn relaunch_faucet_authority_and_spec_builder_block_export_until_set() {
+        assert_eq!(TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD, None);
+        assert_eq!(TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD, None);
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.faucet_authority = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD"));
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.ising_spec_builder = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD"));
+    }
+
+    /// The relaunch refuses a faucet authority or spec builder that is the account of a
+    /// genesis BABE key (decision 1 item 1); operator 1's account is one.
+    #[test]
+    fn relaunch_rejects_babe_derived_faucet_authority_and_spec_builder() {
+        let operator = quip_testnet_authorities()[0].0.clone();
+        for role in ["faucet authority", "Ising spec builder"] {
+            let mut inputs = relaunch_inputs(fixture_council());
+            match role {
+                "faucet authority" => inputs.faucet_authority = Some(operator.clone()),
+                _ => inputs.ising_spec_builder = Some(operator.clone()),
+            }
+            let expected = format!(
+                "testnet relaunch genesis blocked: {role} is the account of genesis BABE key 1"
+            );
+            assert_eq!(
+                testnet_relaunch_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// The relaunch keeps the accepted testnet design: an operator's stash is its
+    /// BABE-derived account, and that is not refused.
+    #[test]
+    fn relaunch_accepts_stashes_equal_to_babe_derived_accounts() {
+        for (stash, babe, _) in quip_testnet_authorities() {
+            let public = HybridBabePublic::from_slice(babe.as_slice()).unwrap();
+            assert_eq!(account_id_from_public(&public), stash);
+        }
+        assert!(testnet_relaunch_genesis(relaunch_inputs(fixture_council())).is_ok());
+    }
+
+    /// Mainnet refuses the account of a genesis BABE key as a validator stash, a council
+    /// seat, the custody account or the Ising spec builder (decision 1 item 1). The fixture
+    /// with separate accounts passes (other tests build it).
+    #[test]
+    fn mainnet_rejects_babe_derived_account_in_every_role() {
+        for role in [
+            "Validator 1 stash",
+            "council seat 1",
+            "custody account",
+            "Ising spec builder",
+        ] {
+            let mut inputs = ready_mainnet_fixture();
+            let babe = inputs.validators[0]
+                .session_keys
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            let derived =
+                account_id_from_public(&HybridBabePublic::from_slice(babe.as_slice()).unwrap());
+            match role {
+                "Validator 1 stash" => inputs.validators[0].stash = derived,
+                "council seat 1" => inputs.council[0] = derived,
+                "custody account" => inputs.allocation.custody = derived,
+                _ => inputs.spec_builder = derived,
+            }
+            let expected =
+                format!("mainnet genesis blocked: {role} is the account of genesis BABE key 1");
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
     #[test]
     fn relaunch_fixture_builds_disjoint_council_and_preserves_operators() {
         // Fixture-only account IDs, not a claim of provisioned council keys.
@@ -2254,7 +2439,7 @@ mod tests {
             AccountId::new([51; 32]),
             AccountId::new([52; 32]),
         ];
-        let patch = testnet_relaunch_genesis(Some(council.clone())).unwrap();
+        let patch = testnet_relaunch_genesis(relaunch_inputs(council.clone())).unwrap();
         let legacy = quip_testnet_config_genesis();
         let expected_operators: Vec<AccountId> = [
             "c5c1e685e181d2939fddaf43e61455c0f00a99d2716d59b1f90674e5c0292510",
@@ -2292,14 +2477,11 @@ mod tests {
             funding.faucet.state,
             pallet_faucet_ops::FaucetState::Enabled
         );
-        assert_eq!(
-            funding.faucet.authority,
-            Some(expected_operators[0].clone())
-        );
+        assert_eq!(funding.faucet.authority, Some(relaunch_faucet_authority()));
         assert_eq!(funding.faucet_budget, 1_000_000_000 * crate::UNIT);
         assert_eq!(
             patch["quantumComputeMempool"]["defaultIsingSpecBuilder"],
-            serde_json::to_value(&expected_operators[0]).unwrap()
+            serde_json::to_value(relaunch_spec_builder()).unwrap()
         );
         assert_launch_storage(patch, 20_033, 3, 3);
     }
@@ -2313,20 +2495,20 @@ mod tests {
         ];
         let mut duplicate = council.clone();
         duplicate[1] = duplicate[0].clone();
-        assert!(testnet_relaunch_genesis(Some(duplicate))
+        assert!(testnet_relaunch_genesis(relaunch_inputs(duplicate))
             .unwrap_err()
             .contains("distinct council seats"));
         for (operator, _, _) in quip_testnet_authorities() {
             let mut overlapping = council.clone();
             overlapping[0] = operator;
-            assert!(testnet_relaunch_genesis(Some(overlapping))
+            assert!(testnet_relaunch_genesis(relaunch_inputs(overlapping))
                 .unwrap_err()
                 .contains("also a validator operator"));
         }
         for sentinel in reserved_mainnet_accounts() {
             let mut unresolved = council.clone();
             unresolved[0] = sentinel;
-            assert!(testnet_relaunch_genesis(Some(unresolved))
+            assert!(testnet_relaunch_genesis(relaunch_inputs(unresolved))
                 .unwrap_err()
                 .contains("reserved placeholder council account"));
         }

@@ -401,6 +401,14 @@ compiled runtime does **not** reproduce the published live genesis.
 The unfinished `quip-mainnet` and `quip-testnet-relaunch` presets have no
 built-in node chain aliases.
 
+Relaunch release inputs: besides the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
+relaunch faucet authority (`TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD`) and Ising spec
+builder (`TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD`) are chosen at release and block
+export until set. Both must be non-operator accounts: the preset refuses any
+privileged account that is the account of a genesis BABE key, because whoever holds
+that key's keystore controls the account. Mainnet applies the same rule to validator
+stashes as well; the testnet keeps stash = BABE-derived account by design.
+
 ### Quickstart (built node)
 
 ```sh
