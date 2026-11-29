@@ -15,6 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod legacy_dev_keys;
 pub mod mainnet_allocation;
 use mainnet_allocation::MainnetAllocation;
 
@@ -461,44 +462,120 @@ fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Resu
 
 /// Mainnet validators must not reuse identities from the live testnet or the
 /// public dev keyring. Consensus signatures do not bind themselves to a chain.
+/// Keys and accounts a fresh network must not reuse (Hacken WP2 F-2026-20777, decision 7):
+/// the testnet operators the repo holds, the dev keyring derived with the current derivation
+/// (`to_seed()` and `//Name`, plus the bare development phrase), and the pinned legacy dev keys
+/// (`legacy_dev_keys`, generated at the audit base). The derived entries follow a derivation
+/// change; the pinned ones keep the old, public values covered.
+struct ForbiddenKeys {
+    entries: Vec<(&'static str, AccountId, BabeId, GrandpaId)>,
+}
+
+impl ForbiddenKeys {
+    fn build() -> Self {
+        let dev_seeds: BTreeSet<_> = Sr25519Keyring::iter()
+            .flat_map(|key| [key.to_seed(), format!("//{}", <&'static str>::from(key))])
+            .collect();
+        let derived = |source: &'static str, seed: &str| {
+            (
+                source,
+                tx_account_from_seed(seed),
+                babe_authority_from_seed(seed),
+                grandpa_authority_from_seed(seed),
+            )
+        };
+        let entries = quip_testnet_authorities()
+            .into_iter()
+            .map(|(stash, babe, grandpa)| ("testnet operator", stash, babe, grandpa))
+            .chain(
+                dev_seeds
+                    .iter()
+                    .map(|seed| derived("standard dev keyring", seed)),
+            )
+            .chain(core::iter::once(derived(
+                "bare development phrase",
+                sp_core::crypto::DEV_PHRASE,
+            )))
+            .collect();
+        Self { entries }
+    }
+
+    fn account(&self, who: &AccountId) -> Option<&'static str> {
+        let bytes: &[u8] = who.as_ref();
+        self.entries
+            .iter()
+            .find(|entry| &entry.1 == who)
+            .map(|entry| entry.0)
+            .or_else(|| {
+                legacy_dev_keys::LEGACY_ACCOUNTS
+                    .iter()
+                    .any(|pinned| pinned.as_slice() == bytes)
+                    .then_some("pinned legacy dev key")
+            })
+    }
+
+    fn babe(&self, key: &BabeId) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.2 == key)
+            .map(|entry| entry.0)
+            .or_else(|| pinned_digest(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS, key.as_slice()))
+    }
+
+    fn grandpa(&self, key: &GrandpaId) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.3 == key)
+            .map(|entry| entry.0)
+            .or_else(|| pinned_digest(legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS, key.as_slice()))
+    }
+}
+
+/// Whether `blake2_256(public)` is one of the pinned legacy key digests.
+fn pinned_digest(pinned: &[[u8; 32]], public: &[u8]) -> Option<&'static str> {
+    pinned
+        .contains(&sp_core::hashing::blake2_256(public))
+        .then_some("pinned legacy dev key")
+}
+
+/// Rejects a mainnet genesis that reuses a forbidden key or account in any privileged role:
+/// validator stashes and session keys, and every account in `accounts` (council seats, the
+/// custody account, the Ising spec builder and any faucet authority).
 fn validate_mainnet_network_keys(
     authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
 ) -> Result<(), String> {
-    // Legacy presets use to_seed() (e.g. //AliceStash). Also cover the SDK's
-    // canonical Pair derivation (//Alice//stash), which is a different key.
-    let dev_seeds: BTreeSet<_> = Sr25519Keyring::iter()
-        .flat_map(|key| [key.to_seed(), format!("//{}", <&'static str>::from(key))])
-        .collect();
-    let forbidden = quip_testnet_authorities()
-        .into_iter()
-        .map(|keys| ("testnet operator", keys))
-        .chain(dev_seeds.iter().map(|seed| {
-            (
-                "standard dev keyring",
-                (
-                    tx_account_from_seed(seed),
-                    babe_authority_from_seed(seed),
-                    grandpa_authority_from_seed(seed),
-                ),
-            )
-        }));
-    for (source, (forbidden_stash, forbidden_babe, forbidden_grandpa)) in forbidden {
-        for (index, (stash, babe, grandpa)) in authorities.iter().enumerate() {
-            let collision = if stash == &forbidden_stash {
-                Some("stash")
-            } else if babe == &forbidden_babe {
-                Some("BABE key")
-            } else if grandpa == &forbidden_grandpa {
-                Some("GRANDPA key")
-            } else {
-                None
-            };
-            if let Some(kind) = collision {
-                return Err(format!(
-                    "mainnet genesis blocked: Validator {} {kind} is reused from {source}",
-                    index + 1
-                ));
-            }
+    check_network_keys(&ForbiddenKeys::build(), authorities, accounts)
+}
+
+/// The check behind `validate_mainnet_network_keys`, against a prebuilt forbidden set.
+fn check_network_keys(
+    forbidden: &ForbiddenKeys,
+    authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
+) -> Result<(), String> {
+    for (index, (stash, babe, grandpa)) in authorities.iter().enumerate() {
+        let collision = forbidden
+            .account(stash)
+            .map(|source| ("stash", source))
+            .or_else(|| forbidden.babe(babe).map(|source| ("BABE key", source)))
+            .or_else(|| {
+                forbidden
+                    .grandpa(grandpa)
+                    .map(|source| ("GRANDPA key", source))
+            });
+        if let Some((kind, source)) = collision {
+            return Err(format!(
+                "mainnet genesis blocked: Validator {} {kind} is reused from {source}",
+                index + 1
+            ));
+        }
+    }
+    for (role, who) in accounts {
+        if let Some(source) = forbidden.account(who) {
+            return Err(format!(
+                "mainnet genesis blocked: {role} is reused from {source}"
+            ));
         }
     }
     Ok(())
@@ -676,7 +753,28 @@ fn mainnet_genesis(inputs: MainnetInputs) -> Result<Value, String> {
         &inputs.allocation.custody,
         allocation_total,
     )?;
-    validate_mainnet_network_keys(&authorities)?;
+    let privileged: Vec<(String, &AccountId)> = inputs
+        .council
+        .iter()
+        .enumerate()
+        .map(|(index, who)| (format!("council seat {}", index + 1), who))
+        .chain(core::iter::once((
+            String::from("custody account"),
+            &inputs.allocation.custody,
+        )))
+        .chain(core::iter::once((
+            String::from("Ising spec builder"),
+            &inputs.spec_builder,
+        )))
+        .chain(
+            funding
+                .faucet
+                .authority
+                .as_ref()
+                .map(|who| (String::from("faucet authority"), who)),
+        )
+        .collect();
+    validate_mainnet_network_keys(&authorities, &privileged)?;
     Ok(network_genesis(
         authorities,
         funding,
@@ -1722,6 +1820,150 @@ mod tests {
             };
             let expected =
                 format!("mainnet genesis blocked: Validator 5 {kind} is reused from {source}");
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// The pinned legacy constants equal the golden file the generator wrote at the audit base
+    /// (Hacken WP2 F-2026-20777, decision 7). Nothing is re-derived: the set is static.
+    #[test]
+    fn pinned_legacy_dev_keys_match_the_golden_file() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("genesis_config_presets/legacy_dev_keys.json"))
+                .unwrap();
+        let list = |name: &str| -> Vec<String> {
+            golden[name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let consts =
+            |set: &[[u8; 32]]| -> Vec<String> { set.iter().map(|b| hex_encode(b)).collect() };
+        assert_eq!(
+            consts(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS),
+            list("babe_key_digests")
+        );
+        assert_eq!(
+            consts(legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS),
+            list("grandpa_key_digests")
+        );
+        assert_eq!(consts(legacy_dev_keys::LEGACY_ACCOUNTS), list("accounts"));
+    }
+
+    /// The bare development phrase's account from the report is pinned.
+    #[test]
+    fn the_reports_bare_dev_phrase_account_is_pinned() {
+        let report = "220a8eaedde5b9f4e5ed509298ef2dbe461e8be3f55f0ad6e8d49038f6c334d5";
+        assert!(legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .any(|account| hex_encode(account) == report));
+    }
+
+    /// A key matches the pinned set by its `blake2_256` digest, and only then.
+    #[test]
+    fn pinned_digest_matches_by_blake2_256() {
+        let key = [7u8; 929];
+        let pinned = [sp_core::hashing::blake2_256(&key)];
+        assert_eq!(pinned_digest(&pinned, &key), Some("pinned legacy dev key"));
+        assert_eq!(pinned_digest(&pinned, &[8u8; 929]), None);
+    }
+
+    /// Every privileged account role rejects every forbidden account: each pinned legacy
+    /// account, a derived dev keyring account, the bare development phrase and a testnet
+    /// operator, in each of council seat, custody account, Ising spec builder and faucet
+    /// authority. Checked against one prebuilt forbidden set (building it derives the dev
+    /// keyring, which is slow in a debug build).
+    #[test]
+    fn every_forbidden_account_is_rejected_in_every_privileged_role() {
+        let forbidden = ForbiddenKeys::build();
+        let source_of = |who: &AccountId| {
+            forbidden
+                .entries
+                .iter()
+                .find(|entry| &entry.1 == who)
+                .map(|entry| entry.0)
+                .unwrap_or("pinned legacy dev key")
+        };
+        let accounts: Vec<AccountId> = [
+            tx_account_from_seed("//Alice"),
+            tx_account_from_seed(sp_core::crypto::DEV_PHRASE),
+            quip_testnet_authorities()[0].0.clone(),
+        ]
+        .into_iter()
+        .chain(
+            legacy_dev_keys::LEGACY_ACCOUNTS
+                .iter()
+                .map(|bytes| AccountId::from(*bytes)),
+        )
+        .collect();
+        for who in &accounts {
+            for role in [
+                "council seat 1",
+                "custody account",
+                "Ising spec builder",
+                "faucet authority",
+            ] {
+                let expected = format!(
+                    "mainnet genesis blocked: {role} is reused from {}",
+                    source_of(who)
+                );
+                assert_eq!(
+                    check_network_keys(&forbidden, &[], &[(role.into(), who)])
+                        .err()
+                        .as_deref(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+        // A fresh account passes.
+        let fresh = tx_account_from_seed("//Hacken7FreshAccount");
+        assert_eq!(
+            check_network_keys(&forbidden, &[], &[("council seat 1".into(), &fresh)]),
+            Ok(())
+        );
+    }
+
+    /// The wiring: mainnet_genesis passes council seats, the custody account and the Ising
+    /// spec builder to the guard.
+    #[test]
+    fn mainnet_genesis_checks_council_custody_and_spec_builder() {
+        let who = tx_account_from_seed(sp_core::crypto::DEV_PHRASE);
+        for role in ["council seat 1", "custody account", "Ising spec builder"] {
+            let mut inputs = ready_mainnet_fixture();
+            match role {
+                "council seat 1" => inputs.council[0] = who.clone(),
+                "custody account" => inputs.allocation.custody = who.clone(),
+                _ => inputs.spec_builder = who.clone(),
+            }
+            let expected =
+                format!("mainnet genesis blocked: {role} is reused from bare development phrase");
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// The bare development phrase is rejected as a validator stash, BABE key and GRANDPA key.
+    #[test]
+    fn mainnet_rejects_bare_dev_phrase_validator_keys() {
+        let seed = sp_core::crypto::DEV_PHRASE;
+        for (component, kind) in [(0, "stash"), (1, "BABE key"), (2, "GRANDPA key")] {
+            let mut inputs = ready_mainnet_fixture();
+            let validator = inputs.validators.last_mut().unwrap();
+            match component {
+                0 => validator.stash = tx_account_from_seed(seed),
+                1 => validator.session_keys.as_mut().unwrap().0 = babe_authority_from_seed(seed),
+                _ => validator.session_keys.as_mut().unwrap().1 = grandpa_authority_from_seed(seed),
+            }
+            let expected = format!(
+                "mainnet genesis blocked: Validator 5 {kind} is reused from bare development phrase"
+            );
             assert_eq!(
                 mainnet_genesis(inputs).err().as_deref(),
                 Some(expected.as_str())
