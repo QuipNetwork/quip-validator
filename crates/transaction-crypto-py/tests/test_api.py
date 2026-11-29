@@ -81,3 +81,11 @@ def test_verify_rejects_an_envelope_with_a_trailing_byte() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.verify_envelope(b"quip-message", envelope + b"\x00", account)
 
+
+def test_account_id_refuses_929_bytes_that_are_not_a_hybrid_key() -> None:
+    """929 bytes whose FN-DSA half does not decode get no account id (Hacken WP2 F-2026-20516)."""
+    public = bytearray(quip_signer.public_from_seed(bytes([7]) * 32))
+    public[32] = 0  # FN-DSA-512 header byte
+    with pytest.raises(quip_signer.QuipSignerError):
+        quip_signer.account_id_from_public(bytes(public))
+
