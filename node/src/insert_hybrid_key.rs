@@ -25,6 +25,7 @@ use sc_service::config::{BasePath, KeystoreConfig};
 use sp_core::crypto::{ExposeSecret, KeyTypeId, SecretStringError};
 use sp_core::Pair;
 use sp_keystore::KeystorePtr;
+use std::str::FromStr;
 
 /// Hybrid post-quantum scheme to insert.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -91,6 +92,15 @@ impl InsertHybridKeyCmd {
         // fails to reproduce (`PublicKeyMismatch`), and the validator would
         // not author.
         let password_str = password.as_ref().map(|p| p.expose_secret().as_str());
+        if password_str.is_some() && suri_has_password(&suri) {
+            return Err(Error::Input(
+                "the SURI has its own `///` password, and a keystore password is set: the \
+                 keystore password replaces the SURI's when the key is inserted and loaded, so \
+                 the stored key would not be the one this SURI gives elsewhere. Remove one of \
+                 the two; the SURI is not shown"
+                    .into(),
+            ));
+        }
 
         // `Public` implements both `AsRef<[u8]>` and `AsRef<InnerPublic>` since
         // upstream `d125cbde` (polkadot-sdk v0.2). Bind the public to a local
@@ -152,6 +162,15 @@ fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
     ))
 }
 
+/// Whether `suri` carries an explicit `///` password, even an empty one.
+///
+/// Parses with sp-core's own SURI grammar. A SURI that does not parse has no
+/// password to conflict with; it is rejected by the derivation instead, with
+/// an error that does not show it.
+fn suri_has_password(suri: &str) -> bool {
+    sp_core::crypto::SecretUri::from_str(suri).is_ok_and(|uri| uri.password.is_some())
+}
+
 /// If `suri` names a readable file, return its trimmed contents; otherwise
 /// return `suri` as-is.
 ///
@@ -182,6 +201,18 @@ mod tests {
             <HybridScheme as ValueEnum>::from_str("hybrid-grandpa-h244", false),
             Ok(HybridScheme::HybridGrandpaH244),
         );
+    }
+
+    /// An explicit `///` password, even an empty one, is detected; a SURI
+    /// without one, or one that does not parse, is not.
+    #[test]
+    fn an_explicit_suri_password_is_detected() {
+        assert!(suri_has_password(&format!("{PHRASE}///pw")));
+        assert!(suri_has_password(&format!("{PHRASE}///")));
+        assert!(suri_has_password("//Alice///pw"));
+        assert!(!suri_has_password(PHRASE));
+        assert!(!suri_has_password("//Alice"));
+        assert!(!suri_has_password(&format!("\"{PHRASE}\"///pw")));
     }
 
     /// A published BIP-39 test vector, standing in for a secret.
