@@ -284,3 +284,66 @@ fn a_suri_password_and_a_keystore_password_together_are_refused() {
         }
     }
 }
+
+/// After an insert, a key that is not a genesis authority of the chain spec gets an
+/// informational line; a genesis authority's key does not (Hacken WP2 F-2026-20490, decision 3
+/// item 3). The check reads raw specs only, so the test builds the raw `--dev` spec once (one
+/// authority, Alice: `//Alice`) and inserts against that file.
+#[test]
+fn a_non_genesis_key_gets_an_informational_line() {
+    let dir = scratch_dir();
+    let spec = dir.join("dev-raw.json");
+    let built = Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
+        .args([
+            "build-spec",
+            "--chain",
+            "dev",
+            "--raw",
+            "--disable-default-bootnode",
+        ])
+        .output()
+        .expect("run build-spec");
+    assert!(
+        built.status.success(),
+        "build-spec: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    std::fs::write(&spec, &built.stdout).expect("write raw spec");
+
+    let insert_on_spec = |scheme: &str, suri: &str, base: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
+            .args([
+                "insert-hybrid-key",
+                "--scheme",
+                scheme,
+                "--suri",
+                suri,
+                "--chain",
+            ])
+            .arg(&spec)
+            .arg("--base-path")
+            .arg(base)
+            .output()
+            .expect("run quip-network-node")
+    };
+    for scheme in SCHEMES {
+        let alice = insert_on_spec(scheme, "//Alice", &dir.join(format!("alice-{scheme}")));
+        let alice_err = String::from_utf8_lossy(&alice.stderr);
+        assert!(alice.status.success(), "{scheme}: {alice_err}");
+        assert!(
+            !alice_err.contains("genesis BABE/GRANDPA authorities"),
+            "{scheme}: {alice_err}"
+        );
+
+        let charlie = insert_on_spec(scheme, "//Charlie", &dir.join(format!("charlie-{scheme}")));
+        let charlie_err = String::from_utf8_lossy(&charlie.stderr);
+        assert!(
+            charlie.status.success(),
+            "{scheme}: insert still succeeds: {charlie_err}"
+        );
+        assert!(
+            charlie_err.contains("genesis BABE/GRANDPA authorities"),
+            "{scheme}: {charlie_err}"
+        );
+    }
+}

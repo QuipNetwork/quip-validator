@@ -136,6 +136,18 @@ impl InsertHybridKeyCmd {
                 Error::Input(format!("keystore insert failed for key_type={key_type:?}"))
             })?;
 
+        // Informational only: never fails the command. Only stored specs are checked (the
+        // testnet alias and spec files; the shipped testnet and relaunch specs are raw). The
+        // code-built presets are skipped: rendering them, even as non-raw JSON, executes the
+        // runtime, about a minute per insert in a debug build.
+        let raw_spec = (!is_code_built_preset(&chain_id))
+            .then(|| chain_spec.as_json(false).ok())
+            .flatten()
+            .filter(|json| json.contains("\"raw\""));
+        if let Some(note) = genesis_note(raw_spec.as_deref(), &public_bytes) {
+            eprintln!("{note}");
+        }
+
         Ok(())
     }
 
@@ -160,6 +172,41 @@ fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
     Error::Input(format!(
         "invalid SURI for {scheme}: {reason}; the SURI is not shown"
     ))
+}
+
+/// The chain ids `load_spec` (`command.rs`) builds from a runtime preset rather than loading
+/// stored JSON.
+fn is_code_built_preset(chain_id: &str) -> bool {
+    matches!(
+        chain_id,
+        "dev"
+            | "local"
+            | "rehearsal"
+            | "validator_rehearsal"
+            | "local3"
+            | "local-3"
+            | "local_three_validator"
+    )
+}
+
+/// Printed after a successful insert when the key is not in the chain spec's genesis.
+const NOT_IN_GENESIS_NOTE: &str =
+    "note: the inserted key is not one of this chain spec's genesis BABE/GRANDPA authorities. \
+     That is expected for a validator that registers with set_keys after inserting. For a \
+     genesis operator, the likely causes are a keystore password (the genesis key must then be \
+     derived from \"<mnemonic>///<password>\") or a different mnemonic";
+
+/// The informational line to print after inserting `public`, if any (Hacken WP2 F-2026-20490,
+/// decision 3 item 3). `spec_json` is the raw chain spec, where the genesis BABE and GRANDPA
+/// authority lists are stored; `None` (no raw spec, or it could not be rendered) prints nothing.
+///
+/// The check is a byte search for the key in the raw genesis, not a decode of the authority
+/// lists: it is informational and never fails. Comparing against on-chain session keys is the
+/// node's startup probe (QUI-2555), where state is already open.
+fn genesis_note(spec_json: Option<&str>, public: &[u8]) -> Option<&'static str> {
+    let json = spec_json?.to_ascii_lowercase();
+    let hex = sp_core::hexdisplay::HexDisplay::from(&public).to_string();
+    (!json.contains(&hex)).then_some(NOT_IN_GENESIS_NOTE)
 }
 
 /// Whether `suri` carries an explicit `///` password, even an empty one.
@@ -213,6 +260,22 @@ mod tests {
         assert!(!suri_has_password(PHRASE));
         assert!(!suri_has_password("//Alice"));
         assert!(!suri_has_password(&format!("\"{PHRASE}\"///pw")));
+    }
+
+    #[test]
+    fn a_key_in_the_genesis_gets_no_note_and_a_key_outside_it_does() {
+        let key = [0xabu8, 0x01, 0xff];
+        let spec_with = r#"{"genesis":{"raw":{"top":{"0x01":"0x0cab01ff00"}}}}"#;
+        let spec_without = r#"{"genesis":{"raw":{"top":{"0x01":"0x0c0000"}}}}"#;
+        assert_eq!(genesis_note(Some(spec_with), &key), None);
+        assert_eq!(
+            genesis_note(Some(spec_without), &key),
+            Some(NOT_IN_GENESIS_NOTE)
+        );
+        // An upper-case spec still matches.
+        assert_eq!(genesis_note(Some(&spec_with.to_uppercase()), &key), None);
+        // No spec: no note, never an error.
+        assert_eq!(genesis_note(None, &key), None);
     }
 
     /// A published BIP-39 test vector, standing in for a secret.
