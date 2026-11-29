@@ -6,9 +6,9 @@
 //! patch in `QuipNetwork/polkadot-sdk@v0.2`), but this subcommand exists as
 //! a more focused entry point:
 //!
-//! * it derives the correct [`KeyTypeId`] automatically from the scheme
-//!   (BABE → `babe`, GRANDPA → `gran`), removing the easy footgun of inserting
-//!   a hybrid key under the wrong key-type id;
+//! * the key type is fixed by the scheme (BABE → `babe`, GRANDPA → `gran`);
+//!   there is no `--key-type` override, so a hybrid key cannot be filed under
+//!   the wrong role;
 //! * it pulls the hybrid `Pair` types directly from `quip-crypto-primitives`,
 //!   so the code path is independent of any future drift in `sc_cli`.
 //!
@@ -22,7 +22,7 @@ use quip_crypto_primitives::substrate::{
 use sc_cli::{Error, KeystoreParams, SharedParams, SubstrateCli};
 use sc_keystore::LocalKeystore;
 use sc_service::config::{BasePath, KeystoreConfig};
-use sp_core::crypto::{ExposeSecret, KeyTypeId, SecretStringError};
+use sp_core::crypto::{ExposeSecret, SecretStringError};
 use sp_core::Pair;
 use sp_keystore::KeystorePtr;
 use std::str::FromStr;
@@ -48,11 +48,6 @@ pub struct InsertHybridKeyCmd {
     /// If the value names a file, the file's contents are used instead.
     #[arg(long)]
     pub suri: String,
-
-    /// Override the runtime key-type id. Defaults to the standard id for the
-    /// chosen scheme (`babe` for HybridBabeH444, `gran` for HybridGrandpaH244).
-    #[arg(long, value_name = "ID")]
-    pub key_type: Option<String>,
 
     /// Which hybrid post-quantum scheme to insert.
     #[arg(long, value_name = "SCHEME", value_enum, ignore_case = true)]
@@ -109,7 +104,7 @@ impl InsertHybridKeyCmd {
             HybridScheme::HybridBabeH444 => {
                 let pair = HybridBabePair::from_string(&suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?;
-                let key_type = self.resolve_key_type(sp_consensus_babe::KEY_TYPE)?;
+                let key_type = sp_consensus_babe::KEY_TYPE;
                 let public = pair.public();
                 let bytes: &[u8] = public.as_ref();
                 (key_type, bytes.to_vec())
@@ -117,7 +112,7 @@ impl InsertHybridKeyCmd {
             HybridScheme::HybridGrandpaH244 => {
                 let pair = HybridGrandpaPair::from_string(&suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?;
-                let key_type = self.resolve_key_type(sp_consensus_grandpa::KEY_TYPE)?;
+                let key_type = sp_consensus_grandpa::KEY_TYPE;
                 let public = pair.public();
                 let bytes: &[u8] = public.as_ref();
                 (key_type, bytes.to_vec())
@@ -149,15 +144,6 @@ impl InsertHybridKeyCmd {
         }
 
         Ok(())
-    }
-
-    fn resolve_key_type(&self, default: KeyTypeId) -> sc_cli::Result<KeyTypeId> {
-        match &self.key_type {
-            Some(s) => KeyTypeId::try_from(s.as_str()).map_err(|_| {
-                Error::Input(format!("--key-type {s:?} is not a valid 4-byte KeyTypeId"))
-            }),
-            None => Ok(default),
-        }
     }
 }
 
@@ -276,6 +262,21 @@ mod tests {
         assert_eq!(genesis_note(Some(&spec_with.to_uppercase()), &key), None);
         // No spec: no note, never an error.
         assert_eq!(genesis_note(None, &key), None);
+    }
+
+    /// The role is fixed by the scheme: `--key-type` is not an option.
+    #[test]
+    fn the_key_type_flag_is_rejected() {
+        let parsed = InsertHybridKeyCmd::try_parse_from([
+            "insert-hybrid-key",
+            "--scheme",
+            "hybrid-babe-h444",
+            "--suri",
+            "//Alice",
+            "--key-type",
+            "gran",
+        ]);
+        assert!(parsed.is_err(), "--key-type must not parse");
     }
 
     /// A published BIP-39 test vector, standing in for a secret.

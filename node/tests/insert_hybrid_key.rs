@@ -347,3 +347,26 @@ fn a_non_genesis_key_gets_an_informational_line() {
         );
     }
 }
+
+/// Each scheme lands under its own role: H444 under `babe`, H244 under `gran`
+/// (Hacken WP2 F-2026-20495, decision 12). The keystore file name starts with the
+/// key type in hex.
+#[test]
+fn each_scheme_lands_under_its_role() {
+    let dir = scratch_dir();
+    for (scheme, role_hex) in [
+        ("hybrid-babe-h444", "62616265"),
+        ("hybrid-grandpa-h244", "6772616e"),
+    ] {
+        let base = dir.join(format!("role-{scheme}"));
+        let out = insert(scheme, "//Alice", &base);
+        assert!(
+            out.status.success(),
+            "{scheme}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let entries = keystore_entries(&base);
+        assert_eq!(entries.len(), 1, "{scheme}: {entries:?}");
+        assert!(entries[0].starts_with(role_hex), "{scheme}: {entries:?}");
+    }
+}
