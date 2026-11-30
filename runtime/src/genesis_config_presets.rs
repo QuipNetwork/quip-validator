@@ -1280,7 +1280,7 @@ mod tests {
     /// genesis, and this constant is the cheapest grep target for catching
     /// that regression.
     const ALICE_PINNED_ACCOUNT_HEX: &str =
-        "4de1b06b817f61f830d5b046e4fed5c124aa52ea97ba077817c225e56e757ac9";
+        "c31b8806b6d2f7f9f65cd3d0a0883c62f75249847aa9e57368638337002b4de1";
 
     fn hex_encode(bytes: &[u8]) -> alloc::string::String {
         const TABLE: &[u8; 16] = b"0123456789abcdef";
@@ -1525,8 +1525,10 @@ mod tests {
         );
     }
     // Captured by running get_preset on unmodified 59a095c in both feature
-    // configurations. Comparing serialized bytes catches drift the parity gate
-    // cannot: the same accidental change in both runtime trees.
+    // configurations, and regenerated for SDK repin A (HKDF junction derivation,
+    // Hacken WP2 F-2026-20496): every preset with junction-derived dev keys changed;
+    // quip_testnet (operator keys) did not. Comparing serialized bytes catches drift
+    // the parity gate cannot: the same accidental change in both runtime trees.
     #[test]
     fn legacy_preset_bytes_match_pre_launch_base() {
         let fixture: Value =
@@ -2012,6 +2014,49 @@ mod tests {
             pinned_only.account(&tx_account_from_seed(phrase)),
             Some("pinned legacy dev key")
         );
+    }
+
+    /// SDK repin A (HKDF hard junctions, Hacken WP2 F-2026-20496) changed every junction-derived
+    /// key. The pinned legacy set is static, so it still holds the pre-change `//Alice`; the
+    /// guard derives the current `//Alice` at runtime. Both are forbidden, and they differ
+    /// (decision 7, as amended for #13: the pinned list stays byte-identical).
+    #[test]
+    fn junction_derived_alice_differs_from_its_pinned_legacy_key_and_both_are_forbidden() {
+        // `tx_account_from_seed("//Alice")` at the audit base (the pre-repin canary value).
+        const LEGACY_ALICE_ACCOUNT: &str =
+            "4de1b06b817f61f830d5b046e4fed5c124aa52ea97ba077817c225e56e757ac9";
+        let legacy = legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .find(|bytes| hex_encode(bytes.as_slice()) == LEGACY_ALICE_ACCOUNT)
+            .map(|bytes| AccountId::from(*bytes))
+            .expect("the pre-change //Alice account stays pinned");
+        let current = tx_account_from_seed("//Alice");
+        let babe = babe_authority_from_seed("//Alice");
+        let grandpa = grandpa_authority_from_seed("//Alice");
+
+        assert_ne!(current, legacy);
+        assert_eq!(
+            pinned_digest(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS, babe.as_slice()),
+            None
+        );
+        assert_eq!(
+            pinned_digest(
+                legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS,
+                grandpa.as_slice()
+            ),
+            None
+        );
+
+        let forbidden = ForbiddenKeys::build(None);
+        assert_eq!(forbidden.account(&legacy), Some("pinned legacy dev key"));
+        for found in [
+            forbidden.account(&current),
+            forbidden.babe(&babe),
+            forbidden.grandpa(&grandpa),
+        ] {
+            let source = found.expect("the current //Alice keys are forbidden");
+            assert_ne!(source, "pinned legacy dev key");
+        }
     }
 
     /// The bare development phrase's account from the report is pinned.
