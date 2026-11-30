@@ -32,7 +32,7 @@ use pqhybridsign::quip_hd::{self, HybridSuite};
 use pqhybridsign::suite::DeltaSuite;
 use pqhybridsign::{classical::Sr25519, component::ClassicalScheme};
 use pqhybridsign::{SrFn512, MIN_FALCON512_SIG_LEN};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const MASTER_SEED_LEN: usize = 32;
 
@@ -118,7 +118,7 @@ impl core::fmt::Display for HybridTxCryptoError {
 
 pub type HybridResult<T> = core::result::Result<T, HybridTxCryptoError>;
 
-fn exact_array<const N: usize>(bytes: &[u8]) -> HybridResult<[u8; N]> {
+fn exact_array<const N: usize>(bytes: &[u8]) -> HybridResult<&[u8; N]> {
     bytes
         .try_into()
         .map_err(|_| HybridTxCryptoError::InvalidLength {
@@ -144,13 +144,7 @@ fn validate_signature_padding(signature: &[u8; HYBRID_SIGNATURE_LEN]) -> HybridR
 
 /// Check the H4 length and admit its sr25519 component using the pinned library.
 fn check_sr25519_public(public: &[u8]) -> HybridResult<&[u8; HYBRID_PUBLIC_LEN]> {
-    let key: &[u8; HYBRID_PUBLIC_LEN] =
-        public
-            .try_into()
-            .map_err(|_| HybridTxCryptoError::InvalidLength {
-                expected: HYBRID_PUBLIC_LEN,
-                actual: public.len(),
-            })?;
+    let key = exact_array::<HYBRID_PUBLIC_LEN>(public)?;
     if !Sr25519::public_key_is_valid(&key[..CLASSICAL_PUBLIC_LEN]) {
         return Err(HybridTxCryptoError::InvalidPublicKey);
     }
@@ -167,8 +161,8 @@ pub struct HybridTxSignatureBytes {
 impl HybridTxSignatureBytes {
     /// Checks field lengths and signature padding. Call `verify` before trusting the key.
     pub fn new(public: &[u8], signature: &[u8]) -> HybridResult<Self> {
-        let public = exact_array(public)?;
-        let signature = exact_array(signature)?;
+        let public = *exact_array(public)?;
+        let signature = *exact_array(signature)?;
         validate_signature_padding(&signature)?;
 
         Ok(Self { public, signature })
@@ -238,12 +232,11 @@ pub fn checked_account_id_from_public(public: &[u8]) -> HybridResult<[u8; ACCOUN
 /// Derives serialized H4 public bytes from a 32-byte H4 master seed.
 pub fn public_key_from_seed(seed: &[u8]) -> HybridResult<[u8; HYBRID_PUBLIC_LEN]> {
     let seed = exact_array::<MASTER_SEED_LEN>(seed)?;
-    let mut secret = [0u8; HYBRID_SECRET_LEN];
+    let mut secret = Zeroizing::new([0u8; HYBRID_SECRET_LEN]);
     let mut public = [0u8; HYBRID_PUBLIC_LEN];
-    let result = composite_delta::keypair_from_seed::<SrFn512>(&seed, &mut secret, &mut public)
-        .map_err(|_| HybridTxCryptoError::InvalidSeed);
-    secret.zeroize();
-    result.map(|()| public)
+    composite_delta::keypair_from_seed::<SrFn512>(seed, &mut secret[..], &mut public)
+        .map_err(|_| HybridTxCryptoError::InvalidSeed)?;
+    Ok(public)
 }
 
 /// Derives the 32-byte H4 master seed from a secret URI, using the signers'
@@ -266,13 +259,24 @@ pub fn public_key_from_seed(seed: &[u8]) -> HybridResult<[u8; HYBRID_PUBLIC_LEN]
 /// signers have no development phrase. A `/` inside the password
 /// (`phrase///p/w`) is part of the password.
 pub fn master_seed_from_secret_uri(uri: &str) -> HybridResult<[u8; MASTER_SEED_LEN]> {
+    let mut seed = Zeroizing::new([0; MASTER_SEED_LEN]);
+    master_seed_from_secret_uri_into(uri, &mut seed)?;
+    Ok(*seed)
+}
+
+/// Writes the same seed as [`master_seed_from_secret_uri`] into caller-owned
+/// storage. On error the destination retains its original contents.
+pub fn master_seed_from_secret_uri_into(
+    uri: &str,
+    out: &mut [u8; MASTER_SEED_LEN],
+) -> HybridResult<()> {
     let (phrase, password) = split_secret_uri(uri)?;
 
     if let Some(hex) = phrase.strip_prefix("0x") {
         if password.is_some() {
             return Err(HybridTxCryptoError::InvalidPassword);
         }
-        return decode_seed_hex(hex);
+        return decode_seed_hex_into(hex, out);
     }
     if phrase.starts_with("0X") {
         return Err(HybridTxCryptoError::InvalidSeed);
@@ -281,7 +285,8 @@ pub fn master_seed_from_secret_uri(uri: &str) -> HybridResult<[u8; MASTER_SEED_L
         return Err(HybridTxCryptoError::InvalidMnemonic);
     }
 
-    master_seed_from_mnemonic(phrase, password)
+    out.copy_from_slice(&mnemonic_leaf(phrase, password)?[..]);
+    Ok(())
 }
 
 /// Splits a secret URI into its phrase and `///password` the way upstream
@@ -327,26 +332,28 @@ pub fn master_seed_from_mnemonic(
     phrase: &str,
     password: Option<&str>,
 ) -> HybridResult<[u8; MASTER_SEED_LEN]> {
-    let leaf = quip_hd::hybrid_leaf(SIGNER_SUITE, phrase, password.unwrap_or(""), 0, 0)
-        .map_err(|_| HybridTxCryptoError::InvalidMnemonic)?;
-    // `leaf` is wiped on drop; the returned copy is the caller's to wipe.
-    Ok(*leaf)
+    Ok(*mnemonic_leaf(phrase, password)?)
 }
 
-/// Decodes a 64-digit hex string into a 32-byte master seed.
-fn decode_seed_hex(hex: &str) -> HybridResult<[u8; MASTER_SEED_LEN]> {
-    if hex.len() != MASTER_SEED_LEN * 2 {
+fn mnemonic_leaf(
+    phrase: &str,
+    password: Option<&str>,
+) -> HybridResult<Zeroizing<[u8; MASTER_SEED_LEN]>> {
+    quip_hd::hybrid_leaf(SIGNER_SUITE, phrase, password.unwrap_or(""), 0, 0)
+        .map_err(|_| HybridTxCryptoError::InvalidMnemonic)
+}
+
+fn decode_seed_hex_into(hex: &str, out: &mut [u8; MASTER_SEED_LEN]) -> HybridResult<()> {
+    if hex.len() != MASTER_SEED_LEN * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HybridTxCryptoError::InvalidSeed);
     }
-
-    let mut seed = [0u8; MASTER_SEED_LEN];
-    for (index, byte) in seed.iter_mut().enumerate() {
+    for (index, byte) in out.iter_mut().enumerate() {
         let hi = hex_digit(hex.as_bytes()[index * 2])?;
         let lo = hex_digit(hex.as_bytes()[index * 2 + 1])?;
         *byte = (hi << 4) | lo;
     }
 
-    Ok(seed)
+    Ok(())
 }
 
 fn hex_digit(ch: u8) -> HybridResult<u8> {
@@ -382,15 +389,11 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
 ///   32-byte digest.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
     let seed = exact_array::<MASTER_SEED_LEN>(seed)?;
-    let mut secret = [0u8; HYBRID_SECRET_LEN];
+    let mut secret = Zeroizing::new([0u8; HYBRID_SECRET_LEN]);
     let mut public = [0u8; HYBRID_PUBLIC_LEN];
-    if composite_delta::keypair_from_seed::<SrFn512>(&seed, &mut secret, &mut public).is_err() {
-        secret.zeroize();
-        return Err(HybridTxCryptoError::InvalidSeed);
-    }
-    let result = sign_payload_with_arrays(&secret, &public, payload);
-    secret.zeroize();
-    result
+    composite_delta::keypair_from_seed::<SrFn512>(seed, &mut secret[..], &mut public)
+        .map_err(|_| HybridTxCryptoError::InvalidSeed)?;
+    sign_payload_with_arrays(&secret, &public, payload)
 }
 
 /// Signs raw payload bytes with expanded H4 secret bytes and matching public bytes.
@@ -405,10 +408,7 @@ pub fn sign_payload_from_secret(
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
     let public = check_sr25519_public(public)?;
-    let mut secret = exact_array::<HYBRID_SECRET_LEN>(secret)?;
-    let result = sign_payload_with_arrays(&secret, public, payload);
-    secret.zeroize();
-    result
+    sign_payload_with_arrays(exact_array(secret)?, public, payload)
 }
 
 fn sign_payload_with_arrays(
@@ -620,6 +620,18 @@ mod tests {
         .unwrap();
 
         assert_eq!(seed, [7u8; MASTER_SEED_LEN]);
+    }
+
+    #[test]
+    fn secret_uri_into_preserves_the_destination_on_error() {
+        let mut out = [0xab; 32];
+        let bad_hex = alloc::format!("0x{}0g", "11".repeat(31));
+        for uri in [bad_hex.as_str(), "not a mnemonic", "//Alice"] {
+            assert!(master_seed_from_secret_uri_into(uri, &mut out).is_err());
+            assert_eq!(out, [0xab; 32]);
+        }
+        master_seed_from_secret_uri_into(TEST_PHRASE, &mut out).unwrap();
+        assert_eq!(out, master_seed_from_mnemonic(TEST_PHRASE, None).unwrap());
     }
 
     #[test]

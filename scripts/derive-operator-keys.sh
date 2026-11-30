@@ -80,16 +80,22 @@ mkdir -p "$operator_dir"
 echo '*' >"${output_dir}/.gitignore"
 
 echo "[1/3] generating BIP39 mnemonic..."
-generate_output=$("$node_bin" key generate 2>&1)
-mnemonic=$(printf '%s\n' "$generate_output" |
-	sed -n 's/^Secret phrase:[[:space:]]*//p')
-if [[ -z "$mnemonic" ]]; then
+mnemonic_path=${operator_dir}/mnemonic
+if ! "$node_bin" key generate 2>&1 |
+	awk '
+		/^Secret phrase:[[:space:]]*/ {
+			sub(/^Secret phrase:[[:space:]]*/, "")
+			phrase = $0
+			count++
+		}
+		END {
+			if (count != 1 || !length(phrase)) exit 1
+			print phrase
+		}
+	' >"$mnemonic_path"; then
 	echo "failed to parse mnemonic from 'key generate' output" >&2
-	printf '%s\n' "$generate_output" >&2
 	exit 70
 fi
-mnemonic_path=${operator_dir}/mnemonic
-printf '%s\n' "$mnemonic" >"$mnemonic_path"
 chmod 600 "$mnemonic_path"
 
 echo "[2/3] generating libp2p node-key..."
@@ -125,7 +131,7 @@ echo "[3/3] deriving hybrid BABE/GRANDPA/TX public material..."
 if ! derive_output=$(cd "${repo_root}/crates/transaction-crypto" &&
 	cargo run --release --quiet \
 		--example derive_genesis_keys --features std \
-		-- "$mnemonic" 2>&1); then
+		-- - <"$mnemonic_path" 2>&1); then
 	echo "derive_genesis_keys failed:" >&2
 	printf '%s\n' "$derive_output" >&2
 	exit 70

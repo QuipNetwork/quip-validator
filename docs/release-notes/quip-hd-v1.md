@@ -78,6 +78,39 @@ key check. For an existing deployment, inventory active, queued and registered
 future BABE keys at a recorded finalized block and rotate any affected keys
 before activation.
 
+## QPA-03 secret cleanup
+
+The validator pins Quip's SDK to `9de17daa80b0fde0d2b44cf4892f97bf2ab36180`
+on GitLab and `pqhybridsign` to `6be8d1a09d6251faee062f23f41ce10703321641`.
+The SDK revision guards parent and child seeds during hard derivation and
+writes expanded secrets into objects that wipe their storage on drop.
+
+The H4 signer borrows raw seeds and supplied expanded keys. Locally generated
+expanded keys have a drop guard. The Rust output-buffer API lets Python and
+Wasm derive a seed directly into storage owned by the binding. Python signer
+instances keep one guarded allocation across signing calls. The Wasm binding
+wipes its owned seed inputs and the intermediate hex string returned to JavaScript.
+The operator script passes the mnemonic file to the derivation tool through
+stdin. The insertion command borrows the normalized URI from guarded storage.
+
+With Rust 1.95.0, the SDK's three hard-junction tests passed against the exact
+revisions above, including the check that a failed junction wipes its output.
+The Rust signing vectors, the release Python and Wasm signer suites, and the
+node's keystore tests passed. An end-to-end operator run reproduced the public
+bundle from the saved mnemonic through stdin and kept both secret files at
+mode `0600`.
+
+QPA-03 remains open. The SDK revision still uses its local hard-junction
+implementation. SDK commit `fe8f2749c5` switches to the library's
+output-buffer implementation in the subsequent QPA-04 branch.
+The SHA-512 compression backends, HMAC/HKDF and BIP-39 internals,
+and the scalar arithmetic backend require further cleanup and inspection of
+optimized, linked artifacts on the supported targets. Returning a seed through
+Python or JavaScript gives the caller an immutable value with a host-managed
+lifetime. The JavaScript development provider retains its seed strings while
+in use. OS command-line arguments and buffer copies made inside dependencies
+also fall outside the validator's wipe guarantees.
+
 ## SDK fork (QuipNetwork/polkadot-sdk, `grego/audit-wp2/hybrid-keys`)
 
 - `from_phrase` and `from_string`/`from_string_with_seed` for all four hybrid

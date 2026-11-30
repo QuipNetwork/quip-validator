@@ -36,18 +36,20 @@ function nextResultId (): number {
   return nextSignerId;
 }
 
-function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+function validateHex (name: string, value: string, expectedLength?: number): void {
   if (!/^0x(?:[0-9a-f]{2})*$/iu.test(value)) {
     throw new Error(`${name} must be a 0x-prefixed, even-length hex string`);
   }
 
-  const decoded = hexToU8a(value);
-
-  if (expectedLength !== undefined && decoded.length !== expectedLength) {
-    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${decoded.length})`);
+  const length = (value.length - 2) / 2;
+  if (expectedLength !== undefined && length !== expectedLength) {
+    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${length})`);
   }
+}
 
-  return decoded;
+function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+  validateHex(name, value, expectedLength);
+  return hexToU8a(value);
 }
 
 function accountIdFromAddress (address: string): string {
@@ -304,7 +306,7 @@ export class DevSeedProvider implements QuipSecretProvider {
     seedHex: string,
     genesisHash: string | null = null
   ): Promise<QuipSeedAccount> {
-    decodeHex('seed', seedHex, 32);
+    validateHex('seed', seedHex, 32);
 
     const publicHex = await this.#wasm.publicFromSeed(seedHex);
     decodeHex('H4 public key', publicHex, QUIP_PUBLIC_KEY_LEN);

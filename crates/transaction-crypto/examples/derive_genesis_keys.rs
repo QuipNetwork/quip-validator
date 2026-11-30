@@ -4,9 +4,9 @@
 //!
 //! Generate a fresh BIP39 mnemonic with:
 //!     ./target/release/quip-network-node key generate
-//! Then feed the value printed after `Secret phrase:` as the argument here:
+//! Save the phrase in a private file, then read it through stdin:
 //!     cd crates/transaction-crypto
-//!     cargo run --example derive_genesis_keys --features std -- "<mnemonic>"
+//!     cargo run --example derive_genesis_keys --features std -- - < /path/to/mnemonic
 //!
 //! The URI you feed in is the secret. Never paste it into commits or chat —
 //! only the printed `*_pub` / `tx_account_*` lines are safe to share.
@@ -37,6 +37,8 @@ use codec::Encode;
 use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
 use quip_transaction_crypto::account_id_from_public;
 use sp_core::{crypto::Ss58Codec, Pair as _};
+use std::{io::Read, process::ExitCode};
+use zeroize::Zeroizing;
 
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -46,35 +48,30 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn main() {
-    let uri = match std::env::args().nth(1) {
-        Some(s) => s,
-        None => {
-            eprintln!(
-                "usage: cargo run --example derive_genesis_keys --features std -- <SEED-URI>\n\n\
-                 generate a fresh BIP39 mnemonic with:\n\
-                 \t./target/release/quip-network-node key generate\n\
-                 and pass the 'Secret phrase' value as <SEED-URI>."
-            );
-            std::process::exit(2);
-        }
+fn run() -> Result<(), &'static str> {
+    let arg = Zeroizing::new(
+        std::env::args()
+            .nth(1)
+            .ok_or("usage: derive_genesis_keys <SEED-URI|->")?,
+    );
+    let mut input = Zeroizing::new(String::new());
+    let uri = if *arg == "-" {
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|_| "could not read SURI from stdin")?;
+        input
+            .strip_suffix("\r\n")
+            .or_else(|| input.strip_suffix('\n'))
+            .unwrap_or(&input)
+    } else {
+        arg.as_str()
     };
-
-    // Surface `SecretStringError` text to the operator instead of panicking
-    // with a backtrace — this binary's only caller is `scripts/derive-operator-keys.sh`,
-    // which captures stderr and shows it as the failure reason. A clean
-    // message ("invalid checksum") is far more actionable than a panic trace.
-    let babe = sr25519_fndsa512::Pair::from_string(&uri, None).unwrap_or_else(|e| {
-        eprintln!("invalid SURI for hybrid-babe-h444: {e:?}");
-        std::process::exit(2);
-    });
-    let grandpa = ed25519_fndsa512::Pair::from_string(&uri, None).unwrap_or_else(|e| {
-        eprintln!("invalid SURI for hybrid-grandpa-h244: {e:?}");
-        std::process::exit(2);
-    });
-
-    let babe_pub = babe.public();
-    let grandpa_pub = grandpa.public();
+    let babe_pub = sr25519_fndsa512::Pair::from_string(uri, None)
+        .map_err(|_| "invalid SURI for hybrid-babe-h444")?
+        .public();
+    let grandpa_pub = ed25519_fndsa512::Pair::from_string(uri, None)
+        .map_err(|_| "invalid SURI for hybrid-grandpa-h244")?
+        .public();
     let tx_account = account_id_from_public(&babe_pub);
 
     println!("# Submit these public values back to the release coordinator.");
@@ -84,4 +81,15 @@ fn main() {
     println!("grandpa_pub     = 0x{}", hex(grandpa_pub.as_ref()));
     println!("tx_account_ss58 = {}", tx_account.to_ss58check());
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+    }
 }
