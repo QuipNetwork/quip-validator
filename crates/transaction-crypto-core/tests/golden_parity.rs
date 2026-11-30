@@ -93,6 +93,28 @@ fn signature_envelopes_match_h4_golden_vectors() {
         assert_envelope("seed_07", &[7u8; 32], mname, msg);
         assert_envelope("bip39", &bip39, mname, msg);
     }
+
+    // The pinned envelopes are signed with the empty nonce (`sign_deterministic(.., b"")`, as
+    // pair signing does). State it explicitly (Hacken WP2 F-2026-20519): the three envelopes
+    // differ, and each verifies only over its own message.
+    for seed in [[7u8; 32], bip39] {
+        let envelopes: Vec<_> = messages
+            .iter()
+            .map(|(_, msg)| sign_payload_from_seed(&seed, msg).expect("signing"))
+            .collect();
+        for (i, envelope) in envelopes.iter().enumerate() {
+            for (j, (_, msg)) in messages.iter().enumerate() {
+                assert_eq!(
+                    envelope.verify(msg),
+                    i == j,
+                    "envelope {i} over message {j}"
+                );
+                if i != j {
+                    assert_ne!(envelope.encode_envelope(), envelopes[j].encode_envelope());
+                }
+            }
+        }
+    }
 }
 
 #[test]
