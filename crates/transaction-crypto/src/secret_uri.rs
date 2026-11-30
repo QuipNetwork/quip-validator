@@ -21,3 +21,16 @@ pub fn rejection_reason(error: &SecretStringError) -> &'static str {
         SecretStringError::InvalidPath => "the derivation path is not valid",
     }
 }
+
+/// Rejects a SURI whose text before the first `///` is empty or whitespace-only (`""`, an empty
+/// or whitespace-only file, `"///pw"`). sp-core would resolve the empty phrase to the public
+/// development phrase and so to the public dev key (Hacken WP2 F-2026-0444). `//Alice`,
+/// `//Alice///pw` and `/x` have a phrase part and are accepted (dev use; mainnet genesis is
+/// guarded by #7). The error never includes the input.
+pub fn check_phrase(uri: &str) -> Result<(), &'static str> {
+    let phrase = uri.split("///").next().unwrap_or_default();
+    if phrase.trim().is_empty() {
+        return Err("the secret URI is empty; the secret URI is not shown");
+    }
+    Ok(())
+}
