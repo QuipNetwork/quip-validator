@@ -74,6 +74,11 @@ A `QuipSecretProvider` receives `{ address, kind, dataHex }` with the original,
 unhashed data; hashing happens inside the provider. The next expected breaking
 change is a handle-based WASM signer that keeps the seed in WASM (QUI-2557).
 
+Reach a `QuipSecretProvider` (including `DevSeedProvider`) only through
+`QuipSigner`: the request-kind dispatch and wrapping (#2) and the refusal of short
+`payload` requests (#5 part 1) live in `signRaw`, not in the provider. Calling a
+provider's `sign` directly bypasses them (decision 2, amendment 2026-11-30).
+
 `signRaw` returns:
 
 ```ts
