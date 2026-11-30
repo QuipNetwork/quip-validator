@@ -994,10 +994,19 @@ pub const TESTNET_RELAUNCH_COUNCIL_TBD: Option<[AccountId; 3]> = None;
 /// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch faucet
 /// authority is a non-operator account, chosen at release. Export is blocked until it is set.
 /// It must not be the account of any genesis BABE key.
+/// The relaunch genesis endows only the operators and the council, not this account: the
+/// council funds it right after launch. It needs a balance because `FaucetOps::mint` is a
+/// signed call. The rule is in README.md "Relaunch release inputs"; the release runbook
+/// (outside this repo, QUI-2563) must copy it. Decision 1 (amendment and correction, 2026-11-30).
 pub const TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD: Option<AccountId> = None;
 /// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch Ising spec
 /// builder is a non-operator account, chosen at release. Export is blocked until it is set.
 /// It must not be the account of any genesis BABE key.
+/// The relaunch genesis endows only the operators and the council, not this account: the
+/// council funds it right after launch. It needs a balance for its own signed calls (as
+/// mainnet floats its spec builder, `MAINNET_SPEC_BUILDER_FLOAT`). The rule is in README.md
+/// "Relaunch release inputs"; the release runbook (outside this repo, QUI-2563) must copy it.
+/// Decision 1 (amendment and correction, 2026-11-30).
 pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
 
 /// The release-time inputs of the testnet relaunch; each blocks export while unset.
