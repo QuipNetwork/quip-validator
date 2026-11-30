@@ -76,6 +76,7 @@ sc-cli = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.
 sc-client-api = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
 sc-consensus = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
 sc-consensus-babe = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
+sc-consensus-epochs = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
 sc-consensus-babe-rpc = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
 sc-consensus-grandpa = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }
 sc-executor = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.3.1", default-features = false }

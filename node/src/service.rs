@@ -56,6 +56,20 @@ pub type Service = sc_service::PartialComponents<
     ),
 >;
 
+/// The `revert` command's consensus hook: reverts BABE's epoch changes and fork-choice weights,
+/// then GRANDPA's authority set, above the revert point (upstream order; Hacken WP2
+/// F-2026-20546). Without the BABE part, a node reverted across an epoch boundary keeps the
+/// reverted epoch announcements and cannot re-import or author above them.
+pub fn revert_consensus(
+    client: Arc<FullClient>,
+    backend: Arc<FullBackend>,
+    blocks: sp_runtime::traits::NumberFor<Block>,
+) -> sc_cli::Result<()> {
+    sc_consensus_babe::revert(client.clone(), backend, blocks)?;
+    sc_consensus_grandpa::revert(client, blocks)?;
+    Ok(())
+}
+
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     let telemetry = config
         .telemetry_endpoints

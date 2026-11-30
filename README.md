@@ -504,3 +504,14 @@ other reuse is something only the operator can prevent: generate fresh keys for
 every network. The relaunch release runbook (outside this repo) must carry this
 rule (QUI-2563).
 
+#### Reverting blocks
+
+`quip-network-node revert <N>` (node stopped) removes the last `N`
+unfinalized blocks together with their consensus data: BABE's epoch changes
+and fork-choice weights, then GRANDPA's authority set (Hacken WP2
+F-2026-20546). Finalized blocks are never reverted.
+
+After a revert, a validator must not sign a different block or vote for a
+range it already signed. Its keys may have sealed the reverted blocks, and a second,
+conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
+equivocation, which is reported and slashed.
