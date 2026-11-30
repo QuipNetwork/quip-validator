@@ -501,6 +501,39 @@ mod tests {
         generic::UncheckedExtrinsic::new_signed(call, address, signature, tx_ext).into()
     }
 
+    /// The length fee is 0.1 µQUIP (10^5 planck) per byte (Hacken WP2 F-2026-20527).
+    #[test]
+    fn byte_fee_is_a_tenth_of_a_micro_quip() {
+        assert_eq!(configs::TransactionByteFee::get(), MICRO_UNIT / 10);
+        assert_eq!(configs::TransactionByteFee::get(), 100_000);
+        assert_eq!(
+            pallet_transaction_payment::Pallet::<Runtime>::length_to_fee(1_000),
+            1_000 * 100_000
+        );
+    }
+
+    /// Block length is the binding resource for hybrid transactions: pin the signed transfer
+    /// size, how many fit the Normal length allowance, and the H4 envelope share (Hacken WP2
+    /// F-2026-20527; documented at `RuntimeBlockLength`).
+    #[test]
+    fn length_limits_with_hybrid_signatures_are_pinned() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/hybrid-signing.json")).unwrap();
+        let signed_hex = fixture["signedExtrinsicHex"].as_str().unwrap();
+        let signed_len = (signed_hex.len() - 2) / 2;
+        let normal = *configs::RuntimeBlockLength::get()
+            .max
+            .get(frame_support::dispatch::DispatchClass::Normal);
+        assert_eq!(signed_len, 1_722);
+        assert_eq!(normal, 3_932_160);
+        assert_eq!(normal as usize / signed_len, 2_283);
+        assert_eq!(
+            quip_transaction_crypto_core::HYBRID_PUBLIC_LEN
+                + quip_transaction_crypto_core::HYBRID_SIGNATURE_LEN,
+            1_660
+        );
+    }
+
     #[test]
     fn hybrid_signed_extrinsic_checks_successfully() {
         let mut ext =
