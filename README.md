@@ -401,10 +401,12 @@ compiled runtime does **not** reproduce the published live genesis.
 The unfinished `quip-mainnet` and `quip-testnet-relaunch` presets have no
 built-in node chain aliases.
 
-Relaunch release inputs: besides the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
+Relaunch release inputs: the operators' authorities
+(`TESTNET_RELAUNCH_OPERATORS_TBD`: stash, BABE and GRANDPA key per operator, all
+fresh; see "Fresh keys per network"), the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
 relaunch faucet authority (`TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD`) and Ising spec
 builder (`TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD`) are chosen at release and block
-export until set. Both must be non-operator accounts: the preset refuses any
+export until set. The faucet authority and spec builder must be non-operator accounts: the preset refuses any
 privileged account that is the account of a genesis BABE key, because whoever holds
 that key's keystore controls the account. Mainnet applies the same rule to validator
 stashes as well; the testnet keeps stash = BABE-derived account by design. The
@@ -482,4 +484,16 @@ visible to other users of the host in `ps` while the command runs.
 (mode 600) and pass the path. `derive_genesis_keys` (and
 `scripts/derive-operator-keys.sh`) take the SURI only as an argument; run them
 on an offline machine and clear the shell history afterwards.
+
+#### Fresh keys per network
+
+No BABE or GRANDPA key or stash used on an earlier network may be reused on a new
+one (key-ceremony rule; Hacken WP2 F-2026-20542). Consensus signatures do not bind
+themselves to a chain, so a reused key lets a signature from the old network be
+replayed on the new one. The relaunch and mainnet presets refuse the keys the repo
+holds: the live testnet's operators, the dev keyring, the bare development phrase,
+the pinned legacy dev keys and, for mainnet, the relaunch operators once set. Any
+other reuse is something only the operator can prevent: generate fresh keys for
+every network. The relaunch release runbook (outside this repo) must carry this
+rule (QUI-2563).
 
