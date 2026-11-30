@@ -15,17 +15,18 @@
 //! Both entry points write to the same on-disk format and are interchangeable
 //! for runtime consumption.
 
-use clap::{Parser, ValueEnum};
+use clap::{builder::TypedValueParser, Parser, ValueEnum};
 use quip_crypto_primitives::substrate::{
     ed25519_fndsa512::Pair as HybridGrandpaPair, sr25519_fndsa512::Pair as HybridBabePair,
 };
 use sc_cli::{Error, KeystoreParams, SharedParams, SubstrateCli};
 use sc_keystore::LocalKeystore;
 use sc_service::config::{BasePath, KeystoreConfig};
-use sp_core::crypto::{ExposeSecret, KeyTypeId, SecretStringError};
+use sp_core::crypto::{ExposeSecret, KeyTypeId, SecretString, SecretStringError};
 use sp_core::Pair;
 use sp_keystore::KeystorePtr;
-use std::str::FromStr;
+use std::{io::Read, str::FromStr};
+use zeroize::Zeroizing;
 
 /// Hybrid post-quantum scheme to insert.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -57,8 +58,8 @@ pub struct InsertHybridKeyCmd {
     /// from a SURI typed at the prompt). If omitted, you are prompted for the
     /// SURI and the input is not shown. A SURI typed on
     /// the command line is visible in shell history and the process list.
-    #[arg(long, value_name = "FILE")]
-    pub suri: Option<String>,
+    #[arg(long, value_name = "FILE", value_parser = clap::builder::StringValueParser::new().map(SecretString::new))]
+    pub suri: Option<SecretString>,
 
     /// Override the runtime key-type id. Defaults to the standard id for the
     /// chosen scheme (`babe` for HybridBabeH444, `gran` for HybridGrandpaH244).
@@ -81,9 +82,11 @@ pub struct InsertHybridKeyCmd {
 impl InsertHybridKeyCmd {
     /// Run the command.
     pub fn run<C: SubstrateCli>(&self, cli: &C) -> sc_cli::Result<()> {
-        let suri = read_suri(self.suri.as_deref(), || {
-            rpassword::prompt_password("Secret URI (input hidden): ")
-        })?;
+        let input = read_suri(
+            self.suri.as_ref().map(|s| s.expose_secret().as_str()),
+            || rpassword::prompt_password("Secret URI (input hidden): "),
+        )?;
+        let suri = input.as_str();
 
         let base_path = self
             .shared_params
@@ -105,7 +108,7 @@ impl InsertHybridKeyCmd {
         // fails to reproduce (`PublicKeyMismatch`), and the validator would
         // not author.
         let password_str = password.as_ref().map(|p| p.expose_secret().as_str());
-        if password_str.is_some() && suri_has_password(&suri) {
+        if password_str.is_some() && suri_has_password(suri) {
             return Err(Error::Input(
                 "the SURI has its own `///` password, and a keystore password is set: the \
                  keystore password replaces the SURI's when the key is inserted and loaded, so \
@@ -120,7 +123,7 @@ impl InsertHybridKeyCmd {
         // first, then disambiguate the byte-slice borrow explicitly.
         let (key_type, public_bytes) = match self.scheme {
             HybridScheme::HybridBabeH444 => {
-                let pair = HybridBabePair::from_string(&suri, password_str)
+                let pair = HybridBabePair::from_string(suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?;
                 let key_type = self.resolve_key_type(sp_consensus_babe::KEY_TYPE)?;
                 let public = pair.public();
@@ -128,7 +131,7 @@ impl InsertHybridKeyCmd {
                 (key_type, bytes.to_vec())
             }
             HybridScheme::HybridGrandpaH244 => {
-                let pair = HybridGrandpaPair::from_string(&suri, password_str)
+                let pair = HybridGrandpaPair::from_string(suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?;
                 let key_type = self.resolve_key_type(sp_consensus_grandpa::KEY_TYPE)?;
                 let public = pair.public();
@@ -144,7 +147,7 @@ impl InsertHybridKeyCmd {
         // payload (which could hold the SURI), this stops compiling instead of
         // printing it.
         keystore
-            .insert(key_type, &suri, &public_bytes)
+            .insert(key_type, suri, &public_bytes)
             .map_err(|()| {
                 Error::Input(format!("keystore insert failed for key_type={key_type:?}"))
             })?;
@@ -194,6 +197,20 @@ fn suri_has_password(suri: &str) -> bool {
     sp_core::crypto::SecretUri::from_str(suri).is_ok_and(|uri| uri.password.is_some())
 }
 
+enum SuriInput<'a> {
+    Literal(&'a str),
+    Text(Zeroizing<String>),
+}
+
+impl SuriInput<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Literal(s) => s,
+            Self::Text(text) => text.strip_prefix('\u{feff}').unwrap_or(text).trim(),
+        }
+    }
+}
+
 /// The SURI to insert.
 ///
 /// - No `--suri`: ask `prompt`, which reads it from the terminal without
@@ -210,34 +227,24 @@ fn suri_has_password(suri: &str) -> bool {
 fn read_suri(
     suri: Option<&str>,
     prompt: impl FnOnce() -> std::io::Result<String>,
-) -> sc_cli::Result<String> {
+) -> sc_cli::Result<SuriInput<'_>> {
     let Some(suri) = suri else {
         let typed = prompt().map_err(|e| {
             Error::Input(format!(
                 "no --suri given, and the hidden prompt failed ({e}); pass --suri <FILE>"
             ))
         })?;
-        return Ok(clean_suri_text(&typed));
+        return Ok(SuriInput::Text(Zeroizing::new(typed)));
     };
     let path = std::path::Path::new(suri);
     if path.is_file() {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| Error::Input(format!("failed to read SURI file {suri}: {e}")))?;
-        Ok(clean_suri_text(&raw))
+        let mut raw = Zeroizing::new(String::new());
+        let mut file = std::fs::File::open(path)?;
+        file.read_to_string(&mut raw)?;
+        Ok(SuriInput::Text(raw))
     } else {
-        Ok(suri.to_owned())
+        Ok(SuriInput::Literal(suri))
     }
-}
-
-/// The SURI in text an operator saved or pasted: without a leading UTF-8
-/// byte-order mark, and trimmed (`trim` also drops a trailing tab or a
-/// no-break space). The file and the prompt get the same treatment, so a
-/// pasted SURI loads exactly as the same SURI saved to a file does.
-fn clean_suri_text(raw: &str) -> String {
-    raw.strip_prefix('\u{feff}')
-        .unwrap_or(raw)
-        .trim()
-        .to_owned()
 }
 
 #[cfg(test)]
@@ -264,7 +271,20 @@ mod tests {
             "hybrid-babe-h444",
         ])
         .expect("--suri may be omitted");
-        assert_eq!(cmd.suri, None);
+        assert!(cmd.suri.is_none());
+    }
+
+    #[test]
+    fn parsed_command_debug_redacts_the_suri() {
+        let cmd = InsertHybridKeyCmd::try_parse_from([
+            "insert-hybrid-key",
+            "--scheme",
+            "hybrid-babe-h444",
+            "--suri",
+            PHRASE,
+        ])
+        .unwrap();
+        assert!(!format!("{cmd:?}").contains(PHRASE));
     }
 
     #[test]
@@ -311,7 +331,7 @@ mod tests {
             Ok(PHRASE.to_owned())
         })
         .expect("prompted SURI");
-        assert_eq!(suri, PHRASE);
+        assert_eq!(suri.as_str(), PHRASE);
         assert_eq!(asked, 1);
     }
 
@@ -326,7 +346,7 @@ mod tests {
             format!("  {PHRASE}\r\n"),
         ] {
             let suri = read_suri(None, || Ok(typed.clone())).expect("prompted SURI");
-            assert_eq!(suri, PHRASE, "{typed:?}");
+            assert_eq!(suri.as_str(), PHRASE, "{typed:?}");
         }
     }
 
@@ -345,7 +365,7 @@ mod tests {
     #[test]
     fn with_suri_the_prompt_is_not_used() {
         let suri = read_suri(Some("//Alice"), || panic!("must not prompt")).expect("literal");
-        assert_eq!(suri, "//Alice");
+        assert_eq!(suri.as_str(), "//Alice");
     }
 
     #[test]

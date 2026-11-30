@@ -5,10 +5,12 @@
 //! signers.
 
 use quip_transaction_crypto_core::{
-    checked_account_id_from_public, public_key_from_seed, seed_from_secret_uri,
+    checked_account_id_from_public, public_key_from_seed, seed_from_secret_uri_into,
     sign_payload_from_seed as core_sign_payload_from_seed, HybridTxSignatureBytes, ACCOUNT_ID_LEN,
+    COMPONENT_SEEDS_LEN, ROOT_SEED_LEN,
 };
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 fn strip_hex_prefix(value: &str) -> &str {
     value
@@ -22,9 +24,25 @@ fn decode_hex(name: &str, value: &str) -> Result<Vec<u8>, String> {
 }
 
 fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
-    let mut encoded = String::from("0x");
-    encoded.push_str(&hex::encode(bytes));
-    encoded
+    let bytes = bytes.as_ref();
+    let mut encoded = vec![0; 2 + bytes.len() * 2];
+    encoded[..2].copy_from_slice(b"0x");
+    hex::encode_to_slice(bytes, &mut encoded[2..]).expect("exact hex output length");
+    String::from_utf8(encoded).expect("hex digits are ASCII")
+}
+
+/// Decodes a root seed or component seeds straight into a wiped buffer.
+fn decode_seed(value: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let hex = strip_hex_prefix(value);
+    let len = hex.len() / 2;
+    if hex.len() % 2 != 0 || (len != ROOT_SEED_LEN && len != COMPONENT_SEEDS_LEN) {
+        return Err(format!(
+            "seed must be {ROOT_SEED_LEN} or {COMPONENT_SEEDS_LEN} bytes encoded as hex"
+        ));
+    }
+    let mut seed = Zeroizing::new(vec![0; len]);
+    hex::decode_to_slice(hex, &mut seed[..]).map_err(|_| String::from("seed must be hex"))?;
+    Ok(seed)
 }
 
 fn crypto_error(context: &str, error: impl core::fmt::Debug) -> String {
@@ -32,7 +50,7 @@ fn crypto_error(context: &str, error: impl core::fmt::Debug) -> String {
 }
 
 fn public_from_seed_impl(seed_hex: &str) -> Result<String, String> {
-    let seed = decode_hex("seed", seed_hex)?;
+    let seed = decode_seed(seed_hex)?;
     let public =
         public_key_from_seed(&seed).map_err(|error| crypto_error("invalid seed", error))?;
 
@@ -48,14 +66,15 @@ fn account_id_from_public_impl(public_hex: &str) -> Result<String, String> {
 }
 
 fn seed_from_mnemonic_impl(secret_uri: &str) -> Result<String, String> {
-    let seed = seed_from_secret_uri(secret_uri)
+    let mut seed = Zeroizing::new([0; COMPONENT_SEEDS_LEN]);
+    seed_from_secret_uri_into(secret_uri, &mut seed)
         .map_err(|error| crypto_error("invalid mnemonic", error))?;
 
     Ok(encode_hex(&seed[..]))
 }
 
 fn sign_payload_from_seed_impl(seed_hex: &str, payload_hex: &str) -> Result<String, String> {
-    let seed = decode_hex("seed", seed_hex)?;
+    let seed = decode_seed(seed_hex)?;
     let payload = decode_hex("payload", payload_hex)?;
     let envelope = core_sign_payload_from_seed(&seed, &payload)
         .map_err(|error| crypto_error("signing failed", error))?;
@@ -87,9 +106,15 @@ fn verify_envelope_impl(
 
 /// Derive serialized H4 public key bytes from a 32-byte root seed or 64-byte
 /// component seeds.
-#[wasm_bindgen(js_name = publicFromSeed)]
 pub fn public_from_seed(seed_hex: &str) -> Result<String, JsValue> {
     public_from_seed_impl(seed_hex).map_err(|error| JsValue::from_str(&error))
+}
+
+/// The JavaScript entry point for [`public_from_seed`]. It owns the seed hex,
+/// so the copy that wasm-bindgen makes is wiped when the call returns.
+#[wasm_bindgen(js_name = publicFromSeed)]
+pub fn wasm_public_from_seed(seed_hex: String) -> Result<String, JsValue> {
+    public_from_seed(&Zeroizing::new(seed_hex))
 }
 
 /// Derive the compact 32-byte Quip account id from serialized H4 public bytes.
@@ -105,9 +130,17 @@ pub fn account_id_from_public(public_hex: &str) -> Result<String, JsValue> {
 /// A phrase gives the same seeds as the node's `Pair::from_phrase`. Derivation junctions (`//`, `/`) are
 /// rejected. The returned seed hex can be passed to [`public_from_seed`] and
 /// [`sign_payload_from_seed`].
-#[wasm_bindgen(js_name = seedFromMnemonic)]
 pub fn seed_from_mnemonic(secret_uri: &str) -> Result<String, JsValue> {
     seed_from_mnemonic_impl(secret_uri).map_err(|error| JsValue::from_str(&error))
+}
+
+/// The JavaScript entry point for [`seed_from_mnemonic`]. It wipes its copies
+/// of the secret URI and of the seed hex before it returns.
+#[wasm_bindgen(js_name = seedFromMnemonic)]
+pub fn wasm_seed_from_mnemonic(secret_uri: String) -> Result<js_sys::JsString, JsValue> {
+    let hex = Zeroizing::new(seed_from_mnemonic(&Zeroizing::new(secret_uri))?);
+    // Copy into the JS result while Rust still owns, and can wipe, the hex.
+    Ok(js_sys::JsString::from(hex.as_str()))
 }
 
 /// Sign SCALE-encoded transaction payload bytes and return a SCALE-encoded
@@ -120,9 +153,16 @@ pub fn seed_from_mnemonic(secret_uri: &str) -> Result<String, JsValue> {
 /// payload exceeds 256 bytes — is an extrinsic convention and the caller's
 /// responsibility; the higher-level `QuipSigner` (`signRaw`) applies it, so
 /// callers using that path get it for free.
-#[wasm_bindgen(js_name = signPayloadFromSeed)]
 pub fn sign_payload_from_seed(seed_hex: &str, payload_hex: &str) -> Result<String, JsValue> {
     sign_payload_from_seed_impl(seed_hex, payload_hex).map_err(|error| JsValue::from_str(&error))
+}
+
+/// The JavaScript entry point for [`sign_payload_from_seed`]. It owns the
+/// seed hex, so the copy that wasm-bindgen makes is wiped when the call
+/// returns.
+#[wasm_bindgen(js_name = signPayloadFromSeed)]
+pub fn wasm_sign_payload_from_seed(seed_hex: String, payload_hex: &str) -> Result<String, JsValue> {
+    sign_payload_from_seed(&Zeroizing::new(seed_hex), payload_hex)
 }
 
 /// Verify a SCALE-encoded `HybridTxSignature` envelope for the given payload

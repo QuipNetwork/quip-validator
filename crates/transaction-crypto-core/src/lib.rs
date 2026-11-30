@@ -83,7 +83,7 @@ pub enum HybridTxCryptoError {
 
 pub type HybridResult<T> = core::result::Result<T, HybridTxCryptoError>;
 
-fn exact_array<const N: usize>(bytes: &[u8]) -> HybridResult<[u8; N]> {
+fn exact_array<const N: usize>(bytes: &[u8]) -> HybridResult<&[u8; N]> {
     bytes
         .try_into()
         .map_err(|_| HybridTxCryptoError::InvalidLength {
@@ -109,13 +109,7 @@ fn validate_signature_padding(signature: &[u8; HYBRID_SIGNATURE_LEN]) -> HybridR
 
 /// Check the H4 length and admit its sr25519 component using the pinned library.
 fn check_sr25519_public(public: &[u8]) -> HybridResult<&[u8; HYBRID_PUBLIC_LEN]> {
-    let key: &[u8; HYBRID_PUBLIC_LEN] =
-        public
-            .try_into()
-            .map_err(|_| HybridTxCryptoError::InvalidLength {
-                expected: HYBRID_PUBLIC_LEN,
-                actual: public.len(),
-            })?;
+    let key = exact_array::<HYBRID_PUBLIC_LEN>(public)?;
     if !Sr25519::public_key_is_valid(&key[..CLASSICAL_PUBLIC_LEN]) {
         return Err(HybridTxCryptoError::InvalidPublicKey);
     }
@@ -132,8 +126,8 @@ pub struct HybridTxSignatureBytes {
 impl HybridTxSignatureBytes {
     /// Checks field lengths and signature padding. Call `verify` before trusting the key.
     pub fn new(public: &[u8], signature: &[u8]) -> HybridResult<Self> {
-        let public = exact_array(public)?;
-        let signature = exact_array(signature)?;
+        let public = *exact_array(public)?;
+        let signature = *exact_array(signature)?;
         validate_signature_padding(&signature)?;
 
         Ok(Self { public, signature })
@@ -207,13 +201,13 @@ fn keypair_from_seed_bytes(
 ) -> HybridResult<()> {
     let result = match seed.len() {
         ROOT_SEED_LEN => {
-            let root = Zeroizing::new(exact_array::<ROOT_SEED_LEN>(seed)?);
-            composite_delta::keypair_from_seed::<SrFn512>(&root, secret, public)
+            let root = exact_array::<ROOT_SEED_LEN>(seed)?;
+            composite_delta::keypair_from_seed::<SrFn512>(root, secret, public)
         }
         COMPONENT_SEEDS_LEN => {
             let (classical, pq) = seed.split_at(ROOT_SEED_LEN);
             let classical = exact_array::<ROOT_SEED_LEN>(classical)?;
-            composite_delta::keypair_from_component_seeds::<SrFn512>(&classical, pq, secret, public)
+            composite_delta::keypair_from_component_seeds::<SrFn512>(classical, pq, secret, public)
         }
         actual => {
             return Err(HybridTxCryptoError::InvalidLength {
@@ -270,6 +264,16 @@ pub fn seed_from_secret_uri(uri: &str) -> HybridResult<Zeroizing<[u8; COMPONENT_
     }
 
     seed_from_mnemonic(phrase, password)
+}
+
+/// Writes the same seeds as [`seed_from_secret_uri`] into caller-owned
+/// storage. On error the destination keeps its original contents.
+pub fn seed_from_secret_uri_into(
+    uri: &str,
+    out: &mut [u8; COMPONENT_SEEDS_LEN],
+) -> HybridResult<()> {
+    out.copy_from_slice(&seed_from_secret_uri(uri)?[..]);
+    Ok(())
 }
 
 /// Derives the H4 component seeds from an English BIP39 phrase.
@@ -376,8 +380,7 @@ pub fn sign_payload_from_secret(
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
     let public = check_sr25519_public(public)?;
-    let secret = Zeroizing::new(exact_array::<HYBRID_SECRET_LEN>(secret)?);
-    sign_payload_with_arrays(&secret, public, payload)
+    sign_payload_with_arrays(exact_array(secret)?, public, payload)
 }
 
 fn sign_payload_with_arrays(
@@ -641,6 +644,18 @@ mod tests {
             seed_from_secret_uri("not a real mnemonic phrase at all").map(|seed| *seed),
             Err(HybridTxCryptoError::InvalidMnemonic)
         );
+    }
+
+    #[test]
+    fn secret_uri_into_preserves_the_destination_on_error() {
+        let mut out = [0xab; COMPONENT_SEEDS_LEN];
+        let bad_hex = alloc::format!("0x{}0g", "11".repeat(31));
+        for uri in [bad_hex.as_str(), "not a mnemonic", "//Alice"] {
+            assert!(seed_from_secret_uri_into(uri, &mut out).is_err());
+            assert_eq!(out, [0xab; COMPONENT_SEEDS_LEN]);
+        }
+        seed_from_secret_uri_into(TEST_PHRASE, &mut out).unwrap();
+        assert_eq!(out, *seed_from_mnemonic(TEST_PHRASE, None).unwrap());
     }
 
     #[test]

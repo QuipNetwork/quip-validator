@@ -9325,6 +9325,7 @@ dependencies = [
  "sp-timestamp",
  "substrate-build-script-utils",
  "substrate-frame-rpc-system",
+ "zeroize",
 ]
 
 [[package]]
@@ -9372,6 +9373,7 @@ dependencies = [
  "pallet-vesting",
  "pallet-xqvm",
  "parity-scale-codec",
+ "pqhybridsign",
  "quantum-validation",
  "quip-crypto-primitives",
  "quip-transaction-crypto",
@@ -9449,6 +9451,7 @@ dependencies = [
  "pallet-vesting",
  "pallet-xqvm",
  "parity-scale-codec",
+ "pqhybridsign",
  "quantum-validation",
  "quip-crypto-primitives",
  "quip-transaction-crypto",
@@ -9492,6 +9495,7 @@ dependencies = [
  "scale-info",
  "sp-core",
  "sp-runtime",
+ "zeroize",
 ]
 
 [[package]]
@@ -9510,8 +9514,10 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
+ "js-sys",
  "quip-transaction-crypto-core",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

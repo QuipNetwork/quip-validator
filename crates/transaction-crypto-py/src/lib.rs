@@ -16,8 +16,8 @@ use pyo3::types::PyBytes;
 
 use quip_transaction_crypto_core::{
     account_id_from_public_bytes, checked_account_id_from_public, public_key_from_seed,
-    seed_from_secret_uri, sign_payload_from_seed as core_sign_payload_from_seed,
-    HybridTxCryptoError, HybridTxSignatureBytes, HYBRID_PUBLIC_LEN,
+    seed_from_secret_uri_into, sign_payload_from_seed as core_sign_payload_from_seed,
+    HybridTxCryptoError, HybridTxSignatureBytes, COMPONENT_SEEDS_LEN, HYBRID_PUBLIC_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -36,12 +36,10 @@ fn map_err(error: HybridTxCryptoError) -> PyErr {
 /// 64-byte component seeds.
 #[pyfunction]
 fn public_from_seed<'py>(py: Python<'py>, seed: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-    // FN-DSA-512 key generation is CPU-heavy; copy the borrowed seed into an
-    // owned (zeroized-on-drop) buffer and release the GIL so other Python
-    // threads can progress.
-    let seed = Zeroizing::new(seed.to_vec());
+    // FN-DSA-512 key generation is CPU-heavy, so release the GIL. PyO3
+    // borrows this slice from an immutable `bytes` object for the whole call.
     let public = py
-        .allow_threads(|| public_key_from_seed(&seed))
+        .allow_threads(|| public_key_from_seed(seed))
         .map_err(map_err)?;
     Ok(PyBytes::new(py, &public))
 }
@@ -61,8 +59,10 @@ fn account_id_from_public<'py>(py: Python<'py>, public: &[u8]) -> PyResult<Bound
 /// seeds as the node's `Pair::from_phrase`.
 #[pyfunction]
 fn seed_from_mnemonic<'py>(py: Python<'py>, secret_uri: &str) -> PyResult<Bound<'py, PyBytes>> {
-    let seed = seed_from_secret_uri(secret_uri).map_err(map_err)?;
-    Ok(PyBytes::new(py, &seed[..]))
+    PyBytes::new_with(py, COMPONENT_SEEDS_LEN, |out| {
+        let out = out.try_into().expect("PyBytes::new_with allocates the requested length");
+        seed_from_secret_uri_into(secret_uri, out).map_err(map_err)
+    })
 }
 
 /// Signs raw payload bytes with a 32-byte root seed or 64-byte component seeds,
@@ -85,13 +85,10 @@ fn sign_payload_from_seed<'py>(
     seed: &[u8],
     payload: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    // FN-DSA-512 key derivation + signing is CPU-heavy; copy the borrowed inputs
-    // into owned buffers (zeroizing the secret seed copy) and release the GIL
-    // for the duration.
-    let seed = Zeroizing::new(seed.to_vec());
-    let payload = payload.to_vec();
+    // FN-DSA-512 key derivation and signing are CPU-heavy, so release the GIL.
+    // PyO3 borrows both slices from immutable `bytes` objects for the call.
     let envelope = py
-        .allow_threads(|| core_sign_payload_from_seed(&seed, &payload))
+        .allow_threads(|| core_sign_payload_from_seed(seed, payload))
         .map_err(map_err)?;
     Ok(PyBytes::new(py, &envelope.encode_envelope()))
 }
@@ -115,30 +112,32 @@ struct HybridSigner {
     public: [u8; HYBRID_PUBLIC_LEN],
 }
 
+impl HybridSigner {
+    /// Derives the public key before the signer keeps the seed. FN-DSA-512
+    /// derivation is CPU-heavy, so the GIL is released while it runs.
+    fn with_seed(py: Python<'_>, seed: Zeroizing<Vec<u8>>) -> PyResult<Self> {
+        let public = py
+            .allow_threads(|| public_key_from_seed(&seed))
+            .map_err(map_err)?;
+        Ok(Self { seed, public })
+    }
+}
+
 #[pymethods]
 impl HybridSigner {
     /// Builds a signer from a 32-byte root seed or 64-byte component seeds.
     #[staticmethod]
     fn from_seed(py: Python<'_>, seed: &[u8]) -> PyResult<Self> {
-        // Validates length (and key derivation) before we retain the seed.
-        // FN-DSA-512 derivation is CPU-heavy, so copy the seed into an owned
-        // (zeroized-on-drop) buffer and release the GIL while deriving the
-        // public key.
-        let owned = Zeroizing::new(seed.to_vec());
-        let public = py
-            .allow_threads(|| public_key_from_seed(&owned))
-            .map_err(map_err)?;
-        Ok(Self {
-            seed: owned,
-            public,
-        })
+        Self::with_seed(py, Zeroizing::new(seed.to_vec()))
     }
 
     /// Builds a signer from a secret URI (BIP39 phrase or `0x`-hex seed).
     #[staticmethod]
     fn from_mnemonic(py: Python<'_>, secret_uri: &str) -> PyResult<Self> {
-        let seed = seed_from_secret_uri(secret_uri).map_err(map_err)?;
-        Self::from_seed(py, &seed[..])
+        let mut seed = Zeroizing::new(vec![0; COMPONENT_SEEDS_LEN]);
+        let out = (&mut seed[..]).try_into().expect("the buffer has the component seed length");
+        seed_from_secret_uri_into(secret_uri, out).map_err(map_err)?;
+        Self::with_seed(py, seed)
     }
 
     /// Serialized H4 public bytes (929B).
@@ -160,13 +159,11 @@ impl HybridSigner {
     /// it). Applying Substrate's >256-byte `blake2_256` `SignedPayload` rule is
     /// the caller's responsibility — see [`sign_payload_from_seed`].
     fn sign<'py>(&self, py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-        // FN-DSA-512 signing is CPU-heavy; copy the payload into an owned
-        // buffer and release the GIL so other Python threads aren't serialized
-        // behind it. The seed is borrowed, so no extra secret copy is made.
+        // FN-DSA-512 signing is CPU-heavy, so release the GIL. The seed and
+        // the payload are borrowed, so no secret copy is made.
         let seed = &self.seed;
-        let payload = payload.to_vec();
         let envelope = py
-            .allow_threads(|| core_sign_payload_from_seed(seed, &payload))
+            .allow_threads(|| core_sign_payload_from_seed(seed, payload))
             .map_err(map_err)?;
         Ok(PyBytes::new(py, &envelope.encode_envelope()))
     }

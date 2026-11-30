@@ -40,18 +40,23 @@ function nextResultId (): number {
   return nextSignerId;
 }
 
-function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+/** Checks a hex string and returns its byte length without decoding it. */
+function validateHex (name: string, value: string, expectedLength?: number): number {
   if (!/^0x(?:[0-9a-f]{2})*$/iu.test(value)) {
     throw new Error(`${name} must be a 0x-prefixed, even-length hex string`);
   }
 
-  const decoded = hexToU8a(value);
-
-  if (expectedLength !== undefined && decoded.length !== expectedLength) {
-    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${decoded.length})`);
+  const length = (value.length - 2) / 2;
+  if (expectedLength !== undefined && length !== expectedLength) {
+    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${length})`);
   }
 
-  return decoded;
+  return length;
+}
+
+function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+  validateHex(name, value, expectedLength);
+  return hexToU8a(value);
 }
 
 function accountIdFromAddress (address: string): string {
@@ -309,7 +314,7 @@ export class DevSeedProvider implements QuipSecretProvider {
     seedHex: string,
     genesisHash: string | null = null
   ): Promise<QuipSeedAccount> {
-    const seedLength = decodeHex('seed', seedHex).length;
+    const seedLength = validateHex('seed', seedHex);
 
     if (seedLength !== QUIP_ROOT_SEED_LEN && seedLength !== QUIP_COMPONENT_SEEDS_LEN) {
       throw new Error(
