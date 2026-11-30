@@ -451,3 +451,15 @@ Operator validator slots are committed in
 [`runtime/src/genesis_config_presets.rs`](runtime/src/genesis_config_presets.rs).
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
+
+#### Reverting blocks
+
+`quip-network-node revert <N>` (node stopped) removes the last `N`
+unfinalized blocks together with their consensus data: BABE's epoch changes
+and fork-choice weights, then GRANDPA's authority set (Hacken WP2
+F-2026-20546). Finalized blocks are never reverted.
+
+After a revert, a validator must not sign a different block or vote for a
+range it already signed. Its keys sealed the reverted blocks, and a second,
+conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
+equivocation, which is reported and slashed.
