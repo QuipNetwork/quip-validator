@@ -554,6 +554,22 @@ forbidden at mainnet genesis (pinned legacy list). Insert keys with the new
 derivation; a keystore entry from before this change derives a different key
 and does not match its registered public key.
 
+#### BABE seals are domain-separated (release note, consensus-breaking)
+
+A BABE seal now signs `"quip/babe-seal/v1" ‖ pre_hash` (`sp_consensus_babe::seal_payload`),
+not the bare 32-byte pre-hash (Hacken WP2 F-2026-20525, part 2). Block
+authoring, import verification and `check_equivocation_proof` all use the same
+helper. A seal over the bare pre-hash is rejected, so a signature an operator
+was tricked into making over 32 bytes can no longer serve as a seal or as
+equivocation evidence.
+
+Consensus-breaking: nodes built before and after this change reject each
+other's blocks. It ships only with a fresh genesis (the testnet relaunch and
+mainnet), never as an upgrade of the live testnet. Until the relaunch the live
+testnet has neither part: its nodes keep the bare pre-hash seal, and the portal
+is not redeployed, so it does not get `quip-signer`'s refusal of short `payload`
+requests (part 1) either (accepted interim residual, decision 5).
+
 #### Reverting blocks
 
 `quip-network-node revert <N>` (node stopped) removes the last `N`

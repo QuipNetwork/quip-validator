@@ -49,6 +49,11 @@ fn api<T: Decode>(method: &str, args: impl Encode) -> T {
 }
 
 fn babe_evidence() -> EquivocationProof<Header> {
+    babe_evidence_sealing(sp_consensus_babe::seal_payload)
+}
+
+/// Two conflicting headers for one slot, sealed by Alice over `seal_message(pre_hash)`.
+fn babe_evidence_sealing(seal_message: impl Fn(&[u8]) -> Vec<u8>) -> EquivocationProof<Header> {
     let pair = AuthorityPair::from_string("//Alice", None).unwrap();
     let slot = pallet_babe::GenesisSlot::<Runtime>::get()
         + Slot::from(
@@ -71,7 +76,7 @@ fn babe_evidence() -> EquivocationProof<Header> {
                 logs: vec![DigestItem::babe_pre_digest(pre_digest)],
             },
         );
-        let signature = pair.sign(header.hash().as_ref());
+        let signature = pair.sign(&seal_message(header.hash().as_ref()));
         header.digest_mut().push(DigestItem::babe_seal(signature));
         header
     };
@@ -92,6 +97,11 @@ fn babe_runtime_api_reports_real_hybrid_equivocation_and_queues_slash() {
         let evidence = babe_evidence();
         assert!(sp_consensus_babe::check_equivocation_proof(
             evidence.clone()
+        ));
+        // Hacken WP2 F-2026-20525 part 2: a signature over the bare pre-hash is not a seal, so
+        // it is not equivocation evidence either.
+        assert!(!sp_consensus_babe::check_equivocation_proof(
+            babe_evidence_sealing(|pre_hash| pre_hash.to_vec())
         ));
         let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
             "BabeApi_generate_key_ownership_proof",
