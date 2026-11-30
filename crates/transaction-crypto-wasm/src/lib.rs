@@ -42,7 +42,9 @@ fn public_from_seed_impl(seed_hex: &str) -> Result<String, String> {
 fn account_id_from_public_impl(public_hex: &str) -> Result<String, String> {
     let public = decode_hex("public", public_hex)?;
 
-    Ok(encode_hex(account_id_from_public_bytes(&public)))
+    account_id_from_public_bytes(&public)
+        .map(encode_hex)
+        .map_err(|error| crypto_error("invalid public key", error))
 }
 
 fn seed_from_mnemonic_impl(secret_uri: &str) -> Result<String, String> {
@@ -162,6 +164,27 @@ mod tests {
             err.contains("invalid envelope") && err.contains("InvalidLength"),
             "{err}"
         );
+    }
+
+    /// Bytes that are not an H4 public key get no account id (Hacken WP2 F-2026-20516).
+    #[test]
+    fn account_id_refuses_bytes_that_are_not_a_hybrid_key() {
+        let public = public_from_seed_impl(SEED_HEX).unwrap();
+        let public = public.trim_start_matches("0x");
+        let mut bad_pq = public.to_string();
+        bad_pq.replace_range(64..66, "00"); // FN-DSA-512 header byte
+        for (label, hex) in [
+            ("empty", String::from("0x")),
+            ("32 bytes", format!("0x{}", "07".repeat(32))),
+            ("928 bytes", format!("0x{}", &public[..public.len() - 2])),
+            (
+                "929 bytes, FN-DSA half does not decode",
+                format!("0x{bad_pq}"),
+            ),
+        ] {
+            assert!(account_id_from_public_impl(&hex).is_err(), "{label}");
+        }
+        assert!(account_id_from_public_impl(&format!("0x{public}")).is_ok());
     }
 
     #[test]

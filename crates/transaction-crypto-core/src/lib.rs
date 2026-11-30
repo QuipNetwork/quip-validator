@@ -123,7 +123,7 @@ impl HybridTxSignatureBytes {
 
     /// Returns the derived compact account id for the embedded public key.
     pub fn derived_account_id(&self) -> [u8; ACCOUNT_ID_LEN] {
-        account_id_from_public_bytes(&self.public)
+        account_id_from_public_array(&self.public)
     }
 
     /// Verifies the embedded signature against the provided raw message bytes.
@@ -165,8 +165,46 @@ impl HybridTxSignatureBytes {
     }
 }
 
-/// Derives the compact Quip account id from serialized H4 public bytes.
-pub fn account_id_from_public_bytes(public: &[u8]) -> [u8; ACCOUNT_ID_LEN] {
+/// Derives the compact Quip account id from serialized H4 public bytes, refusing bytes that
+/// are not an H4 public key (Hacken WP2 F-2026-20516): the input must be exactly
+/// `HYBRID_PUBLIC_LEN` (929) bytes, its sr25519 half must decode (and not be the identity,
+/// #11's rule) and its FN-DSA-512 half must decode. Before, any input was hashed into an
+/// account id that no key controls.
+pub fn account_id_from_public_bytes(public: &[u8]) -> HybridResult<[u8; ACCOUNT_ID_LEN]> {
+    let public: &[u8; HYBRID_PUBLIC_LEN] = exact_array_ref(public)?;
+    if !public_key_halves_decode(public) {
+        return Err(HybridTxCryptoError::InvalidPublicKey);
+    }
+    Ok(account_id_from_public_array(public))
+}
+
+fn exact_array_ref<const N: usize>(bytes: &[u8]) -> HybridResult<&[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| HybridTxCryptoError::InvalidLength {
+            expected: N,
+            actual: bytes.len(),
+        })
+}
+
+/// Length of the sr25519 half at the front of an H4 public key.
+const CLASSICAL_PUBLIC_LEN: usize = 32;
+
+/// Whether both halves of an H4 public key decode, with the same crates and versions
+/// `pqhybridsign` links (`schnorrkel` 0.11.5, `fn-dsa` 0.4.0).
+fn public_key_halves_decode(public: &[u8; HYBRID_PUBLIC_LEN]) -> bool {
+    use fn_dsa::VerifyingKey as _;
+    let (classical, pq) = public.split_at(CLASSICAL_PUBLIC_LEN);
+    // The Ristretto identity has exactly one encoding, 32 zero bytes.
+    let identity = classical.iter().all(|byte| *byte == 0);
+    !identity
+        && schnorrkel::PublicKey::from_bytes(classical).is_ok()
+        && fn_dsa::VerifyingKey512::decode(pq).is_some()
+}
+
+/// The account id of an already-parsed H4 public key (the typed path: runtime signers,
+/// envelopes, signer handles). Infallible and byte-identical to the checked byte-level API.
+pub fn account_id_from_public_array(public: &[u8; HYBRID_PUBLIC_LEN]) -> [u8; ACCOUNT_ID_LEN] {
     let mut hasher = Blake2bVar::new(ACCOUNT_ID_LEN).expect("32-byte Blake2 output is valid");
     hasher.update(ACCOUNT_ID_DOMAIN);
     hasher.update(public);
@@ -320,24 +358,6 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
     result
 }
 
-/// Signs raw payload bytes with expanded H4 secret bytes and matching public bytes.
-///
-/// The payload contract is identical to [`sign_payload_from_seed`]: the bytes
-/// are signed verbatim (no hashing, no length check), the H4 domain separation
-/// is applied intrinsically by the scheme, and applying Substrate's >256-byte
-/// `blake2_256` rule is the caller's responsibility.
-pub fn sign_payload_from_secret(
-    secret: &[u8],
-    public: &[u8],
-    payload: &[u8],
-) -> HybridResult<HybridTxSignatureBytes> {
-    let mut secret = exact_array::<HYBRID_SECRET_LEN>(secret)?;
-    let public = exact_array::<HYBRID_PUBLIC_LEN>(public)?;
-    let result = sign_payload_with_arrays(&secret, &public, payload);
-    secret.zeroize();
-    result
-}
-
 fn sign_payload_with_arrays(
     secret: &[u8; HYBRID_SECRET_LEN],
     public: &[u8; HYBRID_PUBLIC_LEN],
@@ -378,10 +398,42 @@ mod tests {
     #[test]
     fn same_public_key_derives_same_account_id() {
         let public = public_key_from_seed(&[1u8; 32]).unwrap();
-        let first = account_id_from_public_bytes(public.as_ref());
-        let second = account_id_from_public_bytes(public.as_ref());
+        let first = account_id_from_public_bytes(public.as_ref()).unwrap();
+        let second = account_id_from_public_bytes(public.as_ref()).unwrap();
 
         assert_eq!(first, second);
+    }
+
+    /// Bytes that are not an H4 public key get no account id (Hacken WP2 F-2026-20516).
+    #[test]
+    fn account_id_refuses_bytes_that_are_not_a_hybrid_key() {
+        let valid = public_key_from_seed(&[1u8; 32]).unwrap();
+        let mut bad_pq = valid;
+        bad_pq[CLASSICAL_PUBLIC_LEN] = 0; // FN-DSA-512 header byte
+        let mut identity = valid;
+        identity[..CLASSICAL_PUBLIC_LEN].fill(0);
+        let mut not_a_point = valid;
+        not_a_point[..CLASSICAL_PUBLIC_LEN].fill(0xff);
+        for (label, bytes) in [
+            ("empty", alloc::vec![]),
+            ("32 bytes", alloc::vec![7u8; 32]),
+            ("928 bytes", valid[..HYBRID_PUBLIC_LEN - 1].to_vec()),
+            ("929 bytes, FN-DSA half does not decode", bad_pq.to_vec()),
+            ("929 bytes, sr25519 identity", identity.to_vec()),
+            ("929 bytes, sr25519 half not a point", not_a_point.to_vec()),
+        ] {
+            assert!(account_id_from_public_bytes(&bytes).is_err(), "{label}");
+        }
+    }
+
+    /// The checked API and the typed path give the same account id (vector: seed [1; 32]).
+    #[test]
+    fn checked_and_typed_account_ids_are_byte_identical() {
+        let public = public_key_from_seed(&[1u8; 32]).unwrap();
+        assert_eq!(
+            account_id_from_public_bytes(&public).unwrap(),
+            account_id_from_public_array(&public)
+        );
     }
 
     #[test]
@@ -390,8 +442,8 @@ mod tests {
         let bob = public_key_from_seed(&[2u8; 32]).unwrap();
 
         assert_ne!(
-            account_id_from_public_bytes(alice.as_ref()),
-            account_id_from_public_bytes(bob.as_ref())
+            account_id_from_public_bytes(alice.as_ref()).unwrap(),
+            account_id_from_public_bytes(bob.as_ref()).unwrap()
         );
     }
 

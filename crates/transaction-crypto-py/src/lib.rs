@@ -15,7 +15,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use quip_transaction_crypto_core::{
-    account_id_from_public_bytes, master_seed_from_secret_uri, public_key_from_seed,
+    account_id_from_public_array, account_id_from_public_bytes, master_seed_from_secret_uri,
+    public_key_from_seed,
     sign_payload_from_seed as core_sign_payload_from_seed, HybridTxCryptoError,
     HybridTxSignatureBytes, HYBRID_PUBLIC_LEN,
 };
@@ -54,7 +55,8 @@ fn account_id_from_public<'py>(py: Python<'py>, public: &[u8]) -> PyResult<Bound
             public.len()
         )));
     }
-    Ok(PyBytes::new(py, &account_id_from_public_bytes(public)))
+    let account = account_id_from_public_bytes(public).map_err(map_err)?;
+    Ok(PyBytes::new(py, &account))
 }
 
 /// Derives the 32-byte H4 master seed from a limited secret URI.
@@ -155,7 +157,7 @@ impl HybridSigner {
     /// Compact 32-byte Quip account id for this signer.
     #[getter]
     fn account_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &account_id_from_public_bytes(&self.public))
+        PyBytes::new(py, &account_id_from_public_array(&self.public))
     }
 
     /// Signs raw payload bytes, returning the SCALE-encoded envelope.
