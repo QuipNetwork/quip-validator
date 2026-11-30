@@ -35,7 +35,7 @@ use frame_support::{
     },
     weights::{
         constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
-        IdentityFee, Weight,
+        ConstantMultiplier, Weight,
     },
 };
 use frame_system::limits::{BlockLength, BlockWeights};
@@ -88,6 +88,13 @@ parameter_types! {
     // Replacement for the now-deprecated `BlockLength::max_with_normal_ratio` —
     // reconstruct the same shape via the builder: max = 5 MiB for all dispatch
     // classes, but the Normal class is scaled down by `NORMAL_DISPATCH_RATIO`.
+    //
+    // Length limits with hybrid signatures (Hacken WP2 F-2026-20527): the Normal class allows
+    // 3,932,160 bytes. A signed hybrid transfer is 1,722 bytes (the signing fixture), so about
+    // 2,283 fit one block: block length, not weight, is the binding resource. 1,660 bytes of
+    // each transaction are the H4 envelope (929-byte public key + 731-byte signature), a
+    // residual of the H4 scheme. Length is priced by `TransactionByteFee`; both numbers are
+    // pinned by tests (`length_limits_with_hybrid_signatures_are_pinned`).
     pub RuntimeBlockLength: BlockLength = BlockLength::builder()
         .max_length(5 * 1024 * 1024)
         .modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |len| {
@@ -370,6 +377,10 @@ impl pallet_proxy::Config for Runtime {
 
 parameter_types! {
     pub FeeMultiplier: Multiplier = Multiplier::one();
+    /// Length fee per encoded byte: 0.1 µQUIP (10^5 planck), the W3-005 rate (Hacken WP2
+    /// F-2026-20527). Before, `IdentityFee` charged 1 planck per byte, so a length-full Normal
+    /// block cost ~4 x 10^-6 QUIP in length fees; now ~0.39 QUIP.
+    pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 
 impl pallet_transaction_payment::Config for Runtime {
@@ -377,7 +388,7 @@ impl pallet_transaction_payment::Config for Runtime {
     type OnChargeTransaction = FungibleAdapter<Balances, ()>;
     type OperationalFeeMultiplier = ConstU8<5>;
     type WeightToFee = pallet_revive::evm::fees::BlockRatioFee<1, 1, Runtime, Balance>;
-    type LengthToFee = IdentityFee<Balance>;
+    type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
     type FeeMultiplierUpdate = ConstFeeMultiplier<FeeMultiplier>;
     type WeightInfo = pallet_transaction_payment::weights::SubstrateWeight<Runtime>;
 }
