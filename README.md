@@ -225,6 +225,38 @@ template and note the following:
   macro, which is part of the [core FRAME pallet
   library](https://docs.substrate.io/reference/frame-pallets/#system-pallets).
 
+### Required host functions
+
+The runtime imports Quip-specific host functions that stock polkadot-sdk hosts
+do not register (Hacken WP2 F-2026-20586):
+
+- `ext_crypto_crypto_generate_version_1` (session-key generation),
+- `ext_crypto_crypto_sign_with_version_1` (session-key proof of possession),
+- `ext_crypto_crypto_public_keys_version_1` (declared; the same interface).
+
+They are required executor imports. Missing host functions stay forbidden, so
+an executor without them refuses to instantiate the runtime. Incompatible
+today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
+`try-runtime` (CLI) built against upstream host functions. Use
+`quip-network-node`, or a tool built with the Quip fork's
+`sp_io::SubstrateHostFunctions`.
+
+CI checks that every host function the release runtime Wasm imports is either
+an upstream `polkadot-stable2603` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2603.txt)) or in the
+documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
+
+```sh
+cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+python3 scripts/check-runtime-host-imports.py \
+  target/release/wbuild/quip-protocol-runtime/quip_protocol_runtime.compact.wasm \
+  target/release/wbuild/quip-testnet-runtime/quip_testnet_runtime.compact.wasm
+python3 scripts/test-runtime-host-imports.py   # the gate's negative fixtures
+```
+
+A new host function must be added to the allowlist with its reason; anything
+else fails the build.
+
 ### Custody vesting
 
 Both runtimes include stock vesting at pallet index 32. Mainnet allocation
