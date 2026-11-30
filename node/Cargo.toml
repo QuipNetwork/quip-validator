@@ -42,8 +42,6 @@ sc-consensus.default-features = true
 sc-consensus.workspace = true
 sc-consensus-babe.default-features = true
 sc-consensus-babe.workspace = true
-sc-consensus-babe-rpc.default-features = true
-sc-consensus-babe-rpc.workspace = true
 sc-consensus-grandpa.default-features = true
 sc-consensus-grandpa.workspace = true
 sc-executor.default-features = true
@@ -96,6 +94,13 @@ sp-timestamp.default-features = true
 sp-timestamp.workspace = true
 substrate-frame-rpc-system.default-features = true
 substrate-frame-rpc-system.workspace = true
+
+[dev-dependencies]
+sc-consensus-epochs.default-features = true
+sc-consensus-epochs.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+tempfile = "3.8.1"
+tokio = { version = "1.45.0", features = ["rt-multi-thread"] }
 
 [build-dependencies]
 substrate-build-script-utils.default-features = true

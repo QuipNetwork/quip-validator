@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Babe, Header, RuntimeCall, RuntimeOrigin, UncheckedExtrinsic};
+use crate::{Babe, Header, RuntimeCall, RuntimeOrigin, System, UncheckedExtrinsic};
 use codec::{Decode, Encode};
 use frame_support::{
     assert_ok,
@@ -17,7 +17,17 @@ use sp_runtime::{
 };
 
 fn ext() -> sp_io::TestExternalities {
-    let mut ext = super::super::validator_onboarding::tests::ext();
+    at_first_era(super::super::validator_onboarding::tests::ext())
+}
+
+/// The four-validator rehearsal preset (Alice, Bob, Charlie, Dave) at era 1.
+fn rehearsal_ext() -> sp_io::TestExternalities {
+    at_first_era(super::super::validator_onboarding::tests::ext_from(
+        crate::genesis_config_presets::rehearsal_config_genesis(),
+    ))
+}
+
+fn at_first_era(mut ext: sp_io::TestExternalities) -> sp_io::TestExternalities {
     ext.execute_with(|| {
         for _ in 0..12 {
             next_session();
@@ -127,6 +137,101 @@ fn babe_runtime_api_reports_real_hybrid_equivocation_and_queues_slash() {
         );
         assert!(slashes[0].own > 0);
         assert!(Babe::validate_unsigned(TransactionSource::Local, call).is_err());
+    });
+}
+
+/// Imports a block whose BABE pre-digest names `authority_index` and runs BABE's hooks.
+fn author_block(authority_index: u32) {
+    use frame_support::traits::Hooks;
+    let number = System::block_number() + 1;
+    let slot = pallet_babe::CurrentSlot::<Runtime>::get() + 1;
+    let pre_digest = PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
+        authority_index,
+        slot,
+    });
+    System::reset_events();
+    System::initialize(
+        &number,
+        &System::parent_hash(),
+        &Digest {
+            logs: vec![DigestItem::babe_pre_digest(pre_digest)],
+        },
+    );
+    Babe::on_initialize(number);
+    Babe::on_finalize(number);
+    System::finalize();
+}
+
+/// Hacken WP2 F-2026-20545: BABE reads disabled validators from session, so an offender that
+/// session disables can no longer author: its block panics in BABE `on_finalize`.
+#[test]
+fn equivocating_validator_is_disabled_and_its_block_fails_in_on_finalize() {
+    use frame_support::traits::DisabledValidators as _;
+    type Strategy = <Runtime as pallet_session::Config>::DisablingStrategy;
+
+    // The runtime's strategy (factor 3): n = 3 disables nobody, the test's n = 4 disables one.
+    assert_eq!(Strategy::disable_limit(3), 0);
+    assert_eq!(Strategy::disable_limit(4), 1);
+
+    let mut ext = rehearsal_ext();
+    ext.execute_with(|| {
+        let validators = pallet_session::Validators::<Runtime>::get();
+        assert_eq!(validators.len(), 4, "the test needs four validators");
+        assert_eq!(
+            pallet_babe::Authorities::<Runtime>::get().len(),
+            validators.len()
+        );
+        assert!(pallet_session::DisabledValidators::<Runtime>::get().is_empty());
+
+        let evidence = babe_evidence();
+        let offender = pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .position(|(key, _)| *key == evidence.offender)
+            .unwrap() as u32;
+        let honest = (offender + 1) % validators.len() as u32;
+        let alice = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Alice", None)
+                .unwrap()
+                .public(),
+        );
+        assert_eq!(validators[offender as usize], alice);
+
+        let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (evidence.slot, evidence.offender.clone()),
+        );
+        let proof: sp_session::MembershipProof = proof.unwrap().decode().unwrap();
+        assert_ok!(Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence),
+            proof,
+        ));
+
+        // Session disabled the offender, and BABE sees it.
+        assert_eq!(
+            pallet_session::DisabledValidators::<Runtime>::get()
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            vec![offender]
+        );
+        assert!(<Runtime as pallet_babe::Config>::DisabledValidators::is_disabled(offender));
+        assert!(!<Runtime as pallet_babe::Config>::DisabledValidators::is_disabled(honest));
+
+        // An honest validator's block still finalizes; the offender's block panics.
+        author_block(honest);
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| author_block(offender)))
+                .expect_err("a block authored by a disabled validator must fail in on_finalize");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("is disabled and should not be attempting to author blocks"),
+            "unexpected panic: {message}"
+        );
     });
 }
 

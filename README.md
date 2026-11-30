@@ -178,6 +178,11 @@ capabilities:
 - RPC Server: A remote procedure call (RPC) server is used to interact with
   Substrate nodes.
 
+  The node does not serve the BABE RPC (`babe_epochAuthorship`, Hacken WP2
+  F-2026-20585): with hybrid keys it re-derives the key for every slot of the
+  epoch. Tools that call it get "method not found"; read the epoch's
+  authorities from runtime storage (`Babe.Authorities`) instead.
+
 There are several files in the `node` directory. Take special note of the
 following:
 
@@ -497,6 +502,13 @@ Operator validator slots are committed in
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
 
+**Disabled validators stop authoring (release note).** A validator that session
+disables after an offence can no longer author blocks: BABE refuses its blocks in
+`on_finalize` until it is re-enabled or rotated out. Consensus-visible on any network
+that takes the upgrade; see
+[SLASHING_RUNBOOK.md](SLASHING_RUNBOOK.md#disabled-validators-stop-authoring-release-note)
+(Hacken WP2 F-2026-20545).
+
 **Keystore password.** If the validator's keystore has a password, the keystore
 stores the pair (phrase, password) and re-derives the key with that password on
 every load. The genesis bundle must be derived the same way: derive from
@@ -528,3 +540,14 @@ other reuse is something only the operator can prevent: generate fresh keys for
 every network. The relaunch release runbook (outside this repo) must carry this
 rule (QUI-2563).
 
+#### Reverting blocks
+
+`quip-network-node revert <N>` (node stopped) removes the last `N`
+unfinalized blocks together with their consensus data: BABE's epoch changes
+and fork-choice weights, then GRANDPA's authority set (Hacken WP2
+F-2026-20546). Finalized blocks are never reverted.
+
+After a revert, a validator must not sign a different block or vote for a
+range it already signed. Its keys may have sealed the reverted blocks, and a second,
+conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
+equivocation, which is reported and slashed.

@@ -176,6 +176,26 @@ Deferral remains a compile-time constant because changing it with pending
 slashes is unsafe. Quantum-pow reward and round-length settings remain in their
 own pallet; they are not moved into this ledger.
 
+## Disabled validators stop authoring (release note)
+
+Hacken WP2 F-2026-20545. BABE now reads disabled validators from session
+(`pallet_babe::Config::DisabledValidators = Session`; it was `()`, so the check
+never fired). This is consensus-visible on any network that takes the upgrade:
+
+- When an offence is reported, session's disabling strategy
+  (`UpToLimitWithReEnablingDisablingStrategy`, factor 3) may disable the offender.
+  At most `(n - 1) / 3` validators are disabled at once: none with 3 validators,
+  one with 4 to 6, one with mainnet's 5.
+- A disabled validator's own proposer panics in BABE `on_finalize`, so it
+  produces no block for its slots until it is re-enabled or rotated out. Liveness
+  drops by at most 1/n of slots for that period. Its blocks are not accepted by
+  other nodes either.
+- The live testnet keeps the old behaviour until the relaunch replaces it; a
+  disabled validator there keeps authoring (accepted interim residual).
+
+Pinned by `equivocating_validator_is_disabled_and_its_block_fails_in_on_finalize`
+(`runtime/src/configs/slashing/tests.rs`).
+
 ## Release checks
 
 Use the in-place migration to initialize Offences' on-chain storage version to

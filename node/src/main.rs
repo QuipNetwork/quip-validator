@@ -6,6 +6,8 @@ mod chain_spec;
 mod cli;
 mod command;
 mod insert_hybrid_key;
+#[cfg(test)]
+mod revert_tests;
 mod rpc;
 mod service;
 
