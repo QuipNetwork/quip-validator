@@ -451,3 +451,23 @@ Operator validator slots are committed in
 [`runtime/src/genesis_config_presets.rs`](runtime/src/genesis_config_presets.rs).
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
+
+**Keystore password.** If the validator's keystore has a password, the keystore
+stores the pair (phrase, password) and re-derives the key with that password on
+every load. The genesis bundle must be derived the same way: derive from
+`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example; this
+script derives from the bare mnemonic only), insert the bare mnemonic with the node's
+`--password` option, and never give `insert-hybrid-key` a `///` password together
+with `--password` (it refuses that combination). Write a `--password-filename` with
+`printf '%s'` so it has no trailing newline (the file is read verbatim). The stash
+account needs `"<mnemonic>///<keystore password>"` in its signers as well. Without
+a keystore password none of this applies.
+
+Caution: a secret passed on the command line, such as
+`"<mnemonic>///<keystore password>"`, is written to your shell history and is
+visible to other users of the host in `ps` while the command runs.
+`insert-hybrid-key --suri` also accepts a file path: put the SURI in a file
+(mode 600) and pass the path. `derive_genesis_keys` (and
+`scripts/derive-operator-keys.sh`) take the SURI only as an argument; run them
+on an offline machine and clear the shell history afterwards.
+
