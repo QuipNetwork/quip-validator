@@ -53,8 +53,9 @@ use pallet_xqvm::WeightInfo as _;
 use super::{
     AccountId, Address, Babe, Balance, Balances, Block, BlockNumber, BoxedSessionKeys,
     EthExtraImpl, Hash, Nonce, OriginCaller, PalletInfo, Runtime, RuntimeCall, RuntimeEvent,
-    RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, SessionKeys, Signature,
-    System, Timestamp, EXISTENTIAL_DEPOSIT, MICRO_UNIT, MILLI_UNIT, SLOT_DURATION, UNIT, VERSION,
+    RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Session, SessionKeys,
+    Signature, System, Timestamp, EXISTENTIAL_DEPOSIT, MICRO_UNIT, MILLI_UNIT, SLOT_DURATION, UNIT,
+    VERSION,
 };
 use crate::weights::{BlockExecutionWeight, ExtrinsicBaseWeight};
 
@@ -174,7 +175,8 @@ impl pallet_babe::Config for Runtime {
     type EpochDuration = EpochDuration;
     type ExpectedBlockTime = ExpectedBlockTime;
     type EpochChangeTrigger = pallet_babe::ExternalTrigger;
-    type DisabledValidators = ();
+    // Hacken WP2 F-2026-20545: BABE refuses blocks from validators that session disabled.
+    type DisabledValidators = Session;
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;

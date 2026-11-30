@@ -475,6 +475,11 @@ pub(super) mod tests {
     };
 
     pub(crate) fn ext() -> sp_io::TestExternalities {
+        ext_from(crate::genesis_config_presets::local_config_genesis())
+    }
+
+    /// Test externalities for a genesis preset patch, at block 1.
+    pub(crate) fn ext_from(preset: serde_json::Value) -> sp_io::TestExternalities {
         fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
             match (target, patch) {
                 (serde_json::Value::Object(t), serde_json::Value::Object(p)) => {
@@ -486,10 +491,7 @@ pub(super) mod tests {
             }
         }
         let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
-        merge(
-            &mut config,
-            crate::genesis_config_presets::local_config_genesis(),
-        );
+        merge(&mut config, preset);
         let config: RuntimeGenesisConfig = serde_json::from_value(config).unwrap();
         assert_eq!(
             config

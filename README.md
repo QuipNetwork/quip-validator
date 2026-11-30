@@ -466,6 +466,13 @@ Operator validator slots are committed in
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
 
+**Disabled validators stop authoring (release note).** A validator that session
+disables after an offence can no longer author blocks: BABE refuses its blocks in
+`on_finalize` until it is re-enabled or rotated out. Consensus-visible on any network
+that takes the upgrade; see
+[SLASHING_RUNBOOK.md](SLASHING_RUNBOOK.md#disabled-validators-stop-authoring-release-note)
+(Hacken WP2 F-2026-20545).
+
 **Keystore password.** If the validator's keystore has a password, the keystore
 stores the pair (phrase, password) and re-derives the key with that password on
 every load. The genesis bundle must be derived the same way: derive from
