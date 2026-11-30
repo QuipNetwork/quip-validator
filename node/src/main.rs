@@ -1,6 +1,8 @@
 //! Substrate Node Template CLI library.
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod babe_verifier_tests;
 mod benchmarking;
 mod chain_spec;
 mod cli;

@@ -245,6 +245,91 @@ fn equivocating_validator_is_disabled_and_its_block_fails_in_on_finalize() {
     });
 }
 
+/// Hacken WP2 F-2026-20544 (decision 30, item 3): a primary block carrying a real hybrid VRF
+/// proof deposits exactly `make_bytes(RANDOMNESS_VRF_CONTEXT)` of that proof into the
+/// randomness under construction. The other runtime BABE tests use SecondaryPlain claims only.
+#[test]
+fn primary_block_deposits_the_randomness_of_its_hybrid_vrf_proof() {
+    use frame_support::traits::Hooks;
+    use sp_consensus_babe::digests::{PrimaryPreDigest, SecondaryVRFPreDigest};
+    use sp_core::crypto::VrfSecret;
+
+    let mut ext = ext();
+    ext.execute_with(|| {
+        // `next_session` leaves its block initialized; finalize it, as the chain would.
+        Babe::on_finalize(System::block_number());
+        let pair = AuthorityPair::from_string("//Alice", None).unwrap();
+        let authority_index = pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .position(|(key, _)| *key == pair.public())
+            .unwrap() as u32;
+        // Imports the next block with a real VRF proof (primary or secondary-VRF claim);
+        // returns the expected output and the current randomness segment before and after.
+        let block = |primary: bool| {
+            let number = System::block_number() + 1;
+            let slot = pallet_babe::CurrentSlot::<Runtime>::get() + 1;
+            let epoch = pallet_babe::EpochIndex::<Runtime>::get();
+            let transcript = sp_consensus_babe::make_vrf_transcript(
+                &pallet_babe::Randomness::<Runtime>::get(),
+                slot,
+                epoch,
+            );
+            let expected = quip_crypto_primitives::HybridVrf::make_bytes(
+                pair.as_ref(),
+                sp_consensus_babe::RANDOMNESS_VRF_CONTEXT,
+                &transcript,
+            );
+            let vrf_signature = pair.as_ref().vrf_sign(&transcript.into());
+            let pre_digest = if primary {
+                PreDigest::Primary(PrimaryPreDigest {
+                    authority_index,
+                    slot,
+                    vrf_signature,
+                })
+            } else {
+                PreDigest::SecondaryVRF(SecondaryVRFPreDigest {
+                    authority_index,
+                    slot,
+                    vrf_signature,
+                })
+            };
+            System::reset_events();
+            System::initialize(
+                &number,
+                &System::parent_hash(),
+                &Digest {
+                    logs: vec![DigestItem::babe_pre_digest(pre_digest)],
+                },
+            );
+            Babe::on_initialize(number);
+            assert_eq!(
+                pallet_babe::EpochIndex::<Runtime>::get(),
+                epoch,
+                "the block must stay in its epoch"
+            );
+            let segment = pallet_babe::SegmentIndex::<Runtime>::get();
+            let before = pallet_babe::UnderConstruction::<Runtime>::get(segment).into_inner();
+            Babe::on_finalize(number);
+            System::finalize();
+            assert_eq!(
+                pallet_babe::AuthorVrfRandomness::<Runtime>::get(),
+                Some(expected)
+            );
+            let after = pallet_babe::UnderConstruction::<Runtime>::get(segment).into_inner();
+            (expected, before, after)
+        };
+
+        let (expected, before, after) = block(true);
+        let mut deposited = before;
+        deposited.push(expected);
+        assert_eq!(after, deposited, "a primary claim deposits its VRF output");
+
+        // Upstream rule: a secondary VRF claim records its output but deposits nothing.
+        let (_, before, after) = block(false);
+        assert_eq!(after, before);
+    });
+}
+
 #[test]
 fn runtime_api_rejects_malformed_membership_proof() {
     let mut ext = ext();
