@@ -56,9 +56,23 @@ hex, which can also be passed to `publicFromSeed` / `signPayloadFromSeed`.
 
 `QuipSigner` implements `signRaw` (not `signPayload`): polkadot-js hands
 `signRaw` the fully SCALE-encoded `ExtrinsicPayload` bytes via `toRaw()`, so the
-signer needs no metadata-aware registry. The signer reproduces substrate's
-`SignedPayload::using_encoded` rule (blake2-256 the payload when it exceeds 256
-bytes, otherwise sign verbatim), signs with H4, and returns:
+signer needs no metadata-aware registry. `signRaw` dispatches on the request's
+`type`:
+
+- `payload`: a transaction. The provider reproduces substrate's
+  `SignedPayload::using_encoded` rule (blake2-256 the payload when it exceeds 256
+  bytes, otherwise sign verbatim) and signs with H4.
+- `bytes`: a message. The signer wraps it as `<Bytes>…</Bytes>` (idempotently, as
+  the polkadot-js extension does) and the provider signs the wrapped bytes
+  verbatim, at any length. A wrapped message starts with `<` (0x3c), above every
+  pallet index, so it can never be a transaction payload.
+- anything else, or no `type`, is refused.
+
+A `QuipSecretProvider` receives `{ address, kind, dataHex }` with the original,
+unhashed data; hashing happens inside the provider. The next expected breaking
+change is a handle-based WASM signer that keeps the seed in WASM (QUI-2557).
+
+`signRaw` returns:
 
 ```ts
 {

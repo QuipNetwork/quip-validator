@@ -2,7 +2,7 @@ import type { Signer, SignerResult } from '@polkadot/api/types';
 import type { SignerPayloadRaw } from '@polkadot/types/types';
 import type { HexString } from '@polkadot/util/types';
 
-import { hexToU8a, u8aToHex } from '@polkadot/util';
+import { hexToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util';
 import { blake2AsU8a, decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 
 type MaybePromise<T> = T | Promise<T>;
@@ -144,8 +144,24 @@ export interface QuipWasmCrypto {
   ) => MaybePromise<boolean>;
 }
 
+/**
+ * What a signing request is (Hacken WP2 F-2026-20489):
+ * - `payload`: a SCALE-encoded extrinsic payload. The provider applies the runtime's signing
+ *   rule (`blake2_256` above 256 bytes) before signing.
+ * - `bytes`: a message the signer has already wrapped as `<Bytes>…</Bytes>`. The provider signs
+ *   it verbatim, at any length.
+ */
+export type QuipSignRequestKind = 'payload' | 'bytes';
+
+export interface QuipSignRequest {
+  address: string;
+  kind: QuipSignRequestKind;
+  /** The original, unhashed request data (hex). Hashing, if any, happens in the provider. */
+  dataHex: string;
+}
+
 export interface QuipSecretProvider {
-  signPayload: (address: string, payloadHex: string) => Promise<string>;
+  sign: (request: QuipSignRequest) => Promise<string>;
 }
 
 export interface QuipInjectedAccount {
@@ -235,12 +251,27 @@ export class QuipSigner implements Signer {
   // needs no metadata-aware registry to reconstruct them. `SignerPayloadJSON`
   // has no raw-bytes field, so a `signPayload` implementation cannot sign
   // without rebuilding the payload from a registry.
-  public async signRaw ({ address, data }: SignerPayloadRaw): Promise<SignerResult> {
+  //
+  // `type` decides what is signed (Hacken WP2 F-2026-20489): `payload` follows the extrinsic
+  // rule; `bytes` (a message) is wrapped here as `<Bytes>…</Bytes>` (idempotent, as the
+  // polkadot-js extension does) and signed verbatim, so a message request can never produce a
+  // transaction signature. A missing or unknown `type` is refused.
+  public async signRaw ({ address, data, type }: SignerPayloadRaw): Promise<SignerResult> {
     const id = nextResultId();
     accountIdFromAddress(address);
     decodeHex('raw signing payload', data);
 
-    const signature = await this.#provider.signPayload(address, messageToSign(data));
+    let request: QuipSignRequest;
+
+    if (type === 'payload') {
+      request = { address, dataHex: data, kind: 'payload' };
+    } else if (type === 'bytes') {
+      request = { address, dataHex: u8aToHex(u8aWrapBytes(hexToU8a(data))), kind: 'bytes' };
+    } else {
+      throw new Error(`Unsupported signRaw type ${String(type)}: expected 'payload' or 'bytes'`);
+    }
+
+    const signature = await this.#provider.sign(request);
     decodeHex('hybrid signature envelope', signature, QUIP_ENVELOPE_LEN);
 
     return {
@@ -337,9 +368,23 @@ export class DevSeedProvider implements QuipSecretProvider {
     return this.importSeed(name, seedHex, genesisHash);
   }
 
-  public async signPayload(address: string, payloadHex: string): Promise<string> {
+  /**
+   * Signs a request: a `payload` with the runtime's extrinsic rule, `bytes` verbatim. The
+   * self-check verifies the envelope over the same message.
+   */
+  public async sign({ address, dataHex, kind }: QuipSignRequest): Promise<string> {
     const accountIdHex = accountIdFromAddress(address);
-    decodeHex('message to sign', payloadHex);
+    decodeHex('request data', dataHex);
+
+    let payloadHex: string;
+
+    if (kind === 'payload') {
+      payloadHex = messageToSign(dataHex);
+    } else if (kind === 'bytes') {
+      payloadHex = dataHex;
+    } else {
+      throw new Error(`Unsupported sign request kind ${String(kind)}`);
+    }
 
     const seedHex = this.#seedsByAccountId.get(accountIdHex);
 
