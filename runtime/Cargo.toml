@@ -83,6 +83,7 @@ sp-version = { features = ["serde"], workspace = true }
 sp-weights.workspace = true
 
 [dev-dependencies]
+pqhybridsign.workspace = true
 xqvm.workspace = true
 finality-grandpa = "0.16.3"
 frame-metadata.workspace = true

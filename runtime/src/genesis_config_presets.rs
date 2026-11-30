@@ -1835,6 +1835,30 @@ mod tests {
         assert_mainnet_network_key_collisions_rejected(0);
     }
 
+    #[test]
+    fn qpa01_grandpa_key_admission_agrees_with_the_pinned_library() {
+        use pqhybridsign::{classical::Ed25519, component::ClassicalScheme};
+
+        let authorities = quip_testnet_authorities();
+        for (_, babe, grandpa) in &authorities {
+            assert!(Ed25519::public_key_is_valid(&grandpa.to_raw_vec()[..32]));
+            assert_eq!(session_keys_are_valid(babe, grandpa), Ok(()));
+        }
+
+        let (_, babe, grandpa) = &authorities[0];
+        let mut public = grandpa.to_raw_vec();
+        // The order-four point with y = 0, encoded as both 0 and p under ZIP-215.
+        let mut noncanonical_zero = [0xff; 32];
+        noncanonical_zero[0] = 0xed;
+        noncanonical_zero[31] = 0x7f;
+        for prefix in [[0; 32], noncanonical_zero] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert!(!Ed25519::public_key_is_valid(&prefix));
+            assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
+        }
+    }
+
     /// G-002: a session key with a degenerate classical half is refused, by
     /// the same SDK check every verification surface uses.
     #[test]
