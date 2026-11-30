@@ -34,6 +34,6 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 
-# This standalone workspace needs the same QUIP HD and QPA-01 revision as the node.
+# This standalone workspace needs its own patch to match the node's pqhybridsign revision.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "6be8d1a09d6251faee062f23f41ce10703321641" }
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "6cf716cc578c0c0d5c1fd903f7a492bfa42d5180" }

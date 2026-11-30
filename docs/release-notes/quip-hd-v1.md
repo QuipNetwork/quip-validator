@@ -80,7 +80,7 @@ before activation.
 
 ## QPA-03 secret cleanup
 
-The validator pins Quip's SDK to `9de17daa80b0fde0d2b44cf4892f97bf2ab36180`
+The QPA-03 validator branch pinned Quip's SDK to `9de17daa80b0fde0d2b44cf4892f97bf2ab36180`
 on GitLab and `pqhybridsign` to `6be8d1a09d6251faee062f23f41ce10703321641`.
 The SDK revision guards parent and child seeds during hard derivation and
 writes expanded secrets into objects that wipe their storage on drop.
@@ -100,9 +100,8 @@ node's keystore tests passed. An end-to-end operator run reproduced the public
 bundle from the saved mnemonic through stdin and kept both secret files at
 mode `0600`.
 
-QPA-03 remains open. The SDK revision still uses its local hard-junction
-implementation. SDK commit `fe8f2749c5` switches to the library's
-output-buffer implementation in the subsequent QPA-04 branch.
+QPA-03 remains open. The QPA-04 SDK pin switches hard-junction derivation
+to the library's output-buffer implementation.
 The SHA-512 compression backends, HMAC/HKDF and BIP-39 internals,
 and the scalar arithmetic backend require further cleanup and inspection of
 optimized, linked artifacts on the supported targets. Returning a seed through
@@ -110,6 +109,26 @@ Python or JavaScript gives the caller an immutable value with a host-managed
 lifetime. The JavaScript development provider retains its seed strings while
 in use. OS command-line arguments and buffer copies made inside dependencies
 also fall outside the validator's wipe guarantees.
+
+## QPA-04 signing budget read failures
+
+The validator pins Quip's SDK to `fe8f2749c5a797034c96d79bd705eed23ca33e44`.
+The workspace and standalone Python signer both pin `pqhybridsign` to
+`6cf716cc578c0c0d5c1fd903f7a492bfa42d5180`. This includes the core budget
+fix (`86a08bef`) and the upstream Python and JavaScript callback fixes
+(`7e1e15c`).
+
+Stateless SHRINCS signatures and VRF proofs use the affected counter. Quip
+uses H2 for GRANDPA and H4 for BABE and transaction signing. The resolved
+Cargo features for the node, both runtime Wasm builds, and the Python and
+browser signers exclude the SHRINCS profiles. These paths have no
+signing-budget callback or stored counter to migrate.
+
+At the pinned library revision, the budget regressions verify that a failed
+read preserves the existing count and refuses signing before a new charge.
+A confirmed missing entry can start at zero. Deployments that separately
+use a SHRINCS budget store should follow the
+[upstream callback migration guidance](https://gitlab.com/quip.network/pqhybridsign/-/blob/6cf716cc578c0c0d5c1fd903f7a492bfa42d5180/docs/qpa-04-remediation.md).
 
 ## SDK fork (QuipNetwork/polkadot-sdk, `grego/audit-wp2/hybrid-keys`)
 
