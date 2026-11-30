@@ -32,7 +32,7 @@ type Hash = <Block as sp_runtime::traits::Block>::Hash;
 
 /// One node run: a fresh tokio runtime and `new_partial` on the dev chain at `base`; everything,
 /// including the database, is closed when it returns.
-fn node_run<R, Fut: Future<Output = R>>(
+pub(crate) fn node_run<R, Fut: Future<Output = R>>(
     base: &Path,
     run: impl FnOnce(service::Service) -> Fut,
 ) -> R {
