@@ -4,13 +4,12 @@ import { readFileSync } from 'node:fs';
 
 import { GenericExtrinsicSignatureV4 } from '@polkadot/types';
 import { hexToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util';
-import { blake2AsU8a, encodeAddress } from '@polkadot/util-crypto';
+import { encodeAddress } from '@polkadot/util-crypto';
 
 import type { QuipSignRequest } from '../src/index.js';
 
 import {
   DevSeedProvider,
-  messageToSign,
   patchExtrinsicSignFake,
   QuipSigner,
   QUIP_ENVELOPE_LEN,
@@ -70,16 +69,10 @@ const fixture = JSON.parse(readFileSync(
 )) as SigningFixture;
 
 assert(fixture.envelopeLength === QUIP_ENVELOPE_LEN, 'Rust/TypeScript envelope sizes differ');
-assert(
-  messageToSign(fixture.rawSigningPayloadHex) === fixture.actualMessageToSignHex,
-  'representative Rust signing message differs from TypeScript'
-);
 
+// The extrinsic signing rule lives in Rust (Hacken WP2 F-2026-20584); the WASM export is
+// checked against the runtime-generated fixture below, after the module is loaded.
 for (const fixtureCase of fixture.payloadBoundaryCases) {
-  assert(
-    messageToSign(fixtureCase.rawPayloadHex) === fixtureCase.messageToSignHex,
-    `${fixtureCase.length}-byte Rust/TypeScript fixture drifted`
-  );
   assert(
     hexToU8a(fixtureCase.signatureEnvelopeHex).length === QUIP_ENVELOPE_LEN,
     `${fixtureCase.length}-byte fixture envelope has the wrong size`
@@ -120,15 +113,6 @@ const address = encodeAddress(accountId, 42);
 const alternatePrefixAddress = encodeAddress(accountId, 2);
 const envelope = bytesHex(QUIP_ENVELOPE_LEN, 0xab);
 
-for (const length of [255, 256, 257]) {
-  const payload = bytesHex(length, length & 0xff);
-  const expected = length > 256
-    ? u8aToHex(blake2AsU8a(hexToU8a(payload), 256))
-    : payload;
-
-  assert(messageToSign(payload) === expected, `${length}-byte payload rule drifted`);
-}
-
 const requests: QuipSignRequest[] = [];
 const signer = new QuipSigner({
   sign: async (request) => {
@@ -164,7 +148,16 @@ let verifyResult = true;
 const wasm = {
   accountIdFromPublic: async () => accountIdHex,
   publicFromSeed: async () => publicHex,
+  signExtrinsicPayloadFromSeed: async () => envelope,
   signPayloadFromSeed: async () => envelope,
+  verifyExtrinsicEnvelope: async (
+    payloadHex: string,
+    envelopeHex: string,
+    actualAccountIdHex: string
+  ) => verifyResult &&
+    payloadHex === secondPayload &&
+    envelopeHex === envelope &&
+    actualAccountIdHex === accountIdHex,
   verifyEnvelope: async (
     payloadHex: string,
     envelopeHex: string,
@@ -203,12 +196,15 @@ const { provider: missingVerifyProvider } = await DevSeedProvider.fromSeeds(
   {
     accountIdFromPublic: async () => accountIdHex,
     publicFromSeed: async () => publicHex,
-    signPayloadFromSeed: async () => envelope
+    signExtrinsicPayloadFromSeed: async () => envelope,
+    signPayloadFromSeed: async () => envelope,
+    verifyExtrinsicEnvelope: async () => true
   },
   [{ name: 'fixture', seedHex }]
 );
+// The raw verify is optional in the module type; a `bytes` request needs it.
 await rejects(
-  () => missingVerifyProvider.sign({ address, dataHex: secondPayload, kind: 'payload' }),
+  () => missingVerifyProvider.sign({ address, dataHex: secondPayload, kind: 'bytes' }),
   /verifyEnvelope is not available/u
 );
 
@@ -257,8 +253,14 @@ interface GeneratedWasm {
   accountIdFromPublic: (publicHex: string) => string;
   default: (input: { module_or_path: Uint8Array }) => Promise<unknown>;
   publicFromSeed: (seedHex: string) => string;
+  signExtrinsicPayloadFromSeed: (seedHex: string, payloadHex: string) => string;
   signPayloadFromSeed: (seedHex: string, payloadHex: string) => string;
   verifyEnvelope: (payloadHex: string, envelopeHex: string, accountIdHex: string) => boolean;
+  verifyExtrinsicEnvelope: (
+    payloadHex: string,
+    envelopeHex: string,
+    accountIdHex: string
+  ) => boolean;
 }
 
 const generatedWasm = await import(
@@ -311,6 +313,71 @@ for (const fixtureCase of fixture.payloadBoundaryCases) {
 }
 
 
+// --- Hacken WP2 F-2026-20584: the extrinsic rule in Rust ------------------------------------
+{
+  const fixtureSeed = (JSON.parse(readFileSync(
+    new URL('../../../../runtime/tests/fixtures/hybrid-signing.json', import.meta.url),
+    'utf8'
+  )) as { seedHex: string }).seedHex;
+
+  // The representative transfer and the 255/256/257-byte boundary payloads, signed with the
+  // extrinsic export, equal the runtime-generated envelopes and verify under the runtime rule.
+  assert(
+    generatedWasm.signExtrinsicPayloadFromSeed(fixtureSeed, fixture.rawSigningPayloadHex) ===
+      fixture.signatureEnvelopeHex,
+    'extrinsic export differs from the runtime fixture'
+  );
+  for (const fixtureCase of fixture.payloadBoundaryCases) {
+    const extrinsicEnvelope = generatedWasm.signExtrinsicPayloadFromSeed(
+      fixtureSeed,
+      fixtureCase.rawPayloadHex
+    );
+
+    assert(
+      extrinsicEnvelope === fixtureCase.signatureEnvelopeHex,
+      `${fixtureCase.length}-byte extrinsic envelope differs from the runtime fixture`
+    );
+    assert(
+      generatedWasm.verifyExtrinsicEnvelope(
+        fixtureCase.rawPayloadHex,
+        extrinsicEnvelope,
+        fixture.accountIdHex
+      ),
+      `${fixtureCase.length}-byte extrinsic envelope did not verify`
+    );
+    if (fixtureCase.length <= 256) {
+      assert(
+        extrinsicEnvelope === generatedWasm.signPayloadFromSeed(fixtureSeed, fixtureCase.rawPayloadHex),
+        `${fixtureCase.length}-byte extrinsic signing differs from raw signing`
+      );
+    }
+  }
+
+  // The provider path signs and self-verifies a > 256-byte payload with the real WASM.
+  const { accounts, provider: extrinsicProvider } = await DevSeedProvider.fromSeeds(
+    {
+      accountIdFromPublic: generatedWasm.accountIdFromPublic,
+      publicFromSeed: generatedWasm.publicFromSeed,
+      signExtrinsicPayloadFromSeed: generatedWasm.signExtrinsicPayloadFromSeed,
+      signPayloadFromSeed: generatedWasm.signPayloadFromSeed,
+      verifyEnvelope: generatedWasm.verifyEnvelope,
+      verifyExtrinsicEnvelope: generatedWasm.verifyExtrinsicEnvelope
+    },
+    [{ name: 'fixture', seedHex: fixtureSeed }]
+  );
+  const longPayload = bytesHex(300, 0x33);
+  const longEnvelope = await extrinsicProvider.sign({
+    address: accounts[0].address,
+    dataHex: longPayload,
+    kind: 'payload'
+  });
+
+  assert(
+    generatedWasm.verifyExtrinsicEnvelope(longPayload, longEnvelope, fixture.accountIdHex),
+    'provider envelope does not verify under the runtime rule'
+  );
+}
+
 // --- Hacken WP2 F-2026-20489: request kinds -------------------------------------------------
 
 const BYTES_PREFIX = u8aToHex(new TextEncoder().encode('<Bytes>'));
@@ -339,7 +406,7 @@ const HIGHEST_PALLET_INDEX = 32;
   assert(wrapped.dataHex.endsWith(BYTES_SUFFIX), 'wrapped message must end with </Bytes>');
   assert(hexToU8a(wrapped.dataHex)[0] === 0x3c, 'wrapped message must start with 0x3c');
   assert(0x3c > HIGHEST_PALLET_INDEX, 'a pallet index reaches 0x3c: <Bytes> could be a call');
-  assert(wrapped.dataHex !== messageToSign(transferPayload), 'bytes request signs the tx rule');
+  assert(wrapped.dataHex !== transferPayload, 'bytes request passed the transaction payload through');
 
   // Wrapping is idempotent: an already wrapped message is passed unchanged.
   await kindSigner.signRaw(raw(address, wrapped.dataHex, 'bytes'));
@@ -372,15 +439,22 @@ const HIGHEST_PALLET_INDEX = 32;
 {
   // A `bytes` request is signed verbatim at any length (no 256-byte hashing).
   const signed: string[] = [];
+  const extrinsicSigned: string[] = [];
   const verbatimWasm = {
     accountIdFromPublic: async () => accountIdHex,
     publicFromSeed: async () => publicHex,
+    signExtrinsicPayloadFromSeed: async (_seed: string, payloadHex: string) => {
+      extrinsicSigned.push(payloadHex);
+
+      return envelope;
+    },
     signPayloadFromSeed: async (_seed: string, payloadHex: string) => {
       signed.push(payloadHex);
 
       return envelope;
     },
-    verifyEnvelope: async () => true
+    verifyEnvelope: async () => true,
+    verifyExtrinsicEnvelope: async () => true
   };
   const { provider: verbatimProvider } = await DevSeedProvider.fromSeeds(
     verbatimWasm,
@@ -390,8 +464,10 @@ const HIGHEST_PALLET_INDEX = 32;
 
   await verbatimProvider.sign({ address, dataHex: longMessage, kind: 'bytes' });
   assert(signed[0] === longMessage, 'a long bytes request was hashed');
+  // A payload goes, unhashed, to the extrinsic export, which applies the rule in Rust.
   await verbatimProvider.sign({ address, dataHex: bytesHex(300, 9), kind: 'payload' });
-  assert(signed[1] === messageToSign(bytesHex(300, 9)), 'a long payload was not hashed');
+  assert(extrinsicSigned[0] === bytesHex(300, 9), 'a payload did not reach the extrinsic export');
+  assert(signed.length === 1, 'a payload went to the raw export');
 }
 
 {
@@ -405,23 +481,24 @@ const HIGHEST_PALLET_INDEX = 32;
     {
       accountIdFromPublic: generatedWasm.accountIdFromPublic,
       publicFromSeed: generatedWasm.publicFromSeed,
+      signExtrinsicPayloadFromSeed: generatedWasm.signExtrinsicPayloadFromSeed,
       signPayloadFromSeed: generatedWasm.signPayloadFromSeed,
-      verifyEnvelope: generatedWasm.verifyEnvelope
+      verifyEnvelope: generatedWasm.verifyEnvelope,
+      verifyExtrinsicEnvelope: generatedWasm.verifyExtrinsicEnvelope
     },
     [{ name: 'fixture', seedHex: seed }]
   );
   const realSigner = new QuipSigner(realProvider);
   const transfer = fixture.rawSigningPayloadHex;
-  const runtimeMessage = messageToSign(transfer);
   const asBytes = await realSigner.signRaw(raw(accounts[0].address, transfer, 'bytes'));
   const asPayload = await realSigner.signRaw(raw(accounts[0].address, transfer, 'payload'));
 
   assert(
-    !generatedWasm.verifyEnvelope(runtimeMessage, asBytes.signature, fixture.accountIdHex),
+    !generatedWasm.verifyExtrinsicEnvelope(transfer, asBytes.signature, fixture.accountIdHex),
     'a bytes request produced a signature the runtime accepts as a transaction'
   );
   assert(
-    generatedWasm.verifyEnvelope(runtimeMessage, asPayload.signature, fixture.accountIdHex),
+    generatedWasm.verifyExtrinsicEnvelope(transfer, asPayload.signature, fixture.accountIdHex),
     'a payload request did not produce a valid transaction signature'
   );
 }
@@ -452,8 +529,10 @@ const HIGHEST_PALLET_INDEX = 32;
     {
       accountIdFromPublic: generatedWasm.accountIdFromPublic,
       publicFromSeed: generatedWasm.publicFromSeed,
+      signExtrinsicPayloadFromSeed: generatedWasm.signExtrinsicPayloadFromSeed,
       signPayloadFromSeed: generatedWasm.signPayloadFromSeed,
-      verifyEnvelope: generatedWasm.verifyEnvelope
+      verifyEnvelope: generatedWasm.verifyEnvelope,
+      verifyExtrinsicEnvelope: generatedWasm.verifyExtrinsicEnvelope
     },
     [{ name: 'fixture', seedHex: seed }]
   );
