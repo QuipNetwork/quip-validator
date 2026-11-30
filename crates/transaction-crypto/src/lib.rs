@@ -33,6 +33,8 @@
 //! resistance. Do not change [`account_id_from_public`] without preserving
 //! the property that the full pubkey bytes feed the hash.
 
+pub mod secret_uri;
+
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
 use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};

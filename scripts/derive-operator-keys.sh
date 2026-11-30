@@ -102,7 +102,7 @@ echo "[3/3] deriving hybrid BABE/GRANDPA/TX public material..."
 if ! derive_output=$(cd "${repo_root}/crates/transaction-crypto" &&
 	cargo run --release --quiet \
 		--example derive_genesis_keys --features std \
-		-- "$mnemonic" 2>&2); then
+		-- "$mnemonic"); then
 	echo "derive_genesis_keys failed (see the reason above; the secret URI is not shown)" >&2
 	exit 70
 fi

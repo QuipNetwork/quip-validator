@@ -136,17 +136,7 @@ impl InsertHybridKeyCmd {
 /// (`InvalidCharacterInfo`), so its `Debug` and `Display` print the
 /// mnemonic and the password. Only the variant is used here.
 fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
-    let reason = match e {
-        SecretStringError::InvalidFormat(_) => {
-            "it contains a character that is not allowed (look for quotes, \
-             a byte-order mark or a line break)"
-        }
-        SecretStringError::InvalidPhrase => "it is not a valid BIP-39 mnemonic",
-        SecretStringError::InvalidPassword => "the password is not valid",
-        SecretStringError::InvalidSeed => "the seed is not valid",
-        SecretStringError::InvalidSeedLength => "the seed has the wrong length",
-        SecretStringError::InvalidPath => "the derivation path is not valid",
-    };
+    let reason = quip_transaction_crypto::secret_uri::rejection_reason(e);
     Error::Input(format!(
         "invalid SURI for {scheme}: {reason}; the SURI is not shown"
     ))

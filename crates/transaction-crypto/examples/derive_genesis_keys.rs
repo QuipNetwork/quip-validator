@@ -71,18 +71,9 @@ fn main() {
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
 }
 
-/// Fixed words for why a SURI was rejected. Never includes the input.
+/// The shared fixed-wording table (`quip_transaction_crypto::secret_uri`).
 fn reason(error: &SecretStringError) -> &'static str {
-    match error {
-        SecretStringError::InvalidFormat(_) => {
-            "it contains a character that is not allowed (look for quotes, a byte-order mark or a line break)"
-        },
-        SecretStringError::InvalidPhrase => "it is not a valid BIP-39 mnemonic",
-        SecretStringError::InvalidPassword => "the password is not valid",
-        SecretStringError::InvalidSeed => "the seed is not valid",
-        SecretStringError::InvalidSeedLength => "the seed has the wrong length",
-        SecretStringError::InvalidPath => "the derivation path is not valid",
-    }
+    quip_transaction_crypto::secret_uri::rejection_reason(error)
 }
 
 #[cfg(test)]
