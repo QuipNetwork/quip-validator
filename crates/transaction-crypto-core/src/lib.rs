@@ -517,13 +517,12 @@ mod tests {
         forged
     }
 
-    /// The forgery is real: the suite's own verify accepts it, so the G-002
-    /// check in `verify` is what refuses it.
+    /// The pinned library enforces the same identity rejection as the envelope.
     #[test]
-    fn the_identity_half_forgery_passes_the_bare_suite_verify() {
+    fn the_bare_suite_refuses_the_sr25519_identity_half() {
         let forged = identity_half_forgery(b"quip-message");
         let wire_len = validate_signature_padding(&forged.signature).unwrap();
-        assert!(composite_delta::verify::<SrFn512>(
+        assert!(!composite_delta::verify::<SrFn512>(
             &forged.public,
             b"quip-message",
             SUBSTRATE_PAIR_SIGNATURE_CONTEXT,

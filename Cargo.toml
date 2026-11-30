@@ -199,10 +199,7 @@ codegen-units = 1
 inherits = "release"
 lto = true
 
-# WP2 batch 1 (V1): pqhybridsign 0.1.1 (QUIP HD) is not published. The SDK's
-# quip crates and transaction-crypto-core both build against the reviewed,
-# pushed branch head `grego/audit-wp2/quip-hd` 0c8eaa81 (one pqhybridsign in
-# the lock). It still reports 0.1.0; after the release this becomes `=0.1.1`.
-# (The SDK's own `[patch]` does not apply here.)
+# The SDK and Quip signers require QUIP HD. This revision also rejects
+# small-order Ed25519 keys (QPA-01). Keep the standalone Python pin in sync.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "0c8eaa81d439fd7b36c13218241634e79e2c9b9f" }
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "6be8d1a09d6251faee062f23f41ce10703321641" }

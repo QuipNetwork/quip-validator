@@ -8719,7 +8719,7 @@ dependencies = [
 [[package]]
 name = "pqhybridsign"
 version = "0.1.0"
-source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=0c8eaa81d439fd7b36c13218241634e79e2c9b9f#0c8eaa81d439fd7b36c13218241634e79e2c9b9f"
+source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=6be8d1a09d6251faee062f23f41ce10703321641#6be8d1a09d6251faee062f23f41ce10703321641"
 dependencies = [
  "bip39",
  "curve25519-dalek",
@@ -9369,6 +9369,7 @@ dependencies = [
  "pallet-vesting",
  "pallet-xqvm",
  "parity-scale-codec",
+ "pqhybridsign",
  "quantum-validation",
  "quip-crypto-primitives",
  "quip-transaction-crypto",
@@ -9446,6 +9447,7 @@ dependencies = [
  "pallet-vesting",
  "pallet-xqvm",
  "parity-scale-codec",
+ "pqhybridsign",
  "quantum-validation",
  "quip-crypto-primitives",
  "quip-transaction-crypto",
