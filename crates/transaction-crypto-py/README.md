@@ -77,28 +77,21 @@ are yours:
    pre-applying the prefix double-frames the message and the runtime rejects the
    signature.
 
-2. **Apply Substrate's >256-byte rule yourself when signing extrinsics.**
+2. **Sign extrinsic payloads with the extrinsic functions.**
    Substrate signs `SignedPayload::using_encoded`, which substitutes
    `blake2_256(payload)` for the raw bytes whenever the SCALE-encoded payload
-   exceeds **256 bytes**, and otherwise signs verbatim. This is an extrinsic
-   convention, **not** part of H4, so the binding does not do it for you. If you
-   pass a >256-byte extrinsic payload here verbatim, you get a signature the
-   runtime **silently rejects** with no useful error.
+   exceeds **256 bytes**, and otherwise signs verbatim. The binding applies this
+   rule for you in `sign_extrinsic_payload_from_seed`,
+   `HybridSigner.sign_extrinsic_payload` and `verify_extrinsic_envelope` (the
+   rule lives once, in Rust, shared with the WASM and browser signers). The raw
+   functions (`sign_payload_from_seed`, `HybridSigner.sign`, `verify_envelope`)
+   sign and verify the bytes as given: a >256-byte extrinsic payload signed with
+   them gives a signature the runtime **silently rejects**.
 
    ```python
-   from hashlib import blake2b  # blake2_256 == blake2b(digest_size=32)
-
-   MAX_UNHASHED_PAYLOAD_LEN = 256
-
-   def message_to_sign(payload: bytes) -> bytes:
-       if len(payload) > MAX_UNHASHED_PAYLOAD_LEN:
-           return blake2b(payload, digest_size=32).digest()
-       return payload
-
-   envelope = signer.sign(message_to_sign(extrinsic_payload))
+   envelope = signer.sign_extrinsic_payload(extrinsic_payload)
+   assert quip_signer.verify_extrinsic_envelope(extrinsic_payload, envelope, signer.account_id)
    ```
-
-   (This mirrors the browser signer's `messageToSign` in `js/quip-signer`.)
 
 ## Building / testing in-repo
 

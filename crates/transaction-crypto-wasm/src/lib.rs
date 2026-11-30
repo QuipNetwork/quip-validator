@@ -6,7 +6,10 @@
 
 use quip_transaction_crypto_core::{
     account_id_from_public_bytes, master_seed_from_secret_uri, public_key_from_seed,
-    sign_payload_from_seed as core_sign_payload_from_seed, HybridTxSignatureBytes, ACCOUNT_ID_LEN,
+    sign_extrinsic_payload as core_sign_extrinsic_payload,
+    sign_payload_from_seed as core_sign_payload_from_seed,
+    verify_extrinsic_envelope as core_verify_extrinsic_envelope, HybridTxSignatureBytes,
+    ACCOUNT_ID_LEN,
 };
 use wasm_bindgen::prelude::*;
 
@@ -63,6 +66,40 @@ fn sign_payload_from_seed_impl(seed_hex: &str, payload_hex: &str) -> Result<Stri
     Ok(encode_hex(envelope.encode_envelope()))
 }
 
+fn sign_extrinsic_payload_from_seed_impl(
+    seed_hex: &str,
+    payload_hex: &str,
+) -> Result<String, String> {
+    let seed = decode_hex("seed", seed_hex)?;
+    let payload = decode_hex("payload", payload_hex)?;
+    let envelope = core_sign_extrinsic_payload(&seed, &payload)
+        .map_err(|error| crypto_error("signing failed", error))?;
+
+    Ok(encode_hex(envelope.encode_envelope()))
+}
+
+fn verify_extrinsic_envelope_impl(
+    payload_hex: &str,
+    envelope_hex: &str,
+    account_id_hex: &str,
+) -> Result<bool, String> {
+    let payload = decode_hex("payload", payload_hex)?;
+    let envelope_bytes = decode_hex("envelope", envelope_hex)?;
+    let account_id = decode_hex("accountId", account_id_hex)?;
+
+    if account_id.len() != ACCOUNT_ID_LEN {
+        return Err(String::from("accountId must decode to 32 bytes"));
+    }
+
+    let envelope = HybridTxSignatureBytes::decode_envelope(&envelope_bytes)
+        .map_err(|error| crypto_error("invalid envelope", error))?;
+
+    Ok(
+        envelope.derived_account_id().as_slice() == account_id.as_slice()
+            && core_verify_extrinsic_envelope(&envelope, &payload),
+    )
+}
+
 fn verify_envelope_impl(
     payload_hex: &str,
     envelope_hex: &str,
@@ -114,10 +151,9 @@ pub fn seed_from_mnemonic(secret_uri: &str) -> Result<String, JsValue> {
 /// The payload hex is signed **exactly as given**: no hashing, no length check.
 /// The H4 domain prefix (`0x01 || "hybrid-sr25519-falcon512-v1\0" || ...`) is
 /// applied intrinsically by the scheme, so callers must not pre-apply it.
-/// Substrate's `SignedPayload` rule — `blake2_256(payload)` when the encoded
-/// payload exceeds 256 bytes — is an extrinsic convention and the caller's
-/// responsibility; the higher-level `QuipSigner` (`signRaw`) applies it, so
-/// callers using that path get it for free.
+/// This is raw-message signing. For a SCALE-encoded extrinsic payload use
+/// [`sign_extrinsic_payload_from_seed`] (`signExtrinsicPayloadFromSeed`), which applies
+/// Substrate's `SignedPayload` rule (`blake2_256` above 256 bytes).
 #[wasm_bindgen(js_name = signPayloadFromSeed)]
 pub fn sign_payload_from_seed(seed_hex: &str, payload_hex: &str) -> Result<String, JsValue> {
     sign_payload_from_seed_impl(seed_hex, payload_hex).map_err(|error| JsValue::from_str(&error))
@@ -132,6 +168,30 @@ pub fn verify_envelope(
     account_id_hex: &str,
 ) -> Result<bool, JsValue> {
     verify_envelope_impl(payload_hex, envelope_hex, account_id_hex)
+        .map_err(|error| JsValue::from_str(&error))
+}
+
+/// Sign a SCALE-encoded extrinsic payload the way the runtime verifies it (`blake2_256` above
+/// 256 bytes, verbatim otherwise) and return the SCALE-encoded envelope (Hacken WP2
+/// F-2026-20584).
+#[wasm_bindgen(js_name = signExtrinsicPayloadFromSeed)]
+pub fn sign_extrinsic_payload_from_seed(
+    seed_hex: &str,
+    payload_hex: &str,
+) -> Result<String, JsValue> {
+    sign_extrinsic_payload_from_seed_impl(seed_hex, payload_hex)
+        .map_err(|error| JsValue::from_str(&error))
+}
+
+/// Verify an envelope over a SCALE-encoded extrinsic payload with the runtime's rule, and that
+/// its public key derives `account_id`.
+#[wasm_bindgen(js_name = verifyExtrinsicEnvelope)]
+pub fn verify_extrinsic_envelope(
+    payload_hex: &str,
+    envelope_hex: &str,
+    account_id_hex: &str,
+) -> Result<bool, JsValue> {
+    verify_extrinsic_envelope_impl(payload_hex, envelope_hex, account_id_hex)
         .map_err(|error| JsValue::from_str(&error))
 }
 
@@ -185,6 +245,26 @@ mod tests {
             assert!(account_id_from_public_impl(&hex).is_err(), "{label}");
         }
         assert!(account_id_from_public_impl(&format!("0x{public}")).is_ok());
+    }
+
+    /// A > 256-byte payload signed with the extrinsic export verifies under the runtime rule;
+    /// the raw export signs it verbatim, which the runtime rule does not accept.
+    #[test]
+    fn extrinsic_export_applies_the_signed_payload_rule() {
+        let public = public_from_seed_impl(SEED_HEX).unwrap();
+        let account = account_id_from_public_impl(&public).unwrap();
+        let long = format!("0x{}", "07".repeat(300));
+        let short = format!("0x{}", "07".repeat(200));
+
+        let extrinsic = sign_extrinsic_payload_from_seed_impl(SEED_HEX, &long).unwrap();
+        assert!(verify_extrinsic_envelope_impl(&long, &extrinsic, &account).unwrap());
+        let raw = sign_payload_from_seed_impl(SEED_HEX, &long).unwrap();
+        assert!(!verify_extrinsic_envelope_impl(&long, &raw, &account).unwrap());
+
+        assert_eq!(
+            sign_extrinsic_payload_from_seed_impl(SEED_HEX, &short).unwrap(),
+            sign_payload_from_seed_impl(SEED_HEX, &short).unwrap()
+        );
     }
 
     #[test]

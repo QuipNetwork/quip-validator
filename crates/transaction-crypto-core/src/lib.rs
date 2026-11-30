@@ -343,8 +343,8 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
 ///   for the raw bytes whenever the SCALE-encoded payload exceeds 256 bytes.
 ///   That is an extrinsic convention, not part of H4, so this function does not
 ///   apply it. A caller that hands a >256-byte extrinsic payload here verbatim
-///   gets a signature the runtime silently rejects. Hash first, then sign the
-///   32-byte digest.
+///   gets a signature the runtime silently rejects. Use [`sign_extrinsic_payload`] for
+///   extrinsic payloads; this function is raw-message signing.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
     let seed = exact_array::<MASTER_SEED_LEN>(seed)?;
     let mut secret = [0u8; HYBRID_SECRET_LEN];
@@ -356,6 +356,38 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
     let result = sign_payload_with_arrays(&secret, &public, payload);
     secret.zeroize();
     result
+}
+
+/// Substrate's `SignedPayload::using_encoded` threshold: an encoded payload longer than this is
+/// signed as its `blake2_256` hash.
+const MAX_UNHASHED_PAYLOAD_LEN: usize = 256;
+
+/// The bytes the runtime verifies a transaction signature over: the SCALE-encoded payload,
+/// or its `blake2_256` hash when it is longer than [`MAX_UNHASHED_PAYLOAD_LEN`].
+fn extrinsic_message(payload: &[u8]) -> Vec<u8> {
+    if payload.len() <= MAX_UNHASHED_PAYLOAD_LEN {
+        return payload.to_vec();
+    }
+    let mut hasher = Blake2bVar::new(32).expect("32-byte Blake2 output is valid");
+    hasher.update(payload);
+    let mut digest = [0u8; 32];
+    hasher
+        .finalize_variable(&mut digest)
+        .expect("output length matches buffer");
+    digest.to_vec()
+}
+
+/// Signs a SCALE-encoded extrinsic payload the way the runtime verifies it: `blake2_256` above
+/// 256 bytes, verbatim otherwise (Hacken WP2 F-2026-20584). The rule lives here, once, for the
+/// WASM signer, the Python signer and `quip-signer`'s provider.
+pub fn sign_extrinsic_payload(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
+    sign_payload_from_seed(seed, &extrinsic_message(payload))
+}
+
+/// Verifies an envelope over a SCALE-encoded extrinsic payload with the same rule as
+/// [`sign_extrinsic_payload`].
+pub fn verify_extrinsic_envelope(envelope: &HybridTxSignatureBytes, payload: &[u8]) -> bool {
+    envelope.verify(&extrinsic_message(payload))
 }
 
 fn sign_payload_with_arrays(
@@ -620,6 +652,41 @@ mod tests {
                 actual: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN + 1,
             })
         );
+    }
+
+    /// The extrinsic rule: verbatim up to 256 bytes, `blake2_256` above (Hacken WP2
+    /// F-2026-20584).
+    #[test]
+    fn extrinsic_signing_applies_the_signed_payload_rule() {
+        let seed = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        for length in [1usize, 255, 256] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed, &payload).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed, &payload).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+        }
+        for length in [257usize, 4096] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed, &payload).unwrap();
+            let mut hasher = Blake2bVar::new(32).unwrap();
+            hasher.update(&payload);
+            let mut digest = [0u8; 32];
+            hasher.finalize_variable(&mut digest).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed, &digest).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+            assert!(
+                !extrinsic.verify(&payload),
+                "{length}: the raw bytes are not what is signed"
+            );
+        }
     }
 
     #[test]
