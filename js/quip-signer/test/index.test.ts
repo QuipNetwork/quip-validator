@@ -426,4 +426,47 @@ const HIGHEST_PALLET_INDEX = 32;
   );
 }
 
+
+// --- Hacken WP2 F-2026-20525 part 1: short payloads are refused -----------------------------
+{
+  const shortSigner = new QuipSigner({ sign: async () => envelope });
+  const preHash = bytesHex(32, 0x5a);
+  const sealMessage = u8aToHex(new Uint8Array([
+    ...new TextEncoder().encode('quip/babe-seal/v1'),
+    ...hexToU8a(preHash)
+  ]));
+
+  assert(hexToU8a(sealMessage).length === 49, 'seal message must be 49 bytes');
+  await rejects(() => shortSigner.signRaw(raw(address, preHash, 'payload')), /Refusing a 32-byte payload/u);
+  await rejects(() => shortSigner.signRaw(raw(address, sealMessage, 'payload')), /Refusing a 49-byte payload/u);
+  await rejects(() => shortSigner.signRaw(raw(address, bytesHex(64, 1), 'payload')), /Refusing a 64-byte payload/u);
+  // 65 bytes is above the bound.
+  await shortSigner.signRaw(raw(address, bytesHex(65, 1), 'payload'));
+
+  // As `bytes` the seal message is wrapped (#2) and never verifies as the seal message itself.
+  const seed = (JSON.parse(readFileSync(
+    new URL('../../../../runtime/tests/fixtures/hybrid-signing.json', import.meta.url),
+    'utf8'
+  )) as { seedHex: string }).seedHex;
+  const { accounts, provider: realProvider } = await DevSeedProvider.fromSeeds(
+    {
+      accountIdFromPublic: generatedWasm.accountIdFromPublic,
+      publicFromSeed: generatedWasm.publicFromSeed,
+      signPayloadFromSeed: generatedWasm.signPayloadFromSeed,
+      verifyEnvelope: generatedWasm.verifyEnvelope
+    },
+    [{ name: 'fixture', seedHex: seed }]
+  );
+  const asBytes = await new QuipSigner(realProvider).signRaw(raw(accounts[0].address, sealMessage, 'bytes'));
+
+  assert(
+    !generatedWasm.verifyEnvelope(sealMessage, asBytes.signature, fixture.accountIdHex),
+    'a bytes request produced a signature over the BABE seal message'
+  );
+  assert(
+    !generatedWasm.verifyEnvelope(preHash, asBytes.signature, fixture.accountIdHex),
+    'a bytes request produced a signature over the bare pre-hash'
+  );
+}
+
 console.log('quip-signer tests passed');

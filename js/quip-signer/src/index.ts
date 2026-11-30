@@ -232,6 +232,16 @@ interface InjectedWeb3Global {
 const MAX_UNHASHED_PAYLOAD_LEN = 256;
 
 /**
+ * A `payload` request of this many bytes or fewer is refused (normative, Hacken WP2
+ * F-2026-20525). Every real signed payload is longer: the minimum, a 2-byte call, is 79 bytes
+ * on this runtime (implicit extension data; a 3-byte `remark` gives 80, pinned by a runtime
+ * test).
+ * Shorter data is something else: a 32-byte hash, a 36-byte proof of possession or a 49-byte
+ * BABE seal message, and signing it as a payload could forge a seal or an equivocation.
+ */
+export const MAX_REFUSED_PAYLOAD_LEN = 64;
+
+/**
  * Returns the exact message bytes (as hex) that the runtime signs for a payload.
  *
  * `data` is the SCALE-encoded `ExtrinsicPayload` produced by polkadot-js's
@@ -283,6 +293,15 @@ export class QuipSigner implements Signer {
     let request: QuipSignRequest;
 
     if (type === 'payload') {
+      const length = hexToU8a(data).length;
+
+      if (length <= MAX_REFUSED_PAYLOAD_LEN) {
+        throw new Error(
+          `Refusing a ${length}-byte payload: a transaction payload is longer than ` +
+          `${MAX_REFUSED_PAYLOAD_LEN} bytes`
+        );
+      }
+
       request = { address, dataHex: data, kind: 'payload' };
     } else if (type === 'bytes') {
       request = { address, dataHex: u8aToHex(wrapMessage(hexToU8a(data))), kind: 'bytes' };
