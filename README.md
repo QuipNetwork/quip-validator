@@ -512,8 +512,8 @@ that takes the upgrade; see
 **Keystore password.** If the validator's keystore has a password, the keystore
 stores the pair (phrase, password) and re-derives the key with that password on
 every load. The genesis bundle must be derived the same way: derive from
-`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example; this
-script derives from the bare mnemonic only), insert the bare mnemonic with the node's
+`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example;
+`scripts/derive-operator-keys.sh` derives from the bare mnemonic only), insert the bare mnemonic with the node's
 `--password` option, and never give `insert-hybrid-key` a `///` password together
 with `--password` (it refuses that combination). Write a `--password-filename` with
 `printf '%s'` so it has no trailing newline (the file is read verbatim). The stash

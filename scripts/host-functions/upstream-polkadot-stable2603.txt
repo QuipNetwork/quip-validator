@@ -14,7 +14,8 @@
 #   }
 #
 # The same example on the Quip fork (QuipNetwork/polkadot-sdk d511a17) prints
-# these 110 names plus exactly the three in quip-allowlist.txt.
+# these 110 names plus the three Quip `ext_crypto_crypto_*` functions;
+# quip-allowlist.txt lists the two the runtimes import.
 # Do not edit by hand; scripts/test-runtime-host-imports.py pins the count.
 ext_allocator_free_version_1
 ext_allocator_malloc_version_1
