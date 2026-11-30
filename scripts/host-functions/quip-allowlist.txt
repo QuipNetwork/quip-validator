@@ -1,14 +1,16 @@
-# Quip-specific host functions: required executor imports that stock
-# polkadot-sdk hosts do not register. Hacken WP2 F-2026-20586.
+# Quip-specific host functions the production runtimes import: required
+# executor imports that stock polkadot-sdk hosts do not register.
+# Hacken WP2 F-2026-20586.
 #
 # Added by the Quip fork of `sp-io` (QuipNetwork/polkadot-sdk, the `Crypto`
 # runtime interface) for keys of any crypto type, including the hybrid H4/H2
 # session keys. A stock executor refuses to instantiate a runtime that imports
-# them (missing host functions are not allowed).
+# them (missing host functions are not allowed). The list is minimal: only what
+# the runtimes import. `ext_crypto_crypto_public_keys_version_1` is registered by
+# the Quip host but not imported, so it is not listed; a runtime that starts
+# importing it fails the gate until it is added here with a reason.
 #
 # Session-key generation (`generate_session_keys`) for a crypto type id.
 ext_crypto_crypto_generate_version_1
-# Public keys of a crypto type id in the keystore.
-ext_crypto_crypto_public_keys_version_1
 # Signing with a keystore key of a crypto type id (session-key proof of possession).
 ext_crypto_crypto_sign_with_version_1

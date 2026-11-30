@@ -231,8 +231,7 @@ The runtime imports Quip-specific host functions that stock polkadot-sdk hosts
 do not register (Hacken WP2 F-2026-20586):
 
 - `ext_crypto_crypto_generate_version_1` (session-key generation),
-- `ext_crypto_crypto_sign_with_version_1` (session-key proof of possession),
-- `ext_crypto_crypto_public_keys_version_1` (declared; the same interface).
+- `ext_crypto_crypto_sign_with_version_1` (session-key proof of possession).
 
 They are required executor imports. Missing host functions stay forbidden, so
 an executor without them refuses to instantiate the runtime. Incompatible
