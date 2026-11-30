@@ -460,6 +460,6 @@ and fork-choice weights, then GRANDPA's authority set (Hacken WP2
 F-2026-20546). Finalized blocks are never reverted.
 
 After a revert, a validator must not sign a different block or vote for a
-range it already signed. Its keys sealed the reverted blocks, and a second,
+range it already signed. Its keys may have sealed the reverted blocks, and a second,
 conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
 equivocation, which is reported and slashed.

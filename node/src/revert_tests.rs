@@ -132,8 +132,9 @@ fn imported(result: Result<ImportResult, sp_consensus::Error>) {
 
 #[test]
 fn revert_across_an_epoch_boundary_allows_reimport_and_authoring() {
-    let base = std::env::temp_dir().join(format!("quip-revert-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    // Removed when dropped, also when an assertion below panics.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
 
     // Run 1: blocks 1-2 in epoch 0, blocks 3-4 in epoch 1 (block 3 announces epoch 2). Slots
     // are in the past, so every timestamp passes the inherent check; the gaps cross epochs.
@@ -204,6 +205,4 @@ fn revert_across_an_epoch_boundary_allows_reimport_and_authoring() {
         imported(result);
         assert_eq!(node.client.info().best_number, 5);
     });
-
-    let _ = std::fs::remove_dir_all(&base);
 }
