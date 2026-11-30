@@ -77,14 +77,9 @@ fn main() {
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
 }
 
-/// Rejects a SURI whose text before the first `///` is empty or whitespace-only. Never
-/// includes the input.
+/// The shared empty-phrase check (`quip_transaction_crypto::secret_uri`).
 fn check_phrase(uri: &str) -> Result<(), &'static str> {
-    let phrase = uri.split("///").next().unwrap_or_default();
-    if phrase.trim().is_empty() {
-        return Err("the secret URI is empty; the secret URI is not shown");
-    }
-    Ok(())
+    quip_transaction_crypto::secret_uri::check_phrase(uri)
 }
 
 /// The shared fixed-wording table (`quip_transaction_crypto::secret_uri`).

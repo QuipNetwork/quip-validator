@@ -202,13 +202,8 @@ fn genesis_note(spec_json: Option<&str>, public: &[u8]) -> Option<&'static str> 
 /// `//Alice///pw` and `/x` have a phrase part and are accepted (dev use; mainnet genesis is
 /// guarded by #7). The error does not show the input.
 fn reject_empty_phrase(suri: &str) -> sc_cli::Result<()> {
-    let phrase = suri.split("///").next().unwrap_or_default();
-    if phrase.trim().is_empty() {
-        return Err(Error::Input(
-            "the secret URI is empty; the secret URI is not shown".into(),
-        ));
-    }
-    Ok(())
+    quip_transaction_crypto::secret_uri::check_phrase(suri)
+        .map_err(|reason| Error::Input(reason.into()))
 }
 
 /// Whether `suri` carries an explicit `///` password, even an empty one.
