@@ -460,8 +460,6 @@ fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Resu
     Ok(())
 }
 
-/// Mainnet validators must not reuse identities from the live testnet or the
-/// public dev keyring. Consensus signatures do not bind themselves to a chain.
 /// Keys and accounts a fresh network must not reuse (Hacken WP2 F-2026-20777, decision 7):
 /// the testnet operators the repo holds, the dev keyring derived with the current derivation
 /// (`to_seed()` and `//Name`, plus the bare development phrase), and the pinned legacy dev keys
@@ -1827,32 +1825,28 @@ mod tests {
         }
     }
 
-    /// The pinned legacy constants equal the golden file the generator wrote at the audit base
-    /// (Hacken WP2 F-2026-20777, decision 7). Nothing is re-derived: the set is static.
+    /// The pinned legacy set rejects on its own, with no derived entries: the bare development
+    /// phrase's BABE and GRANDPA keys and a legacy account are refused as "pinned legacy dev key"
+    /// (Hacken WP2 F-2026-20777, decision 7; review round 1). The bare phrase has no junction,
+    /// so its keys are the same before and after the #13 derivation change.
     #[test]
-    fn pinned_legacy_dev_keys_match_the_golden_file() {
-        let golden: serde_json::Value =
-            serde_json::from_str(include_str!("genesis_config_presets/legacy_dev_keys.json"))
-                .unwrap();
-        let list = |name: &str| -> Vec<String> {
-            golden[name]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect()
-        };
-        let consts =
-            |set: &[[u8; 32]]| -> Vec<String> { set.iter().map(|b| hex_encode(b)).collect() };
+    fn the_pinned_set_alone_rejects_the_bare_dev_phrase_and_a_legacy_account() {
+        let pinned_only = ForbiddenKeys { entries: vec![] };
+        let phrase = sp_core::crypto::DEV_PHRASE;
         assert_eq!(
-            consts(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS),
-            list("babe_key_digests")
+            pinned_only.babe(&babe_authority_from_seed(phrase)),
+            Some("pinned legacy dev key")
         );
         assert_eq!(
-            consts(legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS),
-            list("grandpa_key_digests")
+            pinned_only.grandpa(&grandpa_authority_from_seed(phrase)),
+            Some("pinned legacy dev key")
         );
-        assert_eq!(consts(legacy_dev_keys::LEGACY_ACCOUNTS), list("accounts"));
+        let legacy = AccountId::from(legacy_dev_keys::LEGACY_ACCOUNTS[0]);
+        assert_eq!(pinned_only.account(&legacy), Some("pinned legacy dev key"));
+        assert_eq!(
+            pinned_only.account(&tx_account_from_seed(phrase)),
+            Some("pinned legacy dev key")
+        );
     }
 
     /// The bare development phrase's account from the report is pinned.
