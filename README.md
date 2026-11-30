@@ -178,6 +178,11 @@ capabilities:
 - RPC Server: A remote procedure call (RPC) server is used to interact with
   Substrate nodes.
 
+  The node does not serve the BABE RPC (`babe_epochAuthorship`, Hacken WP2
+  F-2026-20585): with hybrid keys it re-derives the key for every slot of the
+  epoch. Tools that call it get "method not found"; read the epoch's
+  authorities from runtime storage (`Babe.Authorities`) instead.
+
 There are several files in the `node` directory. Take special note of the
 following:
 
