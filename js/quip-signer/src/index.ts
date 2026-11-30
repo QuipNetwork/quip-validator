@@ -2,8 +2,15 @@ import type { Signer, SignerResult } from '@polkadot/api/types';
 import type { SignerPayloadRaw } from '@polkadot/types/types';
 import type { HexString } from '@polkadot/util/types';
 
-import { hexToU8a, u8aToHex } from '@polkadot/util';
-import { blake2AsU8a, decodeAddress, encodeAddress } from '@polkadot/util-crypto';
+import {
+  hexToU8a,
+  U8A_WRAP_POSTFIX,
+  U8A_WRAP_PREFIX,
+  u8aConcatStrict,
+  u8aIsWrapped,
+  u8aToHex
+} from '@polkadot/util';
+import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 
 type MaybePromise<T> = T | Promise<T>;
 type Unsubscribe = () => void;
@@ -136,7 +143,15 @@ export interface QuipWasmCrypto {
   accountIdFromPublic: (publicHex: string) => MaybePromise<string>;
   publicFromSeed: (seedHex: string) => MaybePromise<string>;
   seedFromMnemonic?: (secretUri: string) => MaybePromise<string>;
+  /** Raw-message signing: signs the bytes as given. */
   signPayloadFromSeed: (seedHex: string, payloadHex: string) => MaybePromise<string>;
+  /** Extrinsic signing: applies the runtime's rule (blake2-256 above 256 bytes) in Rust. */
+  signExtrinsicPayloadFromSeed: (seedHex: string, payloadHex: string) => MaybePromise<string>;
+  verifyExtrinsicEnvelope: (
+    payloadHex: string,
+    envelopeHex: string,
+    accountIdHex: string
+  ) => MaybePromise<boolean>;
   verifyEnvelope?: (
     payloadHex: string,
     envelopeHex: string,
@@ -144,8 +159,24 @@ export interface QuipWasmCrypto {
   ) => MaybePromise<boolean>;
 }
 
+/**
+ * What a signing request is (Hacken WP2 F-2026-20489):
+ * - `payload`: a SCALE-encoded extrinsic payload. The provider applies the runtime's signing
+ *   rule (`blake2_256` above 256 bytes) before signing.
+ * - `bytes`: a message the signer has already wrapped as `<Bytes>…</Bytes>`. The provider signs
+ *   it verbatim, at any length.
+ */
+export type QuipSignRequestKind = 'payload' | 'bytes';
+
+export interface QuipSignRequest {
+  address: string;
+  kind: QuipSignRequestKind;
+  /** The original, unhashed request data (hex). Hashing, if any, happens in the provider. */
+  dataHex: string;
+}
+
 export interface QuipSecretProvider {
-  signPayload: (address: string, payloadHex: string) => Promise<string>;
+  sign: (request: QuipSignRequest) => Promise<string>;
 }
 
 export interface QuipInjectedAccount {
@@ -201,26 +232,25 @@ interface InjectedWeb3Global {
   injectedWeb3?: Record<string, QuipInjectedProvider>;
 }
 
-// Substrate signs `SignedPayload::using_encoded`, which blake2-256-hashes the
-// SCALE-encoded payload when it is longer than 256 bytes and otherwise signs it
-// verbatim (see substrate `generic::SignedPayload`). The signer must reproduce
-// this rule so the H4 signature is computed over the exact bytes the runtime
-// verifies.
-const MAX_UNHASHED_PAYLOAD_LEN = 256;
+/**
+ * A `payload` request of this many bytes or fewer is refused (normative, Hacken WP2
+ * F-2026-20525). Every real signed payload is longer: the minimum, a 2-byte call, is 79 bytes
+ * on this runtime (implicit extension data; a 3-byte `remark` gives 80, pinned by a runtime
+ * test).
+ * Shorter data is something else: a 32-byte hash, a 36-byte proof of possession or a 49-byte
+ * BABE seal message, and signing it as a payload could forge a seal or an equivocation.
+ */
+export const MAX_REFUSED_PAYLOAD_LEN = 64;
 
 /**
- * Returns the exact message bytes (as hex) that the runtime signs for a payload.
- *
- * `data` is the SCALE-encoded `ExtrinsicPayload` produced by polkadot-js's
- * `SignerPayload.toRaw()` (method un-prefixed). Long payloads are blake2-256
- * hashed to match `SignedPayload::using_encoded`.
+ * Wraps a message as `<Bytes>…</Bytes>`, unless it is already `<Bytes>`-wrapped (idempotent).
+ * Unlike polkadot-js's `u8aWrapBytes`, an Ethereum-prefixed message (`\x19Ethereum Signed
+ * Message:\n…`) is wrapped too, so every message the provider signs starts with `<` (0x3c).
  */
-export function messageToSign (dataHex: string): string {
-  const data = decodeHex('raw signing payload', dataHex);
-
-  return data.length > MAX_UNHASHED_PAYLOAD_LEN
-    ? u8aToHex(blake2AsU8a(data, 256))
-    : u8aToHex(data);
+function wrapMessage (data: Uint8Array): Uint8Array {
+  return u8aIsWrapped(data, false)
+    ? data
+    : u8aConcatStrict([U8A_WRAP_PREFIX, data, U8A_WRAP_POSTFIX]);
 }
 
 export class QuipSigner implements Signer {
@@ -235,12 +265,37 @@ export class QuipSigner implements Signer {
   // needs no metadata-aware registry to reconstruct them. `SignerPayloadJSON`
   // has no raw-bytes field, so a `signPayload` implementation cannot sign
   // without rebuilding the payload from a registry.
-  public async signRaw ({ address, data }: SignerPayloadRaw): Promise<SignerResult> {
+  //
+  // `type` decides what is signed (Hacken WP2 F-2026-20489): `payload` follows the extrinsic
+  // rule; `bytes` (a message) is wrapped here as `<Bytes>…</Bytes>` (`wrapMessage`: idempotent
+  // for `<Bytes>` input, and an Ethereum-prefixed message is wrapped too) and signed verbatim,
+  // so a message request can never produce a transaction signature. A missing or unknown
+  // `type` is refused.
+  public async signRaw ({ address, data, type }: SignerPayloadRaw): Promise<SignerResult> {
     const id = nextResultId();
     accountIdFromAddress(address);
     decodeHex('raw signing payload', data);
 
-    const signature = await this.#provider.signPayload(address, messageToSign(data));
+    let request: QuipSignRequest;
+
+    if (type === 'payload') {
+      const length = hexToU8a(data).length;
+
+      if (length <= MAX_REFUSED_PAYLOAD_LEN) {
+        throw new Error(
+          `Refusing a ${length}-byte payload: a transaction payload is longer than ` +
+          `${MAX_REFUSED_PAYLOAD_LEN} bytes`
+        );
+      }
+
+      request = { address, dataHex: data, kind: 'payload' };
+    } else if (type === 'bytes') {
+      request = { address, dataHex: u8aToHex(wrapMessage(hexToU8a(data))), kind: 'bytes' };
+    } else {
+      throw new Error(`Unsupported signRaw type ${String(type)}: expected 'payload' or 'bytes'`);
+    }
+
+    const signature = await this.#provider.sign(request);
     decodeHex('hybrid signature envelope', signature, QUIP_ENVELOPE_LEN);
 
     return {
@@ -337,9 +392,18 @@ export class DevSeedProvider implements QuipSecretProvider {
     return this.importSeed(name, seedHex, genesisHash);
   }
 
-  public async signPayload(address: string, payloadHex: string): Promise<string> {
+  /**
+   * Signs a request: a `payload` with the WASM extrinsic export (the runtime's rule, applied
+   * once, in Rust; Hacken WP2 F-2026-20584), `bytes` verbatim with the raw export. The
+   * self-check verifies the envelope with the matching verify.
+   */
+  public async sign({ address, dataHex, kind }: QuipSignRequest): Promise<string> {
     const accountIdHex = accountIdFromAddress(address);
-    decodeHex('message to sign', payloadHex);
+    decodeHex('request data', dataHex);
+
+    if (kind !== 'payload' && kind !== 'bytes') {
+      throw new Error(`Unsupported sign request kind ${String(kind)}`);
+    }
 
     const seedHex = this.#seedsByAccountId.get(accountIdHex);
 
@@ -347,14 +411,22 @@ export class DevSeedProvider implements QuipSecretProvider {
       throw new Error(`No Quip seed registered for ${address}`);
     }
 
-    if (!this.#wasm.verifyEnvelope) {
-      throw new Error('verifyEnvelope is not available in the supplied Quip WASM module');
+    let envelopeHex: string;
+    let isValid: boolean;
+
+    if (kind === 'payload') {
+      envelopeHex = await this.#wasm.signExtrinsicPayloadFromSeed(seedHex, dataHex);
+      decodeHex('hybrid signature envelope', envelopeHex, QUIP_ENVELOPE_LEN);
+      isValid = await this.#wasm.verifyExtrinsicEnvelope(dataHex, envelopeHex, accountIdHex);
+    } else {
+      if (!this.#wasm.verifyEnvelope) {
+        throw new Error('verifyEnvelope is not available in the supplied Quip WASM module');
+      }
+
+      envelopeHex = await this.#wasm.signPayloadFromSeed(seedHex, dataHex);
+      decodeHex('hybrid signature envelope', envelopeHex, QUIP_ENVELOPE_LEN);
+      isValid = await this.#wasm.verifyEnvelope(dataHex, envelopeHex, accountIdHex);
     }
-
-    const envelopeHex = await this.#wasm.signPayloadFromSeed(seedHex, payloadHex);
-    decodeHex('hybrid signature envelope', envelopeHex, QUIP_ENVELOPE_LEN);
-
-    const isValid = await this.#wasm.verifyEnvelope(payloadHex, envelopeHex, accountIdHex);
 
     if (!isValid) {
       throw new Error(`Quip WASM returned an invalid signature envelope for ${address}`);
@@ -404,15 +476,3 @@ export function injectQuip(options: QuipInjectionOptions): void {
   };
 }
 
-export async function verifySignedPayload(
-  wasm: QuipWasmCrypto,
-  payloadHex: string,
-  envelopeHex: string,
-  accountIdHex: string
-): Promise<boolean> {
-  if (!wasm.verifyEnvelope) {
-    throw new Error('verifyEnvelope is not available in the supplied Quip WASM module');
-  }
-
-  return wasm.verifyEnvelope(payloadHex, envelopeHex, accountIdHex);
-}

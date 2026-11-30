@@ -9493,8 +9493,10 @@ version = "0.1.0"
 dependencies = [
  "bip39",
  "blake2 0.10.6",
+ "fn-dsa",
  "parity-scale-codec",
  "pqhybridsign",
+ "schnorrkel",
  "substrate-bip39 0.6.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "zeroize",
 ]

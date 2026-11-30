@@ -37,7 +37,7 @@ pub mod secret_uri;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
-use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};
+use quip_transaction_crypto_core::{account_id_from_public_array, HybridTxSignatureBytes};
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -76,7 +76,10 @@ pub fn account_id_from_public(public: &HybridPublic) -> DerivedAccountId {
     // implements both `AsRef<[u8]>` and `AsRef<InnerPublic>`, so the bare
     // `public.as_ref()` is ambiguous; we explicitly select the byte slice.
     let pub_bytes: &[u8] = public.as_ref();
-    DerivedAccountId::new(account_id_from_public_bytes(pub_bytes))
+    let pub_bytes: &[u8; quip_transaction_crypto_core::HYBRID_PUBLIC_LEN] = pub_bytes
+        .try_into()
+        .expect("an H4 public key is 929 bytes; qed");
+    DerivedAccountId::new(account_id_from_public_array(pub_bytes))
 }
 
 /// Signer identity wrapper for runtime transaction verification.
@@ -217,8 +220,8 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        master_seed_from_mnemonic, master_seed_from_secret_uri, public_key_from_seed,
-        sign_payload_from_seed,
+        account_id_from_public_bytes, master_seed_from_mnemonic, master_seed_from_secret_uri,
+        public_key_from_seed, sign_payload_from_seed,
     };
 
     const TEST_PHRASE: &str =
@@ -291,6 +294,17 @@ mod tests {
         assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
     }
 
+    /// An empty `///` password gives the same seed in core and in the SDK (Hacken WP2
+    /// F-2026-20513: core and node parse SURIs in parity).
+    #[test]
+    fn empty_secret_uri_password_matches_substrate_from_string() {
+        let uri = format!("{TEST_PHRASE}///");
+        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
+        assert_eq!(Some(core_seed), substrate_seed);
+        assert_eq!(core_seed, master_seed_from_secret_uri(TEST_PHRASE).unwrap());
+    }
+
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");
@@ -314,8 +328,38 @@ mod tests {
         assert_eq!(pair.public().encode(), public);
         assert_eq!(
             account_id_from_public(&pair.public()).as_ref(),
-            account_id_from_public_bytes(&public)
+            account_id_from_public_bytes(&public).unwrap()
         );
+    }
+
+    /// Core's accept/reject of public key bytes equals the SDK's `to_suite_public` on the same
+    /// inputs, so the two rules cannot drift (Hacken WP2 F-2026-20516). The sr25519 identity is
+    /// not compared here: core refuses it (#11's rule), and the SDK pin refuses it only from
+    /// repin A on (#11, V6), which adds the case to this test.
+    #[test]
+    fn core_account_check_matches_sdk_to_suite_public() {
+        let valid = HybridPair::from_string("//Alice", None)
+            .unwrap()
+            .public()
+            .encode();
+        let mut bad_pq = valid.clone();
+        bad_pq[32] = 0;
+        let mut not_a_point = valid.clone();
+        not_a_point[..32].fill(0xff);
+        let mut other_bad_pq = valid.clone();
+        other_bad_pq[32..].fill(0xff);
+        for (label, bytes) in [
+            ("valid", valid),
+            ("FN-DSA header", bad_pq),
+            ("sr25519 not a point", not_a_point),
+            ("FN-DSA body", other_bad_pq),
+        ] {
+            let core = account_id_from_public_bytes(&bytes).is_ok();
+            let sdk = <HybridPublic as sp_core::crypto::ByteArray>::from_slice(&bytes)
+                .map(|public| public.to_suite_public().is_ok())
+                .unwrap_or(false);
+            assert_eq!(core, sdk, "{label}");
+        }
     }
 
     #[test]
