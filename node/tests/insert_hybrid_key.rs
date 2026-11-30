@@ -19,6 +19,11 @@ const PHRASE: &str = "legal winner thank year wave sausage worth useful legal wi
 const PASSWORD: &str = "Tr0ub4dor-hunter2";
 
 const SCHEMES: [&str; 2] = ["hybrid-babe-h444", "hybrid-grandpa-h244"];
+const TEST_CHAIN: &str = if cfg!(quip_local_v2_genesis) {
+    "local-v2"
+} else {
+    "dev"
+};
 
 /// A fresh, empty directory under the system temp dir, removed on drop so
 /// no SURI file or keystore is left behind.
@@ -56,7 +61,8 @@ fn insert_with(scheme: &str, suri: &str, base_path: &Path, extra: &[&str]) -> Ou
     Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
         .args([
             "insert-hybrid-key",
-            "--dev",
+            "--chain",
+            TEST_CHAIN,
             "--scheme",
             scheme,
             "--suri",
@@ -178,7 +184,7 @@ fn a_well_formed_suri_file_is_inserted() {
 
 /// The keystore file names under `base`: `<key type hex><public key hex>`.
 fn keystore_entries(base: &Path) -> Vec<String> {
-    let keystore = base.join("chains").join("dev").join("keystore");
+    let keystore = base.join("chains").join(TEST_CHAIN).join("keystore");
     let mut names: Vec<String> = std::fs::read_dir(&keystore)
         .unwrap_or_else(|e| panic!("read {}: {e}", keystore.display()))
         .map(|entry| {
@@ -251,7 +257,7 @@ fn a_key_inserted_under_a_keystore_password_loads_with_it() {
             String::from_utf8_lossy(&out.stderr)
         );
         let keystore = LocalKeystore::open(
-            base.join("chains").join("dev").join("keystore"),
+            base.join("chains").join(TEST_CHAIN).join("keystore"),
             Some(SecretString::new(KEYSTORE_PASSWORD.to_owned())),
         )
         .expect("open keystore");
@@ -309,7 +315,7 @@ fn a_suri_password_and_a_keystore_password_together_are_refused() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains("own `///` password"), "{scheme}: {stderr}");
             assert!(echoed(&out).is_empty(), "{scheme}: {:?}", echoed(&out));
-            let keystore = base.join("chains").join("dev").join("keystore");
+            let keystore = base.join("chains").join(TEST_CHAIN).join("keystore");
             let entries = std::fs::read_dir(&keystore).map(|d| d.count()).unwrap_or(0);
             assert_eq!(entries, 0, "{scheme}: nothing may be written");
 
@@ -357,7 +363,7 @@ fn a_password_file_is_read_verbatim_including_its_newline() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let keystore_dir = base.join("chains").join("dev").join("keystore");
+    let keystore_dir = base.join("chains").join(TEST_CHAIN).join("keystore");
     let open = |password: &str| {
         LocalKeystore::open(&keystore_dir, Some(SecretString::new(password.to_owned())))
             .expect("open keystore")

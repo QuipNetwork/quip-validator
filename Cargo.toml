@@ -161,6 +161,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(enable_alloc_error_handler)',
   'cfg(fuzzing)',
   'cfg(ignore_flaky_test)',
+  'cfg(quip_local_v2_genesis)',
   'cfg(substrate_runtime)',
 ] }
 

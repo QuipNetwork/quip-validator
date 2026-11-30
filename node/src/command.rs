@@ -36,6 +36,15 @@ impl SubstrateCli for Cli {
         2017
     }
 
+    #[cfg(quip_local_v2_genesis)]
+    fn load_spec(&self, id: &str) -> Result<Box<dyn sc_service::ChainSpec>, String> {
+        if id != quip_protocol_runtime::genesis_config_presets::LOCAL_V2_PRESET {
+            return Err("This local devnet binary requires --chain local-v2".into());
+        }
+        Ok(Box::new(chain_spec::local_v2_chain_spec()?))
+    }
+
+    #[cfg(not(quip_local_v2_genesis))]
     fn load_spec(&self, id: &str) -> Result<Box<dyn sc_service::ChainSpec>, String> {
         let spec = match id {
             "dev" => chain_spec::development_chain_spec()?,
@@ -50,6 +59,9 @@ impl SubstrateCli for Cli {
             path => chain_spec::ChainSpec::from_json_file(std::path::PathBuf::from(path))?,
         };
 
+        if spec.id() == "local-v2" {
+            return Err("The local-v2 chain requires the local v2 node build".into());
+        }
         Ok(Box::new(spec))
     }
 }
@@ -240,6 +252,7 @@ mod tests {
     use super::*;
     use clap::Parser as _;
     use sc_cli::SubstrateCli;
+    #[cfg(not(quip_local_v2_genesis))]
     use sp_runtime::{
         traits::{Block as _, Hash as _, HashingFor},
         BuildStorage,
@@ -251,6 +264,7 @@ mod tests {
             .expect("--dev should be valid CLI syntax");
     }
 
+    #[cfg(not(quip_local_v2_genesis))]
     #[test]
     fn local_chain_specs_are_available() {
         assert!(chain_spec::development_chain_spec().is_ok());
@@ -259,6 +273,7 @@ mod tests {
         assert!(chain_spec::validator_rehearsal_chain_spec().is_ok());
     }
 
+    #[cfg(not(quip_local_v2_genesis))]
     #[test]
     fn testnet_chain_spec_is_available() {
         assert!(chain_spec::quip_testnet_chain_spec().is_ok());
@@ -271,6 +286,7 @@ mod tests {
         assert_eq!(cli.run.shared_params.chain_id(false), "");
     }
 
+    #[cfg(not(quip_local_v2_genesis))]
     #[test]
     fn live_aliases_load_the_pinned_genesis_and_metadata() {
         type NodeBlock = quip_protocol_runtime::opaque::Block;
@@ -334,6 +350,25 @@ mod tests {
             );
             assert_eq!(genesis_hash(storage), expected_hash, "alias: {alias}");
         }
+    }
+
+    #[cfg(quip_local_v2_genesis)]
+    #[test]
+    fn local_v2_binary_loads_only_its_embedded_genesis() {
+        let cli = Cli::try_parse_from(["quip-network-node"]).unwrap();
+        for id in [
+            "",
+            "dev",
+            "local",
+            "quip-testnet",
+            "chain-specs/quip-testnet.json",
+        ] {
+            assert!(cli.load_spec(id).is_err(), "unexpected chain: {id}");
+        }
+        let spec = cli.load_spec("local-v2").unwrap();
+        assert_eq!(spec.id(), "local-v2");
+        assert_eq!(spec.protocol_id(), Some("quip-local-v2"));
+        assert!(spec.build_storage().is_ok());
     }
 
     #[test]

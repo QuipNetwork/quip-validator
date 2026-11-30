@@ -9,9 +9,8 @@
 //!
 //! The H4 suite itself (the `sr25519 + FN-DSA-512` keygen / sign / verify logic,
 //! message framing, and seed derivation) is **not** reimplemented here. It uses
-//! the shared, `sp`-free [`pqhybridsign::composite_delta`] implementation
-//! with [`pqhybridsign::SrFn512`], which the runtime wrapper also uses — so browser
-//! and runtime signing remain byte-identical by construction.
+//! the shared [`pqhybridsign::SrFn512`] suite. The local-v2 build selects
+//! the key-bound v2 transcript for both the standalone signers and the runtime.
 //!
 //! What stays quip-specific and lives here: account-id derivation
 //! (`quip-account-v1`), the SCALE transaction-signature envelope, and the
@@ -186,7 +185,11 @@ impl HybridTxSignatureBytes {
         let Ok(wire_len) = validate_signature_padding(&self.signature) else {
             return false;
         };
-        composite_delta::verify::<SrFn512>(
+        #[cfg(not(quip_local_v2_genesis))]
+        use composite_delta::verify;
+        #[cfg(quip_local_v2_genesis)]
+        use pqhybridsign::composite_v2::verify_delta as verify;
+        verify::<SrFn512>(
             &self.public,
             message,
             SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
@@ -417,14 +420,29 @@ fn sign_payload_with_arrays(
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
     let mut signature = [0u8; HYBRID_SIGNATURE_LEN];
+    #[cfg(quip_local_v2_genesis)]
+    let wire_len = {
+        use pqhybridsign::composite_v2::{delta_signing_key, sign_delta};
+        let mut scratch = [0; HYBRID_PUBLIC_LEN];
+        let key = delta_signing_key::<SrFn512>(secret, public, &mut scratch)
+            .map_err(|_| HybridTxCryptoError::InvalidSecretKey)?;
+        sign_delta(
+            &key,
+            payload,
+            SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
+            b"",
+            &mut signature,
+        )
+    };
+    #[cfg(not(quip_local_v2_genesis))]
     let wire_len = composite_delta::sign_deterministic::<SrFn512>(
         secret,
         payload,
         SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
         b"",
         &mut signature,
-    )
-    .map_err(|_| HybridTxCryptoError::SigningFailed)?;
+    );
+    let wire_len = wire_len.map_err(|_| HybridTxCryptoError::SigningFailed)?;
     if wire_len != signature_wire_len(&signature) {
         return Err(HybridTxCryptoError::SigningFailed);
     }
@@ -490,6 +508,32 @@ mod tests {
         let envelope = sign_payload_from_seed(&[7u8; 32], b"quip-message").unwrap();
         assert!(envelope.verify(b"quip-message"));
         assert!(!envelope.verify(b"wrong-message"));
+    }
+
+    #[cfg(quip_local_v2_genesis)]
+    #[test]
+    fn local_v2_signer_rejects_v1_and_mismatched_key_material() {
+        let mut secret = [0; HYBRID_SECRET_LEN];
+        let mut public = [0; HYBRID_PUBLIC_LEN];
+        composite_delta::keypair_from_seed::<SrFn512>(&[7; 32], &mut secret, &mut public).unwrap();
+        let message = b"local devnet authorization";
+        let mut legacy = [0; HYBRID_SIGNATURE_LEN];
+        composite_delta::sign_deterministic::<SrFn512>(
+            &secret,
+            message,
+            SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
+            b"",
+            &mut legacy,
+        )
+        .unwrap();
+        assert!(!HybridTxSignatureBytes::new(&public, &legacy)
+            .unwrap()
+            .verify(message));
+        let other_public = public_key_from_seed(&[8; 32]).unwrap();
+        assert_eq!(
+            sign_payload_from_secret(&secret, &other_public, message),
+            Err(HybridTxCryptoError::InvalidSecretKey)
+        );
     }
 
     #[test]

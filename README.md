@@ -23,6 +23,40 @@ fresh chain database, re-insert the H4 BABE and H2 GRANDPA keys, and sync from
 the new genesis; old signed extrinsics are incompatible (`transaction_version`
 is 7).
 
+### Fresh local devnet with v2 hybrid signatures
+
+The `local-v2` chain starts with Alice as its sole authority. Its genesis
+runtime requires key-bound v2 signatures on H4 signed transactions, H4 BABE
+block seals and H2 GRANDPA votes. The local node accepts only `--chain local-v2`.
+
+Use adjacent QPA-05 checkouts of `polkadot-sdk` and `pqhybridsign`, Python
+3.11+ and the node build prerequisites. The SDK checkout must include the
+`quip_local_v2_genesis` change to Substrate's hybrid `Pair`. The build
+script accepts `--sdk PATH` and `--library PATH` for other checkout layouts.
+Run these commands from the validator repository on Linux or macOS.
+
+```sh
+rustup target add --toolchain 1.95.0 wasm32v1-none
+rustup component add --toolchain 1.95.0 rust-src
+python3 scripts/build-local-v2.py
+node=target/local-v2/quip-network-node
+data=$(mktemp -d)
+"$node" key generate-node-key --chain local-v2 --base-path "$data"
+"$node" --chain local-v2 --base-path "$data" --alice --validator --force-authoring \
+  --listen-addr /ip4/127.0.0.1/tcp/0 --reserved-only --no-mdns --no-telemetry --no-prometheus
+```
+
+Use the same binary and data directory to resume that chain. For a local client
+using the library bindings, select signature version `v2`, the H4 suite and
+context `quip/substrate-pair-signature/v1` on the usual Substrate signing
+payload. The context string is shared across versions. To compile Quip's
+standalone signer bindings with the devnet policy, use the same script.
+
+```sh
+python3 scripts/build-local-v2.py -- build --locked -p quip-transaction-crypto-wasm --target wasm32-unknown-unknown
+python3 scripts/build-local-v2.py -- build --locked --manifest-path crates/transaction-crypto-py/Cargo.toml
+```
+
 ## Getting Started
 
 Depending on your operating system and Rust version, there might be additional

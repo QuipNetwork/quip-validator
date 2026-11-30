@@ -59,11 +59,24 @@ fn assert_public(name: &str, seed: &[u8]) {
 
 fn assert_envelope(seed_name: &str, seed: &[u8], msg_name: &str, msg: &[u8]) {
     let envelope = sign_payload_from_seed(seed, msg).expect("signing");
-    assert_eq!(
-        to_hex(&envelope.encode_envelope()),
-        lookup(&format!("{seed_name}_{msg_name}_envelope")),
-        "{seed_name}/{msg_name}: signature envelope drifted from H4 golden bytes"
-    );
+    let legacy = lookup(&format!("{seed_name}_{msg_name}_envelope"));
+    assert!(envelope.verify(msg));
+    if cfg!(quip_local_v2_genesis) {
+        use quip_transaction_crypto_core::HybridTxSignatureBytes;
+        let bytes: Vec<u8> = (0..legacy.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&legacy[i..i + 2], 16).unwrap())
+            .collect();
+        assert!(!HybridTxSignatureBytes::decode_envelope(&bytes)
+            .unwrap()
+            .verify(msg));
+    } else {
+        assert_eq!(
+            to_hex(&envelope.encode_envelope()),
+            legacy,
+            "{seed_name}/{msg_name}"
+        );
+    }
 }
 
 #[test]
@@ -127,5 +140,22 @@ fn transaction_core_matches_pqhybridsign_h4() {
 
     let envelope = sign_payload_from_seed(&seed, message).unwrap();
     assert_eq!(envelope.public.as_slice(), direct_public);
+    #[cfg(quip_local_v2_genesis)]
+    {
+        use pqhybridsign::composite_v2::{delta_signing_key_from_secret, sign_delta};
+        let mut recovered_public = vec![0; SrFn512::PUBLIC_KEY_LEN];
+        let key = delta_signing_key_from_secret::<SrFn512>(&direct_secret, &mut recovered_public)
+            .unwrap();
+        assert_eq!(recovered_public, direct_public);
+        direct_signature.fill(0);
+        sign_delta(
+            &key,
+            message,
+            SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
+            b"",
+            &mut direct_signature,
+        )
+        .unwrap();
+    }
     assert_eq!(envelope.signature, direct_signature);
 }

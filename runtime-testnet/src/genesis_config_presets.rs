@@ -42,6 +42,12 @@ use sp_keyring::Ed25519Keyring;
 use sp_keyring::Sr25519Keyring;
 
 pub const LOCAL_THREE_VALIDATOR_RUNTIME_PRESET: &str = "local_three_validator";
+
+/// Alice-only genesis with v2 required for every ordinary hybrid authorization.
+#[cfg(quip_local_v2_genesis)]
+pub const LOCAL_V2_PRESET: &str = "local-v2";
+#[cfg(quip_local_v2_genesis)]
+const _: () = assert!(quip_crypto_primitives::substrate::LOCAL_V2_GENESIS);
 pub const REHEARSAL_RUNTIME_PRESET: &str = "validator_rehearsal";
 
 /// Identifier for the historical public testnet policy preset, kept for auditing.
@@ -1087,6 +1093,8 @@ fn refuse_preset_export(reason: String) -> ! {
 /// Provides the JSON representation of predefined genesis config for given `id`.
 pub fn get_preset(id: &PresetId) -> Option<Vec<u8>> {
     let patch = match id.as_ref() {
+        #[cfg(quip_local_v2_genesis)]
+        LOCAL_V2_PRESET => development_config_genesis(),
         sp_genesis_builder::DEV_RUNTIME_PRESET => development_config_genesis(),
         sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET => local_config_genesis(),
         LOCAL_THREE_VALIDATOR_RUNTIME_PRESET => local_three_validator_config_genesis(),
@@ -1109,6 +1117,8 @@ pub fn get_preset(id: &PresetId) -> Option<Vec<u8>> {
 /// List of supported presets.
 pub fn preset_names() -> Vec<PresetId> {
     vec![
+        #[cfg(quip_local_v2_genesis)]
+        PresetId::from(LOCAL_V2_PRESET),
         PresetId::from(sp_genesis_builder::DEV_RUNTIME_PRESET),
         PresetId::from(sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET),
         PresetId::from(LOCAL_THREE_VALIDATOR_RUNTIME_PRESET),

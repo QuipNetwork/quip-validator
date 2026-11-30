@@ -7,6 +7,9 @@ homepage.workspace = true
 repository.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 pqhybridsign = { workspace = true, features = ["quip-hd"] }
 blake2.workspace = true
