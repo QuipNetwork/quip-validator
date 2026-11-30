@@ -1032,6 +1032,8 @@ pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
 /// (Hacken WP2 F-2026-20542, decision 6). Export is blocked until set. They must be fresh: no
 /// key or stash of the live testnet, the dev keyring, the bare development phrase or the pinned
 /// legacy keys. Once filled in they join the forbidden set of later networks (mainnet).
+/// Append-only: a later relaunch adds a new constant (and forbids these keys too); it never
+/// overwrites this one, so the keys of every earlier network stay forbidden.
 pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
 
 /// The release-time inputs of the testnet relaunch; each blocks export while unset.
