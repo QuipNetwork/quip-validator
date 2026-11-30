@@ -70,3 +70,14 @@ def test_invalid_mnemonic_raises() -> None:
 def test_verify_rejects_malformed_envelope() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.verify_envelope(b"payload", b"too-short", bytes(32))
+
+
+def test_verify_rejects_an_envelope_with_a_trailing_byte() -> None:
+    """A valid envelope plus one byte is refused, not verified (Hacken WP2 F-2026-20515)."""
+    seed = quip_signer.seed_from_mnemonic(HEX_SEED)
+    account = quip_signer.account_id_from_public(quip_signer.public_from_seed(seed))
+    envelope = quip_signer.sign_payload_from_seed(seed, b"quip-message")
+    assert quip_signer.verify_envelope(b"quip-message", envelope, account)
+    with pytest.raises(quip_signer.QuipSignerError):
+        quip_signer.verify_envelope(b"quip-message", envelope + b"\x00", account)
+

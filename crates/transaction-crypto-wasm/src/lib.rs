@@ -150,6 +150,20 @@ mod tests {
         assert!(!verify_envelope_impl("0x77726f6e67", &envelope, &account).unwrap());
     }
 
+    /// The export returns the decoder's error for a padded envelope (Hacken WP2 F-2026-20515).
+    #[test]
+    fn verify_envelope_refuses_a_trailing_byte() {
+        let public = public_from_seed_impl(SEED_HEX).unwrap();
+        let account = account_id_from_public_impl(&public).unwrap();
+        let envelope = sign_payload_from_seed_impl(SEED_HEX, PAYLOAD_HEX).unwrap();
+        let padded = format!("{envelope}00");
+        let err = verify_envelope_impl(PAYLOAD_HEX, &padded, &account).unwrap_err();
+        assert!(
+            err.contains("invalid envelope") && err.contains("InvalidLength"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn account_id_rejects_non_hex_public() {
         assert!(account_id_from_public_impl("not-hex").is_err());
