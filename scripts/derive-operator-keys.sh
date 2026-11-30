@@ -97,12 +97,13 @@ echo "[3/3] deriving hybrid BABE/GRANDPA/TX public material..."
 # parent script then proceeds to awk-parse an empty/garbage `derive_output`
 # and prints the misleading "failed to parse" error instead of the real
 # cargo/build error).
+# stderr is not captured: the example prints a fixed reason (never the mnemonic), and
+# relaying the captured output would print whatever the tool echoes (Hacken WP2 F-2026-20493).
 if ! derive_output=$(cd "${repo_root}/crates/transaction-crypto" &&
 	cargo run --release --quiet \
 		--example derive_genesis_keys --features std \
-		-- "$mnemonic" 2>&1); then
-	echo "derive_genesis_keys failed:" >&2
-	printf '%s\n' "$derive_output" >&2
+		-- "$mnemonic"); then
+	echo "derive_genesis_keys failed (see the reason above; the secret URI is not shown)" >&2
 	exit 70
 fi
 babe_pub=$(printf '%s\n' "$derive_output" |

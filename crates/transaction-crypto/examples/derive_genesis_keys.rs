@@ -14,7 +14,10 @@
 use codec::Encode;
 use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
 use quip_transaction_crypto::account_id_from_public;
-use sp_core::{crypto::Ss58Codec, Pair as _};
+use sp_core::{
+    crypto::{SecretStringError, Ss58Codec},
+    Pair as _,
+};
 
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -38,16 +41,20 @@ fn main() {
         }
     };
 
-    // Surface `SecretStringError` text to the operator instead of panicking
-    // with a backtrace — this binary's only caller is `scripts/derive-operator-keys.sh`,
-    // which captures stderr and shows it as the failure reason. A clean
-    // message ("invalid checksum") is far more actionable than a panic trace.
+    // Reject a bad SURI with a fixed reason. `SecretStringError`'s Debug and Display can
+    // carry the whole input (the mnemonic), so they are never printed (Hacken WP2 F-2026-20493).
     let babe = sr25519_fndsa512::Pair::from_string(&uri, None).unwrap_or_else(|e| {
-        eprintln!("invalid SURI for hybrid-babe-h444: {e:?}");
+        eprintln!(
+            "invalid SURI for hybrid-babe-h444: {}; the secret URI is not shown",
+            reason(&e)
+        );
         std::process::exit(2);
     });
     let grandpa = ed25519_fndsa512::Pair::from_string(&uri, None).unwrap_or_else(|e| {
-        eprintln!("invalid SURI for hybrid-grandpa-h244: {e:?}");
+        eprintln!(
+            "invalid SURI for hybrid-grandpa-h244: {}; the secret URI is not shown",
+            reason(&e)
+        );
         std::process::exit(2);
     });
 
@@ -62,4 +69,38 @@ fn main() {
     println!("grandpa_pub     = 0x{}", hex(grandpa_pub.as_ref()));
     println!("tx_account_ss58 = {}", tx_account.to_ss58check());
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
+}
+
+/// The shared fixed-wording table (`quip_transaction_crypto::secret_uri`).
+fn reason(error: &SecretStringError) -> &'static str {
+    quip_transaction_crypto::secret_uri::rejection_reason(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PHRASE: &str = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+
+    /// Rejected SURIs whose error Debug/Display used to carry the whole input.
+    #[test]
+    fn rejected_suris_are_refused_without_echoing_them() {
+        let rejected = [
+            format!("\"{PHRASE}\""),
+            format!("{PHRASE}\n"),
+            format!("\u{feff}{PHRASE}"),
+            format!("{PHRASE}///Tr0ub4dor-hunter2\nx"),
+            "bottom drive obey lake curtain smoke basket hold race lonely fit bottom".to_owned(),
+        ];
+        for suri in rejected {
+            let err = sr25519_fndsa512::Pair::from_string(&suri, None)
+                .err()
+                .expect("the SURI must be rejected");
+            let text = reason(&err);
+            assert!(!text.is_empty());
+            for word in PHRASE.split(' ').chain(["Tr0ub4dor-hunter2"]) {
+                assert!(!text.contains(word), "reason echoes {word:?}: {text}");
+            }
+        }
+    }
 }
