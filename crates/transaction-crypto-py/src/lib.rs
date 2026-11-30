@@ -15,9 +15,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use quip_transaction_crypto_core::{
-    account_id_from_public_bytes, master_seed_from_secret_uri, public_key_from_seed,
-    sign_payload_from_seed as core_sign_payload_from_seed, HybridTxCryptoError,
-    HybridTxSignatureBytes, HYBRID_PUBLIC_LEN,
+    account_id_from_public_bytes, checked_account_id_from_public, master_seed_from_secret_uri,
+    public_key_from_seed, sign_payload_from_seed as core_sign_payload_from_seed,
+    HybridTxCryptoError, HybridTxSignatureBytes, HYBRID_PUBLIC_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -50,13 +50,8 @@ fn public_from_seed<'py>(py: Python<'py>, seed: &[u8]) -> PyResult<Bound<'py, Py
 /// Derives the compact 32-byte Quip account id from serialized H4 public bytes.
 #[pyfunction]
 fn account_id_from_public<'py>(py: Python<'py>, public: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-    if public.len() != HYBRID_PUBLIC_LEN {
-        return Err(QuipSignerError::new_err(format!(
-            "expected {HYBRID_PUBLIC_LEN}-byte H4 public key, got {}",
-            public.len()
-        )));
-    }
-    Ok(PyBytes::new(py, &account_id_from_public_bytes(public)))
+    let account_id = checked_account_id_from_public(public).map_err(map_err)?;
+    Ok(PyBytes::new(py, &account_id))
 }
 
 /// Derives the 32-byte H4 master seed from a limited secret URI.

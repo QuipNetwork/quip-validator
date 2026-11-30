@@ -470,15 +470,53 @@ fn resolved_launch_at(value: Option<u64>, name: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+fn babe_public_is_valid(babe: &BabeId) -> bool {
+    AsRef::<HybridBabePublic>::as_ref(babe)
+        .to_suite_public()
+        .is_ok()
+}
+
+/// Custom chain specs may supply active or future authorities without going
+/// through a preset or submitting a session ownership proof (QPA-02).
+pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
+    use frame_support::traits::BuildGenesisConfig;
+
+    let config: RuntimeGenesisConfig =
+        serde_json::from_slice(json).map_err(|e| format!("Invalid JSON blob: {e}"))?;
+    for (field, entries) in [
+        ("session.keys", &config.session.keys),
+        (
+            "session.nonAuthorityKeys",
+            &config.session.non_authority_keys,
+        ),
+    ] {
+        if let Some(index) = entries
+            .iter()
+            .position(|(_, _, keys)| !babe_public_is_valid(&keys.0.babe))
+        {
+            return Err(format!("Invalid BABE public key in {field}[{index}]"));
+        }
+    }
+    if let Some(index) = config
+        .babe
+        .authorities
+        .iter()
+        .position(|(key, _)| !babe_public_is_valid(key))
+    {
+        return Err(format!(
+            "Invalid BABE public key in babe.authorities[{index}]"
+        ));
+    }
+    config.build();
+    Ok(())
+}
+
 /// G-002 (GregoAI wp-2): a session key whose classical half is a degenerate
 /// point (the sr25519 identity, a small-order ed25519 point) signs for anyone,
 /// so the SDK fork's `Public::to_suite_public` refuses it, and every
 /// verification surface with it. Genesis must not commit to such a key.
 fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
-    if AsRef::<HybridBabePublic>::as_ref(babe)
-        .to_suite_public()
-        .is_err()
-    {
+    if !babe_public_is_valid(babe) {
         return Err("BABE key");
     }
     if AsRef::<HybridGrandpaPublic>::as_ref(grandpa)
@@ -1085,7 +1123,6 @@ pub fn preset_names() -> Vec<PresetId> {
 mod tests {
     use super::*;
     use codec::Encode;
-    use frame_support::genesis_builder_helper::build_state;
 
     /// Pinned hex of `tx_account_from_seed("//Alice")`. Acts as a canary for
     /// silent changes to `quip_transaction_crypto::ACCOUNT_ID_DOMAIN` or the
@@ -1152,8 +1189,7 @@ mod tests {
         merge_json(&mut full, patch);
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(bytes)
-                .expect("genesis preset builds storage without panic");
+            build_state(&bytes).expect("genesis preset builds storage without panic");
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1458,7 +1494,7 @@ mod tests {
         assert_eq!(keys.len(), validator_count as usize);
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id
@@ -1833,6 +1869,40 @@ mod tests {
     #[test]
     fn mainnet_rejects_cross_network_stash() {
         assert_mainnet_network_key_collisions_rejected(0);
+    }
+
+    #[test]
+    fn qpa02_genesis_checks_babe_authorities_before_writing_storage() {
+        use codec::Decode;
+
+        let (account, babe, grandpa) = quip_testnet_authorities().remove(0);
+        let mut public = babe.to_raw_vec();
+        for prefix in [[0; 32], [0xff; 32]] {
+            public[..32].copy_from_slice(&prefix);
+            let invalid_babe: BabeId = HybridBabePublic::from_slice(&public).unwrap().into();
+            let session = serde_json::json!([[account, account, { "babe": invalid_babe, "grandpa": grandpa }]]);
+            for (pallet, field, entries) in [
+                ("session", "keys", session.clone()),
+                ("session", "nonAuthorityKeys", session),
+                (
+                    "babe",
+                    "authorities",
+                    serde_json::json!([[invalid_babe, 1]]),
+                ),
+            ] {
+                let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+                config[pallet][field] = entries;
+                // Call the runtime API without storage. Rejection must precede any pallet writes.
+                let json = serde_json::to_vec(&config).unwrap();
+                let output =
+                    crate::apis::api::dispatch("GenesisBuilder_build_state", &json.encode())
+                        .unwrap();
+                assert_eq!(
+                    sp_genesis_builder::Result::decode(&mut output.as_slice()).unwrap(),
+                    Err(format!("Invalid BABE public key in {pallet}.{field}[0]")),
+                );
+            }
+        }
     }
 
     #[test]

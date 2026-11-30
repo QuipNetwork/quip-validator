@@ -43,6 +43,11 @@ here.
   degenerate (G-002): the sr25519 identity, or a small-order ed25519 point. This
   covers the mainnet and relaunch inputs and the live testnet preset. It runs
   the SDK's own check, and the live testnet preset is byte-for-byte unchanged.
+- For QPA-02, both runtimes also check H4 BABE keys supplied in a custom
+  genesis configuration. An invalid key in `session.keys`,
+  `session.nonAuthorityKeys`, or `babe.authorities` stops the build before
+  any genesis storage is written. On a running chain, `Session.set_keys`
+  checks the BABE ownership proof before replacing a registered key.
 - The dev, local, local3 and rehearsal presets carry QUIP HD keys, and their
   genesis hashes change. The live testnet spec (`chain-specs/quip-testnet.json`,
   SHA-256 `0aeeddaf…ad4`) does not change.
@@ -65,6 +70,13 @@ here.
     `"<mnemonic>///<pw>"` there too; the bare mnemonic gives a different
     account.
 - `spec_version` stays at 120 on this branch; see the blockers.
+
+The Python and browser account-ID functions and the Rust expanded-key signer
+reject H4 public keys whose sr25519 component is the identity or fails to
+decode. Prebuilt raw specs supply storage directly and require a separate
+key check. For an existing deployment, inventory active, queued and registered
+future BABE keys at a recorded finalized block and rotate any affected keys
+before activation.
 
 ## SDK fork (QuipNetwork/polkadot-sdk, `grego/audit-wp2/hybrid-keys`)
 

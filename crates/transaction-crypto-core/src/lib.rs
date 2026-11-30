@@ -30,6 +30,7 @@ use codec::{Decode, DecodeWithMemTracking, Encode};
 use pqhybridsign::composite_delta;
 use pqhybridsign::quip_hd::{self, HybridSuite};
 use pqhybridsign::suite::DeltaSuite;
+use pqhybridsign::{classical::Sr25519, component::ClassicalScheme};
 use pqhybridsign::{SrFn512, MIN_FALCON512_SIG_LEN};
 use zeroize::Zeroize;
 
@@ -39,7 +40,7 @@ const MASTER_SEED_LEN: usize = 32;
 const SIGNER_SUITE: HybridSuite = HybridSuite::SrFn512;
 const CLASSICAL_SIGNATURE_LEN: usize = 64;
 /// The sr25519 half at the front of an H4 public key.
-const CLASSICAL_PUBLIC_LEN: usize = 32;
+const CLASSICAL_PUBLIC_LEN: usize = Sr25519::PUBLIC_KEY_LEN;
 const DELTA_LEN: usize = 1;
 const MIN_HYBRID_SIGNATURE_LEN: usize = CLASSICAL_SIGNATURE_LEN + DELTA_LEN + MIN_FALCON512_SIG_LEN;
 
@@ -141,20 +142,19 @@ fn validate_signature_padding(signature: &[u8; HYBRID_SIGNATURE_LEN]) -> HybridR
     Ok(wire_len)
 }
 
-/// G-002 (GregoAI wp-2): the sr25519 half of an H4 public key must not be the
-/// Ristretto identity.
-///
-/// For `A = identity`, schnorrkel's check `R == s·B - k·A` becomes `R == s·B`,
-/// so `R = B, s = 1` verifies every message without a secret, and the
-/// post-quantum half signs a message that depends only on the suite label,
-/// context and payload. Such a key is post-quantum only while it claims to be
-/// hybrid. Ristretto is a prime-order group and its encoding is canonical, so
-/// the identity is the only degenerate point and `[0; 32]` its only encoding.
-/// Every other encoding schnorrkel rejects is refused by the suite's verify.
-/// This matches the SDK fork's `sr25519_public_is_valid` (quip crypto-core
-/// `suite/classical_key.rs`).
-fn classical_public_is_valid(public: &[u8; HYBRID_PUBLIC_LEN]) -> bool {
-    public[..CLASSICAL_PUBLIC_LEN] != [0u8; CLASSICAL_PUBLIC_LEN]
+/// Check the H4 length and admit its sr25519 component using the pinned library.
+fn check_sr25519_public(public: &[u8]) -> HybridResult<&[u8; HYBRID_PUBLIC_LEN]> {
+    let key: &[u8; HYBRID_PUBLIC_LEN] =
+        public
+            .try_into()
+            .map_err(|_| HybridTxCryptoError::InvalidLength {
+                expected: HYBRID_PUBLIC_LEN,
+                actual: public.len(),
+            })?;
+    if !Sr25519::public_key_is_valid(&key[..CLASSICAL_PUBLIC_LEN]) {
+        return Err(HybridTxCryptoError::InvalidPublicKey);
+    }
+    Ok(key)
 }
 
 /// Bytes-level transaction signature envelope.
@@ -165,7 +165,7 @@ pub struct HybridTxSignatureBytes {
 }
 
 impl HybridTxSignatureBytes {
-    /// Creates a bytes-level envelope after validating the input lengths and encodings.
+    /// Checks field lengths and signature padding. Call `verify` before trusting the key.
     pub fn new(public: &[u8], signature: &[u8]) -> HybridResult<Self> {
         let public = exact_array(public)?;
         let signature = exact_array(signature)?;
@@ -184,7 +184,9 @@ impl HybridTxSignatureBytes {
     /// A public key whose sr25519 half is the Ristretto identity is refused
     /// (G-002), as the SDK fork's `Public::to_suite_public` refuses it.
     pub fn verify(&self, message: &[u8]) -> bool {
-        if !classical_public_is_valid(&self.public) {
+        // Skip PQ verification for the canonical identity. The suite also checks
+        // the decoded sr25519 point during signature verification.
+        if self.public[..CLASSICAL_PUBLIC_LEN] == [0; CLASSICAL_PUBLIC_LEN] {
             return false;
         }
         let Ok(wire_len) = validate_signature_padding(&self.signature) else {
@@ -214,7 +216,8 @@ impl HybridTxSignatureBytes {
     }
 }
 
-/// Derives the compact Quip account id from serialized H4 public bytes.
+/// Hashes the supplied bytes using the Quip account-id domain.
+/// Use [`checked_account_id_from_public`] when importing an external key.
 pub fn account_id_from_public_bytes(public: &[u8]) -> [u8; ACCOUNT_ID_LEN] {
     let mut hasher = Blake2bVar::new(ACCOUNT_ID_LEN).expect("32-byte Blake2 output is valid");
     hasher.update(ACCOUNT_ID_DOMAIN);
@@ -225,6 +228,11 @@ pub fn account_id_from_public_bytes(public: &[u8]) -> [u8; ACCOUNT_ID_LEN] {
         .finalize_variable(&mut out)
         .expect("output length matches buffer");
     out
+}
+
+/// Derives an account id after checking the H4 length and sr25519 public key.
+pub fn checked_account_id_from_public(public: &[u8]) -> HybridResult<[u8; ACCOUNT_ID_LEN]> {
+    Ok(account_id_from_public_bytes(check_sr25519_public(public)?))
 }
 
 /// Derives serialized H4 public bytes from a 32-byte H4 master seed.
@@ -396,9 +404,9 @@ pub fn sign_payload_from_secret(
     public: &[u8],
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
+    let public = check_sr25519_public(public)?;
     let mut secret = exact_array::<HYBRID_SECRET_LEN>(secret)?;
-    let public = exact_array::<HYBRID_PUBLIC_LEN>(public)?;
-    let result = sign_payload_with_arrays(&secret, &public, payload);
+    let result = sign_payload_with_arrays(&secret, public, payload);
     secret.zeroize();
     result
 }
@@ -458,6 +466,23 @@ mod tests {
             account_id_from_public_bytes(alice.as_ref()),
             account_id_from_public_bytes(bob.as_ref())
         );
+    }
+
+    #[test]
+    fn qpa02_expanded_key_signing_checks_the_supplied_sr25519_key() {
+        let mut public = [0; HYBRID_PUBLIC_LEN];
+        let mut secret = [0; HYBRID_SECRET_LEN];
+        composite_delta::keypair_from_seed::<SrFn512>(&[7; 32], &mut secret, &mut public).unwrap();
+        assert!(sign_payload_from_secret(&secret, &public, b"quip")
+            .unwrap()
+            .verify(b"quip"));
+        for prefix in [[0; CLASSICAL_PUBLIC_LEN], [0xff; CLASSICAL_PUBLIC_LEN]] {
+            public[..CLASSICAL_PUBLIC_LEN].copy_from_slice(&prefix);
+            assert_eq!(
+                sign_payload_from_secret(&secret, &public, b"quip"),
+                Err(HybridTxCryptoError::InvalidPublicKey)
+            );
+        }
     }
 
     #[test]

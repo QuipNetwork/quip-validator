@@ -5,7 +5,7 @@
 //! signers.
 
 use quip_transaction_crypto_core::{
-    account_id_from_public_bytes, master_seed_from_secret_uri, public_key_from_seed,
+    checked_account_id_from_public, master_seed_from_secret_uri, public_key_from_seed,
     sign_payload_from_seed as core_sign_payload_from_seed, HybridTxSignatureBytes, ACCOUNT_ID_LEN,
 };
 use wasm_bindgen::prelude::*;
@@ -44,7 +44,9 @@ fn public_from_seed_impl(seed_hex: &str) -> Result<String, String> {
 fn account_id_from_public_impl(public_hex: &str) -> Result<String, String> {
     let public = decode_hex("public", public_hex)?;
 
-    Ok(encode_hex(account_id_from_public_bytes(&public)))
+    checked_account_id_from_public(&public)
+        .map(encode_hex)
+        .map_err(|error| error.to_string())
 }
 
 fn seed_from_mnemonic_impl(secret_uri: &str) -> Result<String, String> {
@@ -155,6 +157,19 @@ mod tests {
     #[test]
     fn account_id_rejects_non_hex_public() {
         assert!(account_id_from_public_impl("not-hex").is_err());
+    }
+
+    #[test]
+    fn qpa02_account_id_checks_the_supplied_h4_public_key() {
+        let mut public = decode_hex("public", &public_from_seed_impl(SEED_HEX).unwrap()).unwrap();
+        for prefix in [[0; 32], [0xff; 32]] {
+            public[..32].copy_from_slice(&prefix);
+            assert_eq!(
+                account_id_from_public_impl(&encode_hex(&public)).unwrap_err(),
+                "invalid hybrid public key"
+            );
+        }
+        assert!(account_id_from_public_impl("0x00").is_err());
     }
 
     const TEST_PHRASE: &str =

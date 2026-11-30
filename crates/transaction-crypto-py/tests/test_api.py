@@ -41,6 +41,13 @@ def test_hybrid_signer_class() -> None:
     assert signer.sign(b"x") == quip_signer.sign_payload_from_seed(seed, b"x")
 
 
+@pytest.mark.parametrize("prefix", [bytes(32), bytes([0xff]) * 32])
+def test_account_id_rejects_invalid_sr25519_key(prefix: bytes) -> None:
+    public = quip_signer.public_from_seed(bytes([7]) * 32)
+    with pytest.raises(quip_signer.QuipSignerError, match="invalid hybrid public key"):
+        quip_signer.account_id_from_public(prefix + public[32:])
+
+
 def test_from_seed_requires_32_bytes() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.HybridSigner.from_seed(bytes([1]) * 31)
