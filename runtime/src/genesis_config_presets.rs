@@ -2059,6 +2059,61 @@ mod tests {
         }
     }
 
+    /// #9's helper refuses a genesis session key with a degenerate classical half, now that SDK
+    /// repin A refuses it in `to_suite_public` (Hacken WP2 F-2026-20494, decision 11 item 3).
+    #[test]
+    fn genesis_refuses_a_degenerate_classical_half() {
+        use sp_core::crypto::ByteArray;
+        let babe = babe_authority_from_seed("//Alice");
+        let grandpa = grandpa_authority_from_seed("//Alice");
+        let with_classical = |key: &[u8], classical: [u8; 32]| {
+            let mut bytes = key.to_vec();
+            bytes[..32].copy_from_slice(&classical);
+            bytes
+        };
+        let grandpa_with = |classical: [u8; 32]| {
+            GrandpaId::from_slice(&with_classical(grandpa.as_slice(), classical)).unwrap()
+        };
+        assert_eq!(session_keys_are_valid(&babe, &grandpa), Ok(()));
+
+        // H4: the sr25519 half is the Ristretto identity (32 zero bytes).
+        let babe_identity = BabeId::from_slice(&with_classical(babe.as_slice(), [0; 32])).unwrap();
+        assert_eq!(
+            session_keys_are_valid(&babe_identity, &grandpa),
+            Err("BABE key")
+        );
+        let alice = tx_account_from_seed("//Alice");
+        let refused = validate_session_keys(&[(alice, babe_identity, grandpa.clone())]);
+        assert_eq!(
+            refused,
+            Err("genesis blocked: Validator 1 BABE key does not decode for its scheme".into())
+        );
+
+        // H2: the ed25519 identity (y = 1), a small-order point.
+        let mut ed25519_identity = [0u8; 32];
+        ed25519_identity[0] = 1;
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(ed25519_identity)),
+            Err("GRANDPA key")
+        );
+
+        // H2: y = p + 3 is a non-canonical encoding of a point that is not small-order
+        // (ZIP-215 decodes it); its canonical twin y = 3 is accepted.
+        let mut canonical = [0u8; 32];
+        canonical[0] = 3;
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[0] = 0xf0;
+        non_canonical[31] = 0x7f;
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(canonical)),
+            Ok(())
+        );
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(non_canonical)),
+            Err("GRANDPA key")
+        );
+    }
+
     /// The bare development phrase's account from the report is pinned.
     #[test]
     fn the_reports_bare_dev_phrase_account_is_pinned() {
