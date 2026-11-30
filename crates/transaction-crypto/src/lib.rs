@@ -376,8 +376,7 @@ mod tests {
 
     /// Core's accept/reject of public key bytes equals the SDK's `to_suite_public` on the same
     /// inputs, so the two rules cannot drift (Hacken WP2 F-2026-20516). The sr25519 identity is
-    /// not compared here: core refuses it (#11's rule), and the SDK pin refuses it only from
-    /// repin A on (#11, V6), which adds the case to this test.
+    /// compared since SDK repin A, which refuses it (#11, F-2026-20494).
     #[test]
     fn core_account_check_matches_sdk_to_suite_public() {
         let valid = HybridPair::from_string("//Alice", None)
@@ -390,8 +389,11 @@ mod tests {
         not_a_point[..32].fill(0xff);
         let mut other_bad_pq = valid.clone();
         other_bad_pq[32..].fill(0xff);
+        let mut identity = valid.clone();
+        identity[..32].fill(0);
         for (label, bytes) in [
             ("valid", valid),
+            ("sr25519 identity", identity),
             ("FN-DSA header", bad_pq),
             ("sr25519 not a point", not_a_point),
             ("FN-DSA body", other_bad_pq),
