@@ -3,8 +3,10 @@ import type { SignerPayloadRaw } from '@polkadot/types/types';
 import { readFileSync } from 'node:fs';
 
 import { GenericExtrinsicSignatureV4 } from '@polkadot/types';
-import { hexToU8a, u8aToHex } from '@polkadot/util';
+import { hexToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util';
 import { blake2AsU8a, encodeAddress } from '@polkadot/util-crypto';
+
+import type { QuipSignRequest } from '../src/index.js';
 
 import {
   DevSeedProvider,
@@ -37,8 +39,12 @@ function bytesHex(length: number, value: number): string {
   return u8aToHex(new Uint8Array(length).fill(value));
 }
 
-function raw(address: string, data: string): SignerPayloadRaw {
-  return { address, data, type: 'bytes' };
+function raw(
+  address: string,
+  data: string,
+  type: SignerPayloadRaw['type'] = 'payload'
+): SignerPayloadRaw {
+  return { address, data, type };
 }
 
 interface SigningFixture {
@@ -123,10 +129,10 @@ for (const length of [255, 256, 257]) {
   assert(messageToSign(payload) === expected, `${length}-byte payload rule drifted`);
 }
 
-const messages: string[] = [];
+const requests: QuipSignRequest[] = [];
 const signer = new QuipSigner({
-  signPayload: async (_address, payloadHex) => {
-    messages.push(payloadHex);
+  sign: async (request) => {
+    requests.push(request);
 
     return envelope;
   }
@@ -139,8 +145,15 @@ const [firstResult, secondResult] = await Promise.all([
 ]);
 
 assert(firstResult.id < secondResult.id, 'signer result ids must follow request order');
-assert(messages[0] === messageToSign(firstPayload), 'long payload was not hashed before signing');
-assert(messages[1] === secondPayload, 'short payload was not signed verbatim');
+// The signer passes the original, unhashed payload; the provider applies the hash rule.
+assert(
+  requests[0].kind === 'payload' && requests[0].dataHex === firstPayload,
+  'payload request did not reach the provider unhashed'
+);
+assert(
+  requests[1].kind === 'payload' && requests[1].dataHex === secondPayload,
+  'short payload request did not reach the provider unchanged'
+);
 assert(hexToU8a(firstResult.signature).length === QUIP_ENVELOPE_LEN, 'envelope length drifted');
 assert(firstResult.signature === envelope, 'signer must return the raw envelope without a variant byte');
 
@@ -165,16 +178,26 @@ const { provider } = await DevSeedProvider.fromSeeds(wasm, [{ name: 'fixture', s
 
 assert(provider.hasAccount(address), 'known account was not registered');
 assert(provider.hasAccount(alternatePrefixAddress), 'seed lookup must be independent of SS58 prefix');
-assert(await provider.signPayload(alternatePrefixAddress, secondPayload) === envelope, 'known account did not sign');
+assert(await provider.sign({ address: alternatePrefixAddress, dataHex: secondPayload, kind: 'payload' }) === envelope, 'known account did not sign');
 
 await rejects(
-  () => provider.signPayload(encodeAddress(new Uint8Array(32).fill(0x24), 42), secondPayload),
+  () => provider.sign({
+    address: encodeAddress(new Uint8Array(32).fill(0x24), 42),
+    dataHex: secondPayload,
+    kind: 'payload'
+  }),
   /No Quip seed registered/u
 );
-await rejects(() => provider.signPayload('not-an-address', secondPayload), /Malformed Quip SS58 address/u);
+await rejects(
+  () => provider.sign({ address: 'not-an-address', dataHex: secondPayload, kind: 'payload' }),
+  /Malformed Quip SS58 address/u
+);
 
 verifyResult = false;
-await rejects(() => provider.signPayload(address, secondPayload), /invalid signature envelope/u);
+await rejects(
+  () => provider.sign({ address, dataHex: secondPayload, kind: 'payload' }),
+  /invalid signature envelope/u
+);
 
 const { provider: missingVerifyProvider } = await DevSeedProvider.fromSeeds(
   {
@@ -185,7 +208,7 @@ const { provider: missingVerifyProvider } = await DevSeedProvider.fromSeeds(
   [{ name: 'fixture', seedHex }]
 );
 await rejects(
-  () => missingVerifyProvider.signPayload(address, secondPayload),
+  () => missingVerifyProvider.sign({ address, dataHex: secondPayload, kind: 'payload' }),
   /verifyEnvelope is not available/u
 );
 
@@ -284,6 +307,122 @@ for (const fixtureCase of fixture.payloadBoundaryCases) {
       fixture.accountIdHex
     ),
     `${fixtureCase.length}-byte generated WASM envelope did not verify`
+  );
+}
+
+
+// --- Hacken WP2 F-2026-20489: request kinds -------------------------------------------------
+
+const BYTES_PREFIX = u8aToHex(new TextEncoder().encode('<Bytes>'));
+const BYTES_SUFFIX = u8aToHex(new TextEncoder().encode('</Bytes>')).slice(2);
+// The highest pallet index in `runtime/src/lib.rs` (`#[runtime::pallet_index(32)]`). A call's
+// first byte is its pallet index, so a message starting with `<` (0x3c = 60) is never a call.
+const HIGHEST_PALLET_INDEX = 32;
+
+{
+  const kindRequests: QuipSignRequest[] = [];
+  const kindSigner = new QuipSigner({
+    sign: async (request) => {
+      kindRequests.push(request);
+
+      return envelope;
+    }
+  });
+  const transferPayload = fixture.rawSigningPayloadHex;
+
+  // A `bytes` request is wrapped inside the signer and passed as `bytes`.
+  await kindSigner.signRaw(raw(address, transferPayload, 'bytes'));
+  const wrapped = kindRequests[0];
+
+  assert(wrapped.kind === 'bytes', 'bytes request reached the provider as a payload');
+  assert(wrapped.dataHex.startsWith(BYTES_PREFIX), 'bytes request was not wrapped');
+  assert(wrapped.dataHex.endsWith(BYTES_SUFFIX), 'wrapped message must end with </Bytes>');
+  assert(hexToU8a(wrapped.dataHex)[0] === 0x3c, 'wrapped message must start with 0x3c');
+  assert(0x3c > HIGHEST_PALLET_INDEX, 'a pallet index reaches 0x3c: <Bytes> could be a call');
+  assert(wrapped.dataHex !== messageToSign(transferPayload), 'bytes request signs the tx rule');
+
+  // Wrapping is idempotent: an already wrapped message is passed unchanged.
+  await kindSigner.signRaw(raw(address, wrapped.dataHex, 'bytes'));
+  assert(kindRequests[1].dataHex === wrapped.dataHex, 'wrapping is not idempotent');
+
+  // An Ethereum-prefixed message is wrapped too (polkadot-js's u8aWrapBytes leaves it as is,
+  // starting with 0x19), so every message the provider signs starts with 0x3c.
+  const ethereumMessage = u8aToHex(new Uint8Array([
+    ...new TextEncoder().encode('\x19Ethereum Signed Message:\n'),
+    ...hexToU8a(transferPayload)
+  ]));
+  await kindSigner.signRaw(raw(address, ethereumMessage, 'bytes'));
+  const ethereumWrapped = kindRequests[2].dataHex;
+
+  assert(ethereumWrapped.startsWith(BYTES_PREFIX), 'an Ethereum-prefixed message was not wrapped');
+  assert(ethereumWrapped.endsWith(BYTES_SUFFIX), 'an Ethereum-prefixed message was not wrapped');
+  assert(hexToU8a(ethereumWrapped)[0] === 0x3c, 'every signed message must start with 0x3c');
+
+  // A missing or unknown type is refused.
+  await rejects(
+    () => kindSigner.signRaw({ address, data: transferPayload } as SignerPayloadRaw),
+    /Unsupported signRaw type/u
+  );
+  await rejects(
+    () => kindSigner.signRaw({ address, data: transferPayload, type: 'json' } as unknown as SignerPayloadRaw),
+    /Unsupported signRaw type/u
+  );
+}
+
+{
+  // A `bytes` request is signed verbatim at any length (no 256-byte hashing).
+  const signed: string[] = [];
+  const verbatimWasm = {
+    accountIdFromPublic: async () => accountIdHex,
+    publicFromSeed: async () => publicHex,
+    signPayloadFromSeed: async (_seed: string, payloadHex: string) => {
+      signed.push(payloadHex);
+
+      return envelope;
+    },
+    verifyEnvelope: async () => true
+  };
+  const { provider: verbatimProvider } = await DevSeedProvider.fromSeeds(
+    verbatimWasm,
+    [{ name: 'fixture', seedHex }]
+  );
+  const longMessage = u8aToHex(u8aWrapBytes(new Uint8Array(300).fill(9)));
+
+  await verbatimProvider.sign({ address, dataHex: longMessage, kind: 'bytes' });
+  assert(signed[0] === longMessage, 'a long bytes request was hashed');
+  await verbatimProvider.sign({ address, dataHex: bytesHex(300, 9), kind: 'payload' });
+  assert(signed[1] === messageToSign(bytesHex(300, 9)), 'a long payload was not hashed');
+}
+
+{
+  // End to end with the real WASM: a `bytes` request whose data is a real transfer payload
+  // never yields a signature the runtime accepts for that payload; the `payload` request does.
+  const seed = (JSON.parse(readFileSync(
+    new URL('../../../../runtime/tests/fixtures/hybrid-signing.json', import.meta.url),
+    'utf8'
+  )) as { seedHex: string }).seedHex;
+  const { accounts, provider: realProvider } = await DevSeedProvider.fromSeeds(
+    {
+      accountIdFromPublic: generatedWasm.accountIdFromPublic,
+      publicFromSeed: generatedWasm.publicFromSeed,
+      signPayloadFromSeed: generatedWasm.signPayloadFromSeed,
+      verifyEnvelope: generatedWasm.verifyEnvelope
+    },
+    [{ name: 'fixture', seedHex: seed }]
+  );
+  const realSigner = new QuipSigner(realProvider);
+  const transfer = fixture.rawSigningPayloadHex;
+  const runtimeMessage = messageToSign(transfer);
+  const asBytes = await realSigner.signRaw(raw(accounts[0].address, transfer, 'bytes'));
+  const asPayload = await realSigner.signRaw(raw(accounts[0].address, transfer, 'payload'));
+
+  assert(
+    !generatedWasm.verifyEnvelope(runtimeMessage, asBytes.signature, fixture.accountIdHex),
+    'a bytes request produced a signature the runtime accepts as a transaction'
+  );
+  assert(
+    generatedWasm.verifyEnvelope(runtimeMessage, asPayload.signature, fixture.accountIdHex),
+    'a payload request did not produce a valid transaction signature'
   );
 }
 
