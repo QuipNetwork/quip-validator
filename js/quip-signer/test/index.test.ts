@@ -345,6 +345,19 @@ const HIGHEST_PALLET_INDEX = 32;
   await kindSigner.signRaw(raw(address, wrapped.dataHex, 'bytes'));
   assert(kindRequests[1].dataHex === wrapped.dataHex, 'wrapping is not idempotent');
 
+  // An Ethereum-prefixed message is wrapped too (polkadot-js's u8aWrapBytes leaves it as is,
+  // starting with 0x19), so every message the provider signs starts with 0x3c.
+  const ethereumMessage = u8aToHex(new Uint8Array([
+    ...new TextEncoder().encode('\x19Ethereum Signed Message:\n'),
+    ...hexToU8a(transferPayload)
+  ]));
+  await kindSigner.signRaw(raw(address, ethereumMessage, 'bytes'));
+  const ethereumWrapped = kindRequests[2].dataHex;
+
+  assert(ethereumWrapped.startsWith(BYTES_PREFIX), 'an Ethereum-prefixed message was not wrapped');
+  assert(ethereumWrapped.endsWith(BYTES_SUFFIX), 'an Ethereum-prefixed message was not wrapped');
+  assert(hexToU8a(ethereumWrapped)[0] === 0x3c, 'every signed message must start with 0x3c');
+
   // A missing or unknown type is refused.
   await rejects(
     () => kindSigner.signRaw({ address, data: transferPayload } as SignerPayloadRaw),

@@ -62,10 +62,12 @@ signer needs no metadata-aware registry. `signRaw` dispatches on the request's
 - `payload`: a transaction. The provider reproduces substrate's
   `SignedPayload::using_encoded` rule (blake2-256 the payload when it exceeds 256
   bytes, otherwise sign verbatim) and signs with H4.
-- `bytes`: a message. The signer wraps it as `<Bytes>…</Bytes>` (idempotently, as
-  the polkadot-js extension does) and the provider signs the wrapped bytes
-  verbatim, at any length. A wrapped message starts with `<` (0x3c), above every
-  pallet index, so it can never be a transaction payload.
+- `bytes`: a message. The signer wraps it as `<Bytes>…</Bytes>` unless it is
+  already `<Bytes>`-wrapped, and the provider signs the wrapped bytes verbatim, at
+  any length. Unlike polkadot-js's `u8aWrapBytes`, an Ethereum-prefixed message
+  (`\x19Ethereum Signed Message:\n…`) is wrapped too. So every message the
+  provider signs starts with `<` (0x3c), above every pallet index, and can never
+  be a transaction payload.
 - anything else, or no `type`, is refused.
 
 A `QuipSecretProvider` receives `{ address, kind, dataHex }` with the original,

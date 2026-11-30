@@ -2,7 +2,14 @@ import type { Signer, SignerResult } from '@polkadot/api/types';
 import type { SignerPayloadRaw } from '@polkadot/types/types';
 import type { HexString } from '@polkadot/util/types';
 
-import { hexToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util';
+import {
+  hexToU8a,
+  U8A_WRAP_POSTFIX,
+  U8A_WRAP_PREFIX,
+  u8aConcatStrict,
+  u8aIsWrapped,
+  u8aToHex
+} from '@polkadot/util';
 import { blake2AsU8a, decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 
 type MaybePromise<T> = T | Promise<T>;
@@ -239,6 +246,17 @@ export function messageToSign (dataHex: string): string {
     : u8aToHex(data);
 }
 
+/**
+ * Wraps a message as `<Bytes>…</Bytes>`, unless it is already `<Bytes>`-wrapped (idempotent).
+ * Unlike polkadot-js's `u8aWrapBytes`, an Ethereum-prefixed message (`\x19Ethereum Signed
+ * Message:\n…`) is wrapped too, so every message the provider signs starts with `<` (0x3c).
+ */
+function wrapMessage (data: Uint8Array): Uint8Array {
+  return u8aIsWrapped(data, false)
+    ? data
+    : u8aConcatStrict([U8A_WRAP_PREFIX, data, U8A_WRAP_POSTFIX]);
+}
+
 export class QuipSigner implements Signer {
   readonly #provider: QuipSecretProvider;
 
@@ -253,9 +271,10 @@ export class QuipSigner implements Signer {
   // without rebuilding the payload from a registry.
   //
   // `type` decides what is signed (Hacken WP2 F-2026-20489): `payload` follows the extrinsic
-  // rule; `bytes` (a message) is wrapped here as `<Bytes>…</Bytes>` (idempotent, as the
-  // polkadot-js extension does) and signed verbatim, so a message request can never produce a
-  // transaction signature. A missing or unknown `type` is refused.
+  // rule; `bytes` (a message) is wrapped here as `<Bytes>…</Bytes>` (`wrapMessage`: idempotent
+  // for `<Bytes>` input, and an Ethereum-prefixed message is wrapped too) and signed verbatim,
+  // so a message request can never produce a transaction signature. A missing or unknown
+  // `type` is refused.
   public async signRaw ({ address, data, type }: SignerPayloadRaw): Promise<SignerResult> {
     const id = nextResultId();
     accountIdFromAddress(address);
@@ -266,7 +285,7 @@ export class QuipSigner implements Signer {
     if (type === 'payload') {
       request = { address, dataHex: data, kind: 'payload' };
     } else if (type === 'bytes') {
-      request = { address, dataHex: u8aToHex(u8aWrapBytes(hexToU8a(data))), kind: 'bytes' };
+      request = { address, dataHex: u8aToHex(wrapMessage(hexToU8a(data))), kind: 'bytes' };
     } else {
       throw new Error(`Unsupported signRaw type ${String(type)}: expected 'payload' or 'bytes'`);
     }
