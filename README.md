@@ -540,6 +540,20 @@ other reuse is something only the operator can prevent: generate fresh keys for
 every network. The relaunch release runbook (outside this repo) must carry this
 rule (QUI-2563).
 
+#### Junction-derived hybrid keys changed (release note)
+
+Junction-derived hybrid keys change, in all suites (Hacken WP2 F-2026-20496).
+A hard junction (`//name`) is now applied to the parent's hybrid master seed
+with HKDF (`pqhybridsign::derive::derive_hard_junction`) for every suite,
+including the H2 GRANDPA suite. Before, H3/H4 ran sr25519 HDKD on the
+classical scalar alone and H1/H2 used ed25519 HDKD. Bare mnemonics and raw
+seeds derive the same keys as before; any key written as `phrase//junction`
+(including `//Alice`-style dev keys) is a different key now. The dev presets,
+fixtures and test seeds are regenerated; the pre-change dev keys stay
+forbidden at mainnet genesis (pinned legacy list). Insert keys with the new
+derivation; a keystore entry from before this change derives a different key
+and does not match its registered public key.
+
 #### Reverting blocks
 
 `quip-network-node revert <N>` (node stopped) removes the last `N`

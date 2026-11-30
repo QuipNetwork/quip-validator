@@ -16,8 +16,8 @@ assert(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(endpoint).hostname),
 await initWasm({ module_or_path: readFileSync(new URL('../../quip-transaction-crypto-wasm/quip_transaction_crypto_wasm_bg.wasm', import.meta.url)) });
 patchExtrinsicSignFake(GenericExtrinsicSignatureV4);
 const { accounts, provider } = await DevSeedProvider.fromSeeds(wasm, [
-  { name: 'Alice', seedHex: '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a' },
-  { name: 'Bob', seedHex: '0x398f0c28f98885e046333d4a41c19cee4c37368a9832c6502f6cfd182e2aef89' }
+  { name: 'Alice', seedHex: '0xf0ab4f280def59f215f543e6d0f18f3576c2fa7aa00660c311051417ffebd2ff' },
+  { name: 'Bob', seedHex: '0x5147a91c93ba851d639d1eb2370b037e339dba22b7acb2085bab9697ab25ed69' }
 ]);
 const [alice, bob] = accounts;
 const signer = new QuipSigner(provider);

@@ -37,7 +37,7 @@ const REPO = REPO_ROOT;
 
 const ALICE = {
   name: 'Quip Alice',
-  seedHex: '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a'
+  seedHex: '0xf0ab4f280def59f215f543e6d0f18f3576c2fa7aa00660c311051417ffebd2ff'
 };
 
 let failures = 0;
