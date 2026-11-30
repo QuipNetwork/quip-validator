@@ -360,7 +360,7 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
 
 /// Substrate's `SignedPayload::using_encoded` threshold: an encoded payload longer than this is
 /// signed as its `blake2_256` hash.
-pub const MAX_UNHASHED_PAYLOAD_LEN: usize = 256;
+const MAX_UNHASHED_PAYLOAD_LEN: usize = 256;
 
 /// The bytes the runtime verifies a transaction signature over: the SCALE-encoded payload,
 /// or its `blake2_256` hash when it is longer than [`MAX_UNHASHED_PAYLOAD_LEN`].

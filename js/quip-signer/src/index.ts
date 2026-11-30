@@ -476,15 +476,3 @@ export function injectQuip(options: QuipInjectionOptions): void {
   };
 }
 
-export async function verifySignedPayload(
-  wasm: QuipWasmCrypto,
-  payloadHex: string,
-  envelopeHex: string,
-  accountIdHex: string
-): Promise<boolean> {
-  if (!wasm.verifyEnvelope) {
-    throw new Error('verifyEnvelope is not available in the supplied Quip WASM module');
-  }
-
-  return wasm.verifyEnvelope(payloadHex, envelopeHex, accountIdHex);
-}
