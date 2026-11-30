@@ -291,6 +291,17 @@ mod tests {
         assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
     }
 
+    /// An empty `///` password gives the same seed in core and in the SDK (Hacken WP2
+    /// F-2026-20513: core and node parse SURIs in parity).
+    #[test]
+    fn empty_secret_uri_password_matches_substrate_from_string() {
+        let uri = format!("{TEST_PHRASE}///");
+        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
+        assert_eq!(Some(core_seed), substrate_seed);
+        assert_eq!(core_seed, master_seed_from_secret_uri(TEST_PHRASE).unwrap());
+    }
+
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");

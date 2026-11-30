@@ -73,6 +73,9 @@ pub enum HybridTxCryptoError {
     /// The secret URI contained `/`-prefixed derivation junctions, which the
     /// browser signer intentionally does not support.
     UnsupportedDerivationPath,
+    /// The `///password` part of the secret URI contains a line feed (`\n`, so
+    /// also `\r\n`), which sp-core's `AddressUri` refuses.
+    InvalidPassword,
 }
 
 pub type HybridResult<T> = core::result::Result<T, HybridTxCryptoError>;
@@ -193,13 +196,21 @@ pub fn master_seed_from_secret_uri(uri: &str) -> HybridResult<[u8; MASTER_SEED_L
         Some((phrase, password)) => (phrase, Some(password)),
         None => (uri, None),
     };
+    // The password follows sp-core's `AddressUri` (Hacken WP2 F-2026-20513): it runs to the end
+    // of the string and must not contain a line feed, so a trailing `\n` or `\r\n` is refused
+    // instead of silently deriving a different account. A lone `\r` is accepted, as upstream,
+    // so the node and the signers stay in parity. The phrase keeps its trimming.
+    if password.is_some_and(|password| password.contains('\n')) {
+        return Err(HybridTxCryptoError::InvalidPassword);
+    }
     let phrase = phrase.trim();
 
-    if let Some(hex) = phrase
-        .strip_prefix("0x")
-        .or_else(|| phrase.strip_prefix("0X"))
-    {
+    // A raw seed is `0x` (lower-case prefix, as `AddressUri`) and 64 hex digits of either case.
+    if let Some(hex) = phrase.strip_prefix("0x") {
         return decode_seed_hex(hex);
+    }
+    if phrase.starts_with("0X") {
+        return Err(HybridTxCryptoError::InvalidSeed);
     }
 
     if phrase.contains('/') {
@@ -468,6 +479,53 @@ mod tests {
         .unwrap();
 
         assert_eq!(seed, [7u8; MASTER_SEED_LEN]);
+    }
+
+    #[test]
+    fn secret_uri_refuses_a_line_feed_in_the_password() {
+        for suffix in ["\n", "\r\n", "\nmore"] {
+            assert_eq!(
+                master_seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}///hunter2{suffix}")),
+                Err(HybridTxCryptoError::InvalidPassword),
+                "{suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_uri_accepts_a_lone_carriage_return_in_the_password_as_upstream() {
+        let uri = alloc::format!("{TEST_PHRASE}///hunter2\r");
+        assert_eq!(
+            master_seed_from_secret_uri(&uri),
+            master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2\r"))
+        );
+    }
+
+    #[test]
+    fn secret_uri_refuses_an_upper_case_hex_prefix() {
+        assert_eq!(
+            master_seed_from_secret_uri(
+                "0X0707070707070707070707070707070707070707070707070707070707070707",
+            ),
+            Err(HybridTxCryptoError::InvalidSeed)
+        );
+    }
+
+    #[test]
+    fn secret_uri_accepts_upper_case_hex_digits() {
+        let seed = master_seed_from_secret_uri(
+            "0xABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        )
+        .unwrap();
+        assert_eq!(seed, [0xab; MASTER_SEED_LEN]);
+    }
+
+    #[test]
+    fn a_phrase_with_a_trailing_newline_and_no_password_still_derives_its_account() {
+        assert_eq!(
+            master_seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}\n")),
+            master_seed_from_secret_uri(TEST_PHRASE)
+        );
     }
 
     #[test]
