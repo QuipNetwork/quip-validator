@@ -4766,7 +4766,11 @@ mod w3_006_auto_close {
                 .saturating_add(crate::weights::solution_pruning_weight::<Test>().saturating_mul(8))
                 .saturating_add(<<Test as crate::Config>::WeightInfo>::auto_close_unsolved(
                     8,
-                ));
+                ))
+                // W3-001 rework: any finalised order may queue its commitments.
+                .saturating_add(
+                    crate::weights::commitment_cleanup_push_weight::<Test>().saturating_mul(8),
+                );
             assert!(charged.all_gte(floor), "charged {charged:?} < {floor:?}");
         });
     }
@@ -5880,6 +5884,44 @@ mod w3_001_commitments {
             commitment: H256::zero(),
         };
         assert_eq!(call.get_dispatch_info().call_weight, declared);
+    }
+
+    /// `on_idle` returns exactly what it did: the counter read; a head queued
+    /// this block costs its read; a pass costs `cleanup_commitments(n)` and
+    /// the read past its limit; an empty queue costs the counter read alone.
+    #[test]
+    fn on_idle_charges_exactly_its_reads_and_passes() {
+        let db = RocksDbWeight::get();
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(3));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            assert_eq!(
+                QuantumComputeMempool::on_idle(3, Weight::MAX),
+                db.reads(2),
+                "queued this block"
+            );
+            assert_eq!(
+                idle(Weight::MAX),
+                db.reads(2).saturating_add(pass(3)),
+                "one pass"
+            );
+            assert_eq!(commitments(id), 0);
+            assert_eq!(idle(Weight::MAX), db.reads(1), "empty queue");
+        });
+    }
+
+    /// A lazy settlement may queue the order: `claim_reward` and
+    /// `reclaim_order` declare the push.
+    #[test]
+    fn lazy_finalisation_declares_the_cleanup_push() {
+        use crate::weights::{commitment_cleanup_push_weight, lazy_finalisation_weight};
+        let push = commitment_cleanup_push_weight::<Test>();
+        assert!(push.ref_time() > 0);
+        let floor = <Test as crate::Config>::WeightInfo::finalise_expired_orders(1)
+            .saturating_add(RocksDbWeight::get().writes(1))
+            .saturating_add(push);
+        assert!(lazy_finalisation_weight::<Test>().all_gte(floor));
     }
 }
 
