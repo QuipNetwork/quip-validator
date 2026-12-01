@@ -558,7 +558,7 @@ dependencies = [
 [[package]]
 name = "pqhybridsign"
 version = "0.1.0"
-source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=5d8fc9b1aa8d485ccd7bc2e80cd26efa0197fa4e#5d8fc9b1aa8d485ccd7bc2e80cd26efa0197fa4e"
+source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=906d53d969d7cd4791fdeda0da1a5e32a3df68eb#906d53d969d7cd4791fdeda0da1a5e32a3df68eb"
 dependencies = [
  "bip39",
  "curve25519-dalek",
