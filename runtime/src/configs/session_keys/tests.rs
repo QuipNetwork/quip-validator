@@ -2,6 +2,7 @@ use super::*;
 use crate::{AccountId, Address, BoxedSessionKeys, RuntimeEvent, RuntimeOrigin, System};
 use codec::Encode;
 use frame_support::{assert_noop, assert_ok, weights::Weight};
+use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
 use sp_consensus_babe::{
     digests::{PreDigest, SecondaryPlainPreDigest},
     Slot,
@@ -29,15 +30,23 @@ fn keys(who: &AccountId) -> BoxedSessionKeys {
 }
 
 fn set(keys: BoxedSessionKeys) -> RuntimeCall {
-    use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
-    let owner = validator().encode();
+    let owner = validator();
+    let babe_proof = sr25519_fndsa512::Pair::from_string("//Alice", None)
+        .unwrap()
+        .generate_proof_of_possession(&owner.encode());
+    set_with_babe_proof(keys, &owner, babe_proof)
+}
+
+fn set_with_babe_proof(
+    keys: BoxedSessionKeys,
+    owner: &AccountId,
+    babe_proof: sr25519_fndsa512::ProofOfPossession,
+) -> RuntimeCall {
     let proof = (
-        sr25519_fndsa512::Pair::from_string("//Alice", None)
-            .unwrap()
-            .generate_proof_of_possession(&owner),
+        babe_proof,
         ed25519_fndsa512::Pair::from_string("//Alice", None)
             .unwrap()
-            .generate_proof_of_possession(&owner),
+            .generate_proof_of_possession(&owner.encode()),
     )
         .encode();
     RuntimeCall::Session(pallet_session::Call::set_keys { keys, proof })
@@ -101,6 +110,54 @@ fn qpa02_set_keys_refuses_an_identity_babe_key_and_preserves_registration() {
     });
 }
 
+#[test]
+fn qpa06_registration_requires_the_owner_and_both_babe_key_components() {
+    use sp_core::crypto::ByteArray;
+
+    ext().execute_with(|| {
+        at_offset(0);
+        let who = validator();
+        let original = keys(&who);
+        let mut babe = sr25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let proof = babe.generate_proof_of_possession(&who.encode());
+        assert_ok!(dispatch(&who, purge()));
+        assert!(!pallet_session::NextKeys::<Runtime>::contains_key(&who));
+
+        // Only the BABE proof names a different owner. The GRANDPA proof is valid for Alice.
+        let wrong_owner = babe.generate_proof_of_possession(&AccountId::new([7; 32]).encode());
+        assert_noop!(
+            dispatch(
+                &who,
+                set_with_babe_proof(original.clone(), &who, wrong_owner)
+            ),
+            pallet_session::Error::<Runtime>::InvalidProof
+        );
+        assert_ok!(dispatch(
+            &who,
+            set_with_babe_proof(original.clone(), &who, proof.clone())
+        ));
+
+        let public = original.0.babe.to_raw_vec();
+        let other = sr25519_fndsa512::Pair::from_seed(&[37; 32])
+            .public()
+            .to_raw_vec();
+        let split = sp_core::sr25519::PUBLIC_KEY_SERIALIZED_SIZE;
+        for component in [0..split, split..public.len()] {
+            let mut claimed = public.clone();
+            claimed[component.clone()].copy_from_slice(&other[component]);
+            let mut candidate = original.clone();
+            candidate.0.babe = sr25519_fndsa512::Public::from_slice(&claimed)
+                .unwrap()
+                .into();
+            assert_noop!(
+                dispatch(&who, set_with_babe_proof(candidate, &who, proof.clone())),
+                pallet_session::Error::<Runtime>::InvalidProof
+            );
+        }
+        assert_eq!(keys(&who), original);
+    });
+}
+
 fn start_block(number: u32, slot: u64) {
     let digest = PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
         authority_index: 0,
@@ -123,6 +180,64 @@ fn start_block(number: u32, slot: u64) {
         RuntimeOrigin::none(),
         slot * crate::SLOT_DURATION
     ));
+}
+
+#[test]
+fn qpa06_babe_rotation_queues_the_new_key_one_session_before_activation() {
+    ext().execute_with(|| {
+        let genesis_slot = 1_000;
+        let duration = EpochDuration::get();
+        System::set_block_number(0);
+        start_block(1, genesis_slot);
+        let who = validator();
+        let original = keys(&who);
+        let mut rotated = original.clone();
+        let mut next_pair = sr25519_fndsa512::Pair::from_seed(&[37; 32]);
+        rotated.0.babe = next_pair.public().into();
+        let proof = next_pair.generate_proof_of_possession(&who.encode());
+        let old_authorities = Babe::current_epoch().authorities;
+        let index = pallet_session::Validators::<Runtime>::get()
+            .iter()
+            .position(|validator| validator == &who)
+            .unwrap();
+        assert_eq!(old_authorities[index].0, original.0.babe);
+        let mut new_authorities = old_authorities.clone();
+        new_authorities[index].0 = rotated.0.babe.clone();
+        assert_ne!(new_authorities, old_authorities);
+        crate::Executive::finalize_block();
+
+        let cutoff = genesis_slot + duration - KEY_CHANGE_CUTOFF_SLOTS;
+        start_block(2, cutoff - 1);
+        assert_ok!(dispatch(
+            &who,
+            set_with_babe_proof(rotated.clone(), &who, proof.clone())
+        ));
+        assert_eq!(keys(&who), rotated);
+        assert_eq!(Babe::current_epoch().authorities, old_authorities);
+        assert_eq!(Babe::next_epoch().authorities, old_authorities);
+        crate::Executive::finalize_block();
+
+        start_block(3, cutoff);
+        assert_noop!(dispatch(&who, set(original.clone())), filtered());
+        crate::Executive::finalize_block();
+
+        start_block(4, genesis_slot + duration);
+        assert_eq!(pallet_session::CurrentIndex::<Runtime>::get(), 1);
+        assert_eq!(Babe::current_epoch().authorities, old_authorities);
+        assert_eq!(Babe::next_epoch().authorities, new_authorities);
+        // The proof for the new key cannot authorize switching back to the old key.
+        assert_noop!(
+            dispatch(&who, set_with_babe_proof(original, &who, proof)),
+            pallet_session::Error::<Runtime>::InvalidProof
+        );
+        assert_eq!(keys(&who), rotated);
+        crate::Executive::finalize_block();
+
+        start_block(5, genesis_slot + 2 * duration);
+        assert_eq!(pallet_session::CurrentIndex::<Runtime>::get(), 2);
+        assert_eq!(Babe::current_epoch().authorities, new_authorities);
+        crate::Executive::finalize_block();
+    });
 }
 
 #[test]
