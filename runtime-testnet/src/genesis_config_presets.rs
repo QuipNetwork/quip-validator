@@ -1305,6 +1305,50 @@ mod tests {
         );
     }
 
+    #[cfg(quip_local_v2_genesis)]
+    #[test]
+    fn qpa06_local_v2_genesis_activates_alices_h4_babe_key() {
+        use sp_core::{
+            crypto::Wraps,
+            proof_of_possession::{ProofOfPossessionGenerator, ProofOfPossessionVerifier},
+        };
+
+        let preset = get_preset(&PresetId::from(LOCAL_V2_PRESET)).expect("local-v2 preset exists");
+        let mut full = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+        merge_json(&mut full, serde_json::from_slice(&preset).unwrap());
+        let bytes = serde_json::to_vec(&full).unwrap();
+        let config: RuntimeGenesisConfig = serde_json::from_value(full).unwrap();
+        let [(owner, validator, keys)] = config.session.keys.as_slice() else {
+            panic!("local-v2 genesis must register exactly one validator");
+        };
+
+        let alice = tx_account_from_hex(ALICE_PINNED_ACCOUNT_HEX, "//Alice");
+        let mut pair = HybridBabePair::from_string("//Alice", None).unwrap();
+        assert_eq!(owner, &alice);
+        assert_eq!(validator, &alice);
+        assert_eq!(keys.0.babe.as_inner_ref(), &pair.public());
+
+        // Genesis installs session keys directly. Verify Alice can prove ownership
+        // of the complete H4 key that Session stores and BABE activates.
+        let proof = pair.generate_proof_of_possession(&alice.encode());
+        sp_io::TestExternalities::new_empty().execute_with(|| {
+            build_state(&bytes).expect("local-v2 genesis builds storage");
+            assert_eq!(pallet_session::Validators::<crate::Runtime>::get(), [alice]);
+            let stored = pallet_session::NextKeys::<crate::Runtime>::get(validator)
+                .expect("Alice has genesis session keys");
+            assert_eq!(stored.0.babe, keys.0.babe);
+            assert!(HybridBabePair::verify_proof_of_possession(
+                &owner.encode(),
+                &proof,
+                stored.0.babe.as_inner_ref(),
+            ));
+            assert_eq!(
+                pallet_babe::Authorities::<crate::Runtime>::get().as_slice(),
+                &[(stored.0.babe, 1)],
+            );
+        });
+    }
+
     #[test]
     fn local_preset_builds() {
         assert_preset_builds_storage_with_chain_id(
