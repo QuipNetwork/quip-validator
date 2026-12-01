@@ -504,9 +504,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes((6_u64).saturating_mul(k.into())))
 	}
 	/// UNMEASURED: handwritten allowance for `commit_answer` (W3-001): reads the
-	/// solver, the order (at its maximum size), the commitment, the count and
-	/// the solver's account; writes the commitment, the count and the account
-	/// (the reserve). Measured by the `commit_answer` benchmark.
+	/// solver, the order (at its maximum size) and the commitment; writes the
+	/// commitment. Its 5 reads and 3 writes still carry B5c's count and
+	/// reserve, which the rework removed: a safe overcount until the
+	/// `commit_answer` benchmark re-measures it (B8b).
 	// BENCHMARK-PLACEHOLDER(W3-001): commit_answer, added by hand; regenerate (benchmark-weights job).
 	fn commit_answer() -> Weight {
 		Weight::from_parts(60_000_000, 650_000)
@@ -529,8 +530,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	}
 	/// UNMEASURED: handwritten allowance for `reveal_solution` (W3-001): a
 	/// `submit_solution_with_payee` plus the commitment's read, the preimage
-	/// hash over the submitted solutions, and its consumption (the entry and
-	/// count written, the deposit unreserved); and an eviction (B5e): the
+	/// hash over the submitted solutions, and its consumption (the entry
+	/// deleted; the B5c count and deposit it once also touched are gone, so
+	/// this overcounts until B8b); and an eviction (B5e): the
 	/// evicted solver's solution and payee removed, and the ranking rebuilt
 	/// from the order's answer index (at most 32 entries, about 700 bytes of
 	/// proof each). Measured by the `reveal_solution` benchmark.
@@ -972,9 +974,10 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes((6_u64).saturating_mul(k.into())))
 	}
 	/// UNMEASURED: handwritten allowance for `commit_answer` (W3-001): reads the
-	/// solver, the order (at its maximum size), the commitment, the count and
-	/// the solver's account; writes the commitment, the count and the account
-	/// (the reserve). Measured by the `commit_answer` benchmark.
+	/// solver, the order (at its maximum size) and the commitment; writes the
+	/// commitment. Its 5 reads and 3 writes still carry B5c's count and
+	/// reserve, which the rework removed: a safe overcount until the
+	/// `commit_answer` benchmark re-measures it (B8b).
 	// BENCHMARK-PLACEHOLDER(W3-001): commit_answer, added by hand; regenerate (benchmark-weights job).
 	fn commit_answer() -> Weight {
 		Weight::from_parts(60_000_000, 650_000)
@@ -997,8 +1000,9 @@ impl WeightInfo for () {
 	}
 	/// UNMEASURED: handwritten allowance for `reveal_solution` (W3-001): a
 	/// `submit_solution_with_payee` plus the commitment's read, the preimage
-	/// hash over the submitted solutions, and its consumption (the entry and
-	/// count written, the deposit unreserved); and an eviction (B5e): the
+	/// hash over the submitted solutions, and its consumption (the entry
+	/// deleted; the B5c count and deposit it once also touched are gone, so
+	/// this overcounts until B8b); and an eviction (B5e): the
 	/// evicted solver's solution and payee removed, and the ranking rebuilt
 	/// from the order's answer index (at most 32 entries, about 700 bytes of
 	/// proof each). Measured by the `reveal_solution` benchmark.

@@ -21,17 +21,39 @@
 //!
 //! A plain `submit_solution` is front-runnable by design: anyone who sees it
 //! in the transaction pool can submit the same answer first. Protection is
-//! opt-in. `commit_answer` records a hash (see [`Pallet::answer_commitment`]);
-//! `reveal_solution` in a later block submits the answer ranked at the
-//! commitment's block, and evicts another solver holding the same answer
-//! from a later effective time (`SolutionEvicted`). A commitment costs only
-//! its transaction fee: nothing is reserved, refunded or burned. One never
-//! revealed is deleted when the order is finalised.
+//! opt-in. The lifecycle of a commitment:
+//!
+//! 1. **Commit.** `commit_answer` records a hash (see
+//!    [`Pallet::answer_commitment`]). It costs only its transaction fee, which
+//!    prepays the entry's later deletion; nothing is reserved, refunded or
+//!    burned. Any number of solvers may commit to an order: there is no cap.
+//! 2. **Reveal.** `reveal_solution` in a later block submits the answer ranked
+//!    at the commitment's block, evicts another solver holding the same
+//!    answer from a later effective time (`SolutionEvicted`), and deletes the
+//!    commitment.
+//! 3. **Expiry.** A commitment never revealed outlives its order: when the
+//!    order is finalised, the order is queued for cleanup
+//!    (`CommitmentCleanupQueue`); a reveal is refused from then on.
+//! 4. **Cleanup in spare block time.** `on_idle` deletes queued orders'
+//!    leftover commitments, best-effort: with half of a block's spare weight
+//!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block. A
+//!    block whose Normal class is full still drains about 1,000; sustained
+//!    commit spam outpaces that and leaves a backlog whose storage is
+//!    fee-priced (roughly 20 UNIT/MB, about 9 UNIT/MB if the Operational
+//!    class is filled too, QUI-2579), which drains once the spam stops. The
+//!    figures are estimates at the hand placeholder weights; B8b re-measures
+//!    them.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
-//!   accepted solution, or at its deadline if that comes first, so the
-//!   window can be as short as `block_wait` once anyone has answered.
+//!   accepted solution, or at its deadline if that comes first. Both are at
+//!   least `MinBlockWait` (4 in the runtimes), so a commitment made when an
+//!   order opens, or when its first solution lands, has `MinBlockWait - 1`
+//!   (3) blocks to reveal in. Reveal promptly and with a tip; if a reveal
+//!   misses a block, resubmit it with a higher tip.
+//! - **The window is short near the close.** A commitment made k blocks
+//!   before the order closes has only k - 1 blocks left to reveal in, and
+//!   none in the last block. Commit early.
 //! - **Re-committing restarts the clock.** A second `commit_answer` replaces
 //!   the commitment in place and moves its block to now: the reveal is then
 //!   ranked from the new block, behind anything effective earlier.
@@ -46,8 +68,9 @@
 //!   (`OrderSolverCapReached`) and its commitment stays unrevealed.
 //! - **Deregistering abandons your commitments.** A reveal needs a
 //!   registered solver, so after `deregister_solver` your outstanding
-//!   commitments stay until their orders are finalised and are then
-//!   deleted, unless you register again and reveal first.
+//!   commitments stay until their orders are finalised and are then queued
+//!   and deleted in spare block time, best-effort, unless you register
+//!   again and reveal first.
 //! - **Near-copies are not evicted.** Eviction is by canonical answer. An
 //!   answer at the same energy with a different canonical form -- a
 //!   degenerate spin, a spin coupled only through a self-loop, another
@@ -356,8 +379,9 @@ pub mod pallet {
 
         /// The most leftover answer commitments `on_idle` deletes in one block
         /// (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a
-        /// block can hold. It keeps the cleanup inside its benchmarked range
-        /// and leaves spare weight for other pallets' `on_idle`. At least 1.
+        /// block's length admits (about 1,580 by weight). It keeps the cleanup
+        /// inside its benchmarked range and leaves spare weight for other
+        /// pallets' `on_idle`. At least 1.
         #[pallet::constant]
         type MaxCommitmentCleanupPerBlock: Get<u32>;
 
@@ -1191,8 +1215,13 @@ pub mod pallet {
         /// brute-force the commitment. Allowed to a registered solver eligible
         /// for the order's mode, while the order is open and not expired.
         /// Committing again replaces the commitment (and its block) in place.
-        /// A commitment costs only this call's fee: nothing is reserved, and
-        /// finalisation deletes it if it is still outstanding.
+        /// A commitment costs only this call's fee, which prepays its later
+        /// deletion: nothing is reserved, refunded or burned, and there is no
+        /// cap per order. One still outstanding when the order is finalised is
+        /// queued and deleted later in spare block time (`on_idle`),
+        /// best-effort. Reveal within the `block_wait - 1` blocks before the
+        /// order closes, with a tip; resubmit with a higher tip if a reveal
+        /// misses a block.
         #[pallet::call_index(10)]
         #[pallet::weight(weights::commit_answer_call_weight::<T>())]
         pub fn commit_answer(
@@ -1305,6 +1334,13 @@ pub mod pallet {
         /// is written because an existing solution's arrival order (`seq`)
         /// cannot be reconstructed, and clearing live orders instead would be
         /// an economic decision, not a storage one.
+        ///
+        /// Layout change within v6 (W3-001 rework): `AnswerCommitment` lost its
+        /// `deposit` field, `CommitmentCount` is gone, and
+        /// `CommitmentCleanupQueue` and `CommitmentCleanupCounter` are new. v6
+        /// has not shipped, so no chain holds an entry in the older layout;
+        /// under the same fresh-genesis precondition there is nothing to
+        /// migrate, and the new queue starts empty.
         fn on_runtime_upgrade() -> Weight {
             let on_chain = StorageVersion::get::<Pallet<T>>();
             if on_chain >= STORAGE_VERSION {

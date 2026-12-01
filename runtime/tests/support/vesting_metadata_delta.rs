@@ -609,8 +609,9 @@ const COMMITMENT_CLEANUP_QUEUE_DOCS: &[&str] = &[
 const MAX_COMMITMENT_CLEANUP_PER_BLOCK_DOCS: &[&str] = &[
     " The most leftover answer commitments `on_idle` deletes in one block",
     " (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a",
-    " block can hold. It keeps the cleanup inside its benchmarked range",
-    " and leaves spare weight for other pallets' `on_idle`. At least 1.",
+    " block's length admits (about 1,580 by weight). It keeps the cleanup",
+    " inside its benchmarked range and leaves spare weight for other",
+    " pallets' `on_idle`. At least 1.",
 ];
 const COMMITMENT_CLEANUP_COUNTER_DOCS: &[&str] = &[
     " The cleanup queue's two wrapping counters (W3-001 rework): the next",
@@ -724,8 +725,13 @@ const COMMIT_ANSWER_DOCS: &[&str] = &[
     "brute-force the commitment. Allowed to a registered solver eligible",
     "for the order's mode, while the order is open and not expired.",
     "Committing again replaces the commitment (and its block) in place.",
-    "A commitment costs only this call's fee: nothing is reserved, and",
-    "finalisation deletes it if it is still outstanding.",
+    "A commitment costs only this call's fee, which prepays its later",
+    "deletion: nothing is reserved, refunded or burned, and there is no",
+    "cap per order. One still outstanding when the order is finalised is",
+    "queued and deleted later in spare block time (`on_idle`),",
+    "best-effort. Reveal within the `block_wait - 1` blocks before the",
+    "order closes, with a tip; resubmit with a higher tip if a reveal",
+    "misses a block.",
 ];
 
 fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), String> {
@@ -1063,7 +1069,7 @@ fn normalize_ordering_key(before: &mut Value, after: &mut Value) -> Result<(), S
 
 // W3-001 B5a (minimum block wait). Exact deltas, each appended last: the
 // `MinBlockWait` constant after B4a's `OrderDepositPerByte` (the type of
-// `MaxBlockWait`, value 2), and the `BlockWaitTooShort` error after B4c's
+// `MaxBlockWait`, value 4), and the `BlockWaitTooShort` error after B4c's
 // `DeadlineTooShort`. Runs before every other mempool normaliser.
 const MIN_BLOCK_WAIT_DOCS: &[&str] = &[
     " The shortest `block_wait` and `deadline_blocks` an order may set",

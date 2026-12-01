@@ -5389,7 +5389,7 @@ mod w3_001_commitments {
     }
 
     /// A second commitment replaces the first in place: a new hash and
-    /// block, the same count, and still nothing reserved.
+    /// block, still one entry, and still nothing reserved.
     #[test]
     fn recommitting_replaces_in_place() {
         new_test_ext().execute_with(|| {
@@ -6083,7 +6083,7 @@ mod w3_001_reveal {
         )
     }
 
-    /// The reveal consumes the commitment -- deleted, count decremented --
+    /// The reveal consumes the commitment -- deleted --
     /// and the solution carries the commitment's block. No balance moves
     /// for the commitment at either step.
     #[test]
@@ -6327,9 +6327,9 @@ mod w3_001_reveal {
     }
 
     /// N3: a reveal whose submission is refused (here a duplicate answer)
-    /// rolls back entirely -- the commitment and the count stay.
+    /// rolls back entirely -- the commitment stays.
     #[test]
-    fn a_failed_reveal_leaves_the_commitment_and_its_count() {
+    fn a_failed_reveal_leaves_the_commitment() {
         new_test_ext().execute_with(|| {
             OrderDepositPerItem::set(10);
             register(2);

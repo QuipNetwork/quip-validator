@@ -956,7 +956,8 @@ parameter_types! {
     /// commitment has three later blocks to reveal in.
     pub const QuantumMinBlockWait: BlockNumber = 4;
     /// W3-001 rework: the most leftover answer commitments `on_idle` deletes
-    /// in one block, above the ~2,100 commits a block can hold.
+    /// in one block, above the ~2,100 commits a block's length admits (about
+    /// 1,580 by weight).
     pub const QuantumMaxCommitmentCleanupPerBlock: u32 = 4_096;
     pub const QuantumMinReward: Balance = UNIT;
     /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).

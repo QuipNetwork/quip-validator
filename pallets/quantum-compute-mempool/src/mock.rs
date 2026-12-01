@@ -190,12 +190,13 @@ parameter_types! {
     /// deposit tests set them (`OrderDepositPerItem::set`).
     pub static OrderDepositPerItem: Balance = 0;
     pub static OrderDepositPerByte: Balance = 0;
-    /// W3-001: the runtimes use 2. Zero by default, so the timing of tests
-    /// that predate it (`block_wait` 0 or 1) is unchanged; the tests of the
-    /// minimum set it.
+    /// W3-001: the runtimes use 4 (C3). One by default, the least
+    /// `integrity_test` accepts, so the timing of tests that predate it
+    /// (`block_wait` 1) is unchanged; the tests of the minimum raise it, and
+    /// the lifecycle tests of a zero wait set it to 0 locally.
     pub static MinBlockWait: u64 = 1;
+    /// W3-001 rework: as in the runtimes; the cap test lowers it.
     pub static MaxCommitmentCleanupPerBlock: u32 = 4096;
-    /// W3-001: as in the runtimes; the cap tests lower it.
     pub static ExistentialDeposit: Balance = 1;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
