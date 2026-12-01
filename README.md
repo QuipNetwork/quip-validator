@@ -23,17 +23,17 @@ fresh chain database, re-insert the H4 BABE and H2 GRANDPA keys, and sync from
 the new genesis; old signed extrinsics are incompatible (`transaction_version`
 is 7).
 
-### Fresh local devnet with v2 hybrid signatures
+### Fresh local devnet with v2 hybrid signatures and BABE VRFs
 
 The `local-v2` chain starts with Alice as its sole authority. Its genesis
 runtime requires key-bound v2 signatures on H4 signed transactions, H4 BABE
-block seals and H2 GRANDPA votes. The local node accepts only `--chain local-v2`.
+block seals and H2 GRANDPA votes. BABE requires H4 VRF v2 from epoch zero.
+The local node accepts only `--chain local-v2`.
 
-Use adjacent QPA-05 checkouts of `polkadot-sdk` and `pqhybridsign`, Python
-3.11+ and the node build prerequisites. The SDK checkout must include the
-`quip_local_v2_genesis` change to Substrate's hybrid `Pair`. The build
-script accepts `--sdk PATH` and `--library PATH` for other checkout layouts.
-Run these commands from the validator repository on Linux or macOS.
+The default build uses the Git revisions pinned in the validator's Cargo manifest
+and lockfile. It applies `quip_local_v2_genesis` to both the native node and its
+embedded Wasm runtime. Run these commands from the validator repository on
+Linux or macOS with Python 3.11+ and the node build prerequisites.
 
 ```sh
 rustup target add --toolchain 1.95.0 wasm32v1-none
@@ -56,6 +56,10 @@ standalone signer bindings with the devnet policy, use the same script.
 python3 scripts/build-local-v2.py -- build --locked -p quip-transaction-crypto-wasm --target wasm32-unknown-unknown
 python3 scripts/build-local-v2.py -- build --locked --manifest-path crates/transaction-crypto-py/Cargo.toml
 ```
+
+To test a local dependency change, pass `--sdk ../polkadot-sdk`,
+`--library ../pqhybridsign`, or both before any Cargo arguments. Each option
+overrides only the named dependency in the staged build workspace.
 
 ## Getting Started
 
