@@ -16,8 +16,7 @@ use pyo3::types::PyBytes;
 
 use quip_transaction_crypto_core::{
     account_id_from_public_array, account_id_from_public_bytes, master_seed_from_secret_uri,
-    public_key_from_seed,
-    sign_extrinsic_payload as core_sign_extrinsic_payload,
+    public_key_from_seed, sign_extrinsic_payload as core_sign_extrinsic_payload,
     sign_payload_from_seed as core_sign_payload_from_seed,
     verify_extrinsic_envelope as core_verify_extrinsic_envelope, HybridTxCryptoError,
     HybridTxSignatureBytes, HYBRID_PUBLIC_LEN,
