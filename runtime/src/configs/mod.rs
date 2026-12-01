@@ -60,7 +60,7 @@ const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
 pub const NORMAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 512 * 1024;
 pub const OPERATIONAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 768 * 1024;
 pub const MANDATORY_BLOCK_LENGTH: u32 = 5 * 1024 * 1024;
-const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
+pub(crate) const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
 
 parameter_types! {
     pub const BlockHashCount: BlockNumber = 2400;
@@ -954,9 +954,9 @@ parameter_types! {
     pub const QuantumMaxBlockWait: BlockNumber = 100;
     /// W3-001: room for an honest reveal one block behind a copied answer.
     pub const QuantumMinBlockWait: BlockNumber = 2;
-    /// W3-001: outstanding answer commitments per order, twice the 32-solver
-    /// cap.
-    pub const QuantumMaxCommitmentsPerOrder: u32 = 64;
+    /// W3-001 rework: the most leftover answer commitments `on_idle` deletes
+    /// in one block, above the ~2,100 commits a block can hold.
+    pub const QuantumMaxCommitmentCleanupPerBlock: u32 = 4_096;
     pub const QuantumMinReward: Balance = UNIT;
     /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).
     pub const QuantumEscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"qp/escrw");
@@ -1117,7 +1117,7 @@ impl pallet_quantum_compute_mempool::Config for Runtime {
     type OrderDepositPerItem = StorageDepositPerItem;
     type OrderDepositPerByte = StorageDepositPerByte;
     type MinBlockWait = QuantumMinBlockWait;
-    type MaxCommitmentsPerOrder = QuantumMaxCommitmentsPerOrder;
+    type MaxCommitmentCleanupPerBlock = QuantumMaxCommitmentCleanupPerBlock;
     type WeightInfo = pallet_quantum_compute_mempool::weights::SubstrateWeight<Runtime>;
 }
 

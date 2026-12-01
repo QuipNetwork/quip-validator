@@ -70,7 +70,7 @@ pub trait WeightInfo {
 	fn prune_closed_orders(k: u32, ) -> Weight;
 	fn auto_close_unsolved(k: u32, ) -> Weight;
 	fn commit_answer() -> Weight;
-	fn forfeit_commitments(c: u32, ) -> Weight;
+	fn cleanup_commitments(n: u32, ) -> Weight;
 	fn reveal_solution(n: u32, e: u32, s: u32, ) -> Weight;
 }
 
@@ -513,19 +513,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(5_u64))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
-	/// UNMEASURED: handwritten allowance for forfeiting `c` outstanding
-	/// commitments at finalisation (W3-001): the count removed, then per
-	/// commitment its entry and the committer's account, whose reserved
-	/// deposit is slashed and burned (B5c3).
-	/// Measured by the `forfeit_commitments` benchmark.
-	// BENCHMARK-PLACEHOLDER(W3-001): forfeit_commitments, added by hand; regenerate (benchmark-weights job).
-	fn forfeit_commitments(c: u32, ) -> Weight {
+	/// UNMEASURED: handwritten allowance for one commitment cleanup pass
+	/// (W3-001 rework, `on_idle`): the queue head read, one `clear_prefix`
+	/// over `n` of the order's `AnswerCommitments` entries (a key read and a
+	/// delete each), and the pop -- the head entry removed and the counter
+	/// written. Measured by the `cleanup_commitments` benchmark (B8b).
+	// BENCHMARK-PLACEHOLDER(W3-001 rework): cleanup_commitments, added by hand; regenerate (benchmark-weights job).
+	fn cleanup_commitments(n: u32, ) -> Weight {
 		Weight::from_parts(10_000_000, 3_000)
-			.saturating_add(Weight::from_parts(60_000_000, 6_000).saturating_mul(c.into()))
+			.saturating_add(Weight::from_parts(25_000_000, 5_100).saturating_mul(n.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
-			.saturating_add(T::DbWeight::get().reads((3_u64).saturating_mul(c.into())))
-			.saturating_add(T::DbWeight::get().writes((3_u64).saturating_mul(c.into())))
+			.saturating_add(T::DbWeight::get().writes(2_u64))
+			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(n.into())))
+			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
 	}
 	/// UNMEASURED: handwritten allowance for `reveal_solution` (W3-001): a
 	/// `submit_solution_with_payee` plus the commitment's read, the preimage
@@ -981,19 +981,19 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().reads(5_u64))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
 	}
-	/// UNMEASURED: handwritten allowance for forfeiting `c` outstanding
-	/// commitments at finalisation (W3-001): the count removed, then per
-	/// commitment its entry and the committer's account, whose reserved
-	/// deposit is slashed and burned (B5c3).
-	/// Measured by the `forfeit_commitments` benchmark.
-	// BENCHMARK-PLACEHOLDER(W3-001): forfeit_commitments, added by hand; regenerate (benchmark-weights job).
-	fn forfeit_commitments(c: u32, ) -> Weight {
+	/// UNMEASURED: handwritten allowance for one commitment cleanup pass
+	/// (W3-001 rework, `on_idle`): the queue head read, one `clear_prefix`
+	/// over `n` of the order's `AnswerCommitments` entries (a key read and a
+	/// delete each), and the pop -- the head entry removed and the counter
+	/// written. Measured by the `cleanup_commitments` benchmark (B8b).
+	// BENCHMARK-PLACEHOLDER(W3-001 rework): cleanup_commitments, added by hand; regenerate (benchmark-weights job).
+	fn cleanup_commitments(n: u32, ) -> Weight {
 		Weight::from_parts(10_000_000, 3_000)
-			.saturating_add(Weight::from_parts(60_000_000, 6_000).saturating_mul(c.into()))
+			.saturating_add(Weight::from_parts(25_000_000, 5_100).saturating_mul(n.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
-			.saturating_add(RocksDbWeight::get().reads((3_u64).saturating_mul(c.into())))
-			.saturating_add(RocksDbWeight::get().writes((3_u64).saturating_mul(c.into())))
+			.saturating_add(RocksDbWeight::get().writes(2_u64))
+			.saturating_add(RocksDbWeight::get().reads((1_u64).saturating_mul(n.into())))
+			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(n.into())))
 	}
 	/// UNMEASURED: handwritten allowance for `reveal_solution` (W3-001): a
 	/// `submit_solution_with_payee` plus the commitment's read, the preimage

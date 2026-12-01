@@ -304,6 +304,28 @@ pub struct AnswerCommitment<BlockNumber> {
     pub commit_block: BlockNumber,
 }
 
+/// The commitment cleanup queue's counters (W3-001 rework), in the shape of
+/// pallet-revive's `DeletionQueueManager`: `insert` is the next key to queue
+/// an order at, `delete` the next to drain. Both wrap; the queue is empty
+/// when they are equal. `u64`, unlike revive's `u32`, so `insert` can never
+/// wrap round onto a live `delete` (that would take 2^64 pushes).
+#[derive(
+    Clone,
+    Debug,
+    Decode,
+    DecodeWithMemTracking,
+    Default,
+    Encode,
+    Eq,
+    MaxEncodedLen,
+    PartialEq,
+    TypeInfo,
+)]
+pub struct CleanupQueueCounter {
+    pub insert: u64,
+    pub delete: u64,
+}
+
 /// The owner of a canonical answer on an order (W1-012, extended by W3-001):
 /// the solver, and the energy and ordering key of its accepted submission, so
 /// a contested answer and a ranking recompute need no payload reads.

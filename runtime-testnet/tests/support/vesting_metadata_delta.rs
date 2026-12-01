@@ -434,7 +434,7 @@ const REVEAL_SOLUTION_DOCS: &[&str] = &[
     "another solver holds the same answer from a later effective time,",
     "the reveal takes it and that solver's submission is evicted",
     "(`SolutionEvicted`). If the submission is refused, nothing changes:",
-    "the commitment and its count stay as they were.",
+    "the commitment stays as it was.",
 ];
 const REVEAL_ERRORS: &[(&str, &[&str])] = &[
     (
@@ -522,8 +522,7 @@ fn normalize_reveal(before: &mut Value, after: &mut Value) -> Result<(), String>
             serde_json::json!({"docs": docs, "index": len - 3 + i, "name": name})
         })
         .collect();
-    if len < 4 || errors[len - 4]["name"] != "CommitmentCapReached" || errors[len - 3..] != want[..]
-    {
+    if len < 4 || errors[len - 4]["name"] != "BlockWaitTooShort" || errors[len - 3..] != want[..] {
         return Err(format!(
             "missing, misplaced or incorrect required mempool reveal errors: {}",
             serde_json::to_string(&errors.get(len.saturating_sub(3)..)).unwrap_or_default()
@@ -594,27 +593,121 @@ fn normalize_cap_displacement(after: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-// W3-001 B5c (answer commitments; no deposit since the W3-001 rework).
-// Exact deltas, each appended last: the `commit_answer` call (index 10), the
-// `MaxCommitmentsPerOrder` constant (u32, 64), the `AnswerCommitments`
-// (order, solver) -> `AnswerCommitment { commitment, commit_block }` and
-// `CommitmentCount` storage after `NextSubmissionSeq`, the
-// `CommitmentCapReached` error and the `AnswerCommitted` event. Runs first:
-// the newest delta.
-const MAX_COMMITMENTS_PER_ORDER_DOCS: &[&str] = &[
-    " The most outstanding answer commitments one order holds (W3-001,",
-    " design §B5 v2 item 3): 64, twice the 32-solver cap.",
+// W3-001 rework C2 (commitment cleanup queue). Exact deltas: the
+// `CommitmentCleanupQueue` (`u64` -> `(order id u64, pushed_at u32)`,
+// `Twox64Concat`) and
+// `CommitmentCleanupCounter` (`CleanupQueueCounter { insert, delete }`, two
+// `u64`, zero by default) storage appended after `AnswerCommitments`, and the
+// `MaxCommitmentCleanupPerBlock` constant (`u32`, 4,096) appended after
+// `MinBlockWait`. Runs first: the newest delta.
+const COMMITMENT_CLEANUP_QUEUE_DOCS: &[&str] = &[
+    " Finalised orders whose leftover answer commitments still need",
+    " deleting (W3-001 rework), keyed by `CommitmentCleanupCounter`'s",
+    " `insert`, drained from `delete` in `on_idle`: the order and the block",
+    " it was queued in, which `on_idle` leaves alone until a later block.",
 ];
+const MAX_COMMITMENT_CLEANUP_PER_BLOCK_DOCS: &[&str] = &[
+    " The most leftover answer commitments `on_idle` deletes in one block",
+    " (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a",
+    " block can hold. It keeps the cleanup inside its benchmarked range",
+    " and leaves spare weight for other pallets' `on_idle`. At least 1.",
+];
+const COMMITMENT_CLEANUP_COUNTER_DOCS: &[&str] = &[
+    " The cleanup queue's two wrapping counters (W3-001 rework): the next",
+    " key to insert and the next to delete. Equal when the queue is empty.",
+];
+
+fn normalize_commitment_cleanup_queue(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    if mempool_storage_entries(before)?
+        .iter()
+        .any(|e| e["name"] == "CommitmentCleanupQueue" || e["name"] == "CommitmentCleanupCounter")
+    {
+        return Err("unexpected baseline mempool commitment cleanup queue".into());
+    }
+    let types = after.clone();
+    let entries = mempool_storage_entries(after)?;
+    let seq = entries
+        .iter()
+        .find(|e| e["name"] == "NextSubmissionSeq")
+        .cloned()
+        .ok_or("missing candidate NextSubmissionSeq")?;
+    let u64_ty = seq["ty"]["Map"]["key"].clone();
+    let u32_ty = seq["ty"]["Map"]["value"].clone();
+    let len = entries.len();
+    if len < 3 || entries[len - 3]["name"] != "AnswerCommitments" {
+        return Err("misplaced required mempool commitment cleanup queue".into());
+    }
+    let value_ty = entries[len - 2]["ty"]["Map"]["value"].clone();
+    let want_queue = serde_json::json!({
+        "default": [0],
+        "deprecation_info": "NotDeprecated",
+        "docs": COMMITMENT_CLEANUP_QUEUE_DOCS,
+        "modifier": "Optional",
+        "name": "CommitmentCleanupQueue",
+        "ty": {"Map": {"hashers": ["Twox64Concat"], "key": u64_ty.clone(), "value": value_ty.clone()}},
+    });
+    let value_ok = tuple_fields(&types, &value_ty) == Some(vec![u64_ty.clone(), u32_ty.clone()]);
+    let counter = entries[len - 1].clone();
+    let counter_ty = counter["ty"]["Plain"].clone();
+    let want_counter = serde_json::json!({
+        "default": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "deprecation_info": "NotDeprecated",
+        "docs": COMMITMENT_CLEANUP_COUNTER_DOCS,
+        "modifier": "Default",
+        "name": "CommitmentCleanupCounter",
+        "ty": {"Plain": counter_ty.clone()},
+    });
+    let counter_def = registry_type(&types, &counter_ty).unwrap_or(Value::Null);
+    let want_fields = serde_json::json!([
+        {"name": "insert", "type": u64_ty.clone(), "typeName": "u64"},
+        {"name": "delete", "type": u64_ty.clone(), "typeName": "u64"},
+    ]);
+    if entries[len - 2] != want_queue
+        || !value_ok
+        || counter != want_counter
+        || counter_def["path"] != mempool_type_path("CleanupQueueCounter")
+        || counter_def["def"]["composite"]["fields"] != want_fields
+        || !is_primitive(&types, &u32_ty, "u32")
+    {
+        return Err(format!(
+            "missing or incorrect required mempool commitment cleanup queue: {} / {} / {}",
+            serde_json::to_string(&entries[len - 2]).unwrap_or_default(),
+            serde_json::to_string(&counter).unwrap_or_default(),
+            serde_json::to_string(&counter_def).unwrap_or_default()
+        ));
+    }
+    entries.truncate(len - 2);
+
+    let constants = mempool_constants(after)?;
+    let want = serde_json::json!({
+        "deprecation_info": "NotDeprecated",
+        "docs": MAX_COMMITMENT_CLEANUP_PER_BLOCK_DOCS,
+        "name": "MaxCommitmentCleanupPerBlock",
+        "ty": u32_ty,
+        "value": [0, 16, 0, 0],
+    });
+    let len = constants.len();
+    if len < 2 || constants[len - 2]["name"] != "MinBlockWait" || constants.last() != Some(&want) {
+        return Err(format!(
+            "missing, misplaced or incorrect required mempool MaxCommitmentCleanupPerBlock: {}",
+            serde_json::to_string(&constants.last()).unwrap_or_default()
+        ));
+    }
+    constants.pop();
+    Ok(())
+}
+
+// W3-001 B5c (answer commitments; no deposit and no per-order cap since the
+// W3-001 rework). Exact deltas, each appended last: the `commit_answer` call
+// (index 10), the `AnswerCommitments` (order, solver) ->
+// `AnswerCommitment { commitment, commit_block }` storage after
+// `NextSubmissionSeq`, and the `AnswerCommitted` event. Runs first: the
+// newest delta.
 const ANSWER_COMMITMENTS_DOCS: &[&str] = &[
     " Outstanding answer commitments (W3-001): at most one per (order,",
-    " solver), at most `MaxCommitmentsPerOrder` per order. Those still",
-    " outstanding when the order is finalised are deleted.",
-];
-const COMMITMENT_COUNT_DOCS: &[&str] =
-    &[" The number of outstanding commitments on each order (W3-001)."];
-const COMMITMENT_CAP_REACHED_DOCS: &[&str] = &[
-    "The order already holds `MaxCommitmentsPerOrder` commitments",
-    "(W3-001).",
+    " solver), with no cap per order. Those still outstanding when the order",
+    " is finalised are queued (`CommitmentCleanupQueue`) and deleted in",
+    " `on_idle`.",
 ];
 const ANSWER_COMMITTED_DOCS: &[&str] = &[
     "A solver committed to an answer on an order (W3-001), or replaced",
@@ -637,9 +730,7 @@ const COMMIT_ANSWER_DOCS: &[&str] = &[
 
 fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), String> {
     let has = |list: &[Value], name: &str| list.iter().any(|v| v["name"] == name);
-    if has(mempool_constants(before)?, "MaxCommitmentsPerOrder")
-        || has(mempool_storage_entries(before)?, "AnswerCommitments")
-        || has(mempool_storage_entries(before)?, "CommitmentCount")
+    if has(mempool_storage_entries(before)?, "AnswerCommitments")
         || has(mempool_variants(before, "calls")?, "commit_answer")
     {
         return Err("unexpected baseline mempool commitments".into());
@@ -683,47 +774,18 @@ fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), St
     }
     calls.pop();
 
-    // The constant: `MaxCommitmentsPerOrder`, after `MinBlockWait`, `u32` 64.
-    let constants = mempool_constants(after)?;
-    let u32_ty = constants
-        .iter()
-        .find(|c| c["name"] == "MaxOrdersPerProposer")
-        .map(|c| c["ty"].clone())
-        .ok_or("missing candidate MaxOrdersPerProposer")?;
-    let want = serde_json::json!({
-        "deprecation_info": "NotDeprecated",
-        "docs": MAX_COMMITMENTS_PER_ORDER_DOCS,
-        "name": "MaxCommitmentsPerOrder",
-        "ty": u32_ty,
-        "value": [64, 0, 0, 0],
-    });
-    let len = constants.len();
-    if len < 2 || constants[len - 2]["name"] != "MinBlockWait" || constants.last() != Some(&want) {
-        return Err(format!(
-            "missing, misplaced or incorrect required mempool MaxCommitmentsPerOrder: {}",
-            serde_json::to_string(&constants.last()).unwrap_or_default()
-        ));
-    }
-    constants.pop();
-
-    // Storage: `AnswerCommitments` then `CommitmentCount`, after
-    // `NextSubmissionSeq`.
+    // Storage: `AnswerCommitments`, after `NextSubmissionSeq`.
     let entries = mempool_storage_entries(after)?;
     let solutions = entries
         .iter()
         .find(|e| e["name"] == "OrderSolutions")
         .cloned()
         .ok_or("missing candidate OrderSolutions")?;
-    let seq = entries
-        .iter()
-        .find(|e| e["name"] == "NextSubmissionSeq")
-        .cloned()
-        .ok_or("missing candidate NextSubmissionSeq")?;
     let len = entries.len();
-    if len < 3 || entries[len - 3]["name"] != "NextSubmissionSeq" {
+    if len < 2 || entries[len - 2]["name"] != "NextSubmissionSeq" {
         return Err("misplaced required mempool commitment storage".into());
     }
-    let commitments = entries[len - 2].clone();
+    let commitments = entries[len - 1].clone();
     let value_id = commitments["ty"]["Map"]["value"].clone();
     let value = registry_type(&types, &value_id).unwrap_or(Value::Null);
     let block_number = value["params"]
@@ -758,37 +820,7 @@ fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), St
             serde_json::to_string(&value).unwrap_or_default()
         ));
     }
-    let want_count = serde_json::json!({
-        "default": [0, 0, 0, 0],
-        "deprecation_info": "NotDeprecated",
-        "docs": COMMITMENT_COUNT_DOCS,
-        "modifier": "Default",
-        "name": "CommitmentCount",
-        "ty": seq["ty"].clone(),
-    });
-    if entries[len - 1] != want_count {
-        return Err(format!(
-            "missing or incorrect required mempool CommitmentCount: {}",
-            serde_json::to_string(&entries[len - 1]).unwrap_or_default()
-        ));
-    }
-    entries.truncate(len - 2);
-
-    // The error, after `BlockWaitTooShort`.
-    let errors = mempool_variants(after, "error")?;
-    let len = errors.len();
-    let want = serde_json::json!({
-        "docs": COMMITMENT_CAP_REACHED_DOCS,
-        "index": len.saturating_sub(1),
-        "name": "CommitmentCapReached",
-    });
-    if len < 2 || errors[len - 2]["name"] != "BlockWaitTooShort" || errors.last() != Some(&want) {
-        return Err(format!(
-            "missing, misplaced or incorrect required mempool commitment error: {}",
-            serde_json::to_string(&errors.last()).unwrap_or_default()
-        ));
-    }
-    errors.pop();
+    entries.pop();
 
     // The event, after `OrderDepositReleased`.
     let events = mempool_variants(after, "event")?.clone();
@@ -3092,6 +3124,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     }
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
+    normalize_commitment_cleanup_queue(&mut left, &mut right)?;
     normalize_cap_displacement(&mut right)?;
     normalize_duplicate_answer_docs(&mut right)?;
     normalize_eviction(&mut left, &mut right)?;
@@ -4030,28 +4063,32 @@ mod tests {
             .find(|v| v["name"] == "commit_answer")
             .unwrap()["fields"][1]["typeName"] = Value::from("H256");
         cases.push(("commit_answer field".into(), wrong));
-        // The constant.
-        for (field, value) in [
-            ("value", serde_json::json!([63, 0, 0, 0])),
-            ("docs", Value::from("mutated")),
-            ("ty", Value::from(0)),
-        ] {
-            let mut wrong = after.clone();
-            mempool_constants(&mut wrong)
-                .unwrap()
-                .iter_mut()
-                .find(|c| c["name"] == "MaxCommitmentsPerOrder")
-                .unwrap()[field] = value;
-            cases.push((format!("MaxCommitmentsPerOrder.{field}"), wrong));
-        }
+        // The rework: no per-order cap, so the old constant, count storage
+        // and error are refused.
+        let mut wrong = after.clone();
+        let constants = mempool_constants(&mut wrong).unwrap();
+        let mut cap = constants.last().unwrap().clone();
+        cap["name"] = Value::from("MaxCommitmentsPerOrder");
+        constants.push(cap);
+        cases.push(("MaxCommitmentsPerOrder kept".into(), wrong));
+        let mut wrong = after.clone();
+        let entries = mempool_storage_entries(&mut wrong).unwrap();
+        let mut count = entries.last().unwrap().clone();
+        count["name"] = Value::from("CommitmentCount");
+        entries.push(count);
+        cases.push(("CommitmentCount kept".into(), wrong));
+        let mut wrong = after.clone();
+        let errors = mempool_variants(&mut wrong, "error").unwrap();
+        let mut cap = errors.last().unwrap().clone();
+        cap["name"] = Value::from("CommitmentCapReached");
+        cap["index"] = Value::from(errors.len());
+        errors.push(cap);
+        cases.push(("CommitmentCapReached kept".into(), wrong));
         // The storage.
         for (name, field) in [
             ("AnswerCommitments", "docs"),
             ("AnswerCommitments", "modifier"),
             ("AnswerCommitments", "ty"),
-            ("CommitmentCount", "docs"),
-            ("CommitmentCount", "modifier"),
-            ("CommitmentCount", "default"),
         ] {
             let mut wrong = after.clone();
             mempool_storage_entries(&mut wrong)
@@ -4083,17 +4120,85 @@ mod tests {
         let len = entries.len();
         entries.swap(len - 1, len - 3);
         cases.push(("misplaced commitment storage".into(), misplaced));
-        // The error and event.
-        for (kind, name) in [
-            ("error", "CommitmentCapReached"),
-            ("event", "AnswerCommitted"),
-        ] {
+        // The event.
+        for (kind, name) in [("event", "AnswerCommitted")] {
             for field in ["docs", "index", "name"] {
                 let mut wrong = after.clone();
                 variant(&mut wrong, kind, name, field, Value::from(999));
                 cases.push((format!("{name}.{field}"), wrong));
             }
         }
+        for (name, wrong) in cases {
+            assert!(check(&before, &wrong).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn requires_exact_mempool_commitment_cleanup_queue() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        let mut cases: Vec<(String, Value)> = Vec::new();
+        for name in ["CommitmentCleanupQueue", "CommitmentCleanupCounter"] {
+            let mut wrong = after.clone();
+            mempool_storage_entries(&mut wrong)
+                .unwrap()
+                .retain(|e| e["name"] != name);
+            cases.push((format!("missing {name}"), wrong));
+            for field in ["docs", "modifier", "default"] {
+                let mut wrong = after.clone();
+                mempool_storage_entries(&mut wrong)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|e| e["name"] == name)
+                    .unwrap()[field] = Value::from("mutated");
+                cases.push((format!("{name}.{field}"), wrong));
+            }
+        }
+        let mut wrong = after.clone();
+        mempool_storage_entries(&mut wrong)
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "CommitmentCleanupQueue")
+            .unwrap()["ty"]["Map"]["hashers"] = serde_json::json!(["Blake2_128Concat"]);
+        cases.push(("CommitmentCleanupQueue hasher".into(), wrong));
+        // The value must be the `(order id, pushed_at)` tuple.
+        let mut wrong = after.clone();
+        let u64_ty = mempool_storage_entries(&mut wrong)
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "NextSubmissionSeq")
+            .unwrap()["ty"]["Map"]["key"]
+            .clone();
+        mempool_storage_entries(&mut wrong)
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "CommitmentCleanupQueue")
+            .unwrap()["ty"]["Map"]["value"] = u64_ty;
+        cases.push(("CommitmentCleanupQueue without pushed_at".into(), wrong));
+        let mut wrong = after.clone();
+        for ty in types_at(&mut wrong, "CleanupQueueCounter") {
+            ty["type"]["def"]["composite"]["fields"][1]["name"] = Value::from("remove");
+        }
+        cases.push(("CleanupQueueCounter.delete renamed".into(), wrong));
+        let mut misplaced = after.clone();
+        let entries = mempool_storage_entries(&mut misplaced).unwrap();
+        let len = entries.len();
+        entries.swap(len - 1, len - 2);
+        cases.push(("swapped cleanup queue storage".into(), misplaced));
+        for (field, value) in [
+            ("value", serde_json::json!([0, 8, 0, 0])),
+            ("docs", serde_json::json!(["other"])),
+            ("name", Value::from("MaxCleanup")),
+        ] {
+            let mut wrong = after.clone();
+            mempool_constants(&mut wrong).unwrap().last_mut().unwrap()[field] = value;
+            cases.push((format!("MaxCommitmentCleanupPerBlock.{field}"), wrong));
+        }
+        let mut wrong = after.clone();
+        let constants = mempool_constants(&mut wrong).unwrap();
+        let cap = constants.pop().unwrap();
+        constants.insert(0, cap);
+        cases.push(("misplaced MaxCommitmentCleanupPerBlock".into(), wrong));
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
         }

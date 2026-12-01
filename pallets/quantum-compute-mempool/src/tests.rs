@@ -1603,6 +1603,9 @@ fn propose_job_schedules_expiry_at_hard_deadline() {
 #[test]
 fn propose_job_rejects_a_zero_deadline_and_schedules_the_minimum_next_block() {
     new_test_ext().execute_with(|| {
+        // A zero block wait: below the runtimes' `MinBlockWait`, a lifecycle
+        // edge the mock still exercises.
+        MinBlockWait::set(0);
         let spec_id = register_spec();
         assert_noop!(
             QuantumComputeMempool::propose_job(
@@ -1646,6 +1649,9 @@ fn first_solution_moves_expiry_to_block_wait() {
 #[test]
 fn first_solution_with_zero_block_wait_schedules_next_block() {
     new_test_ext().execute_with(|| {
+        // A zero block wait: below the runtimes' `MinBlockWait`, a lifecycle
+        // edge the mock still exercises.
+        MinBlockWait::set(0);
         assert_ok!(QuantumComputeMempool::register_solver(
             RuntimeOrigin::signed(2),
             MinerType::Cpu
@@ -2021,7 +2027,7 @@ fn expiry_without_solutions_emits_no_result_ready() {
 #[test]
 fn settlement_wrapper_maximizes_complete_weights_and_floors_both_providers() {
     use crate::{benchmark_weights, weights};
-    use frame_support::{traits::Get, weights::constants::RocksDbWeight};
+    use frame_support::weights::constants::RocksDbWeight;
     use weights::WeightInfo;
 
     let generated = <() as benchmark_weights::WeightInfo>::claim_reward();
@@ -4529,9 +4535,6 @@ mod w3_006_deposit {
                 + u64::max_encoded_len()
                 // `NextSubmissionSeq`: a u64 key and a u32 value (W3-001).
                 + u64::max_encoded_len()
-                + u32::max_encoded_len()
-                // `CommitmentCount`: likewise (W3-001, B5c2).
-                + u64::max_encoded_len()
                 + u32::max_encoded_len();
             let needed = 10 + (order.encoded_size() + side) as u128;
             let deposit = OrderDeposit::<Test>::get(id).unwrap();
@@ -4805,6 +4808,9 @@ mod w3_006_lazy {
     #[test]
     fn bucket_of_names_the_queue_key_in_every_case() {
         new_test_ext().execute_with(|| {
+            // A zero block wait: below the runtimes' `MinBlockWait`, a lifecycle
+            // edge the mock still exercises.
+            MinBlockWait::set(0);
             solver();
             // (deadline, block_wait, solved at, expected bucket); proposed at 1.
             let cases = [
@@ -5207,12 +5213,12 @@ mod w3_001_storage_version {
     }
 }
 
-/// W3-001 B5c (design §B5 v2 item 3; owner decision of 2026-11-25) -- answer
-/// commitments, their deposits, and the forfeit of those still outstanding at
-/// finalisation.
+/// W3-001 B5c and the W3-001 rework -- answer commitments (fee-only, no
+/// per-order cap), and the cleanup queue that deletes those still
+/// outstanding after finalisation in `on_idle`.
 mod w3_001_commitments {
     use super::*;
-    use crate::{AnswerCommitments, CommitmentCount};
+    use crate::AnswerCommitments;
     use frame_support::traits::Currency;
     use sp_core::H256;
 
@@ -5242,7 +5248,6 @@ mod w3_001_commitments {
 
     fn assert_no_commitments(id: u64) {
         assert_eq!(commitments(id), 0);
-        assert!(!CommitmentCount::<Test>::contains_key(id));
     }
 
     /// A commitment is stored with its block and costs nothing beyond the
@@ -5267,7 +5272,7 @@ mod w3_001_commitments {
                 balances
             );
             assert_eq!(Balances::total_issuance(), issuance);
-            assert_eq!(CommitmentCount::<Test>::get(id), 1);
+            assert_eq!(commitments(id), 1);
             System::assert_last_event(
                 crate::Event::AnswerCommitted {
                     order_id: id,
@@ -5298,7 +5303,6 @@ mod w3_001_commitments {
                 (H256::repeat_byte(8), 3)
             );
             assert_eq!(Balances::reserved_balance(2), reserved);
-            assert_eq!(CommitmentCount::<Test>::get(id), 1);
             assert_eq!(commitments(id), 1);
         });
     }
@@ -5316,10 +5320,6 @@ mod w3_001_commitments {
             assert_noop!(commit(2, 99, 1), crate::Error::<Test>::OrderNotFound);
             Balances::make_free_balance_be(&3, 1);
             assert_ok!(commit(3, id, 1));
-            MaxCommitmentsPerOrder::set(2);
-            assert_ok!(commit(2, id, 1));
-            register(4);
-            assert_noop!(commit(4, id, 2), crate::Error::<Test>::CommitmentCapReached);
             // Not eligible: a bid order that names only solver 2.
             let spec_id = JobSpecs::<Test>::iter_keys().next().unwrap();
             let bid = NextOrderId::<Test>::get();
@@ -5345,14 +5345,32 @@ mod w3_001_commitments {
         });
     }
 
-    /// Unrevealed commitments are deleted when the order is finalised, on
-    /// the queue's path, solved or not. Nothing is burned or refunded: total
+    /// There is no per-order cap (W3-001 rework): 200 solvers, far more than
+    /// the old cap of 64, all commit to one order and are all accepted.
+    #[test]
+    fn two_hundred_solvers_commit_to_one_order() {
+        new_test_ext().execute_with(|| {
+            rates();
+            let id = propose_single_best(1, 10, 5);
+            for who in 100..300 {
+                Balances::make_free_balance_be(&who, 1_000_000);
+                register(who);
+                assert_ok!(commit(who, id, (who % 251) as u8));
+            }
+            assert_eq!(commitments(id), 200);
+        });
+    }
+
+    /// Unrevealed commitments outlive the order's finalisation, on the
+    /// queue's path, solved or not: they are queued, and `on_idle` deletes
+    /// them later. Nothing is burned or refunded at either step: total
     /// issuance and the committers' balances do not move, and the proposer
     /// gets only its unsolved refund.
     #[test]
-    fn outstanding_commitments_are_deleted_at_finalisation() {
+    fn outstanding_commitments_are_queued_at_finalisation_then_deleted() {
         for solved in [false, true] {
-            new_test_ext().execute_with(|| {
+            let mut ext = new_test_ext();
+            let (id, held_before, issuance) = ext.execute_with(|| {
                 rates();
                 for who in [2, 3, 4] {
                     register(who);
@@ -5379,14 +5397,27 @@ mod w3_001_commitments {
                 assert_eq!(Balances::total_issuance(), issuance);
                 let refund = if solved { 0 } else { 100 };
                 assert_eq!(Balances::free_balance(1), free1 + refund);
+                assert_eq!(commitments(id), 2);
+                assert_eq!(
+                    crate::CommitmentCleanupQueue::<Test>::get(0).map(|(id, _)| id),
+                    Some(id)
+                );
+                (id, (h3, h4), issuance)
+            });
+            ext.commit_all().unwrap();
+            ext.execute_with(|| {
+                QuantumComputeMempool::on_idle(4, frame_support::weights::Weight::MAX);
                 assert_no_commitments(id);
+                let held = |who| (Balances::free_balance(who), Balances::reserved_balance(who));
+                assert_eq!((held(3), held(4)), held_before);
+                assert_eq!(Balances::total_issuance(), issuance);
             });
         }
     }
 
-    /// The lazy settlement (B4c) finalises inline, and deletes too.
+    /// The lazy settlement (B4c) finalises inline, and queues too.
     #[test]
-    fn lazy_settlement_deletes_too() {
+    fn lazy_settlement_queues_too() {
         new_test_ext().execute_with(|| {
             rates();
             register(3);
@@ -5399,107 +5430,463 @@ mod w3_001_commitments {
                 id
             ));
             assert_eq!(Balances::total_issuance(), issuance);
-            assert_no_commitments(id);
+            assert_eq!(commitments(id), 1);
+            assert_eq!(
+                crate::CommitmentCleanupQueue::<Test>::get(0).map(|(id, _)| id),
+                Some(id)
+            );
         });
     }
 
-    /// B5c2: a lazy settlement declares `forfeit_commitments` at the cap and
-    /// reports the commitments it actually forfeited; a settlement that did
-    /// not finalise reports none.
+    use crate::weights::WeightInfo as _;
+    use crate::{CommitmentCleanupCounter, CommitmentCleanupQueue};
+    use frame_support::weights::{constants::RocksDbWeight, Weight};
+
+    /// One cleanup pass over `n` entries, as `on_idle` charges it.
+    fn pass(n: u32) -> Weight {
+        <Test as crate::Config>::WeightInfo::cleanup_commitments(n)
+    }
+
+    /// What `on_idle` must be given to delete `k` entries of one order: twice
+    /// (it takes half of `remaining`) the counter read plus a pass over `k`
+    /// and the pass's read past its limit.
+    fn budget(k: u32) -> Weight {
+        RocksDbWeight::get()
+            .reads(2)
+            .saturating_add(pass(k))
+            .saturating_mul(2)
+    }
+
+    /// Run `on_idle` with `remaining` in the next block: an order is never
+    /// drained in the block it was queued in.
+    fn idle(remaining: Weight) -> Weight {
+        let now = System::block_number() + 1;
+        System::set_block_number(now);
+        QuantumComputeMempool::on_idle(now, remaining)
+    }
+
+    fn counter() -> (u64, u64) {
+        let c = CommitmentCleanupCounter::<Test>::get();
+        (c.insert, c.delete)
+    }
+
+    fn queued() -> Vec<(u64, u64)> {
+        let mut q: Vec<_> = CommitmentCleanupQueue::<Test>::iter()
+            .map(|(key, (order_id, _))| (key, order_id))
+            .collect();
+        q.sort();
+        q
+    }
+
+    /// Commit `who` (registered and funded here) to `id`.
+    fn committer(who: AccountId, id: u64) {
+        Balances::make_free_balance_be(&who, 1_000_000);
+        register(who);
+        assert_ok!(commit(who, id, (who % 251) as u8));
+    }
+
+    /// An order solved by 2, with `n` other committers, run to its expiry:
+    /// finalised, never claimed. Returns its id.
+    fn expired_solved_order_with(n: u64) -> u64 {
+        rates();
+        register(2);
+        let id = propose_single_best(1, 2, 2);
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(2),
+            id,
+            sample_solution()
+        ));
+        for who in 100..100 + u128::from(n) {
+            committer(who, id);
+        }
+        run_to_block(3);
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().status,
+            OrderStatus::Expired
+        );
+        id
+    }
+
+    /// A solved order that is never claimed is queued at expiry and emptied
+    /// by `on_idle`: the order stays `Expired`, its commitments go, and the
+    /// queue's counters advance past it.
     #[test]
-    fn a_lazy_settlement_reports_the_forfeits_it_performed() {
-        use crate::weights::{
-            claim_reward_call_weight, reclaim_order_call_weight, with_actual_forfeits,
-        };
+    fn a_never_claimed_order_is_queued_at_expiry_and_emptied_on_idle() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| {
+            let id = expired_solved_order_with(3);
+            assert_eq!(queued(), vec![(0, id)]);
+            assert_eq!(counter(), (1, 0));
+            assert_eq!(commitments(id), 3);
+            id
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            let used = idle(Weight::MAX);
+            assert!(used.all_lte(budget(3)));
+            assert_eq!(commitments(id), 0);
+            assert!(queued().is_empty());
+            assert_eq!(counter(), (1, 1));
+            assert_eq!(
+                JobOrders::<Test>::get(id).unwrap().status,
+                OrderStatus::Expired
+            );
+        });
+    }
+
+    /// The auto-close path (an unsolved order finalised by the expiry queue)
+    /// and both lazy paths (`reclaim_order`, `claim_reward` on a due order)
+    /// queue too, and an order with no commitment is not queued.
+    #[test]
+    fn every_finalisation_path_queues_and_an_order_without_commitments_does_not() {
+        new_test_ext().execute_with(|| {
+            rates();
+            register(2);
+            // No commitment: not queued.
+            let bare = propose_single_best(1, 2, 2);
+            // Auto-close via the expiry queue.
+            let auto = propose_single_best(1, 2, 2);
+            committer(100, auto);
+            run_to_block(3);
+            assert_eq!(
+                JobOrders::<Test>::get(auto).unwrap().status,
+                OrderStatus::Closed
+            );
+            assert_eq!(
+                JobOrders::<Test>::get(bare).unwrap().status,
+                OrderStatus::Closed
+            );
+            assert_eq!(queued(), vec![(0, auto)]);
+            // Lazy reclaim of a due unsolved order.
+            let lazy = propose_single_best(1, 1, 1);
+            committer(101, lazy);
+            System::set_block_number(5);
+            assert_ok!(QuantumComputeMempool::reclaim_order(
+                RuntimeOrigin::signed(1),
+                lazy
+            ));
+            // Lazy claim of a due solved order.
+            let claimed = propose_single_best(1, 1, 1);
+            assert_ok!(QuantumComputeMempool::submit_solution(
+                RuntimeOrigin::signed(2),
+                claimed,
+                sample_solution()
+            ));
+            committer(102, claimed);
+            System::set_block_number(7);
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(9),
+                claimed
+            ));
+            assert_eq!(queued(), vec![(0, auto), (1, lazy), (2, claimed)]);
+            assert_eq!(counter(), (3, 0));
+        });
+    }
+
+    /// With weight for k < n entries `on_idle` deletes exactly k, uses no more
+    /// than it was given, keeps the order at the head, and finishes it on a
+    /// later block.
+    #[test]
+    fn a_short_budget_deletes_exactly_what_it_affords_and_resumes() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(5));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            let used = idle(budget(2));
+            assert!(used.all_lte(budget(2)));
+            assert_eq!(commitments(id), 3);
+            assert_eq!(queued(), vec![(0, id)]);
+            assert_eq!(counter(), (1, 0));
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            System::set_block_number(4);
+            idle(Weight::MAX);
+            assert_eq!(commitments(id), 0);
+            assert!(queued().is_empty());
+            assert_eq!(counter(), (1, 1));
+        });
+    }
+
+    /// An order is left alone in the block it was queued in (its keys may
+    /// still be in the overlay, where `clear_prefix` does not count them),
+    /// and drained in the next.
+    #[test]
+    fn an_order_is_not_drained_in_the_block_it_was_queued_in() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(2));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            assert_eq!(System::block_number(), 3);
+            QuantumComputeMempool::on_idle(3, Weight::MAX);
+            assert_eq!(commitments(id), 2);
+            assert_eq!(CommitmentCleanupQueue::<Test>::get(0), Some((id, 3)));
+            idle(Weight::MAX);
+            assert_eq!(commitments(id), 0);
+            assert!(queued().is_empty());
+        });
+    }
+
+    /// The mempool takes at most half of `remaining`, leaving the rest to
+    /// other pallets' `on_idle`, even with a backlog it could spend it all on.
+    #[test]
+    fn on_idle_uses_at_most_half_of_remaining() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(40));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            let remaining = budget(10);
+            let used = idle(remaining);
+            assert!(used.any_gt(Weight::zero()));
+            assert!(used.all_lte(Weight::from_parts(
+                remaining.ref_time() / 2,
+                remaining.proof_size() / 2
+            )));
+            assert_eq!(commitments(id), 30);
+        });
+    }
+
+    /// An order with exactly as many entries as the pass's limit: whether
+    /// `clear_prefix` then reports more remaining or not, every entry goes,
+    /// and the order leaves the queue by the next block at the latest.
+    #[test]
+    fn an_order_with_exactly_limit_entries_is_gone_by_the_next_block() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(3));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            MaxCommitmentCleanupPerBlock::set(3);
+            idle(Weight::MAX);
+            assert_eq!(commitments(id), 0);
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            idle(Weight::MAX);
+            assert_eq!(commitments(id), 0);
+            assert!(queued().is_empty());
+            assert_eq!(counter(), (1, 1));
+        });
+    }
+
+    /// `MaxCommitmentCleanupPerBlock` bounds a block's deletions whatever the
+    /// weight: with a cap of 3, five queued entries across two orders take
+    /// two blocks, and the order cut by the cap stays at the head.
+    #[test]
+    fn the_per_block_cap_bounds_deletions_across_orders() {
+        let mut ext = new_test_ext();
+        let (first, second) = ext.execute_with(|| {
+            rates();
+            let first = propose_single_best(1, 2, 2);
+            committer(100, first);
+            committer(101, first);
+            // Expires a block later, so it is queued second.
+            let second = propose_single_best(1, 3, 3);
+            committer(102, second);
+            committer(103, second);
+            committer(104, second);
+            run_to_block(4);
+            assert_eq!(queued(), vec![(0, first), (1, second)]);
+            (first, second)
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            MaxCommitmentCleanupPerBlock::set(3);
+            idle(Weight::MAX);
+            assert_eq!((commitments(first), commitments(second)), (0, 2));
+            assert_eq!(queued(), vec![(1, second)]);
+            assert_eq!(counter(), (2, 1));
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            System::set_block_number(5);
+            idle(Weight::MAX);
+            assert_eq!(commitments(second), 0);
+            assert!(queued().is_empty());
+            assert_eq!(counter(), (2, 2));
+        });
+    }
+
+    /// Zero weight, or less than the counter read and a one-entry pass, is a
+    /// no-op that returns zero.
+    #[test]
+    fn zero_or_short_weight_is_a_no_op() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| expired_solved_order_with(2));
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            let short = budget(1) - Weight::from_parts(1, 0);
+            for remaining in [Weight::zero(), short, Weight::from_parts(u64::MAX, 0)] {
+                assert_eq!(idle(remaining), Weight::zero());
+                assert_eq!(commitments(id), 2);
+                assert_eq!(counter(), (1, 0));
+            }
+        });
+    }
+
+    /// `on_idle` never returns more than `remaining`, at every budget from
+    /// nothing to more than the whole queue needs.
+    #[test]
+    fn on_idle_never_returns_more_than_remaining() {
+        for k in 0..8u32 {
+            for slack in [0u64, 1, 999] {
+                let mut ext = new_test_ext();
+                ext.execute_with(|| {
+                    expired_solved_order_with(3);
+                    // A second queued order, so a large budget crosses orders.
+                    let id = propose_single_best(1, 2, 2);
+                    committer(200, id);
+                    run_to_block(4);
+                });
+                ext.commit_all().unwrap();
+                ext.execute_with(|| {
+                    let remaining = budget(k).saturating_add(Weight::from_parts(slack, slack));
+                    let used = idle(remaining);
+                    assert!(used.all_lte(remaining), "k {k} slack {slack}: {used:?}");
+                });
+            }
+        }
+    }
+
+    /// Several queued orders drain in FIFO order, one pass each, and the
+    /// counters advance by one per emptied order.
+    #[test]
+    fn queued_orders_drain_in_fifo_order() {
+        let mut ext = new_test_ext();
+        let ids = ext.execute_with(|| {
+            rates();
+            let ids: Vec<u64> = (0..3)
+                .map(|i| {
+                    let id = propose_single_best(1, 2 + i, 2 + i);
+                    committer(100 + u128::from(i), id);
+                    committer(110 + u128::from(i), id);
+                    id
+                })
+                .collect();
+            run_to_block(5);
+            assert_eq!(queued(), vec![(0, ids[0]), (1, ids[1]), (2, ids[2])]);
+            ids
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            // Enough for the first order's two entries and one of the next.
+            let remaining = budget(2).saturating_add(
+                RocksDbWeight::get()
+                    .reads(1)
+                    .saturating_add(pass(1))
+                    .saturating_mul(2),
+            );
+            idle(remaining);
+            assert_eq!(commitments(ids[0]), 0);
+            assert_eq!(commitments(ids[1]), 1);
+            assert_eq!(commitments(ids[2]), 2);
+            assert_eq!(queued(), vec![(1, ids[1]), (2, ids[2])]);
+            assert_eq!(counter(), (3, 1));
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            System::set_block_number(6);
+            idle(Weight::MAX);
+            assert!(ids.iter().all(|id| commitments(*id) == 0));
+            assert!(queued().is_empty());
+            assert_eq!(counter(), (3, 3));
+        });
+    }
+
+    /// A revealed commitment is already gone when the order is finalised, so
+    /// cleanup deletes only the unrevealed ones; an order whose commitments
+    /// were all revealed is not queued at all.
+    #[test]
+    fn cleanup_touches_only_unrevealed_commitments() {
+        new_test_ext().execute_with(|| {
+            rates();
+            register(2);
+            let id = propose_single_best(1, 10, 3);
+            let salt = [9u8; 32];
+            let solutions = sample_solution();
+            let hash = QuantumComputeMempool::answer_commitment(id, &2, &solutions, &None, &salt);
+            assert_ok!(QuantumComputeMempool::commit_answer(
+                RuntimeOrigin::signed(2),
+                id,
+                hash
+            ));
+            committer(100, id);
+            System::set_block_number(2);
+            assert_ok!(QuantumComputeMempool::reveal_solution(
+                RuntimeOrigin::signed(2),
+                id,
+                solutions,
+                None,
+                salt
+            ));
+            assert!(AnswerCommitments::<Test>::get(id, 2).is_none());
+            run_to_block(6);
+            assert_eq!(queued(), vec![(0, id)]);
+            assert_eq!(commitments(id), 1);
+            assert!(AnswerCommitments::<Test>::get(id, 100).is_some());
+        });
+    }
+
+    /// The invariant that makes `clear_prefix`'s uncounted overlay keys safe:
+    /// no commitment is accepted on an order in the block it is finalised
+    /// in, whether the expiry queue or a lazy settlement finalised it.
+    #[test]
+    fn no_commitment_lands_in_the_finalisation_block() {
         new_test_ext().execute_with(|| {
             rates();
             register(2);
             register(3);
-            // Lazy reclaim of an unsolved order with one commitment.
-            let id = propose_single_best(1, 1, 1);
-            assert_ok!(commit(3, id, 3));
-            System::set_block_number(5);
-            let post = QuantumComputeMempool::reclaim_order(RuntimeOrigin::signed(1), id).unwrap();
-            let declared = reclaim_order_call_weight::<Test>();
-            let actual = with_actual_forfeits::<Test>(declared, 1);
-            assert_eq!(post.actual_weight, Some(actual));
-            assert!(actual.ref_time() < declared.ref_time());
-            assert_no_commitments(id);
-            // Lazy claim of a solved order with two commitments.
+            // The expiry queue finalises at block 3.
             let id = propose_single_best(1, 2, 2);
-            assert_ok!(QuantumComputeMempool::submit_solution(
-                RuntimeOrigin::signed(2),
-                id,
-                sample_solution()
-            ));
-            assert_ok!(commit(3, id, 4));
-            Balances::make_free_balance_be(&4, 1_000_000);
-            register(4);
-            assert_ok!(commit(4, id, 5));
-            System::set_block_number(10);
-            let post = QuantumComputeMempool::claim_reward(RuntimeOrigin::signed(9), id).unwrap();
-            assert_eq!(
-                post.actual_weight,
-                Some(with_actual_forfeits::<Test>(
-                    claim_reward_call_weight::<Test>(),
-                    2
-                ))
-            );
-            // A claim after the queue finalised: nothing forfeited here.
-            let id = propose_single_best(1, 2, 2);
-            assert_ok!(QuantumComputeMempool::submit_solution(
-                RuntimeOrigin::signed(2),
-                id,
-                sample_solution()
-            ));
-            assert_ok!(commit(3, id, 6));
-            run_to_block(20);
+            run_to_block(3);
             assert_ne!(
                 JobOrders::<Test>::get(id).unwrap().status,
                 OrderStatus::Opened
             );
-            let post = QuantumComputeMempool::claim_reward(RuntimeOrigin::signed(9), id).unwrap();
-            assert_eq!(
-                post.actual_weight,
-                Some(with_actual_forfeits::<Test>(
-                    claim_reward_call_weight::<Test>(),
-                    0
-                ))
-            );
+            assert_noop!(commit(3, id, 1), crate::Error::<Test>::OrderNotOpen);
+            // A lazy settlement finalises at block 6: refused before and
+            // after it in that block.
+            let lazy = propose_single_best(1, 1, 1);
+            assert_ok!(QuantumComputeMempool::submit_solution(
+                RuntimeOrigin::signed(2),
+                lazy,
+                sample_solution()
+            ));
+            System::set_block_number(6);
+            assert_noop!(commit(3, lazy, 1), crate::Error::<Test>::OrderNotOpen);
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(9),
+                lazy
+            ));
+            assert_noop!(commit(3, lazy, 1), crate::Error::<Test>::OrderNotOpen);
         });
     }
 
-    /// `on_initialize` charges exactly the forfeits it performed: the same
-    /// block with and without three commitments differs by
-    /// `forfeit_commitments(3) - forfeit_commitments(0)`.
+    /// The committer prepays its entry's deletion: `commit_answer`'s declared
+    /// weight is the call plus one cleanup entry, and that entry costs
+    /// something.
     #[test]
-    fn on_initialize_charges_the_commitments_forfeited() {
-        use crate::weights::WeightInfo as _;
-        let charged = |commitments: bool| {
-            new_test_ext().execute_with(|| {
-                rates();
-                for who in [2, 3, 4] {
-                    register(who);
-                }
-                let id = propose_single_best(1, 1, 1);
-                if commitments {
-                    for who in [2, 3, 4] {
-                        assert_ok!(commit(who, id, who as u8));
-                    }
-                }
-                System::set_block_number(2);
-                QuantumComputeMempool::on_initialize(2)
-            })
+    fn commit_answer_prepays_one_deletion() {
+        use crate::weights::{commit_answer_call_weight, commitment_cleanup_per_entry};
+        use frame_support::dispatch::GetDispatchInfo;
+        let per_entry = commitment_cleanup_per_entry::<Test>();
+        assert!(per_entry.ref_time() > 0 && per_entry.proof_size() > 0);
+        let declared = commit_answer_call_weight::<Test>();
+        assert_eq!(
+            declared,
+            <Test as crate::Config>::WeightInfo::commit_answer() + per_entry
+        );
+        let call = crate::Call::<Test>::commit_answer {
+            order_id: 0,
+            commitment: H256::zero(),
         };
-        let weights = <Test as crate::Config>::WeightInfo::forfeit_commitments;
-        assert_eq!(charged(true) - charged(false), weights(3) - weights(0));
+        assert_eq!(call.get_dispatch_info().call_weight, declared);
     }
 }
 
 /// W3-001 B5d (design §B5 v2 items 1, 3, 8; N3) -- revealing a commitment.
 mod w3_001_reveal {
     use super::*;
-    use crate::{AnswerCommitments, CommitmentCount};
+    use crate::AnswerCommitments;
     use sp_core::H256;
 
     const SALT: [u8; 32] = [7; 32];
@@ -5573,7 +5960,6 @@ mod w3_001_reveal {
             let issuance = Balances::total_issuance();
             assert_ok!(reveal(2, id, 4));
             assert!(AnswerCommitments::<Test>::get(id, 2).is_none());
-            assert_eq!(CommitmentCount::<Test>::get(id), 0);
             assert_eq!(Balances::reserved_balance(2), reserved);
             assert_eq!(
                 (Balances::free_balance(2), Balances::reserved_balance(2)),
@@ -5822,7 +6208,6 @@ mod w3_001_reveal {
                 crate::Error::<Test>::DuplicateAnswer
             );
             assert_eq!(AnswerCommitments::<Test>::get(id, 2), Some(entry));
-            assert_eq!(CommitmentCount::<Test>::get(id), 1);
             assert_eq!(Balances::reserved_balance(2), reserved);
         });
     }
@@ -5875,8 +6260,9 @@ mod w3_001_reveal {
     /// E4: why `MinBlockWait` is 2. A first solution at block M starts the
     /// block wait; an honest reveal that slips to M + 1 still lands with a
     /// wait of 2. With a wait of 1 the order is finalised at M + 1, before the
-    /// reveal, which deletes the commitment: the reveal finds none. (Taking a
-    /// copied answer's key is eviction, B5e.)
+    /// reveal: the commitment is left for cleanup, and the stale reveal is
+    /// refused because the order is no longer open. (Taking a copied
+    /// answer's key is eviction, B5e.)
     #[test]
     fn a_reveal_one_block_behind_the_first_solution_needs_a_wait_of_two() {
         for (wait, lands) in [(2u64, true), (1, false)] {
@@ -5900,8 +6286,11 @@ mod w3_001_reveal {
                         JobOrders::<Test>::get(id).unwrap().status,
                         OrderStatus::Expired
                     );
-                    assert!(AnswerCommitments::<Test>::get(id, 2).is_none(), "deleted");
-                    assert_noop!(reveal(2, id, 4), crate::Error::<Test>::CommitmentNotFound);
+                    assert!(AnswerCommitments::<Test>::get(id, 2).is_some(), "queued");
+                    assert_noop!(
+                        reveal(2, id, 4).map_err(|e| e.error),
+                        crate::Error::<Test>::OrderNotOpen
+                    );
                 }
             });
         }
@@ -6329,7 +6718,7 @@ mod w3_001_eviction {
     /// E4, the copy half: a copy at M -- the first solution, which starts the
     /// block wait -- and the honest reveal at M + 1. With a wait of 2 the
     /// reveal lands and evicts the copy; with a wait of 1 the order was
-    /// finalised at M + 1, the commitment deleted, and the copy keeps the
+    /// finalised at M + 1, the stale reveal is refused, and the copy keeps the
     /// answer. Why `MinBlockWait` is 2.
     #[test]
     fn a_copy_one_block_ahead_of_the_reveal_is_evicted_only_with_a_wait_of_two() {
@@ -6349,7 +6738,7 @@ mod w3_001_eviction {
                 } else {
                     assert_eq!(
                         reveal(2, id, &chain_row(4, 4)),
-                        Err(crate::Error::<Test>::CommitmentNotFound.into())
+                        Err(crate::Error::<Test>::OrderNotOpen.into())
                     );
                     assert_eq!(OrderFrontRunner::<Test>::get(id).unwrap().solver, 3);
                 }

@@ -162,6 +162,9 @@ impl frame_system::Config for Test {
     type AccountId = AccountId;
     type Lookup = sp_runtime::traits::IdentityLookup<AccountId>;
     type AccountData = pallet_balances::AccountData<Balance>;
+    // Non-zero, as in miner-registry's mock: the `on_idle` commitment cleanup
+    // (W3-001 rework) meters its reads against the remaining weight.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 impl pallet_balances::Config for Test {
@@ -190,9 +193,9 @@ parameter_types! {
     /// W3-001: the runtimes use 2. Zero by default, so the timing of tests
     /// that predate it (`block_wait` 0 or 1) is unchanged; the tests of the
     /// minimum set it.
-    pub static MinBlockWait: u64 = 0;
+    pub static MinBlockWait: u64 = 1;
+    pub static MaxCommitmentCleanupPerBlock: u32 = 4096;
     /// W3-001: as in the runtimes; the cap tests lower it.
-    pub static MaxCommitmentsPerOrder: u32 = 64;
     pub static ExistentialDeposit: Balance = 1;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
@@ -227,7 +230,7 @@ impl pallet_quantum_compute_mempool::Config for Test {
     type OrderDepositPerItem = OrderDepositPerItem;
     type OrderDepositPerByte = OrderDepositPerByte;
     type MinBlockWait = MinBlockWait;
-    type MaxCommitmentsPerOrder = MaxCommitmentsPerOrder;
+    type MaxCommitmentCleanupPerBlock = MaxCommitmentCleanupPerBlock;
     type ResultTtlBlocks = ResultTtlBlocks;
     type OrderRetentionBlocks = OrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Test>;

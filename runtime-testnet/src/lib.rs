@@ -1786,19 +1786,12 @@ mod tests {
         });
     }
 
-    /// The fee a successful `claim_reward` that does not finalise the order
-    /// itself pays (B5c2): the pre-dispatch `query_info` estimate, which
-    /// charges `forfeit_commitments` at the cap, less the fee of the weight
-    /// the call refunds by reporting none forfeited.
+    /// The fee a successful `claim_reward` pays: the pre-dispatch
+    /// `query_info` estimate. Since the W3-001 rework the call refunds no
+    /// weight (finalisation only queues commitments for cleanup), so the
+    /// estimate is exact.
     fn settled_claim_fee(xt: &UncheckedExtrinsic) -> Balance {
-        use pallet_quantum_compute_mempool::weights::{
-            claim_reward_call_weight, with_actual_forfeits,
-        };
-        let declared = claim_reward_call_weight::<Runtime>();
-        let refunded = declared.saturating_sub(with_actual_forfeits::<Runtime>(declared, 0));
-        assert!(refunded.ref_time() > 0);
         TransactionPayment::query_info(xt.clone(), xt.encode().len() as u32).partial_fee
-            - TransactionPayment::weight_to_fee(refunded)
     }
 
     fn prepare_two_winner_settlement(
@@ -2095,6 +2088,94 @@ mod tests {
         assert!(info.call_weight.all_lte(normal.max_extrinsic.unwrap()));
     }
 
+    /// The `on_idle` commitment cleanup's room in a block (W3-001 rework,
+    /// L6): `(max_block - init, the non-Normal headroom)`, where `init` is
+    /// the average initialisation allowance and the headroom also leaves out
+    /// the Normal class's maximum. Ref time only: block proof size is
+    /// unbounded on this chain (`max_block`'s proof is `u64::MAX`).
+    fn cleanup_room() -> (u64, u64) {
+        use frame_support::dispatch::DispatchClass;
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let max_block = limits.max_block.ref_time();
+        let init = (configs::AVERAGE_ON_INITIALIZE_RATIO * limits.max_block).ref_time();
+        let normal = limits
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        (max_block - init, max_block - normal - init)
+    }
+
+    /// `on_idle` cleanup's cost of draining `n` entries of one queued order
+    /// (W3-001 rework): the counter read plus one pass and the pass's read
+    /// past its limit.
+    fn cleanup_cost(n: u32) -> u64 {
+        use pallet_quantum_compute_mempool::weights::WeightInfo as _;
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        db.reads(2)
+            .saturating_add(
+                <Runtime as pallet_quantum_compute_mempool::Config>::WeightInfo::cleanup_commitments(n),
+            )
+            .ref_time()
+    }
+
+    /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
+    /// one pass's fixed cost, its extra read and one entry -- fits its half
+    /// share of the non-Normal headroom, so even a block whose Normal class
+    /// is full makes progress.
+    #[test]
+    fn commitment_cleanup_reserve_fits_a_full_normal_block() {
+        let (_, headroom) = cleanup_room();
+        assert!(
+            cleanup_cost(1) <= headroom / 2,
+            "{} > {}",
+            cleanup_cost(1),
+            headroom / 2
+        );
+    }
+
+    /// L6, test B: a full `MaxCommitmentCleanupPerBlock` pass, with its
+    /// reserve, fits an empty block (`max_block` less the initialisation
+    /// allowance): the cap bounds one pass to the block, not just the
+    /// benchmark range.
+    #[test]
+    fn a_full_commitment_cleanup_pass_fits_an_empty_block() {
+        let (empty, _) = cleanup_room();
+        let cap =
+            <Runtime as pallet_quantum_compute_mempool::Config>::MaxCommitmentCleanupPerBlock::get(
+            );
+        assert_eq!(cap, 4_096);
+        assert!(
+            cleanup_cost(cap) <= empty,
+            "{} > {empty}",
+            cleanup_cost(cap)
+        );
+    }
+
+    /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: with
+    /// the Normal class full and the initialisation allowance taken, the
+    /// cleanup's half share of what is left still drains at least 900
+    /// entries per block (about 1,000 at the hand placeholders). Sustained
+    /// commit spam outpaces that -- at about 949 us a commit, a block admits
+    /// about 1,580 -- and the backlog it leaves is fee-priced (about
+    /// 20 UNIT/MB); that is accepted (owner decision, option (i)), and the
+    /// backlog drains once the spam stops. If B8b's weights push the drain
+    /// below 900, this fails and the commit price is revisited.
+    #[test]
+    fn commitment_cleanup_drains_at_least_900_a_full_normal_block() {
+        let (_, headroom) = cleanup_room();
+        let fixed = cleanup_cost(0);
+        let per_entry = cleanup_cost(1) - fixed;
+        let cap =
+            <Runtime as pallet_quantum_compute_mempool::Config>::MaxCommitmentCleanupPerBlock::get(
+            );
+        let drained = ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
+        assert!(
+            drained >= 900,
+            "drained {drained} per full Normal block < 900"
+        );
+    }
+
     #[test]
     fn reveal_proof_envelope_is_pinned_under_its_floor() {
         use frame_support::{dispatch::GetDispatchInfo, traits::Hooks};
@@ -2109,12 +2190,12 @@ mod tests {
         //   (displaced, or evicted by a reveal) and the answer-index scan
         //                                                          1,076,331
         //   + `AnswerCommitments` (108 + 4,950)                        5,058
-        //   + `CommitmentCount` (28 + 4,950)                           4,978
-        //   = 1,086,367 under the 1.25 MiB reveal floor. The W3-001 rework
-        //   dropped the commitment deposit: 16 B off the entry, and no
-        //   `System::Account` (128 + 4,950) for an unreserve.
+        //   = 1,081,389 under the 1.25 MiB reveal floor. The W3-001 rework
+        //   dropped the commitment deposit (16 B off the entry, and no
+        //   `System::Account` for an unreserve) and the per-order cap (no
+        //   `CommitmentCount`).
         let envelope = reveal_solution_proof_envelope::<Runtime>();
-        assert_eq!(envelope, 1_086_367);
+        assert_eq!(envelope, 1_081_389);
         assert!(envelope <= REVEAL_SOLUTION_PROOF_FLOOR);
         assert_eq!(SUBMIT_SOLUTION_PROOF_FLOOR, REVEAL_SOLUTION_PROOF_FLOOR);
         let call: RuntimeCall = pallet_quantum_compute_mempool::Call::reveal_solution {

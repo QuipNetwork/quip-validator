@@ -1371,7 +1371,6 @@ mod benchmarks {
                 commit_block: now,
             },
         );
-        CommitmentCount::<T>::insert(order_id, 1);
         // The copy, a block later: the 32nd index entry, and the order full.
         let copier: T::AccountId = account("copier", 0, 0);
         register_solver_for::<T>(&copier);
@@ -1415,9 +1414,8 @@ mod benchmarks {
         );
     }
 
-    /// W3-001 B5c: a FIRST commitment (the count incremented) by a registered
-    /// solver on a maximum-size open order whose commitment count is one below
-    /// the cap -- the worst `commit_answer`.
+    /// W3-001 B5c: a FIRST commitment (a new entry) by a registered solver on
+    /// a maximum-size open order -- the worst `commit_answer`.
     #[benchmark]
     fn commit_answer() {
         let proposer: T::AccountId = account("proposer", 0, 0);
@@ -1442,7 +1440,6 @@ mod benchmarks {
         let solver: T::AccountId = account("committer", 0, 0);
         register_solver_for::<T>(&solver);
         fund_account::<T>(&solver, benchmark_funding::<T>());
-        CommitmentCount::<T>::insert(order_id, T::MaxCommitmentsPerOrder::get().saturating_sub(1));
 
         #[extrinsic_call]
         QuantumComputeMempool::commit_answer(
@@ -1452,59 +1449,59 @@ mod benchmarks {
         );
 
         assert!(AnswerCommitments::<T>::contains_key(order_id, &solver));
-        assert_eq!(
-            CommitmentCount::<T>::get(order_id),
-            T::MaxCommitmentsPerOrder::get()
-        );
     }
 
-    /// W3-001 B5c: deleting `c` outstanding commitments at finalisation,
-    /// each by its own funded, non-whitelisted committer (cold accounts, the
-    /// B4d lesson). A commitment holds no deposit, so deletion is the only
-    /// work. 64 is the runtimes' `MaxCommitmentsPerOrder`.
+    /// W3-001 rework: one `on_idle` cleanup pass that empties a queued
+    /// order of `n` leftover commitments -- the counter and head reads, one
+    /// `clear_prefix` over the `n` entries and the pop. The entries are
+    /// committed to the backend before the measured block, as they are for a
+    /// finalised order. `n` runs to the runtimes' `MaxCommitmentCleanupPerBlock`
+    /// (4,096), the most one block deletes. BENCHMARK-PLACEHOLDER: B8b
+    /// measures it.
     #[benchmark]
-    fn forfeit_commitments(c: Linear<0, 64>) {
-        assert!(c <= T::MaxCommitmentsPerOrder::get(), "c within the cap");
-        let proposer: T::AccountId = account("proposer", 0, 0);
-        fund_account::<T>(
-            &proposer,
-            benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+    fn cleanup_commitments(n: Linear<0, 4_096>) {
+        assert!(
+            n <= T::MaxCommitmentCleanupPerBlock::get(),
+            "n within the per-block cap"
         );
-        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
-        let order_id = NextOrderId::<T>::get();
-        assert!(QuantumComputeMempool::<T>::propose_job(
-            RawOrigin::Signed(proposer.clone()).into(),
-            spec_id,
-            sample_params::<T>(),
-            benchmark_reward::<T>(),
-            types::JobMode::Open,
-            types::RewardResolution::SingleBest,
-            10u32.into(),
-            T::MinBlockWait::get().max(One::one()),
-            types::ResultDelivery::OnChainOnly,
-        )
-        .is_ok());
-        for i in 0..c {
+        let order_id = 0u64;
+        for i in 0..n {
             let committer: T::AccountId = account("committer", i, 0);
-            register_solver_for::<T>(&committer);
-            fund_account::<T>(&committer, benchmark_funding::<T>());
-            assert!(QuantumComputeMempool::<T>::commit_answer(
-                RawOrigin::Signed(committer).into(),
+            AnswerCommitments::<T>::insert(
                 order_id,
-                sp_core::H256::repeat_byte(i as u8),
-            )
-            .is_ok());
+                committer,
+                types::AnswerCommitment {
+                    commitment: sp_core::H256::repeat_byte(i as u8),
+                    commit_block: Zero::zero(),
+                },
+            );
         }
+        // Queued in an earlier block than the one that drains it.
+        frame_system::Pallet::<T>::set_block_number(2u32.into());
+        CommitmentCleanupQueue::<T>::insert(
+            0,
+            (
+                order_id,
+                frame_system::pallet_prelude::BlockNumberFor::<T>::from(1u32),
+            ),
+        );
+        CommitmentCleanupCounter::<T>::put(types::CleanupQueueCounter {
+            insert: 1,
+            delete: 0,
+        });
 
         #[block]
         {
-            QuantumComputeMempool::<T>::forfeit_commitments(order_id);
+            QuantumComputeMempool::<T>::cleanup_commitments(
+                2u32.into(),
+                frame_support::weights::Weight::MAX,
+            );
         }
 
         assert!(AnswerCommitments::<T>::iter_prefix(order_id)
             .next()
             .is_none());
-        assert!(!CommitmentCount::<T>::contains_key(order_id));
+        assert_eq!(CommitmentCleanupCounter::<T>::get().delete, 1);
     }
 
     /// The mock's ED of 1 makes `ED - 1` zero, so a "dust" assertion holds

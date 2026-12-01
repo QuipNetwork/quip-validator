@@ -47,16 +47,35 @@ pub fn schedule_order_pruning_weight<T: crate::Config>() -> Weight {
 pub fn lazy_finalisation_weight<T: crate::Config>() -> Weight {
     <<T as crate::Config>::WeightInfo as WeightInfo>::finalise_expired_orders(1)
         .saturating_add(T::DbWeight::get().writes(1))
-        // W3-001: finalisation forfeits the order's outstanding commitments.
-        .saturating_add(
-            <<T as crate::Config>::WeightInfo as WeightInfo>::forfeit_commitments(
-                <T as crate::Config>::MaxCommitmentsPerOrder::get(),
-            ),
-        )
+        // W3-001: finalisation may queue the order's leftover commitments.
+        .saturating_add(commitment_cleanup_push_weight::<T>())
+}
+
+/// Queueing a finalised order's leftover commitments for cleanup (W3-001
+/// rework): the prefix probe and the counter read, then the queue entry and
+/// the counter written.
+pub fn commitment_cleanup_push_weight<T: crate::Config>() -> Weight {
+    T::DbWeight::get().reads_writes(2, 2)
+}
+
+/// What one more commitment adds to a cleanup pass (W3-001 rework):
+/// `cleanup_commitments(1) - cleanup_commitments(0)`.
+pub fn commitment_cleanup_per_entry<T: crate::Config>() -> Weight {
+    let pass = <<T as crate::Config>::WeightInfo as WeightInfo>::cleanup_commitments;
+    pass(1).saturating_sub(pass(0))
+}
+
+/// `commit_answer`'s declared weight (W3-001 rework): the call, plus the
+/// deletion of the entry it may leave behind. The committer prepays its own
+/// cleanup: an entry never revealed is deleted later in `on_idle`, and a
+/// commitment costs nothing else.
+pub fn commit_answer_call_weight<T: crate::Config>() -> Weight {
+    <<T as crate::Config>::WeightInfo as WeightInfo>::commit_answer()
+        .saturating_add(commitment_cleanup_per_entry::<T>())
 }
 
 /// `claim_reward`'s declared weight: the settlement, its pruning and
-/// scheduling, and a lazy finalisation forfeiting up to the cap.
+/// scheduling, and a lazy finalisation.
 pub fn claim_reward_call_weight<T: crate::Config>() -> Weight {
     <<T as crate::Config>::WeightInfo as WeightInfo>::claim_reward()
         .saturating_add(solution_pruning_weight::<T>())
@@ -72,17 +91,6 @@ pub fn reclaim_order_call_weight<T: crate::Config>() -> Weight {
         .saturating_add(schedule_order_pruning_weight::<T>())
         .saturating_add(lazy_finalisation_weight::<T>())
         .saturating_add(<<T as crate::Config>::WeightInfo as WeightInfo>::auto_close_unsolved(1))
-}
-
-/// A lazy settlement's actual weight (B5c2): `declared` charges
-/// `forfeit_commitments(MaxCommitmentsPerOrder)`; the dispatch reports
-/// `forfeit_commitments(forfeited)` instead, the commitments it actually
-/// forfeited (none when the order was not finalised here).
-pub fn with_actual_forfeits<T: crate::Config>(declared: Weight, forfeited: u32) -> Weight {
-    let forfeit = <<T as crate::Config>::WeightInfo as WeightInfo>::forfeit_commitments;
-    declared
-        .saturating_sub(forfeit(<T as crate::Config>::MaxCommitmentsPerOrder::get()))
-        .saturating_add(forfeit(forfeited))
 }
 
 /// Conservative unmeasured cleanup bound, including empty-bucket traversal.
@@ -250,13 +258,11 @@ pub fn submit_solution_proof_envelope<T: crate::Config>() -> u64 {
 
 /// A reveal (W3-001): a submission's keys -- which count one removed solver
 /// and the answer-index scan, covering a B5e eviction as well as a cap
-/// displacement -- plus the commitment entry and the order's commitment
-/// count (consumed). A commitment holds no deposit, so the reveal does not
-/// touch the solver's account.
+/// displacement -- plus the commitment entry (consumed). A commitment holds
+/// no deposit, so the reveal does not touch the solver's account.
 pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
     submit_solution_proof_envelope::<T>()
         .saturating_add(storage_key_envelope::<crate::AnswerCommitments<T>>())
-        .saturating_add(storage_key_envelope::<crate::CommitmentCount<T>>())
 }
 
 /// Fail runtime integrity validation if the fixed floor or normal call limit
@@ -423,7 +429,7 @@ pub trait WeightInfo {
     fn prune_closed_orders(k: u32) -> Weight;
     fn auto_close_unsolved(k: u32) -> Weight;
     fn commit_answer() -> Weight;
-    fn forfeit_commitments(c: u32) -> Weight;
+    fn cleanup_commitments(n: u32) -> Weight;
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight;
 }
 
@@ -480,8 +486,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn commit_answer() -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::commit_answer()
     }
-    fn forfeit_commitments(c: u32) -> Weight {
-        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::forfeit_commitments(c)
+    fn cleanup_commitments(n: u32) -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::cleanup_commitments(n)
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
         with_reveal_solution_proof_floor(
@@ -541,8 +547,8 @@ impl WeightInfo for () {
     fn commit_answer() -> Weight {
         <() as BenchmarkWeightInfo>::commit_answer()
     }
-    fn forfeit_commitments(c: u32) -> Weight {
-        <() as BenchmarkWeightInfo>::forfeit_commitments(c)
+    fn cleanup_commitments(n: u32) -> Weight {
+        <() as BenchmarkWeightInfo>::cleanup_commitments(n)
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
         with_reveal_solution_proof_floor(<() as BenchmarkWeightInfo>::reveal_solution(n, e, s))

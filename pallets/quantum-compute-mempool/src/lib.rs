@@ -242,6 +242,7 @@ pub mod pallet {
             ExistenceRequirement::{AllowDeath, KeepAlive},
             ReservableCurrency, StorageVersion,
         },
+        weights::WeightMeter,
         PalletId,
     };
     use frame_system::pallet_prelude::*;
@@ -352,10 +353,12 @@ pub mod pallet {
         #[pallet::constant]
         type MinBlockWait: Get<BlockNumberFor<Self>>;
 
-        /// The most outstanding answer commitments one order holds (W3-001,
-        /// design §B5 v2 item 3): 64, twice the 32-solver cap.
+        /// The most leftover answer commitments `on_idle` deletes in one block
+        /// (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a
+        /// block can hold. It keeps the cleanup inside its benchmarked range
+        /// and leaves spare weight for other pallets' `on_idle`. At least 1.
         #[pallet::constant]
-        type MaxCommitmentsPerOrder: Get<u32>;
+        type MaxCommitmentCleanupPerBlock: Get<u32>;
 
         type WeightInfo: WeightInfo;
     }
@@ -515,8 +518,9 @@ pub mod pallet {
     pub type NextSubmissionSeq<T: Config> = StorageMap<_, Blake2_128Concat, u64, u32, ValueQuery>;
 
     /// Outstanding answer commitments (W3-001): at most one per (order,
-    /// solver), at most `MaxCommitmentsPerOrder` per order. Those still
-    /// outstanding when the order is finalised are deleted.
+    /// solver), with no cap per order. Those still outstanding when the order
+    /// is finalised are queued (`CommitmentCleanupQueue`) and deleted in
+    /// `on_idle`.
     #[pallet::storage]
     pub type AnswerCommitments<T: Config> = StorageDoubleMap<
         _,
@@ -527,9 +531,19 @@ pub mod pallet {
         AnswerCommitmentOf<T>,
     >;
 
-    /// The number of outstanding commitments on each order (W3-001).
+    /// Finalised orders whose leftover answer commitments still need
+    /// deleting (W3-001 rework), keyed by `CommitmentCleanupCounter`'s
+    /// `insert`, drained from `delete` in `on_idle`: the order and the block
+    /// it was queued in, which `on_idle` leaves alone until a later block.
     #[pallet::storage]
-    pub type CommitmentCount<T: Config> = StorageMap<_, Blake2_128Concat, u64, u32, ValueQuery>;
+    pub type CommitmentCleanupQueue<T: Config> =
+        StorageMap<_, Twox64Concat, u64, (u64, BlockNumberFor<T>)>;
+
+    /// The cleanup queue's two wrapping counters (W3-001 rework): the next
+    /// key to insert and the next to delete. Equal when the queue is empty.
+    #[pallet::storage]
+    pub type CommitmentCleanupCounter<T: Config> =
+        StorageValue<_, types::CleanupQueueCounter, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -753,9 +767,6 @@ pub mod pallet {
         DeadlineTooShort,
         /// `block_wait` is below `MinBlockWait` (W3-001).
         BlockWaitTooShort,
-        /// The order already holds `MaxCommitmentsPerOrder` commitments
-        /// (W3-001).
-        CommitmentCapReached,
         /// The solver has no outstanding commitment on this order (W3-001).
         CommitmentNotFound,
         /// A commitment can be revealed only in a later block than it was
@@ -924,13 +935,12 @@ pub mod pallet {
         #[pallet::weight(weights::claim_reward_call_weight::<T>())]
         pub fn claim_reward(origin: OriginFor<T>, order_id: u64) -> DispatchResultWithPostInfo {
             let _caller = ensure_signed(origin)?;
-            let mut forfeited = 0u32;
             let mut order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
             let spec = JobSpecs::<T>::get(order.spec_id).ok_or(Error::<T>::JobSpecNotFound)?;
             // W3-006: settle a due order without waiting for the expiry queue.
             if Self::is_due(&order) {
                 ensure!(order.solution_count > 0, Error::<T>::NoSolutionsAccepted);
-                forfeited = Self::finalise_due(order_id, &order);
+                Self::finalise_due(order_id, &order);
                 // Continue from the finalised (`Expired`) record.
                 order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
             }
@@ -1038,18 +1048,13 @@ pub mod pallet {
                 order_id,
                 successful: true,
             });
-            Ok(Some(weights::with_actual_forfeits::<T>(
-                weights::claim_reward_call_weight::<T>(),
-                forfeited,
-            ))
-            .into())
+            Ok(().into())
         }
 
         #[pallet::call_index(6)]
         #[pallet::weight(weights::reclaim_order_call_weight::<T>())]
         pub fn reclaim_order(origin: OriginFor<T>, order_id: u64) -> DispatchResultWithPostInfo {
             let caller = ensure_signed(origin)?;
-            let mut forfeited = 0u32;
             let mut order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
             ensure!(order.proposer == caller, Error::<T>::NotProposer);
             // W3-006: finalise a due order here instead of waiting for the
@@ -1057,14 +1062,10 @@ pub mod pallet {
             // refund included: that is the reclaim, so return `Ok` and keep it.
             if Self::is_due(&order) {
                 ensure!(order.solution_count == 0, Error::<T>::NoSolutionsAccepted);
-                forfeited = Self::finalise_due(order_id, &order);
+                Self::finalise_due(order_id, &order);
                 order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
                 if order.status == types::OrderStatus::Closed {
-                    return Ok(Some(weights::with_actual_forfeits::<T>(
-                        weights::reclaim_order_call_weight::<T>(),
-                        forfeited,
-                    ))
-                    .into());
+                    return Ok(().into());
                 }
             }
             ensure!(
@@ -1106,11 +1107,7 @@ pub mod pallet {
                 order_id,
                 successful: false,
             });
-            Ok(Some(weights::with_actual_forfeits::<T>(
-                weights::reclaim_order_call_weight::<T>(),
-                forfeited,
-            ))
-            .into())
+            Ok(().into())
         }
 
         #[pallet::call_index(7)]
@@ -1196,7 +1193,7 @@ pub mod pallet {
         /// A commitment costs only this call's fee: nothing is reserved, and
         /// finalisation deletes it if it is still outstanding.
         #[pallet::call_index(10)]
-        #[pallet::weight(<T as Config>::WeightInfo::commit_answer())]
+        #[pallet::weight(weights::commit_answer_call_weight::<T>())]
         pub fn commit_answer(
             origin: OriginFor<T>,
             order_id: u64,
@@ -1220,14 +1217,6 @@ pub mod pallet {
                 Self::solver_is_eligible(&solver, info.solver_type, &order.mode),
                 Error::<T>::NotEligibleSolver
             );
-            if !AnswerCommitments::<T>::contains_key(order_id, &solver) {
-                let count = CommitmentCount::<T>::get(order_id);
-                ensure!(
-                    count < T::MaxCommitmentsPerOrder::get(),
-                    Error::<T>::CommitmentCapReached
-                );
-                CommitmentCount::<T>::insert(order_id, count.saturating_add(1));
-            }
             AnswerCommitments::<T>::insert(
                 order_id,
                 &solver,
@@ -1255,7 +1244,7 @@ pub mod pallet {
         /// another solver holds the same answer from a later effective time,
         /// the reveal takes it and that solver's submission is evicted
         /// (`SolutionEvicted`). If the submission is refused, nothing changes:
-        /// the commitment and its count stay as they were.
+        /// the commitment stays as it was.
         #[pallet::call_index(11)]
         #[pallet::weight(<T as Config>::WeightInfo::reveal_solution(
             T::MaxNodes::get(), T::MaxEdges::get(), T::MaxSolutions::get())
@@ -1279,11 +1268,9 @@ pub mod pallet {
                     == entry.commitment,
                 Error::<T>::CommitmentMismatch
             );
-            // Consumed: deleted and the count decremented. A refused
-            // submission below rolls both back (the dispatch is
-            // transactional).
+            // Consumed: deleted. A refused submission below rolls the
+            // deletion back (the dispatch is transactional).
             AnswerCommitments::<T>::remove(order_id, &solver);
-            CommitmentCount::<T>::mutate(order_id, |count| *count = count.saturating_sub(1));
             let base = <T as Config>::WeightInfo::reveal_solution(
                 T::MaxNodes::get(),
                 T::MaxEdges::get(),
@@ -1375,6 +1362,23 @@ pub mod pallet {
                 T::MinReward::get() >= T::Currency::minimum_balance(),
                 "MinReward must be at least the existential deposit"
             );
+            // W3-001 rework: a zero cap would never drain the cleanup queue.
+            assert!(
+                T::MaxCommitmentCleanupPerBlock::get() >= 1,
+                "MaxCommitmentCleanupPerBlock must be at least 1"
+            );
+            // W3-001 rework: with a `block_wait` of 0 a first solution could
+            // expire an order in the block of earlier commitments, and the
+            // cleanup's `clear_prefix` would miss those overlay keys.
+            assert!(
+                !T::MinBlockWait::get().is_zero(),
+                "MinBlockWait must be at least 1"
+            );
+            // W3-001 C3: an order's deadline must be able to cover it.
+            assert!(
+                T::MinBlockWait::get() <= T::MaxDeadlineBlocks::get(),
+                "MinBlockWait must not exceed MaxDeadlineBlocks"
+            );
             // W3-001: an order must be able to take its shortest block wait.
             assert!(
                 T::MinBlockWait::get() <= T::MaxBlockWait::get(),
@@ -1386,8 +1390,14 @@ pub mod pallet {
         ///
         /// Work is bounded by `MAX_FINALISED_ORDERS_PER_BLOCK`. Overflow
         /// shares capacity with later due buckets while the head progresses.
+        /// Delete queued orders' leftover commitments in the block's spare
+        /// weight (W3-001 rework).
+        fn on_idle(now: BlockNumberFor<T>, remaining: Weight) -> Weight {
+            Self::cleanup_commitments(now, remaining)
+        }
+
         fn on_initialize(now: BlockNumberFor<T>) -> Weight {
-            let (finalised, buckets_visited, forfeited) = Self::finalise_expired_orders(now);
+            let (finalised, buckets_visited) = Self::finalise_expired_orders(now);
             let (pruned, prune_buckets) = Self::prune_closed_orders(now);
             <T as Config>::WeightInfo::finalise_expired_orders(finalised)
                 // Extra cursor plus the bounded look-ahead key on every visit.
@@ -1401,8 +1411,11 @@ pub mod pallet {
                 )
                 // W3-006: any finalised order may be auto-closed.
                 .saturating_add(<T as Config>::WeightInfo::auto_close_unsolved(finalised))
-                // W3-001: the commitments actually forfeited.
-                .saturating_add(<T as Config>::WeightInfo::forfeit_commitments(forfeited))
+                // W3-001: any finalised order may queue its commitments.
+                .saturating_add(
+                    weights::commitment_cleanup_push_weight::<T>()
+                        .saturating_mul(u64::from(finalised)),
+                )
                 .saturating_add(<T as Config>::WeightInfo::prune_closed_orders(pruned).max(
                     weights::closed_order_pruning_weight::<T>(pruned, prune_buckets),
                 ))
@@ -1740,17 +1753,14 @@ pub mod pallet {
                 0
             };
             // `NextSubmissionSeq`: a `u64` key and a `u32` value (W3-001).
+            // The order's answer commitments cost their committers only the
+            // fee and are not part of the deposit.
             let seq_counter = u64::max_encoded_len().saturating_add(u32::max_encoded_len());
-            // `CommitmentCount`: likewise a `u64` key and a `u32` value
-            // (W3-001, B5c2). The commitments themselves cost their
-            // committers only the fee.
-            let commitment_counter = u64::max_encoded_len().saturating_add(u32::max_encoded_len());
             let bytes = Self::max_order_size(order)
                 .saturating_add(ranking)
                 .saturating_add(payees)
                 .saturating_add(u64::max_encoded_len())
                 .saturating_add(seq_counter)
-                .saturating_add(commitment_counter)
                 .saturating_add(results);
             let bytes: BalanceOf<T> = u32::try_from(bytes).unwrap_or(u32::MAX).into();
             T::OrderDepositPerItem::get()
@@ -2324,8 +2334,7 @@ pub mod pallet {
 
         /// Lazy finalisation (W3-006): take a due order out of its expiry
         /// bucket and finalise it now, exactly as the queue would.
-        /// Returns the number of commitments the finalisation forfeited.
-        fn finalise_due(order_id: u64, order: &JobOrderOf<T>) -> u32 {
+        fn finalise_due(order_id: u64, order: &JobOrderOf<T>) {
             OrdersExpiringAt::<T>::remove(Self::bucket_of(order), order_id);
             Self::finalise_order(order_id)
         }
@@ -2387,8 +2396,7 @@ pub mod pallet {
         /// first, then the saved scan serves later due buckets. If the scan is
         /// caught up, unused capacity returns to the head. Only two cursors are
         /// stored; processed keys are removed, so no per-bucket list is needed.
-        fn finalise_expired_orders(now: BlockNumberFor<T>) -> (u32, u64, u32) {
-            let mut forfeited = 0u32;
+        fn finalise_expired_orders(now: BlockNumberFor<T>) -> (u32, u64) {
             let mut remaining = types::MAX_FINALISED_ORDERS_PER_BLOCK;
             let mut visits = types::MAX_FINALISED_ORDERS_PER_BLOCK;
             let mut head_share = types::EXPIRY_BUCKET_SHARE;
@@ -2396,8 +2404,7 @@ pub mod pallet {
             let mut scan = NextExpiryBucket::<T>::get();
             let mut overflow = false;
             while head <= now && head_share > 0 && visits > 0 {
-                let (taken, drained, f) = Self::drain_expiry_bucket(head, head_share);
-                forfeited = forfeited.saturating_add(f);
+                let (taken, drained) = Self::drain_expiry_bucket(head, head_share);
                 remaining -= taken;
                 head_share -= taken;
                 visits -= 1;
@@ -2419,9 +2426,8 @@ pub mod pallet {
                 scan = head;
             }
             while scan <= now && remaining > 0 && visits > 0 {
-                let (taken, drained, f) =
+                let (taken, drained) =
                     Self::drain_expiry_bucket(scan, remaining.min(types::EXPIRY_BUCKET_SHARE));
-                forfeited = forfeited.saturating_add(f);
                 remaining -= taken;
                 visits -= 1;
                 if scan == head && drained {
@@ -2430,8 +2436,7 @@ pub mod pallet {
                 scan = scan.saturating_add(One::one());
             }
             if overflow && scan > now && remaining > 0 && visits > 0 {
-                let (taken, drained, f) = Self::drain_expiry_bucket(head, remaining);
-                forfeited = forfeited.saturating_add(f);
+                let (taken, drained) = Self::drain_expiry_bucket(head, remaining);
                 remaining -= taken;
                 visits -= 1;
                 if drained {
@@ -2443,13 +2448,11 @@ pub mod pallet {
             (
                 types::MAX_FINALISED_ORDERS_PER_BLOCK - remaining,
                 u64::from(types::MAX_FINALISED_ORDERS_PER_BLOCK - visits),
-                forfeited,
             )
         }
 
-        /// Returns the orders taken, whether the bucket is drained, and the
-        /// commitments those orders forfeited.
-        fn drain_expiry_bucket(bucket: BlockNumberFor<T>, limit: u32) -> (u32, bool, u32) {
+        /// Returns the orders taken and whether the bucket is drained.
+        fn drain_expiry_bucket(bucket: BlockNumberFor<T>, limit: u32) -> (u32, bool) {
             // One extra key distinguishes a drained bucket from a full share.
             let mut ids: Vec<u64> = OrdersExpiringAt::<T>::iter_key_prefix(bucket)
                 .take(limit.saturating_add(1) as usize)
@@ -2457,12 +2460,11 @@ pub mod pallet {
             let drained = ids.len() <= limit as usize;
             ids.truncate(limit as usize);
             let taken = ids.len() as u32;
-            let mut forfeited = 0u32;
             for order_id in ids {
                 OrdersExpiringAt::<T>::remove(bucket, order_id);
-                forfeited = forfeited.saturating_add(Self::finalise_order(order_id));
+                Self::finalise_order(order_id);
             }
-            (taken, drained, forfeited)
+            (taken, drained)
         }
 
         /// Mark an open order expired at its effective expiry and announce the
@@ -2475,26 +2477,28 @@ pub mod pallet {
         /// §B4 v2 item 2), so it is pruned without anyone calling
         /// `reclaim_order`: see `auto_close_unsolved`.
         ///
-        /// Commitments still outstanding are deleted first (W3-001), on every
-        /// path that finalises: the queue and the lazy settlement alike.
-        /// Returns how many were deleted.
-        fn finalise_order(order_id: u64) -> u32 {
+        /// An order with commitments still outstanding is queued for their
+        /// cleanup (W3-001 rework), on every path that finalises: the expiry
+        /// queue and the lazy settlement alike. This is the only exit from
+        /// `Opened`, so no expired order's commitments are missed;
+        /// `on_idle` deletes them later (`cleanup_commitments`).
+        fn finalise_order(order_id: u64) {
             let Some(mut order) = JobOrders::<T>::get(order_id) else {
-                return 0;
+                return;
             };
             if order.status != types::OrderStatus::Opened {
-                return 0;
+                return;
             }
 
             order.status = types::OrderStatus::Expired;
             JobOrders::<T>::insert(order_id, &order);
             OpenOrders::<T>::remove(order_id);
             Self::deposit_event(Event::OrderExpired { order_id });
-            let forfeited = Self::forfeit_commitments(order_id);
+            Self::queue_commitment_cleanup(order_id);
 
             if order.solution_count == 0 {
                 Self::auto_close_unsolved(order_id, order);
-                return forfeited;
+                return;
             }
             match Self::compute_payouts(order_id, &order) {
                 Ok(payouts) => {
@@ -2509,7 +2513,6 @@ pub mod pallet {
                 }
             }
             Self::prune_solutions(order_id);
-            forfeited
         }
 
         /// The commitment to an answer (W3-001): `blake2_256` of the SCALE
@@ -2537,20 +2540,107 @@ pub mod pallet {
             ))
         }
 
-        /// Delete every commitment still outstanding on a finalised order
-        /// (W3-001): a commitment holds no deposit, so nothing is refunded or
-        /// burned. Bounded by `MaxCommitmentsPerOrder`; returns the number
-        /// deleted.
-        pub(crate) fn forfeit_commitments(order_id: u64) -> u32 {
-            CommitmentCount::<T>::remove(order_id);
-            // `commit_answer` keeps an order's commitments within
-            // `MaxCommitmentsPerOrder`, so the `take` only bounds the weight
-            // charged. Lowering the constant while an order holds more would
-            // leave the entries past it behind: raise it freely, lower it
-            // only with no order above the new value.
-            AnswerCommitments::<T>::drain_prefix(order_id)
-                .take(T::MaxCommitmentsPerOrder::get() as usize)
-                .count() as u32
+        /// Queue a just-finalised order for the cleanup of its leftover
+        /// commitments (W3-001 rework): an O(1) push at the queue's tail. An
+        /// order with no commitment left -- none made, or all revealed -- is
+        /// not queued: one prefix read here saves the queue entry, the counter
+        /// write and a later `on_idle` pass, and most orders have none.
+        fn queue_commitment_cleanup(order_id: u64) {
+            if AnswerCommitments::<T>::iter_key_prefix(order_id)
+                .next()
+                .is_none()
+            {
+                return;
+            }
+            let now = frame_system::Pallet::<T>::block_number();
+            CommitmentCleanupCounter::<T>::mutate(|counter| {
+                CommitmentCleanupQueue::<T>::insert(counter.insert, (order_id, now));
+                counter.insert = counter.insert.wrapping_add(1);
+            });
+        }
+
+        /// Delete queued orders' leftover commitments in spare block weight
+        /// (W3-001 rework), called from `on_idle`.
+        ///
+        /// - **Budget.** At most half of `remaining`, so a backlog leaves the
+        ///   rest to other pallets' `on_idle` (miner-registry pruning, revive's
+        ///   deletion queue), and at most `MaxCommitmentCleanupPerBlock`
+        ///   entries.
+        /// - **A pass.** Per queued order one `clear_prefix`, charged as
+        ///   `cleanup_commitments(n)` (the head read, the call and the pop, plus
+        ///   `n` entries) and one more read for the key past the limit or the
+        ///   seek past the prefix. The fixed cost and one entry are reserved
+        ///   before the limit is sized, so the limit is never 0 (which would
+        ///   delete nothing and stall the head). An order not emptied stays at
+        ///   the head until a later block: a second `clear_prefix` on the same
+        ///   prefix in one block finds nothing new, and the returned cursor is
+        ///   only read as "more remain", never fed back.
+        /// - **Same-block keys.** `clear_prefix` counts backend keys only (the
+        ///   limit and `unique` both); keys written in the current block are
+        ///   deleted outside that count. An order queued in this block is left
+        ///   for the next (its `pushed_at`), and no commitment can be written to
+        ///   an order in the block it is finalised in -- finalisation needs the
+        ///   order expired, which refuses commitments, given `block_wait >= 1`
+        ///   (`MinBlockWait >= 1`, asserted in `integrity_test`) -- so every key
+        ///   a pass meets is in the backend.
+        /// - **Liveness: best-effort.** With the Normal class full the half
+        ///   share drains about 1,000 entries per block; ordinary blocks drain
+        ///   more, up to the cap. Sustained commit spam outpaces that and
+        ///   leaves a backlog whose storage is fee-priced: roughly 20 UNIT/MB,
+        ///   or about 9 UNIT/MB if the attacker also fills the Operational
+        ///   class, which stops the cleanup (QUI-2579). The backlog drains
+        ///   once the spam stops. These figures are estimates at the hand
+        ///   placeholder weights; B8b re-measures them.
+        ///
+        /// Returns the weight used, never more than `remaining`.
+        pub(crate) fn cleanup_commitments(now: BlockNumberFor<T>, remaining: Weight) -> Weight {
+            let db = T::DbWeight::get();
+            let pass = <T as Config>::WeightInfo::cleanup_commitments;
+            let fixed = pass(0).saturating_add(db.reads(1));
+            let per_entry = pass(1).saturating_sub(pass(0));
+            let one = fixed.saturating_add(per_entry);
+            let share = Weight::from_parts(remaining.ref_time() / 2, remaining.proof_size() / 2);
+            let mut meter = WeightMeter::with_limit(share);
+            // The counter read plus a one-entry pass, or nothing.
+            if !meter.can_consume(db.reads(1).saturating_add(one)) {
+                return Weight::zero();
+            }
+            meter.consume(db.reads(1));
+            let mut counter = CommitmentCleanupCounter::<T>::get();
+            let start = counter.clone();
+            let mut cap = T::MaxCommitmentCleanupPerBlock::get();
+            while counter.insert != counter.delete && cap > 0 && meter.can_consume(one) {
+                let Some((order_id, pushed_at)) = CommitmentCleanupQueue::<T>::get(counter.delete)
+                else {
+                    // Defensive: a hole in the queue. Skip it.
+                    meter.consume(fixed);
+                    counter.delete = counter.delete.wrapping_add(1);
+                    continue;
+                };
+                if pushed_at >= now {
+                    // Queued in this block: leave it, and the rest, for the next.
+                    meter.consume(db.reads(1));
+                    break;
+                }
+                let affordable = meter
+                    .remaining()
+                    .saturating_sub(fixed)
+                    .checked_div_per_component(&per_entry)
+                    .unwrap_or(u64::MAX);
+                let limit = u32::try_from(affordable).unwrap_or(u32::MAX).min(cap);
+                let result = AnswerCommitments::<T>::clear_prefix(order_id, limit, None);
+                meter.consume(pass(result.unique).saturating_add(db.reads(1)));
+                cap = cap.saturating_sub(result.unique);
+                if result.maybe_cursor.is_some() {
+                    break;
+                }
+                CommitmentCleanupQueue::<T>::remove(counter.delete);
+                counter.delete = counter.delete.wrapping_add(1);
+            }
+            if counter != start {
+                CommitmentCleanupCounter::<T>::put(counter);
+            }
+            meter.consumed()
         }
 
         /// Refund and close an expired order with no accepted solution, as
