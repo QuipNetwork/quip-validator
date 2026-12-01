@@ -5569,10 +5569,18 @@ mod w3_001_reveal {
             commit(2, id, 4);
             assert_eq!(Balances::reserved_balance(2), reserved);
             run_to_block(3);
+            let held = (Balances::free_balance(2), Balances::reserved_balance(2));
+            let issuance = Balances::total_issuance();
             assert_ok!(reveal(2, id, 4));
             assert!(AnswerCommitments::<Test>::get(id, 2).is_none());
             assert_eq!(CommitmentCount::<Test>::get(id), 0);
             assert_eq!(Balances::reserved_balance(2), reserved);
+            assert_eq!(
+                (Balances::free_balance(2), Balances::reserved_balance(2)),
+                held,
+                "a reveal moves no balance"
+            );
+            assert_eq!(Balances::total_issuance(), issuance);
             let solution = OrderSolutions::<Test>::get(id, 2).unwrap();
             assert_eq!((solution.effective_at, solution.seq), (1, 0));
             let owner = crate::OrderAnswers::<Test>::get(id, solution.answer).unwrap();
