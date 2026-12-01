@@ -195,7 +195,7 @@ parameter_types! {
     /// (`block_wait` 1) is unchanged; the tests of the minimum raise it, and
     /// the lifecycle tests of a zero wait set it to 0 locally.
     pub static MinBlockWait: u64 = 1;
-    /// W3-001 rework: as in the runtimes; the cap test lowers it.
+    /// W3-001 rework: as in the runtimes; two tests lower it.
     pub static MaxCommitmentCleanupPerBlock: u32 = 4096;
     pub static ExistentialDeposit: Balance = 1;
     pub static MaxTransformSteps: u64 = 1000;

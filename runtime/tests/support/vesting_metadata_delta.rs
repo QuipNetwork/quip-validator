@@ -729,9 +729,12 @@ const COMMIT_ANSWER_DOCS: &[&str] = &[
     "deletion: nothing is reserved, refunded or burned, and there is no",
     "cap per order. One still outstanding when the order is finalised is",
     "queued and deleted later in spare block time (`on_idle`),",
-    "best-effort. Reveal within the `block_wait - 1` blocks before the",
-    "order closes, with a tip; resubmit with a higher tip if a reveal",
-    "misses a block.",
+    "best-effort. Reveal in a later block, before the order closes",
+    "(`block_wait` blocks after its first solution, or at its deadline if",
+    "that is sooner): a commitment made k blocks before the close has",
+    "k - 1 blocks to reveal in, at least `MinBlockWait - 1` if made when",
+    "the order opens. Reveal with a tip; resubmit with a higher tip if a",
+    "reveal misses a block.",
 ];
 
 fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), String> {

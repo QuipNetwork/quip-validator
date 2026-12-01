@@ -31,9 +31,10 @@
 //!    at the commitment's block, evicts another solver holding the same
 //!    answer from a later effective time (`SolutionEvicted`), and deletes the
 //!    commitment.
-//! 3. **Expiry.** A commitment never revealed outlives its order: when the
-//!    order is finalised, the order is queued for cleanup
-//!    (`CommitmentCleanupQueue`); a reveal is refused from then on.
+//! 3. **Expiry.** A commitment never revealed outlives its order: a reveal
+//!    is refused once the order has expired, and the order is queued for
+//!    cleanup (`CommitmentCleanupQueue`) when it is finalised, which can be
+//!    later.
 //! 4. **Cleanup in spare block time.** `on_idle` deletes queued orders'
 //!    leftover commitments, best-effort: with half of a block's spare weight
 //!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block. A
@@ -48,9 +49,10 @@
 //!   order closes: an order closes `block_wait` blocks after its first
 //!   accepted solution, or at its deadline if that comes first. Both are at
 //!   least `MinBlockWait` (4 in the runtimes), so a commitment made when an
-//!   order opens, or when its first solution lands, has `MinBlockWait - 1`
-//!   (3) blocks to reveal in. Reveal promptly and with a tip; if a reveal
-//!   misses a block, resubmit it with a higher tip.
+//!   order opens has at least `MinBlockWait - 1` (3) blocks to reveal in;
+//!   one made when its first solution lands has `block_wait - 1`, unless the
+//!   deadline is nearer (see below). Reveal promptly and with a tip; if a
+//!   reveal misses a block, resubmit it with a higher tip.
 //! - **The window is short near the close.** A commitment made k blocks
 //!   before the order closes has only k - 1 blocks left to reveal in, and
 //!   none in the last block. Commit early.
@@ -1219,9 +1221,12 @@ pub mod pallet {
         /// deletion: nothing is reserved, refunded or burned, and there is no
         /// cap per order. One still outstanding when the order is finalised is
         /// queued and deleted later in spare block time (`on_idle`),
-        /// best-effort. Reveal within the `block_wait - 1` blocks before the
-        /// order closes, with a tip; resubmit with a higher tip if a reveal
-        /// misses a block.
+        /// best-effort. Reveal in a later block, before the order closes
+        /// (`block_wait` blocks after its first solution, or at its deadline if
+        /// that is sooner): a commitment made k blocks before the close has
+        /// k - 1 blocks to reveal in, at least `MinBlockWait - 1` if made when
+        /// the order opens. Reveal with a tip; resubmit with a higher tip if a
+        /// reveal misses a block.
         #[pallet::call_index(10)]
         #[pallet::weight(weights::commit_answer_call_weight::<T>())]
         pub fn commit_answer(
@@ -1641,8 +1646,8 @@ pub mod pallet {
             // proposed, so its expiry bucket is derivable from it (`bucket_of`).
             ensure!(!deadline_blocks.is_zero(), Error::<T>::DeadlineTooShort);
             // W3-001 C3: nor sooner than the shortest block wait, so a
-            // commitment made in the proposal block has `MinBlockWait - 1`
-            // later blocks to reveal in.
+            // commitment made in the proposal block has at least
+            // `MinBlockWait - 1` later blocks to reveal in.
             ensure!(
                 deadline_blocks >= T::MinBlockWait::get(),
                 Error::<T>::DeadlineTooShort
