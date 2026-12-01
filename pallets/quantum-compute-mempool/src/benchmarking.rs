@@ -1307,11 +1307,10 @@ mod benchmarks {
 
     /// W3-001 B5d: a reveal -- `submit_solution_with_payee`'s worst case (a
     /// full ranking and answer index), plus reading the commitment, hashing
-    /// the submitted solutions for the preimage and consuming the commitment
-    /// (its deposit unreserved). B5e: on a full order, the revealed answer
-    /// was copied a block after the commitment, so the reveal evicts the copy
-    /// (its solution and payee removed) and rebuilds the ranking from the
-    /// full answer index.
+    /// the submitted solutions for the preimage and consuming the commitment.
+    /// B5e: on a full order, the revealed answer was copied a block after the
+    /// commitment, so the reveal evicts the copy (its solution and payee
+    /// removed) and rebuilds the ranking from the full answer index.
     #[benchmark]
     fn reveal_solution(
         n: Linear<2, { T::MaxNodes::get() }>,
@@ -1357,8 +1356,6 @@ mod benchmarks {
         // The commitment, made in this block and revealed in the next.
         let solutions = solutions_with_dimensions::<T>(n, s);
         let salt = [7u8; 32];
-        let deposit = QuantumComputeMempool::<T>::commitment_deposit(benchmark_reward::<T>());
-        assert!(T::Currency::reserve(&solver, deposit).is_ok());
         let now = frame_system::Pallet::<T>::block_number();
         AnswerCommitments::<T>::insert(
             order_id,
@@ -1372,7 +1369,6 @@ mod benchmarks {
                     &salt,
                 ),
                 commit_block: now,
-                deposit,
             },
         );
         CommitmentCount::<T>::insert(order_id, 1);
@@ -1419,7 +1415,7 @@ mod benchmarks {
         );
     }
 
-    /// W3-001 B5c: a FIRST commitment (the deposit reserved) by a registered
+    /// W3-001 B5c: a FIRST commitment (the count incremented) by a registered
     /// solver on a maximum-size open order whose commitment count is one below
     /// the cap -- the worst `commit_answer`.
     #[benchmark]
@@ -1462,10 +1458,10 @@ mod benchmarks {
         );
     }
 
-    /// W3-001 B5c/B5c3: forfeiting `c` outstanding commitments at
-    /// finalisation, each by its own funded, non-whitelisted committer (cold
-    /// accounts, the B4d lesson): each deposit is slashed from its reserve and
-    /// burned, the only path. 64 is the runtimes' `MaxCommitmentsPerOrder`.
+    /// W3-001 B5c: deleting `c` outstanding commitments at finalisation,
+    /// each by its own funded, non-whitelisted committer (cold accounts, the
+    /// B4d lesson). A commitment holds no deposit, so deletion is the only
+    /// work. 64 is the runtimes' `MaxCommitmentsPerOrder`.
     #[benchmark]
     fn forfeit_commitments(c: Linear<0, 64>) {
         assert!(c <= T::MaxCommitmentsPerOrder::get(), "c within the cap");

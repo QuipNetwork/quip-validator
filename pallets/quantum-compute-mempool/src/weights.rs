@@ -251,12 +251,12 @@ pub fn submit_solution_proof_envelope<T: crate::Config>() -> u64 {
 /// A reveal (W3-001): a submission's keys -- which count one removed solver
 /// and the answer-index scan, covering a B5e eviction as well as a cap
 /// displacement -- plus the commitment entry and the order's commitment
-/// count (consumed) and the solver's account (the deposit unreserved).
+/// count (consumed). A commitment holds no deposit, so the reveal does not
+/// touch the solver's account.
 pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
     submit_solution_proof_envelope::<T>()
         .saturating_add(storage_key_envelope::<crate::AnswerCommitments<T>>())
         .saturating_add(storage_key_envelope::<crate::CommitmentCount<T>>())
-        .saturating_add(storage_key_envelope::<frame_system::Account<T>>())
 }
 
 /// Fail runtime integrity validation if the fixed floor or normal call limit

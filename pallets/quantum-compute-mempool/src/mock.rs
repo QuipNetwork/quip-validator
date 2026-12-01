@@ -193,7 +193,6 @@ parameter_types! {
     pub static MinBlockWait: u64 = 0;
     /// W3-001: as in the runtimes; the cap tests lower it.
     pub static MaxCommitmentsPerOrder: u32 = 64;
-    pub static CommitmentDepositFloorDivisor: u32 = 32;
     pub static ExistentialDeposit: Balance = 1;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
@@ -229,7 +228,6 @@ impl pallet_quantum_compute_mempool::Config for Test {
     type OrderDepositPerByte = OrderDepositPerByte;
     type MinBlockWait = MinBlockWait;
     type MaxCommitmentsPerOrder = MaxCommitmentsPerOrder;
-    type CommitmentDepositFloorDivisor = CommitmentDepositFloorDivisor;
     type ResultTtlBlocks = ResultTtlBlocks;
     type OrderRetentionBlocks = OrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Test>;

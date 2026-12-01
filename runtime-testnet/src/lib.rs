@@ -2108,12 +2108,13 @@ mod tests {
         //   the submission envelope, which counts one removed solver
         //   (displaced, or evicted by a reveal) and the answer-index scan
         //                                                          1,076,331
-        //   + `AnswerCommitments` (124 + 4,950)                        5,074
+        //   + `AnswerCommitments` (108 + 4,950)                        5,058
         //   + `CommitmentCount` (28 + 4,950)                           4,978
-        //   + the solver's `System::Account` (128 + 4,950)             5,078
-        //   = 1,091,461, unchanged by B8, under the 1.25 MiB reveal floor.
+        //   = 1,086,367 under the 1.25 MiB reveal floor. The W3-001 rework
+        //   dropped the commitment deposit: 16 B off the entry, and no
+        //   `System::Account` (128 + 4,950) for an unreserve.
         let envelope = reveal_solution_proof_envelope::<Runtime>();
-        assert_eq!(envelope, 1_091_461);
+        assert_eq!(envelope, 1_086_367);
         assert!(envelope <= REVEAL_SOLUTION_PROOF_FLOOR);
         assert_eq!(SUBMIT_SOLUTION_PROOF_FLOOR, REVEAL_SOLUTION_PROOF_FLOOR);
         let call: RuntimeCall = pallet_quantum_compute_mempool::Call::reveal_solution {

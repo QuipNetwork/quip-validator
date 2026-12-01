@@ -5213,7 +5213,7 @@ mod w3_001_storage_version {
 mod w3_001_commitments {
     use super::*;
     use crate::{AnswerCommitments, CommitmentCount};
-    use frame_support::traits::{Currency, ReservableCurrency};
+    use frame_support::traits::Currency;
     use sp_core::H256;
 
     fn rates() {
@@ -5236,67 +5236,37 @@ mod w3_001_commitments {
         )
     }
 
-    fn forfeits(id: u64) -> Vec<(AccountId, u128)> {
-        System::events()
-            .into_iter()
-            .filter_map(|record| match record.event {
-                RuntimeEvent::QuantumComputeMempool(crate::Event::CommitmentForfeited {
-                    order_id,
-                    solver,
-                    burned,
-                }) if order_id == id => Some((solver, burned)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// An open single-best order with `reward`, proposed by `proposer`.
-    fn propose_with_reward(proposer: AccountId, reward: u128) -> u64 {
-        let spec_id = match JobSpecs::<Test>::iter_keys().next() {
-            Some(spec_id) => spec_id,
-            None => register_spec(),
-        };
-        let id = NextOrderId::<Test>::get();
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(proposer),
-            spec_id,
-            sample_params(),
-            reward,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            2,
-            2,
-            ResultDelivery::OnChainOnly,
-        ));
-        id
-    }
-
-    /// Free plus reserved.
-    fn total(who: AccountId) -> u128 {
-        Balances::free_balance(who) + Balances::reserved_balance(who)
+    fn commitments(id: u64) -> usize {
+        AnswerCommitments::<Test>::iter_prefix(id).count()
     }
 
     fn assert_no_commitments(id: u64) {
-        assert!(AnswerCommitments::<Test>::iter_prefix(id).next().is_none());
+        assert_eq!(commitments(id), 0);
         assert!(!CommitmentCount::<Test>::contains_key(id));
     }
 
+    /// A commitment is stored with its block and costs nothing beyond the
+    /// call's fee (none in the mock): the committer's free and reserved
+    /// balances and total issuance do not move.
     #[test]
-    fn a_commitment_is_stored_with_its_deposit_reserved() {
+    fn a_commitment_costs_only_its_fee() {
         new_test_ext().execute_with(|| {
             rates();
             register(2);
             let id = propose_single_best(1, 10, 5);
-            let deposit = QuantumComputeMempool::commitment_deposit(100);
-            assert!(deposit > 10, "priced on the entry's bounded size");
-            let reserved = Balances::reserved_balance(2);
+            let balances = (Balances::free_balance(2), Balances::reserved_balance(2));
+            let issuance = Balances::total_issuance();
             assert_ok!(commit(2, id, 7));
             let entry = AnswerCommitments::<Test>::get(id, 2).unwrap();
             assert_eq!(
-                (entry.commitment, entry.commit_block, entry.deposit),
-                (H256::repeat_byte(7), 1, deposit)
+                (entry.commitment, entry.commit_block),
+                (H256::repeat_byte(7), 1)
             );
-            assert_eq!(Balances::reserved_balance(2), reserved + deposit);
+            assert_eq!(
+                (Balances::free_balance(2), Balances::reserved_balance(2)),
+                balances
+            );
+            assert_eq!(Balances::total_issuance(), issuance);
             assert_eq!(CommitmentCount::<Test>::get(id), 1);
             System::assert_last_event(
                 crate::Event::AnswerCommitted {
@@ -5310,8 +5280,8 @@ mod w3_001_commitments {
         });
     }
 
-    /// A second commitment replaces the first in place: a new hash and block,
-    /// the same deposit, no new reserve, the same count.
+    /// A second commitment replaces the first in place: a new hash and
+    /// block, the same count, and still nothing reserved.
     #[test]
     fn recommitting_replaces_in_place() {
         new_test_ext().execute_with(|| {
@@ -5320,21 +5290,21 @@ mod w3_001_commitments {
             let id = propose_single_best(1, 10, 5);
             assert_ok!(commit(2, id, 7));
             let reserved = Balances::reserved_balance(2);
-            let deposit = AnswerCommitments::<Test>::get(id, 2).unwrap().deposit;
             System::set_block_number(3);
             assert_ok!(commit(2, id, 8));
             let entry = AnswerCommitments::<Test>::get(id, 2).unwrap();
             assert_eq!(
-                (entry.commitment, entry.commit_block, entry.deposit),
-                (H256::repeat_byte(8), 3, deposit)
+                (entry.commitment, entry.commit_block),
+                (H256::repeat_byte(8), 3)
             );
             assert_eq!(Balances::reserved_balance(2), reserved);
             assert_eq!(CommitmentCount::<Test>::get(id), 1);
+            assert_eq!(commitments(id), 1);
         });
     }
 
-    /// Each refusal changes nothing, and the cap is checked before the
-    /// reserve: a solver who cannot pay is told the cap is reached.
+    /// Each refusal changes nothing. A solver with almost no free balance
+    /// can still commit: there is nothing to reserve.
     #[test]
     fn refused_commitments_change_nothing() {
         new_test_ext().execute_with(|| {
@@ -5344,16 +5314,12 @@ mod w3_001_commitments {
             let id = propose_single_best(1, 10, 5);
             assert_noop!(commit(4, id, 1), crate::Error::<Test>::SolverNotRegistered);
             assert_noop!(commit(2, 99, 1), crate::Error::<Test>::OrderNotFound);
-            // Solver 3 with less free balance than the deposit: it cannot
-            // reserve. (Free cannot go to 0 while it holds a reserve.)
-            Balances::make_free_balance_be(&3, 5);
-            assert_noop!(
-                commit(3, id, 1),
-                crate::Error::<Test>::CommitmentDepositNotAvailable
-            );
-            MaxCommitmentsPerOrder::set(1);
+            Balances::make_free_balance_be(&3, 1);
+            assert_ok!(commit(3, id, 1));
+            MaxCommitmentsPerOrder::set(2);
             assert_ok!(commit(2, id, 1));
-            assert_noop!(commit(3, id, 2), crate::Error::<Test>::CommitmentCapReached);
+            register(4);
+            assert_noop!(commit(4, id, 2), crate::Error::<Test>::CommitmentCapReached);
             // Not eligible: a bid order that names only solver 2.
             let spec_id = JobSpecs::<Test>::iter_keys().next().unwrap();
             let bid = NextOrderId::<Test>::get();
@@ -5379,12 +5345,12 @@ mod w3_001_commitments {
         });
     }
 
-    /// Unrevealed commitments are forfeited when the order is finalised, on
-    /// the queue's path, solved or not: each deposit is burned -- total
-    /// issuance falls by exactly the deposits -- and the proposer's balance
-    /// does not move for them (B5c3). Nothing is left.
+    /// Unrevealed commitments are deleted when the order is finalised, on
+    /// the queue's path, solved or not. Nothing is burned or refunded: total
+    /// issuance and the committers' balances do not move, and the proposer
+    /// gets only its unsolved refund.
     #[test]
-    fn outstanding_commitments_are_burned_at_finalisation() {
+    fn outstanding_commitments_are_deleted_at_finalisation() {
         for solved in [false, true] {
             new_test_ext().execute_with(|| {
                 rates();
@@ -5401,22 +5367,16 @@ mod w3_001_commitments {
                 }
                 assert_ok!(commit(3, id, 3));
                 assert_ok!(commit(4, id, 4));
-                let deposit = QuantumComputeMempool::commitment_deposit(100);
-                let reserved = |who| Balances::reserved_balance(who);
-                let (r3, r4, free1) = (reserved(3), reserved(4), Balances::free_balance(1));
+                let held = |who| (Balances::free_balance(who), Balances::reserved_balance(who));
+                let (h3, h4, free1) = (held(3), held(4), Balances::free_balance(1));
                 let issuance = Balances::total_issuance();
-                System::reset_events();
                 run_to_block(3);
                 assert_ne!(
                     JobOrders::<Test>::get(id).unwrap().status,
                     OrderStatus::Opened
                 );
-                let mut got = forfeits(id);
-                got.sort();
-                assert_eq!(got, vec![(3, deposit), (4, deposit)], "solved {solved}");
-                assert_eq!((reserved(3), reserved(4)), (r3 - deposit, r4 - deposit));
-                assert_eq!(Balances::total_issuance(), issuance - 2 * deposit);
-                // The proposer gets its unsolved refund, and nothing else.
+                assert_eq!((held(3), held(4)), (h3, h4), "solved {solved}");
+                assert_eq!(Balances::total_issuance(), issuance);
                 let refund = if solved { 0 } else { 100 };
                 assert_eq!(Balances::free_balance(1), free1 + refund);
                 assert_no_commitments(id);
@@ -5424,268 +5384,22 @@ mod w3_001_commitments {
         }
     }
 
-    /// The lazy settlement (B4c) finalises inline, and burns too.
+    /// The lazy settlement (B4c) finalises inline, and deletes too.
     #[test]
-    fn lazy_settlement_forfeits_too() {
+    fn lazy_settlement_deletes_too() {
         new_test_ext().execute_with(|| {
             rates();
             register(3);
             let id = propose_single_best(1, 1, 1);
             assert_ok!(commit(3, id, 3));
-            let deposit = QuantumComputeMempool::commitment_deposit(100);
             let issuance = Balances::total_issuance();
             System::set_block_number(5);
             assert_ok!(QuantumComputeMempool::reclaim_order(
                 RuntimeOrigin::signed(1),
                 id
             ));
-            assert_eq!(forfeits(id), vec![(3, deposit)]);
-            assert_eq!(Balances::total_issuance(), issuance - deposit);
+            assert_eq!(Balances::total_issuance(), issuance);
             assert_no_commitments(id);
-        });
-    }
-
-    /// The proposer plays no part in a forfeit: reaped before finalisation,
-    /// it stays reaped, and the deposit is burned all the same.
-    #[test]
-    fn a_reaped_proposer_is_not_recreated_by_a_forfeit() {
-        new_test_ext().execute_with(|| {
-            rates();
-            register(2);
-            register(3);
-            let id = propose_single_best(1, 2, 2);
-            assert_ok!(QuantumComputeMempool::submit_solution(
-                RuntimeOrigin::signed(2),
-                id,
-                sample_solution()
-            ));
-            assert_ok!(commit(3, id, 3));
-            let deposit = QuantumComputeMempool::commitment_deposit(100);
-            let held = Balances::reserved_balance(1);
-            let _ = Balances::slash_reserved(&1, held);
-            Balances::make_free_balance_be(&1, 0);
-            assert!(!System::account_exists(&1));
-            let issuance = Balances::total_issuance();
-            System::reset_events();
-            run_to_block(3);
-            assert_eq!(forfeits(id), vec![(3, deposit)]);
-            assert!(!System::account_exists(&1));
-            assert_eq!(Balances::total_issuance(), issuance - deposit);
-            assert_no_commitments(id);
-        });
-    }
-
-    /// The deposit is max(storage deposit, reward / divisor), the divisor
-    /// `CommitmentDepositFloorDivisor` (32, B7), not the slot cap (64):
-    /// pinned at a small reward (storage binds), at the boundary where the
-    /// two meet, just past it and at a large reward (the floor binds); it
-    /// follows the divisor and ignores the slot cap.
-    #[test]
-    fn the_deposit_floor_is_the_reward_over_the_floor_divisor() {
-        new_test_ext().execute_with(|| {
-            rates();
-            register(2);
-            let storage = QuantumComputeMempool::commitment_deposit(0);
-            assert!(storage > 10);
-            let divisor = u128::from(CommitmentDepositFloorDivisor::get());
-            assert_eq!((divisor, MaxCommitmentsPerOrder::get()), (32, 64));
-            let deposit = QuantumComputeMempool::commitment_deposit;
-            // Small reward: the storage deposit binds.
-            assert!(100 / divisor < storage);
-            assert_eq!(deposit(100), storage);
-            // The boundary: reward / 32 == storage, then one planck short of
-            // the next step, then the next step.
-            let boundary = divisor * storage;
-            assert_eq!(deposit(boundary), storage);
-            assert_eq!(deposit(boundary + divisor - 1), storage);
-            assert_eq!(deposit(boundary + divisor), storage + 1);
-            // Large reward: the floor binds, and the reserve is the floor.
-            let reward = divisor * (storage + 1_000) + 7;
-            assert_eq!(deposit(reward), reward / 32);
-            let id = propose_with_reward(1, reward);
-            let reserved = Balances::reserved_balance(2);
-            assert_ok!(commit(2, id, 1));
-            assert_eq!(
-                AnswerCommitments::<Test>::get(id, 2).unwrap().deposit,
-                reward / 32
-            );
-            assert_eq!(Balances::reserved_balance(2), reserved + reward / 32);
-            // The divisor is its own constant: the slot cap does not move it,
-            // the divisor does.
-            MaxCommitmentsPerOrder::set(16);
-            assert_eq!(deposit(reward), reward / 32);
-            CommitmentDepositFloorDivisor::set(8);
-            assert_eq!(deposit(reward), reward / 8);
-        });
-    }
-
-    /// B7b: the integrity hook accepts the divisor up to
-    /// `MaxCommitmentsPerOrder - (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33 with
-    /// the runtimes' 64 and 32) ...
-    #[test]
-    fn the_integrity_hook_accepts_a_divisor_up_to_the_escape_adjusted_bound() {
-        new_test_ext().execute_with(|| {
-            assert_eq!(MaxCommitmentsPerOrder::get(), 64);
-            for divisor in [1, 32, 33] {
-                CommitmentDepositFloorDivisor::set(divisor);
-                <QuantumComputeMempool as Hooks<u64>>::integrity_test();
-            }
-        });
-    }
-
-    /// ... and refuses one past it, naming the E1 property.
-    #[test]
-    #[should_panic(expected = "escaped junk reveals leave less than the reward burned (E1)")]
-    fn the_integrity_hook_refuses_a_divisor_past_the_escape_adjusted_bound() {
-        new_test_ext().execute_with(|| {
-            CommitmentDepositFloorDivisor::set(34);
-            <QuantumComputeMempool as Hooks<u64>>::integrity_test();
-        });
-    }
-
-    /// B7: a forfeit burns exactly the floor deposit the commitment
-    /// reserved -- the event's `burned`, the committer's reserve and total
-    /// issuance all move by reward / 32.
-    #[test]
-    fn a_forfeit_burns_the_floor_deposit() {
-        new_test_ext().execute_with(|| {
-            rates();
-            let committer = 60;
-            Balances::make_free_balance_be(&committer, 1_000_000);
-            register(committer);
-            let storage = QuantumComputeMempool::commitment_deposit(0);
-            let reward = 32 * (storage + 500);
-            let id = propose_with_reward(1, reward);
-            let reserved = Balances::reserved_balance(committer);
-            assert_ok!(commit(committer, id, 1));
-            let floor = reward / 32;
-            assert_eq!(
-                AnswerCommitments::<Test>::get(id, committer)
-                    .unwrap()
-                    .deposit,
-                floor
-            );
-            assert_eq!(Balances::reserved_balance(committer), reserved + floor);
-            let issuance = Balances::total_issuance();
-            System::reset_events();
-            run_to_block(3);
-            assert_eq!(forfeits(id), vec![(committer, floor)]);
-            assert_eq!(Balances::reserved_balance(committer), reserved);
-            assert_eq!(Balances::total_issuance(), issuance - floor);
-            assert_no_commitments(id);
-        });
-    }
-
-    /// Self-dealing: a proposer filling its order's commitment slots with
-    /// its own sock accounts recovers nothing at finalisation. Proposer and
-    /// socks together end exactly the deposits poorer (plus the order's own
-    /// refund), the proposer's balance does not move for the forfeits, and
-    /// the burn is the whole difference in total issuance.
-    #[test]
-    fn a_proposer_filling_slots_with_its_own_accounts_gains_nothing() {
-        new_test_ext().execute_with(|| {
-            rates();
-            let socks: Vec<AccountId> = (50..54).collect();
-            for &sock in &socks {
-                Balances::make_free_balance_be(&sock, 1_000_000);
-                register(sock);
-            }
-            let reward = 64_000;
-            let id = propose_with_reward(1, reward);
-            let deposit = QuantumComputeMempool::commitment_deposit(reward);
-            assert_eq!(deposit, reward / 32);
-            for &sock in &socks {
-                assert_ok!(commit(sock, id, sock as u8));
-            }
-            let group = |ids: &[AccountId]| ids.iter().map(|&who| total(who)).sum::<u128>();
-            let before = group(&socks) + total(1);
-            let free1 = Balances::free_balance(1);
-            let issuance = Balances::total_issuance();
-            run_to_block(3);
-            assert_eq!(forfeits(id).len(), socks.len());
-            let burned = deposit * socks.len() as u128;
-            // Unsolved: the proposer gets the reward back from escrow.
-            assert_eq!(Balances::free_balance(1), free1 + reward);
-            assert_eq!(group(&socks) + total(1), before + reward - burned);
-            assert_eq!(Balances::total_issuance(), issuance - burned);
-        });
-    }
-
-    /// A short reserve: if something else took part of the committer's
-    /// reserve before finalisation, `burned` is the amount actually slashed,
-    /// not the nominal deposit, and issuance falls by that.
-    #[test]
-    fn a_short_reserve_burns_and_reports_what_was_there() {
-        new_test_ext().execute_with(|| {
-            rates();
-            let committer = 60;
-            Balances::make_free_balance_be(&committer, 1_000_000);
-            register(committer);
-            let id = propose_single_best(1, 2, 2);
-            assert_ok!(commit(committer, id, 1));
-            let deposit = QuantumComputeMempool::commitment_deposit(100);
-            // Leave half the deposit in the reserve (the registration
-            // deposit shares the pool and goes first).
-            let reserved = Balances::reserved_balance(committer);
-            let left = deposit / 2;
-            let _ = Balances::slash_reserved(&committer, reserved - left);
-            assert_eq!(Balances::reserved_balance(committer), left);
-            let issuance = Balances::total_issuance();
-            System::reset_events();
-            run_to_block(3);
-            assert_eq!(forfeits(id), vec![(committer, left)]);
-            assert_eq!(Balances::reserved_balance(committer), 0);
-            assert_eq!(Balances::total_issuance(), issuance - left);
-        });
-    }
-
-    /// B5c2, what the burn leaves: a committer cannot hold its deposit
-    /// alone -- while anything is reserved its free balance stays at the
-    /// existential deposit at least -- so a deregistered committer that has
-    /// sent everything else away ends with exactly the existential deposit,
-    /// nothing reserved, and its account alive. Nothing reaches the proposer.
-    #[test]
-    fn a_deregistered_committer_keeps_only_its_existential_deposit_after_the_burn() {
-        new_test_ext().execute_with(|| {
-            rates();
-            ExistentialDeposit::set(10);
-            let committer = 70;
-            Balances::make_free_balance_be(&committer, 1_000_000);
-            register(committer);
-            let id = propose_single_best(1, 2, 2);
-            assert_ok!(commit(committer, id, 1));
-            let deposit = QuantumComputeMempool::commitment_deposit(100);
-            assert_ok!(QuantumComputeMempool::deregister_solver(
-                RuntimeOrigin::signed(committer)
-            ));
-            assert_ok!(Balances::transfer_all(
-                RuntimeOrigin::signed(committer),
-                5,
-                false
-            ));
-            assert_eq!(
-                (
-                    Balances::free_balance(committer),
-                    Balances::reserved_balance(committer)
-                ),
-                (10, deposit),
-                "the reserve keeps the existential deposit free"
-            );
-            let (issuance, free1) = (Balances::total_issuance(), Balances::free_balance(1));
-            System::reset_events();
-            run_to_block(3);
-            assert_eq!(forfeits(id), vec![(committer, deposit)]);
-            assert_eq!(
-                (
-                    Balances::free_balance(committer),
-                    Balances::reserved_balance(committer)
-                ),
-                (10, 0)
-            );
-            assert!(System::account_exists(&committer));
-            assert_eq!(Balances::total_issuance(), issuance - deposit);
-            // The unsolved refund, and nothing from the forfeit.
-            assert_eq!(Balances::free_balance(1), free1 + 100);
         });
     }
 
@@ -5710,7 +5424,7 @@ mod w3_001_commitments {
             let actual = with_actual_forfeits::<Test>(declared, 1);
             assert_eq!(post.actual_weight, Some(actual));
             assert!(actual.ref_time() < declared.ref_time());
-            assert_eq!(forfeits(id).len(), 1);
+            assert_no_commitments(id);
             // Lazy claim of a solved order with two commitments.
             let id = propose_single_best(1, 2, 2);
             assert_ok!(QuantumComputeMempool::submit_solution(
@@ -5841,8 +5555,9 @@ mod w3_001_reveal {
         )
     }
 
-    /// The reveal consumes the commitment -- deleted, count decremented,
-    /// deposit returned -- and the solution carries the commitment's block.
+    /// The reveal consumes the commitment -- deleted, count decremented --
+    /// and the solution carries the commitment's block. No balance moves
+    /// for the commitment at either step.
     #[test]
     fn a_reveal_consumes_the_commitment_and_carries_its_block() {
         new_test_ext().execute_with(|| {
@@ -5852,7 +5567,7 @@ mod w3_001_reveal {
             let id = propose(RewardResolution::SingleBest, 5);
             let reserved = Balances::reserved_balance(2);
             commit(2, id, 4);
-            assert!(Balances::reserved_balance(2) > reserved);
+            assert_eq!(Balances::reserved_balance(2), reserved);
             run_to_block(3);
             assert_ok!(reveal(2, id, 4));
             assert!(AnswerCommitments::<Test>::get(id, 2).is_none());
@@ -5974,8 +5689,8 @@ mod w3_001_reveal {
     /// earlier can reveal it. Admission compares the full rank key, so the
     /// reveal at equal energy and an earlier `effective_at` replaces the
     /// solver's own entry -- not `SolutionNotImproved`, and not
-    /// `DuplicateAnswer` against its own index entry -- and the deposit is
-    /// refunded, under every resolution.
+    /// `DuplicateAnswer` against its own index entry -- under every
+    /// resolution.
     #[test]
     fn a_reveal_replaces_the_solvers_own_later_plain_submission() {
         for resolution in [
@@ -6077,9 +5792,9 @@ mod w3_001_reveal {
     }
 
     /// N3: a reveal whose submission is refused (here a duplicate answer)
-    /// rolls back entirely -- the commitment, the count and the deposit stay.
+    /// rolls back entirely -- the commitment and the count stay.
     #[test]
-    fn a_failed_reveal_leaves_the_commitment_count_and_deposit() {
+    fn a_failed_reveal_leaves_the_commitment_and_its_count() {
         new_test_ext().execute_with(|| {
             OrderDepositPerItem::set(10);
             register(2);
@@ -6152,7 +5867,7 @@ mod w3_001_reveal {
     /// E4: why `MinBlockWait` is 2. A first solution at block M starts the
     /// block wait; an honest reveal that slips to M + 1 still lands with a
     /// wait of 2. With a wait of 1 the order is finalised at M + 1, before the
-    /// reveal, which forfeits the commitment: the reveal finds none. (Taking a
+    /// reveal, which deletes the commitment: the reveal finds none. (Taking a
     /// copied answer's key is eviction, B5e.)
     #[test]
     fn a_reveal_one_block_behind_the_first_solution_needs_a_wait_of_two() {
@@ -6177,7 +5892,7 @@ mod w3_001_reveal {
                         JobOrders::<Test>::get(id).unwrap().status,
                         OrderStatus::Expired
                     );
-                    assert!(AnswerCommitments::<Test>::get(id, 2).is_none(), "forfeited");
+                    assert!(AnswerCommitments::<Test>::get(id, 2).is_none(), "deleted");
                     assert_noop!(reveal(2, id, 4), crate::Error::<Test>::CommitmentNotFound);
                 }
             });
@@ -6606,7 +6321,7 @@ mod w3_001_eviction {
     /// E4, the copy half: a copy at M -- the first solution, which starts the
     /// block wait -- and the honest reveal at M + 1. With a wait of 2 the
     /// reveal lands and evicts the copy; with a wait of 1 the order was
-    /// finalised at M + 1, the commitment forfeited, and the copy keeps the
+    /// finalised at M + 1, the commitment deleted, and the copy keeps the
     /// answer. Why `MinBlockWait` is 2.
     #[test]
     fn a_copy_one_block_ahead_of_the_reveal_is_evicted_only_with_a_wait_of_two() {

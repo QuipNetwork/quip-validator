@@ -321,7 +321,7 @@ fn normalize_duplicate_answer_docs(after: &mut Value) -> Result<(), String> {
 }
 
 // W3-001 B5e (eviction). Exact delta: the `SolutionEvicted` event, appended
-// last after `CommitmentForfeited`. Runs first: the newest delta.
+// last after `AnswerCommitted`. Runs first: the newest delta.
 const SOLUTION_EVICTED_DOCS: &[&str] = &[
     "A revealed answer took `answer` from a solver whose submission of it",
     "was effective later (W3-001): `evicted`'s accepted solution, payee",
@@ -364,7 +364,7 @@ fn normalize_eviction(before: &mut Value, after: &mut Value) -> Result<(), Strin
         "name": "SolutionEvicted",
     });
     if len < 2
-        || events[len - 2]["name"] != "CommitmentForfeited"
+        || events[len - 2]["name"] != "AnswerCommitted"
         || events.last() != Some(&want)
         || !is_h256(&types, &answer_ty)
     {
@@ -428,13 +428,13 @@ const REVEAL_SOLUTION_DOCS: &[&str] = &[
     "",
     "`solutions`, `payee` and `salt` must reproduce the solver's",
     "commitment ([`Pallet::answer_commitment`]), made in an earlier",
-    "block. The commitment is consumed -- deleted, its deposit",
-    "returned -- and the solutions are submitted as `submit_solution`",
-    "would, but ranked at the commitment's block (`effective_at`). If",
+    "block. The commitment is consumed -- deleted -- and the solutions",
+    "are submitted as `submit_solution` would, but ranked at the",
+    "commitment's block (`effective_at`). If",
     "another solver holds the same answer from a later effective time,",
     "the reveal takes it and that solver's submission is evicted",
     "(`SolutionEvicted`). If the submission is refused, nothing changes:",
-    "the commitment, its count and its deposit stay as they were.",
+    "the commitment and its count stay as they were.",
 ];
 const REVEAL_ERRORS: &[(&str, &[&str])] = &[
     (
@@ -522,9 +522,7 @@ fn normalize_reveal(before: &mut Value, after: &mut Value) -> Result<(), String>
             serde_json::json!({"docs": docs, "index": len - 3 + i, "name": name})
         })
         .collect();
-    if len < 4
-        || errors[len - 4]["name"] != "CommitmentDepositNotAvailable"
-        || errors[len - 3..] != want[..]
+    if len < 4 || errors[len - 4]["name"] != "CommitmentCapReached" || errors[len - 3..] != want[..]
     {
         return Err(format!(
             "missing, misplaced or incorrect required mempool reveal errors: {}",
@@ -550,7 +548,7 @@ const ORDER_SOLVER_CAP_REACHED_B8_DOCS: &[&str] = &[
     "strictly better than the worst of them by the full rank key",
     "`(energy, effective_at, seq)`; a tie goes to the incumbent (W3-001",
     "cap displacement). A reveal refused here leaves its commitment",
-    "unrevealed, so its deposit burns when the order closes.",
+    "unrevealed.",
 ];
 const ORDER_SOLVER_CAP_REACHED_DOCS: &[&str] =
     &["An open order already holds the maximum number of distinct solvers."];
@@ -596,94 +594,32 @@ fn normalize_cap_displacement(after: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-// W3-001 E1 (B7, owner decision): the commitment deposit floor's divisor is
-// its own constant. Exact delta: `CommitmentDepositFloorDivisor` (u32, 32)
-// appended after `MaxCommitmentsPerOrder`, whose docs drop the sentence that
-// made it the divisor. Undone here, before the B5c delta below.
-const COMMITMENT_FLOOR_DIVISOR_DOCS: &[&str] = &[
-    " The commitment deposit's floor is `reward / this` (W3-001, owner",
-    " decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,",
-    " so filling every slot of an order locks about twice its reward.",
-    " At least 1 and at most `MaxCommitmentsPerOrder -",
-    " (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33).",
-];
-const MAX_COMMITMENTS_PER_ORDER_B7_DOCS: &[&str] = &[
+// W3-001 B5c (answer commitments; no deposit since the W3-001 rework).
+// Exact deltas, each appended last: the `commit_answer` call (index 10), the
+// `MaxCommitmentsPerOrder` constant (u32, 64), the `AnswerCommitments`
+// (order, solver) -> `AnswerCommitment { commitment, commit_block }` and
+// `CommitmentCount` storage after `NextSubmissionSeq`, the
+// `CommitmentCapReached` error and the `AnswerCommitted` event. Runs first:
+// the newest delta.
+const MAX_COMMITMENTS_PER_ORDER_DOCS: &[&str] = &[
     " The most outstanding answer commitments one order holds (W3-001,",
     " design §B5 v2 item 3): 64, twice the 32-solver cap.",
 ];
-
-fn normalize_commitment_floor_divisor(after: &mut Value) -> Result<(), String> {
-    let constants = mempool_constants(after)?;
-    let u32_ty = constants
-        .iter()
-        .find(|c| c["name"] == "MaxOrdersPerProposer")
-        .map(|c| c["ty"].clone())
-        .ok_or("missing candidate MaxOrdersPerProposer")?;
-    let want = serde_json::json!({
-        "deprecation_info": "NotDeprecated",
-        "docs": COMMITMENT_FLOOR_DIVISOR_DOCS,
-        "name": "CommitmentDepositFloorDivisor",
-        "ty": u32_ty,
-        "value": [32, 0, 0, 0],
-    });
-    let len = constants.len();
-    if len < 2
-        || constants[len - 2]["name"] != "MaxCommitmentsPerOrder"
-        || constants.last() != Some(&want)
-    {
-        return Err("missing, misplaced or incorrect mempool CommitmentDepositFloorDivisor".into());
-    }
-    constants.pop();
-    let cap = constants
-        .last_mut()
-        .ok_or("missing candidate MaxCommitmentsPerOrder")?;
-    if cap["docs"] != serde_json::json!(MAX_COMMITMENTS_PER_ORDER_B7_DOCS) {
-        return Err("unexpected mempool MaxCommitmentsPerOrder docs".into());
-    }
-    cap["docs"] = serde_json::json!(MAX_COMMITMENTS_PER_ORDER_DOCS);
-    Ok(())
-}
-
-// W3-001 B5c (answer commitments). Exact deltas, each appended last: the
-// `commit_answer` call (index 10), the `MaxCommitmentsPerOrder` constant
-// (u32, 64), the `AnswerCommitments` (order, solver) -> `AnswerCommitment`
-// and `CommitmentCount` storage after `NextSubmissionSeq`, the
-// `CommitmentCapReached`/`CommitmentDepositNotAvailable` errors and the
-// `AnswerCommitted`/`CommitmentForfeited` events. Runs first: the newest delta.
-const MAX_COMMITMENTS_PER_ORDER_DOCS: &[&str] = &[
-    " The most outstanding answer commitments one order holds (W3-001,",
-    " design §B5 v2 item 3): 64, twice the 32-solver cap. Also the",
-    " divisor of the commitment deposit's floor, reward / this (B5c3).",
-];
 const ANSWER_COMMITMENTS_DOCS: &[&str] = &[
     " Outstanding answer commitments (W3-001): at most one per (order,",
-    " solver), at most `MaxCommitmentsPerOrder` per order, each holding its",
-    " reserved deposit. Those still outstanding when the order is finalised",
-    " are forfeited: the deposit is burned.",
+    " solver), at most `MaxCommitmentsPerOrder` per order. Those still",
+    " outstanding when the order is finalised are deleted.",
 ];
 const COMMITMENT_COUNT_DOCS: &[&str] =
     &[" The number of outstanding commitments on each order (W3-001)."];
-const COMMITMENT_ERRORS: &[(&str, &[&str])] = &[
-    (
-        "CommitmentCapReached",
-        &[
-            "The order already holds `MaxCommitmentsPerOrder` commitments",
-            "(W3-001).",
-        ],
-    ),
-    (
-        "CommitmentDepositNotAvailable",
-        &["The solver cannot reserve the commitment deposit (W3-001)."],
-    ),
+const COMMITMENT_CAP_REACHED_DOCS: &[&str] = &[
+    "The order already holds `MaxCommitmentsPerOrder` commitments",
+    "(W3-001).",
 ];
 const ANSWER_COMMITTED_DOCS: &[&str] = &[
     "A solver committed to an answer on an order (W3-001), or replaced",
     "its commitment: `commit_block` is the effective time its reveal",
     "will carry.",
-];
-const COMMITMENT_FORFEITED_DOCS: &[&str] = &[
-    "A commitment was still outstanding when its order was finalised",
-    "(W3-001): its deposit was burned (`burned`, the amount slashed).",
 ];
 const COMMIT_ANSWER_DOCS: &[&str] = &[
     "Commit to an answer before revealing it (W3-001, design §B5 v2).",
@@ -694,10 +630,9 @@ const COMMIT_ANSWER_DOCS: &[&str] = &[
     "random bytes: a low-entropy salt on a small order lets a watcher",
     "brute-force the commitment. Allowed to a registered solver eligible",
     "for the order's mode, while the order is open and not expired.",
-    "Committing again replaces the commitment (and its block) in place;",
-    "a first commitment reserves the commitment deposit",
-    "([`Pallet::commitment_deposit`]), which the reveal returns and",
-    "finalisation burns if it is still outstanding.",
+    "Committing again replaces the commitment (and its block) in place.",
+    "A commitment costs only this call's fee: nothing is reserved, and",
+    "finalisation deletes it if it is still outstanding.",
 ];
 
 fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), String> {
@@ -784,11 +719,6 @@ fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), St
         .find(|e| e["name"] == "NextSubmissionSeq")
         .cloned()
         .ok_or("missing candidate NextSubmissionSeq")?;
-    let deposit_value = entries
-        .iter()
-        .find(|e| e["name"] == "OrderDeposit")
-        .map(|e| e["ty"]["Map"]["value"].clone())
-        .ok_or("missing candidate OrderDeposit")?;
     let len = entries.len();
     if len < 3 || entries[len - 3]["name"] != "NextSubmissionSeq" {
         return Err("misplaced required mempool commitment storage".into());
@@ -804,7 +734,6 @@ fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), St
     let want_value_fields = serde_json::json!([
         {"name": "commitment", "type": h256_ty, "typeName": "sp_core::H256"},
         {"name": "commit_block", "type": block_number.clone(), "typeName": "BlockNumber"},
-        {"name": "deposit", "type": deposit_value.clone(), "typeName": "Balance"},
     ]);
     let want_commitments = serde_json::json!({
         "default": [0],
@@ -845,66 +774,51 @@ fn normalize_commitments(before: &mut Value, after: &mut Value) -> Result<(), St
     }
     entries.truncate(len - 2);
 
-    // Errors, after `BlockWaitTooShort`.
+    // The error, after `BlockWaitTooShort`.
     let errors = mempool_variants(after, "error")?;
     let len = errors.len();
-    let want: Vec<Value> = COMMITMENT_ERRORS
-        .iter()
-        .enumerate()
-        .map(|(i, (name, docs))| {
-            serde_json::json!({"docs": docs, "index": len - 2 + i, "name": name})
-        })
-        .collect();
-    if len < 3 || errors[len - 3]["name"] != "BlockWaitTooShort" || errors[len - 2..] != want[..] {
+    let want = serde_json::json!({
+        "docs": COMMITMENT_CAP_REACHED_DOCS,
+        "index": len.saturating_sub(1),
+        "name": "CommitmentCapReached",
+    });
+    if len < 2 || errors[len - 2]["name"] != "BlockWaitTooShort" || errors.last() != Some(&want) {
         return Err(format!(
-            "missing, misplaced or incorrect required mempool commitment errors: {}",
-            serde_json::to_string(&errors.get(len.saturating_sub(2)..)).unwrap_or_default()
+            "missing, misplaced or incorrect required mempool commitment error: {}",
+            serde_json::to_string(&errors.last()).unwrap_or_default()
         ));
     }
-    errors.truncate(len - 2);
+    errors.pop();
 
-    // Events, after `OrderDepositReleased`.
+    // The event, after `OrderDepositReleased`.
     let events = mempool_variants(after, "event")?.clone();
     let order_id_ty = field_ty(&events, "OrderDepositReleased", "order_id");
     let account_ty = field_ty(&events, "OrderDepositReleased", "proposer");
-    let balance_ty = field_ty(&events, "OrderDepositReleased", "amount");
     let commitment_ty = field_ty(&events, "AnswerCommitted", "commitment");
     let events = mempool_variants(after, "event")?;
     let len = events.len();
-    let want = serde_json::json!([
-        {
-            "docs": ANSWER_COMMITTED_DOCS,
-            "fields": [
-                {"name": "order_id", "type": order_id_ty.clone(), "typeName": "u64"},
-                {"name": "solver", "type": account_ty.clone(), "typeName": "T::AccountId"},
-                {"name": "commitment", "type": commitment_ty.clone(), "typeName": "sp_core::H256"},
-                {"name": "commit_block", "type": block_number, "typeName": "BlockNumberFor<T>"},
-            ],
-            "index": len.saturating_sub(2),
-            "name": "AnswerCommitted",
-        },
-        {
-            "docs": COMMITMENT_FORFEITED_DOCS,
-            "fields": [
-                {"name": "order_id", "type": order_id_ty, "typeName": "u64"},
-                {"name": "solver", "type": account_ty, "typeName": "T::AccountId"},
-                {"name": "burned", "type": balance_ty, "typeName": "BalanceOf<T>"},
-            ],
-            "index": len.saturating_sub(1),
-            "name": "CommitmentForfeited",
-        },
-    ]);
-    if len < 3
-        || events[len - 3]["name"] != "OrderDepositReleased"
-        || events.get(len - 2..) != want.as_array().map(Vec::as_slice)
+    let want = serde_json::json!({
+        "docs": ANSWER_COMMITTED_DOCS,
+        "fields": [
+            {"name": "order_id", "type": order_id_ty, "typeName": "u64"},
+            {"name": "solver", "type": account_ty, "typeName": "T::AccountId"},
+            {"name": "commitment", "type": commitment_ty.clone(), "typeName": "sp_core::H256"},
+            {"name": "commit_block", "type": block_number, "typeName": "BlockNumberFor<T>"},
+        ],
+        "index": len.saturating_sub(1),
+        "name": "AnswerCommitted",
+    });
+    if len < 2
+        || events[len - 2]["name"] != "OrderDepositReleased"
+        || events.last() != Some(&want)
         || !is_h256(&types, &commitment_ty)
     {
         return Err(format!(
-            "missing, misplaced or incorrect required mempool commitment events: {}",
-            serde_json::to_string(&events.get(len.saturating_sub(2)..)).unwrap_or_default()
+            "missing, misplaced or incorrect required mempool commitment event: {}",
+            serde_json::to_string(&events.last()).unwrap_or_default()
         ));
     }
-    events.truncate(len - 2);
+    events.pop();
     Ok(())
 }
 
@@ -3179,7 +3093,6 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
     normalize_cap_displacement(&mut right)?;
-    normalize_commitment_floor_divisor(&mut right)?;
     normalize_duplicate_answer_docs(&mut right)?;
     normalize_eviction(&mut left, &mut right)?;
     normalize_solution_not_improved_docs(&mut left, &mut right)?;
@@ -4150,20 +4063,30 @@ mod tests {
         }
         let mut wrong = after.clone();
         for ty in types_at(&mut wrong, "AnswerCommitment") {
-            ty["type"]["def"]["composite"]["fields"][2]["name"] = Value::from("amount");
+            ty["type"]["def"]["composite"]["fields"][1]["name"] = Value::from("block");
         }
-        cases.push(("AnswerCommitment.deposit renamed".into(), wrong));
+        cases.push(("AnswerCommitment.commit_block renamed".into(), wrong));
+        // The rework: a commitment holds no deposit, so a `deposit` field
+        // is refused.
+        let mut wrong = after.clone();
+        for ty in types_at(&mut wrong, "AnswerCommitment") {
+            let fields = ty["type"]["def"]["composite"]["fields"]
+                .as_array_mut()
+                .unwrap();
+            let mut deposit = fields[1].clone();
+            deposit["name"] = Value::from("deposit");
+            fields.push(deposit);
+        }
+        cases.push(("AnswerCommitment with a deposit".into(), wrong));
         let mut misplaced = after.clone();
         let entries = mempool_storage_entries(&mut misplaced).unwrap();
         let len = entries.len();
         entries.swap(len - 1, len - 3);
         cases.push(("misplaced commitment storage".into(), misplaced));
-        // The errors and events.
+        // The error and event.
         for (kind, name) in [
             ("error", "CommitmentCapReached"),
-            ("error", "CommitmentDepositNotAvailable"),
             ("event", "AnswerCommitted"),
-            ("event", "CommitmentForfeited"),
         ] {
             for field in ["docs", "index", "name"] {
                 let mut wrong = after.clone();
@@ -4171,30 +4094,6 @@ mod tests {
                 cases.push((format!("{name}.{field}"), wrong));
             }
         }
-        let mut wrong = after.clone();
-        mempool_variants(&mut wrong, "event")
-            .unwrap()
-            .iter_mut()
-            .find(|v| v["name"] == "CommitmentForfeited")
-            .unwrap()["fields"]
-            .as_array_mut()
-            .unwrap()
-            .pop();
-        cases.push(("CommitmentForfeited without burned".into(), wrong));
-        // B5c3: the forfeit is a burn; a `to_proposer` field is refused.
-        let mut wrong = after.clone();
-        let fields = mempool_variants(&mut wrong, "event")
-            .unwrap()
-            .iter_mut()
-            .find(|v| v["name"] == "CommitmentForfeited")
-            .unwrap()["fields"]
-            .as_array_mut()
-            .unwrap();
-        let burned = fields.last().unwrap().clone();
-        let mut to_proposer = burned.clone();
-        to_proposer["name"] = Value::from("to_proposer");
-        fields.insert(fields.len() - 1, to_proposer);
-        cases.push(("CommitmentForfeited with to_proposer".into(), wrong));
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
         }
@@ -4497,38 +4396,6 @@ mod tests {
             .find(|v| v["name"] == "OrderSolverCapReached")
             .unwrap()["docs"] = serde_json::json!(ORDER_SOLVER_CAP_REACHED_DOCS);
         cases.push(("OrderSolverCapReached keeps the old docs", wrong));
-        for (name, wrong) in cases {
-            assert!(check(&before, &wrong).is_err(), "accepted {name}");
-        }
-    }
-
-    #[test]
-    fn requires_exact_mempool_commitment_floor_divisor() {
-        let (before, after) = metadata_pair();
-        check(&before, &after).unwrap();
-        let mut cases: Vec<(&str, Value)> = Vec::new();
-        let mut wrong = after.clone();
-        mempool_constants(&mut wrong).unwrap().pop();
-        cases.push(("missing CommitmentDepositFloorDivisor", wrong));
-        for (field, value) in [
-            ("value", serde_json::json!([64, 0, 0, 0])),
-            ("docs", serde_json::json!(["other"])),
-            ("name", Value::from("FloorDivisor")),
-        ] {
-            let mut wrong = after.clone();
-            mempool_constants(&mut wrong).unwrap().last_mut().unwrap()[field] = value;
-            cases.push(("CommitmentDepositFloorDivisor field", wrong));
-        }
-        let mut wrong = after.clone();
-        let constants = mempool_constants(&mut wrong).unwrap();
-        let divisor = constants.pop().unwrap();
-        constants.insert(0, divisor);
-        cases.push(("misplaced CommitmentDepositFloorDivisor", wrong));
-        let mut wrong = after.clone();
-        let constants = mempool_constants(&mut wrong).unwrap();
-        let len = constants.len();
-        constants[len - 2]["docs"] = serde_json::json!(MAX_COMMITMENTS_PER_ORDER_DOCS);
-        cases.push(("MaxCommitmentsPerOrder keeps the divisor sentence", wrong));
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
         }

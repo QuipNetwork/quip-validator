@@ -21,21 +21,12 @@
 //!
 //! A plain `submit_solution` is front-runnable by design: anyone who sees it
 //! in the transaction pool can submit the same answer first. Protection is
-//! opt-in. `commit_answer` records a hash (see [`Pallet::answer_commitment`])
-//! and reserves a deposit; `reveal_solution` in a later block submits the
-//! answer ranked at the commitment's block, refunds the deposit, and evicts
-//! another solver holding the same answer from a later effective time
-//! (`SolutionEvicted`). A commitment never revealed into an accepted
-//! submission before the order closes forfeits its deposit, which is
-//! burned. The deposit is the larger of a storage deposit and the order's
-//! reward / `CommitmentDepositFloorDivisor` (32), so an honest solver whose
-//! reveal is refused, or never sent, loses max(storage deposit, reward / 32).
-//! Filling all `MaxCommitmentsPerOrder` (64) slots of an order therefore
-//! locks at least 2 x (reward - reward % 32). Against an attacker who fills
-//! every slot to front-run the order, that leaves a loss even after the up
-//! to 31 of its accounts that can reveal (junk, accepted, deposit refunded)
-//! escape the burn: about -0.03 x reward net (33 slots burned against the
-//! reward won), and about -1 x reward without the escapes.
+//! opt-in. `commit_answer` records a hash (see [`Pallet::answer_commitment`]);
+//! `reveal_solution` in a later block submits the answer ranked at the
+//! commitment's block, and evicts another solver holding the same answer
+//! from a later effective time (`SolutionEvicted`). A commitment costs only
+//! its transaction fee: nothing is reserved, refunded or burned. One never
+//! revealed is deleted when the order is finalised.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
@@ -52,12 +43,11 @@
 //!   that ranks strictly better than the worst by `(energy, effective_at,
 //!   seq)` takes that solver's slot (`SolutionDisplaced`); a tie goes to the
 //!   incumbent. A reveal that ranks below all 32 incumbents is refused
-//!   (`OrderSolverCapReached`), its commitment stays unrevealed, and its
-//!   deposit burns when the order closes.
+//!   (`OrderSolverCapReached`) and its commitment stays unrevealed.
 //! - **Deregistering abandons your commitments.** A reveal needs a
 //!   registered solver, so after `deregister_solver` your outstanding
-//!   commitments stay until their orders close and are then burned, unless
-//!   you register again and reveal first.
+//!   commitments stay until their orders are finalised and are then
+//!   deleted, unless you register again and reveal first.
 //! - **Near-copies are not evicted.** Eviction is by canonical answer. An
 //!   answer at the same energy with a different canonical form -- a
 //!   degenerate spin, a spin coupled only through a self-loop, another
@@ -144,7 +134,7 @@ type JobSolutionOf<T> = types::JobSolution<AccountIdOf<T>, BlockNumberOf<T>, Sol
 type SolverInfoOf<T> = types::SolverInfo<AccountIdOf<T>, BalanceOf<T>, BlockNumberOf<T>>;
 type FrontRunnerOf<T> = types::FrontRunner<AccountIdOf<T>, BlockNumberOf<T>>;
 type AnswerOwnerOf<T> = types::AnswerOwner<AccountIdOf<T>, BlockNumberOf<T>>;
-type AnswerCommitmentOf<T> = types::AnswerCommitment<BlockNumberOf<T>, BalanceOf<T>>;
+type AnswerCommitmentOf<T> = types::AnswerCommitment<BlockNumberOf<T>>;
 type WinnerSummariesOf<T> = frame_support::pallet_prelude::BoundedVec<
     types::WinnerSummary<AccountIdOf<T>, BalanceOf<T>>,
     frame_support::traits::ConstU32<{ types::MAX_REWARD_WINNERS }>,
@@ -367,14 +357,6 @@ pub mod pallet {
         #[pallet::constant]
         type MaxCommitmentsPerOrder: Get<u32>;
 
-        /// The commitment deposit's floor is `reward / this` (W3-001, owner
-        /// decision E1, B7): 32 in the runtimes, half `MaxCommitmentsPerOrder`,
-        /// so filling every slot of an order locks about twice its reward.
-        /// At least 1 and at most `MaxCommitmentsPerOrder -
-        /// (MAX_SOLVERS_PER_OPEN_ORDER - 1)` (33).
-        #[pallet::constant]
-        type CommitmentDepositFloorDivisor: Get<u32>;
-
         type WeightInfo: WeightInfo;
     }
 
@@ -533,9 +515,8 @@ pub mod pallet {
     pub type NextSubmissionSeq<T: Config> = StorageMap<_, Blake2_128Concat, u64, u32, ValueQuery>;
 
     /// Outstanding answer commitments (W3-001): at most one per (order,
-    /// solver), at most `MaxCommitmentsPerOrder` per order, each holding its
-    /// reserved deposit. Those still outstanding when the order is finalised
-    /// are forfeited: the deposit is burned.
+    /// solver), at most `MaxCommitmentsPerOrder` per order. Those still
+    /// outstanding when the order is finalised are deleted.
     #[pallet::storage]
     pub type AnswerCommitments<T: Config> = StorageDoubleMap<
         _,
@@ -662,13 +643,6 @@ pub mod pallet {
             commitment: sp_core::H256,
             commit_block: BlockNumberFor<T>,
         },
-        /// A commitment was still outstanding when its order was finalised
-        /// (W3-001): its deposit was burned (`burned`, the amount slashed).
-        CommitmentForfeited {
-            order_id: u64,
-            solver: T::AccountId,
-            burned: BalanceOf<T>,
-        },
         /// A revealed answer took `answer` from a solver whose submission of it
         /// was effective later (W3-001): `evicted`'s accepted solution, payee
         /// and ranking entry are removed, and `by` is ranked at its own
@@ -762,7 +736,7 @@ pub mod pallet {
         /// strictly better than the worst of them by the full rank key
         /// `(energy, effective_at, seq)`; a tie goes to the incumbent (W3-001
         /// cap displacement). A reveal refused here leaves its commitment
-        /// unrevealed, so its deposit burns when the order closes.
+        /// unrevealed.
         OrderSolverCapReached,
         /// The reward is not spendable from the proposer's balance: it is
         /// unavailable, frozen (for example vesting), or would leave the
@@ -782,8 +756,6 @@ pub mod pallet {
         /// The order already holds `MaxCommitmentsPerOrder` commitments
         /// (W3-001).
         CommitmentCapReached,
-        /// The solver cannot reserve the commitment deposit (W3-001).
-        CommitmentDepositNotAvailable,
         /// The solver has no outstanding commitment on this order (W3-001).
         CommitmentNotFound,
         /// A commitment can be revealed only in a later block than it was
@@ -1220,10 +1192,9 @@ pub mod pallet {
         /// random bytes: a low-entropy salt on a small order lets a watcher
         /// brute-force the commitment. Allowed to a registered solver eligible
         /// for the order's mode, while the order is open and not expired.
-        /// Committing again replaces the commitment (and its block) in place;
-        /// a first commitment reserves the commitment deposit
-        /// ([`Pallet::commitment_deposit`]), which the reveal returns and
-        /// finalisation burns if it is still outstanding.
+        /// Committing again replaces the commitment (and its block) in place.
+        /// A commitment costs only this call's fee: nothing is reserved, and
+        /// finalisation deletes it if it is still outstanding.
         #[pallet::call_index(10)]
         #[pallet::weight(<T as Config>::WeightInfo::commit_answer())]
         pub fn commit_answer(
@@ -1249,32 +1220,22 @@ pub mod pallet {
                 Self::solver_is_eligible(&solver, info.solver_type, &order.mode),
                 Error::<T>::NotEligibleSolver
             );
-            let entry = match AnswerCommitments::<T>::get(order_id, &solver) {
-                Some(existing) => AnswerCommitmentOf::<T> {
+            if !AnswerCommitments::<T>::contains_key(order_id, &solver) {
+                let count = CommitmentCount::<T>::get(order_id);
+                ensure!(
+                    count < T::MaxCommitmentsPerOrder::get(),
+                    Error::<T>::CommitmentCapReached
+                );
+                CommitmentCount::<T>::insert(order_id, count.saturating_add(1));
+            }
+            AnswerCommitments::<T>::insert(
+                order_id,
+                &solver,
+                AnswerCommitmentOf::<T> {
                     commitment,
                     commit_block: now,
-                    deposit: existing.deposit,
                 },
-                None => {
-                    // The cap before the reserve: a refused commitment changes
-                    // nothing.
-                    let count = CommitmentCount::<T>::get(order_id);
-                    ensure!(
-                        count < T::MaxCommitmentsPerOrder::get(),
-                        Error::<T>::CommitmentCapReached
-                    );
-                    let deposit = Self::commitment_deposit(order.reward);
-                    T::Currency::reserve(&solver, deposit)
-                        .map_err(|_| Error::<T>::CommitmentDepositNotAvailable)?;
-                    CommitmentCount::<T>::insert(order_id, count.saturating_add(1));
-                    AnswerCommitmentOf::<T> {
-                        commitment,
-                        commit_block: now,
-                        deposit,
-                    }
-                }
-            };
-            AnswerCommitments::<T>::insert(order_id, &solver, entry);
+            );
             Self::deposit_event(Event::AnswerCommitted {
                 order_id,
                 solver,
@@ -1288,13 +1249,13 @@ pub mod pallet {
         ///
         /// `solutions`, `payee` and `salt` must reproduce the solver's
         /// commitment ([`Pallet::answer_commitment`]), made in an earlier
-        /// block. The commitment is consumed -- deleted, its deposit
-        /// returned -- and the solutions are submitted as `submit_solution`
-        /// would, but ranked at the commitment's block (`effective_at`). If
+        /// block. The commitment is consumed -- deleted -- and the solutions
+        /// are submitted as `submit_solution` would, but ranked at the
+        /// commitment's block (`effective_at`). If
         /// another solver holds the same answer from a later effective time,
         /// the reveal takes it and that solver's submission is evicted
         /// (`SolutionEvicted`). If the submission is refused, nothing changes:
-        /// the commitment, its count and its deposit stay as they were.
+        /// the commitment and its count stay as they were.
         #[pallet::call_index(11)]
         #[pallet::weight(<T as Config>::WeightInfo::reveal_solution(
             T::MaxNodes::get(), T::MaxEdges::get(), T::MaxSolutions::get())
@@ -1318,12 +1279,11 @@ pub mod pallet {
                     == entry.commitment,
                 Error::<T>::CommitmentMismatch
             );
-            // Consumed: deleted, the count decremented, the deposit returned.
-            // A refused submission below rolls all of it back (the dispatch is
+            // Consumed: deleted and the count decremented. A refused
+            // submission below rolls both back (the dispatch is
             // transactional).
             AnswerCommitments::<T>::remove(order_id, &solver);
             CommitmentCount::<T>::mutate(order_id, |count| *count = count.saturating_sub(1));
-            T::Currency::unreserve(&solver, entry.deposit);
             let base = <T as Config>::WeightInfo::reveal_solution(
                 T::MaxNodes::get(),
                 T::MaxEdges::get(),
@@ -1400,31 +1360,6 @@ pub mod pallet {
 
         fn integrity_test() {
             weights::check_claim_reward_weight::<T>();
-            // W3-001 (B7, B7b; E1): a zero divisor has no floor to take. Up
-            // to `MAX_SOLVERS_PER_OPEN_ORDER - 1` (31) of a cap-filler's own
-            // commitments can be revealed as accepted junk and escape the
-            // burn, so the floor must still bite on the other
-            // `MaxCommitmentsPerOrder - 31`: with the divisor d at most that,
-            // they burn `(cap - 31) x floor(R / d) >= R - (d - 1)` planck --
-            // the reward, short only by integer division -- against the
-            // reward R a front-run can win.
-            let cap = T::MaxCommitmentsPerOrder::get();
-            let solvers = types::MAX_SOLVERS_PER_OPEN_ORDER;
-            assert!(
-                cap >= solvers,
-                "MaxCommitmentsPerOrder must be at least the solver cap"
-            );
-            let divisor = T::CommitmentDepositFloorDivisor::get();
-            assert!(
-                divisor >= 1,
-                "the commitment deposit floor divisor must be at least 1"
-            );
-            assert!(
-                divisor <= cap.saturating_sub(solvers.saturating_sub(1)),
-                "the commitment deposit floor divisor must be at most MaxCommitmentsPerOrder - \
-                 (MAX_SOLVERS_PER_OPEN_ORDER - 1), or a cap-filler's escaped junk reveals leave \
-                 less than the reward burned (E1)"
-            );
             assert!(
                 T::OrderRetentionBlocks::get() >= T::ResultTtlBlocks::get(),
                 "order retention must cover the poll-result TTL"
@@ -1807,8 +1742,8 @@ pub mod pallet {
             // `NextSubmissionSeq`: a `u64` key and a `u32` value (W3-001).
             let seq_counter = u64::max_encoded_len().saturating_add(u32::max_encoded_len());
             // `CommitmentCount`: likewise a `u64` key and a `u32` value
-            // (W3-001, B5c2). The commitments themselves are each paid by
-            // their committer (`commitment_deposit`).
+            // (W3-001, B5c2). The commitments themselves cost their
+            // committers only the fee.
             let commitment_counter = u64::max_encoded_len().saturating_add(u32::max_encoded_len());
             let bytes = Self::max_order_size(order)
                 .saturating_add(ranking)
@@ -2540,9 +2475,9 @@ pub mod pallet {
         /// §B4 v2 item 2), so it is pruned without anyone calling
         /// `reclaim_order`: see `auto_close_unsolved`.
         ///
-        /// Commitments still outstanding are forfeited (burned) first
-        /// (W3-001), on every path that finalises: the queue and the lazy
-        /// settlement alike. Returns how many were forfeited.
+        /// Commitments still outstanding are deleted first (W3-001), on every
+        /// path that finalises: the queue and the lazy settlement alike.
+        /// Returns how many were deleted.
         fn finalise_order(order_id: u64) -> u32 {
             let Some(mut order) = JobOrders::<T>::get(order_id) else {
                 return 0;
@@ -2602,67 +2537,20 @@ pub mod pallet {
             ))
         }
 
-        /// The deposit a commitment on an order with `reward` reserves
-        /// (W3-001): the larger of
-        /// - the storage deposit: B4a's storage rates on the bounded size of
-        ///   an `AnswerCommitments` entry -- its key (the order id and the
-        ///   solver, each behind a 16-byte `Blake2_128Concat` hash) and its
-        ///   value -- the stored-program rate, as for job orders; and
-        /// - `reward / CommitmentDepositFloorDivisor` (owner decisions B5c3,
-        ///   E1/B7: 32 in the runtimes), so filling all
-        ///   `MaxCommitmentsPerOrder` (64) slots of an order locks at least
-        ///   `MaxCommitmentsPerOrder / CommitmentDepositFloorDivisor` (2) x
-        ///   `(reward - reward % CommitmentDepositFloorDivisor)` -- exactly
-        ///   that when the floor binds; on a small reward the storage deposit
-        ///   binds and every slot locks that instead. An unrevealed slot burns
-        ///   its deposit.
-        pub fn commitment_deposit(reward: BalanceOf<T>) -> BalanceOf<T> {
-            let bytes = 16usize
-                .saturating_add(u64::max_encoded_len())
-                .saturating_add(16)
-                .saturating_add(T::AccountId::max_encoded_len())
-                .saturating_add(AnswerCommitmentOf::<T>::max_encoded_len());
-            let bytes: BalanceOf<T> = u32::try_from(bytes).unwrap_or(u32::MAX).into();
-            let storage = T::OrderDepositPerItem::get()
-                .saturating_add(T::OrderDepositPerByte::get().saturating_mul(bytes));
-            let divisor: BalanceOf<T> = T::CommitmentDepositFloorDivisor::get().max(1).into();
-            storage.max(reward / divisor)
-        }
-
-        /// Forfeit every commitment still outstanding on a finalised order
-        /// (W3-001; owner decision of 2026-11-26, B5c3): its deposit is
-        /// slashed from the committer's reserve and burned -- total issuance
-        /// falls by it, and the proposer receives nothing, so filling an
-        /// order's slots with one's own accounts recovers nothing. A
-        /// committer never holds the deposit alone: while anything is
-        /// reserved its free balance stays at the existential deposit at
-        /// least, so the burn leaves it alive with whatever is free -- at the
-        /// least, exactly the existential deposit -- and nothing reserved for
-        /// the order. `burned` is the amount actually slashed, short of
-        /// the deposit only if something else took from the reserve. Bounded
-        /// by `MaxCommitmentsPerOrder`; returns the number forfeited.
+        /// Delete every commitment still outstanding on a finalised order
+        /// (W3-001): a commitment holds no deposit, so nothing is refunded or
+        /// burned. Bounded by `MaxCommitmentsPerOrder`; returns the number
+        /// deleted.
         pub(crate) fn forfeit_commitments(order_id: u64) -> u32 {
             CommitmentCount::<T>::remove(order_id);
-            let mut forfeited = 0u32;
             // `commit_answer` keeps an order's commitments within
             // `MaxCommitmentsPerOrder`, so the `take` only bounds the weight
             // charged. Lowering the constant while an order holds more would
-            // leave the entries past it, and their reserves, stranded: raise
-            // it freely, lower it only with no order above the new value.
-            for (solver, entry) in AnswerCommitments::<T>::drain_prefix(order_id)
+            // leave the entries past it behind: raise it freely, lower it
+            // only with no order above the new value.
+            AnswerCommitments::<T>::drain_prefix(order_id)
                 .take(T::MaxCommitmentsPerOrder::get() as usize)
-            {
-                let (imbalance, missing) = T::Currency::slash_reserved(&solver, entry.deposit);
-                // Dropping the negative imbalance burns it.
-                drop(imbalance);
-                Self::deposit_event(Event::CommitmentForfeited {
-                    order_id,
-                    solver,
-                    burned: entry.deposit.saturating_sub(missing),
-                });
-                forfeited = forfeited.saturating_add(1);
-            }
-            forfeited
+                .count() as u32
         }
 
         /// Refund and close an expired order with no accepted solution, as

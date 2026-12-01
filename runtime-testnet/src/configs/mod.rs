@@ -957,10 +957,6 @@ parameter_types! {
     /// W3-001: outstanding answer commitments per order, twice the 32-solver
     /// cap.
     pub const QuantumMaxCommitmentsPerOrder: u32 = 64;
-    /// W3-001 (owner decision E1, B7): the commitment deposit's floor is
-    /// reward / 32, so a full set of 64 commitments locks about twice the
-    /// reward.
-    pub const QuantumCommitmentDepositFloorDivisor: u32 = 32;
     pub const QuantumMinReward: Balance = UNIT;
     /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).
     pub const QuantumEscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"qp/escrw");
@@ -1122,7 +1118,6 @@ impl pallet_quantum_compute_mempool::Config for Runtime {
     type OrderDepositPerByte = StorageDepositPerByte;
     type MinBlockWait = QuantumMinBlockWait;
     type MaxCommitmentsPerOrder = QuantumMaxCommitmentsPerOrder;
-    type CommitmentDepositFloorDivisor = QuantumCommitmentDepositFloorDivisor;
     type WeightInfo = pallet_quantum_compute_mempool::weights::SubstrateWeight<Runtime>;
 }
 
