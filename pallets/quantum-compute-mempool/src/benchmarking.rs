@@ -869,11 +869,17 @@ mod benchmarks {
     #[benchmark(extra)]
     fn claim_reward_dust() {
         let (caller, proposer, winners, order_id) = setup_claim_reward::<T>();
-        // With the reward in the order's escrow the proposer holds no reserve,
-        // so it cannot sit at dust: below ED its account is reaped. Reap it
-        // outright. Settlement must still pay every winner from the escrow,
-        // burn nothing, and leave the proposer either reaped or holding at
-        // least ED -- never dust.
+        // The proposer at its poorest at claim time. Its account cannot be
+        // reaped then (D2): the order's storage deposit (W3-006) stays
+        // reserved on it until `prune_closed_orders`, after the claim; a
+        // reserved balance keeps the account alive, and while anything is
+        // reserved its free balance cannot fall below ED. So the poorest
+        // reachable proposer holds exactly ED free plus the deposit. (With
+        // zero deposit rates, as in the mock by default, nothing is reserved
+        // and the poorest is a reaped account.) Settlement must still pay
+        // every winner from the escrow, burn nothing, leave the deposit
+        // reserved, and leave the proposer's free balance 0 or at least ED --
+        // never dust.
         //
         // What this case does NOT bound: a remainder transfer. The weighted
         // split adds its rounding to rank 0, so the shares sum to the whole
@@ -882,16 +888,25 @@ mod benchmarks {
         // so the smallest share, reward / 528, is 1024 / 528 * floor >= ED.
         // So the remainder is 0 here and neither the transfer back to the
         // proposer nor the rank-0 fallback runs.
-        fund_account::<T>(&proposer, Zero::zero());
-        assert!(!frame_system::Pallet::<T>::account_exists(&proposer));
+        let deposit = OrderDeposit::<T>::get(order_id).unwrap_or_default();
+        let poorest = if deposit.is_zero() {
+            Zero::zero()
+        } else {
+            T::Currency::minimum_balance()
+        };
+        fund_account::<T>(&proposer, poorest);
+        assert_eq!(T::Currency::free_balance(&proposer), poorest);
+        assert!(T::Currency::reserved_balance(&proposer) >= deposit);
         let issuance = T::Currency::total_issuance();
 
         #[extrinsic_call]
         QuantumComputeMempool::claim_reward(RawOrigin::Signed(caller), order_id);
 
         verify_claim_reward::<T>(order_id, &winners);
-        let left = T::Currency::total_balance(&proposer);
-        assert!(left.is_zero() || left >= T::Currency::minimum_balance());
+        let free = T::Currency::free_balance(&proposer);
+        assert!(free.is_zero() || free >= T::Currency::minimum_balance());
+        // The deposit is released only by the retention prune.
+        assert!(T::Currency::reserved_balance(&proposer) >= deposit);
         assert_eq!(T::Currency::total_issuance(), issuance);
     }
 
