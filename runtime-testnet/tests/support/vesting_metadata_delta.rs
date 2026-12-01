@@ -1066,10 +1066,11 @@ fn normalize_ordering_key(before: &mut Value, after: &mut Value) -> Result<(), S
 // `MaxBlockWait`, value 2), and the `BlockWaitTooShort` error after B4c's
 // `DeadlineTooShort`. Runs before every other mempool normaliser.
 const MIN_BLOCK_WAIT_DOCS: &[&str] = &[
-    " The shortest `block_wait` an order may set (W3-001, design §B5 v2",
-    " item 8): at least 2, so an honest reveal that slips one block behind",
-    " a copied answer at block M still lands, at M + 1, before the order",
-    " closes.",
+    " The shortest `block_wait` and `deadline_blocks` an order may set",
+    " (W3-001, design §B5 v2 item 8; rework C3): 4 in the runtimes, so a",
+    " commitment made in the block an order closes from still has three",
+    " later blocks to reveal in, and an honest reveal that slips behind a",
+    " copied answer still lands before the order closes. At least 1.",
 ];
 const BLOCK_WAIT_TOO_SHORT_DOCS: &[&str] = &["`block_wait` is below `MinBlockWait` (W3-001)."];
 
@@ -1091,7 +1092,7 @@ fn normalize_min_block_wait(before: &mut Value, after: &mut Value) -> Result<(),
         "docs": MIN_BLOCK_WAIT_DOCS,
         "name": "MinBlockWait",
         "ty": max_wait_ty,
-        "value": [2, 0, 0, 0],
+        "value": [4, 0, 0, 0],
     });
     let len = constants.len();
     if len < 2
@@ -1124,7 +1125,8 @@ fn normalize_min_block_wait(before: &mut Value, after: &mut Value) -> Result<(),
 // W3-006 B4c (minimum deadline). Exact delta: the `DeadlineTooShort` error
 // appended directly after B4a's `DepositNotAvailable`. Runs before
 // `normalize_order_deposit`, which expects its own error last.
-const DEADLINE_TOO_SHORT_DOCS: &[&str] = &["`deadline_blocks` must be at least 1 (W3-006)."];
+const DEADLINE_TOO_SHORT_DOCS: &[&str] =
+    &["`deadline_blocks` is 0 (W3-006) or below `MinBlockWait` (W3-001)."];
 
 fn normalize_deadline_too_short(before: &mut Value, after: &mut Value) -> Result<(), String> {
     if mempool_variants(before, "error")?

@@ -902,9 +902,10 @@ mod benchmarks {
             &proposer,
             benchmark_reward::<T>(),
             types::RewardResolution::SingleBest,
-            // B5a2: block_wait at MinBlockWait (2 in the runtimes). Unsolved,
-            // so it closes on the hard deadline at C + 1 as before.
-            1u32.into(),
+            // C3: deadline and block_wait at MinBlockWait (4 in the runtimes),
+            // the shortest deadline allowed. The state below is forced
+            // directly, so no block need pass.
+            T::MinBlockWait::get(),
             T::MinBlockWait::get(),
             types::ResultDelivery::OnChainOnly,
         );
@@ -960,10 +961,10 @@ mod benchmarks {
                 miner_types: None,
             },
             types::RewardResolution::SingleBest,
-            // B5a2: block_wait at MinBlockWait (2 in the runtimes) and at least
-            // 1. Solved at C, it closes at C + 1 (min(C + 1, C + w)), where
-            // `on_initialize(2)` finalises it as before.
-            1u32.into(),
+            // C3: deadline and block_wait at MinBlockWait (4 in the runtimes)
+            // and at least 1. Solved at C, it closes at C + MinBlockWait,
+            // where `on_initialize` finalises it.
+            T::MinBlockWait::get().max(One::one()),
             T::MinBlockWait::get().max(One::one()),
             types::ResultDelivery::CallbackWithPoll {
                 endpoint: bounded(b"https://solver.example/poll".to_vec()),
@@ -976,11 +977,13 @@ mod benchmarks {
             sample_solution::<T>(),
         )
         .is_ok());
-        frame_system::Pallet::<T>::set_block_number(2u32.into());
-        QuantumComputeMempool::<T>::on_initialize(2u32.into());
+        let close = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(close);
+        QuantumComputeMempool::<T>::on_initialize(close);
         assert!(OrderResults::<T>::get(order_id).is_some());
         frame_system::Pallet::<T>::set_block_number(
-            T::ResultTtlBlocks::get().saturating_add(2u32.into()),
+            T::ResultTtlBlocks::get().saturating_add(close),
         );
 
         #[extrinsic_call]
@@ -1027,10 +1030,11 @@ mod benchmarks {
                     miner_types: None,
                 },
                 types::RewardResolution::TopNWeighted { n: winner_count },
-                // B5a2: block_wait at MinBlockWait (2 in the runtimes) and at
-                // least 1: every winner submits at C, so the order must stay
-                // open after the first. It closes at C + 1 (min(C + 1, C + w)).
-                1u32.into(),
+                // C3: deadline and block_wait at MinBlockWait (4 in the
+                // runtimes) and at least 1: every winner submits at C, so the
+                // order must stay open after the first. It closes at
+                // C + MinBlockWait.
+                T::MinBlockWait::get().max(One::one()),
                 T::MinBlockWait::get().max(One::one()),
                 types::ResultDelivery::CallbackWithPoll {
                     endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
@@ -1069,7 +1073,8 @@ mod benchmarks {
             order_ids.push(order_id);
         }
 
-        let expiry_block = frame_system::Pallet::<T>::block_number().saturating_add(1u32.into());
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
         frame_system::Pallet::<T>::set_block_number(expiry_block);
         // Measure one full bucket, not the empty buckets before it.
         NextExpiryBucket::<T>::put(expiry_block);
@@ -1220,9 +1225,10 @@ mod benchmarks {
                 benchmark_reward::<T>(),
                 types::JobMode::Open,
                 types::RewardResolution::SingleBest,
-                // B5a2: block_wait at MinBlockWait (2 in the runtimes). Unsolved,
-                // so it closes on the hard deadline at C + 1 as before.
-                1u32.into(),
+                // C3: deadline and block_wait at MinBlockWait (4 in the
+                // runtimes), the shortest deadline allowed. The state
+                // `finalise_order` leaves is forced below.
+                T::MinBlockWait::get(),
                 T::MinBlockWait::get(),
                 types::ResultDelivery::OnChainOnly,
             )
@@ -1266,11 +1272,11 @@ mod benchmarks {
         }
     }
 
-    /// B5a2 (R8 on B5a): the mock's `MinBlockWait` is 0, so the suite above
-    /// would not notice a setup proposing below the runtimes' minimum of 2
-    /// (`benchmark-preflight` and `benchmark-weights` run at 2). Run every
-    /// registered benchmark again at 2, the `extra` ones included (B5a3,
-    /// kimi's R8 on B5a2).
+    /// B5a2 (R8 on B5a): the mock's `MinBlockWait` is 1, so the suite above
+    /// would not notice a setup proposing below the runtimes' minimum of 4
+    /// (C3; `benchmark-preflight` and `benchmark-weights` run at 4), as a
+    /// block wait or, since C3, a deadline. Run every registered benchmark
+    /// again at 4, the `extra` ones included (B5a3, kimi's R8 on B5a2).
     #[cfg(test)]
     #[test]
     fn every_benchmark_runs_at_the_runtime_min_block_wait() {
@@ -1296,13 +1302,13 @@ mod benchmarks {
         let mut failed = Vec::new();
         for name in names {
             new_test_ext().execute_with(|| {
-                MinBlockWait::set(2);
+                MinBlockWait::set(4);
                 if let Err(error) = Pallet::<Test>::test_bench_by_name(&name) {
                     failed.push((String::from_utf8_lossy(&name).into_owned(), error));
                 }
             });
         }
-        assert!(failed.is_empty(), "at MinBlockWait 2: {failed:?}");
+        assert!(failed.is_empty(), "at MinBlockWait 4: {failed:?}");
     }
 
     /// W3-001 B5d: a reveal -- `submit_solution_with_payee`'s worst case (a

@@ -1750,16 +1750,17 @@ mod tests {
                     min_diversity_milli: None,
                     min_solutions: None,
                 },
-                // W3-001: block_wait >= MinBlockWait (2); still closes at block 2.
-                reward, JobMode::Open, RewardResolution::SingleBest, 1, 2,
+                // W3-001 C3: deadline and block_wait at MinBlockWait (4);
+                // proposed and solved at block 1, it closes at block 5.
+                reward, JobMode::Open, RewardResolution::SingleBest, 4, 4,
                 ResultDelivery::OnChainOnly,
             ));
             assert_ok!(QuantumComputeMempool::submit_solution(
                 RuntimeOrigin::signed(winner.clone()), 0,
                 vec![vec![1, 1].try_into().unwrap()].try_into().unwrap(),
             ));
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             assert!(!Solvers::<Runtime>::contains_key(&caller));
             let call = pallet_quantum_compute_mempool::Call::claim_reward { order_id: 0 }.into();
             let xt = signed_test_extrinsic(&signer, Address::Id(caller.clone()), call, 0);
@@ -1845,9 +1846,10 @@ mod tests {
                 miner_types: None
             },
             RewardResolution::TopNEqual { n: 2 },
-            // W3-001: block_wait >= MinBlockWait (2); still closes at block 2.
-            1,
-            2,
+            // W3-001 C3: deadline and block_wait at MinBlockWait (4);
+            // proposed and solved at block 1, it closes at block 5.
+            4,
+            4,
             ResultDelivery::CallbackWithPoll {
                 endpoint: b"https://solver.example/poll".to_vec().try_into().unwrap()
             },
@@ -1893,8 +1895,8 @@ mod tests {
             // covers the UNIT/2 lock; the second (UNIT) then crosses it.
             let escrow = QuantumComputeMempool::escrow_account(0);
             Balances::set_lock(*b"settle!!", &escrow, UNIT / 2, WithdrawReasons::TRANSFER);
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             System::reset_events();
             let order_before = JobOrders::<Runtime>::get(0).unwrap().encode();
             let spec_before = JobSpecs::<Runtime>::get(spec_id).unwrap();
@@ -2013,8 +2015,8 @@ mod tests {
                 );
             <Balances as Currency<AccountId>>::make_free_balance_be(&proposer, 0);
             assert!(!System::account_exists(&proposer));
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             System::reset_events();
             let issuance_before = Balances::total_issuance();
             // Direct dispatch isolates settlement from signed-extrinsic fees.
@@ -2415,7 +2417,8 @@ mod tests {
                     JobMode::Open,
                     RewardResolution::SingleBest,
                     10,
-                    2,
+                    // W3-001 C3: block_wait at MinBlockWait (4).
+                    4,
                     ResultDelivery::OnChainOnly,
                 )
             };

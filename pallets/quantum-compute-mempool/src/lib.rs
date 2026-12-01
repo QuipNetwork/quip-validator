@@ -346,10 +346,11 @@ pub mod pallet {
         #[pallet::constant]
         type OrderDepositPerByte: Get<BalanceOf<Self>>;
 
-        /// The shortest `block_wait` an order may set (W3-001, design §B5 v2
-        /// item 8): at least 2, so an honest reveal that slips one block behind
-        /// a copied answer at block M still lands, at M + 1, before the order
-        /// closes.
+        /// The shortest `block_wait` and `deadline_blocks` an order may set
+        /// (W3-001, design §B5 v2 item 8; rework C3): 4 in the runtimes, so a
+        /// commitment made in the block an order closes from still has three
+        /// later blocks to reveal in, and an honest reveal that slips behind a
+        /// copied answer still lands before the order closes. At least 1.
         #[pallet::constant]
         type MinBlockWait: Get<BlockNumberFor<Self>>;
 
@@ -763,7 +764,7 @@ pub mod pallet {
         DuplicateAnswer,
         /// The proposer cannot reserve the order's storage deposit (W3-006).
         DepositNotAvailable,
-        /// `deadline_blocks` must be at least 1 (W3-006).
+        /// `deadline_blocks` is 0 (W3-006) or below `MinBlockWait` (W3-001).
         DeadlineTooShort,
         /// `block_wait` is below `MinBlockWait` (W3-001).
         BlockWaitTooShort,
@@ -1603,6 +1604,13 @@ pub mod pallet {
             // W3-006: an order is due no earlier than the block after it was
             // proposed, so its expiry bucket is derivable from it (`bucket_of`).
             ensure!(!deadline_blocks.is_zero(), Error::<T>::DeadlineTooShort);
+            // W3-001 C3: nor sooner than the shortest block wait, so a
+            // commitment made in the proposal block has `MinBlockWait - 1`
+            // later blocks to reveal in.
+            ensure!(
+                deadline_blocks >= T::MinBlockWait::get(),
+                Error::<T>::DeadlineTooShort
+            );
             ensure!(
                 deadline_blocks <= T::MaxDeadlineBlocks::get(),
                 Error::<T>::DeadlineTooLong

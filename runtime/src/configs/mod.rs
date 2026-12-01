@@ -952,8 +952,9 @@ parameter_types! {
     pub const QuantumMaxOrdersPerProposer: u32 = 32;
     pub const QuantumMaxDeadlineBlocks: BlockNumber = 1_000;
     pub const QuantumMaxBlockWait: BlockNumber = 100;
-    /// W3-001: room for an honest reveal one block behind a copied answer.
-    pub const QuantumMinBlockWait: BlockNumber = 2;
+    /// W3-001 (rework C3): the shortest block wait and deadline, 4, so a
+    /// commitment has three later blocks to reveal in.
+    pub const QuantumMinBlockWait: BlockNumber = 4;
     /// W3-001 rework: the most leftover answer commitments `on_idle` deletes
     /// in one block, above the ~2,100 commits a block can hold.
     pub const QuantumMaxCommitmentCleanupPerBlock: u32 = 4_096;

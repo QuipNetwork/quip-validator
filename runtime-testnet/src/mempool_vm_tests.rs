@@ -105,7 +105,8 @@ fn real_runtime_wiring_changes_persisted_spins() {
             JobMode::Open,
             RewardResolution::SingleBest,
             10,
-            2,
+            // W3-001 C3: block_wait at MinBlockWait (4).
+            4,
             ResultDelivery::OnChainOnly
         ));
         assert_ok!(QuantumComputeMempool::submit_solution(

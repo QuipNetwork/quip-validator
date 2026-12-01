@@ -4952,7 +4952,8 @@ mod w3_006_lazy {
     }
 }
 
-/// W3-001 (design §B5 v2 item 8) -- the minimum block wait.
+/// W3-001 (design §B5 v2 item 8; rework C3) -- the minimum block wait,
+/// which is also the minimum deadline.
 mod w3_001_min_block_wait {
     use super::*;
 
@@ -4974,21 +4975,119 @@ mod w3_001_min_block_wait {
         )
     }
 
-    /// At the runtimes' minimum of 2, a block wait of 1 is refused and 2 is
-    /// admitted.
+    fn propose_with_deadline(
+        deadline: u64,
+        block_wait: u64,
+    ) -> frame_support::dispatch::DispatchResult {
+        let spec_id = match JobSpecs::<Test>::iter_keys().next() {
+            Some(spec_id) => spec_id,
+            None => register_spec(),
+        };
+        QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec_id,
+            sample_params(),
+            100,
+            JobMode::Open,
+            RewardResolution::SingleBest,
+            deadline,
+            block_wait,
+            ResultDelivery::OnChainOnly,
+        )
+    }
+
+    /// At the runtimes' minimum of 4 (C3), a block wait of 0 to 3 is refused
+    /// and 4 is admitted.
     #[test]
     fn block_wait_below_the_minimum_is_refused() {
         new_test_ext().execute_with(|| {
-            MinBlockWait::set(2);
+            MinBlockWait::set(4);
             register_spec();
-            for short in [0, 1] {
+            for short in 0..4 {
                 assert_noop!(
                     propose_with_wait(short),
                     crate::Error::<Test>::BlockWaitTooShort
                 );
             }
-            assert_ok!(propose_with_wait(2));
-            assert_eq!(JobOrders::<Test>::get(0).unwrap().timing.block_wait, 2);
+            assert_ok!(propose_with_wait(4));
+            assert_eq!(JobOrders::<Test>::get(0).unwrap().timing.block_wait, 4);
+        });
+    }
+
+    /// C3: a deadline below `MinBlockWait` (4) is refused with
+    /// `DeadlineTooShort`, as 0 is (W3-006); 4 is admitted.
+    #[test]
+    fn deadline_below_the_minimum_block_wait_is_refused() {
+        new_test_ext().execute_with(|| {
+            MinBlockWait::set(4);
+            register_spec();
+            for short in 0..4 {
+                assert_noop!(
+                    propose_with_deadline(short, 4),
+                    crate::Error::<Test>::DeadlineTooShort
+                );
+            }
+            assert_ok!(propose_with_deadline(4, 4));
+            assert_eq!(JobOrders::<Test>::get(0).unwrap().timing.deadline_blocks, 4);
+        });
+    }
+
+    /// C3: an order at the shortest deadline and wait (4) lets a commitment
+    /// made in its creation block be revealed in each of the following three
+    /// blocks; in the fourth the order has expired.
+    #[test]
+    fn a_creation_block_commitment_can_be_revealed_in_each_of_the_next_three_blocks() {
+        for reveal_at in 2..=5u64 {
+            new_test_ext().execute_with(|| {
+                MinBlockWait::set(4);
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(2),
+                    MinerType::Cpu
+                ));
+                assert_ok!(propose_with_deadline(4, 4));
+                let salt = [3u8; 32];
+                let solutions = sample_solution();
+                let hash =
+                    QuantumComputeMempool::answer_commitment(0, &2, &solutions, &None, &salt);
+                assert_ok!(QuantumComputeMempool::commit_answer(
+                    RuntimeOrigin::signed(2),
+                    0,
+                    hash
+                ));
+                System::set_block_number(reveal_at);
+                let revealed = QuantumComputeMempool::reveal_solution(
+                    RuntimeOrigin::signed(2),
+                    0,
+                    solutions,
+                    None,
+                    salt,
+                )
+                .map_err(|e| e.error);
+                if reveal_at <= 4 {
+                    assert_ok!(revealed);
+                } else {
+                    assert_eq!(revealed, Err(crate::Error::<Test>::OrderNotOpen.into()));
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MinBlockWait must be at least 1")]
+    fn integrity_test_requires_a_positive_min_block_wait() {
+        new_test_ext().execute_with(|| {
+            MinBlockWait::set(0);
+            <QuantumComputeMempool as Hooks<u64>>::integrity_test();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "MinBlockWait must not exceed MaxDeadlineBlocks")]
+    fn integrity_test_requires_min_block_wait_within_the_deadline_bound() {
+        new_test_ext().execute_with(|| {
+            // The mock's MaxDeadlineBlocks is 100.
+            MinBlockWait::set(101);
+            <QuantumComputeMempool as Hooks<u64>>::integrity_test();
         });
     }
 
@@ -6299,7 +6398,8 @@ mod w3_001_reveal {
         }
     }
 
-    /// E4: why `MinBlockWait` is 2. A first solution at block M starts the
+    /// E4: why `MinBlockWait` is at least 2 (the runtimes use 4 since C3). A
+    /// first solution at block M starts the
     /// block wait; an honest reveal that slips to M + 1 still lands with a
     /// wait of 2. With a wait of 1 the order is finalised at M + 1, before the
     /// reveal: the commitment is left for cleanup, and the stale reveal is
@@ -6761,7 +6861,7 @@ mod w3_001_eviction {
     /// block wait -- and the honest reveal at M + 1. With a wait of 2 the
     /// reveal lands and evicts the copy; with a wait of 1 the order was
     /// finalised at M + 1, the stale reveal is refused, and the copy keeps the
-    /// answer. Why `MinBlockWait` is 2.
+    /// answer. Why `MinBlockWait` is at least 2 (the runtimes use 4 since C3).
     #[test]
     fn a_copy_one_block_ahead_of_the_reveal_is_evicted_only_with_a_wait_of_two() {
         for (wait, lands) in [(2u64, true), (1, false)] {
