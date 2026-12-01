@@ -99,6 +99,9 @@ sp-timestamp.workspace = true
 substrate-frame-rpc-system.default-features = true
 substrate-frame-rpc-system.workspace = true
 
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
 [build-dependencies]
 substrate-build-script-utils.default-features = true
 substrate-build-script-utils.workspace = true

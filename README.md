@@ -61,6 +61,9 @@ To test a local dependency change, pass `--sdk ../polkadot-sdk`,
 `--library ../pqhybridsign`, or both before any Cargo arguments. Each option
 overrides only the named dependency in the staged build workspace.
 
+For the two-node BABE check and its recorded QPA-06 results, see the
+[local-v2 consensus test](docs/qpa-06-remediation.md).
+
 ## Getting Started
 
 Depending on your operating system and Rust version, there might be additional
