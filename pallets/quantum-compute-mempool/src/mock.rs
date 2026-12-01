@@ -198,6 +198,9 @@ parameter_types! {
     /// W3-001 rework: as in the runtimes; two tests lower it.
     pub static MaxCommitmentCleanupPerBlock: u32 = 4096;
     pub static ExistentialDeposit: Balance = 1;
+    /// D3: settable, so the runtime-economics benchmark sweep can use the
+    /// runtimes' 1 UNIT; 10 by default.
+    pub static MinReward: Balance = 10;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
     pub VmStepWeight: frame_support::weights::Weight = frame_support::weights::Weight::from_parts(10_000, 0);
@@ -210,7 +213,6 @@ parameter_types! {
     pub const MaxOrdersPerProposer: u32 = 8;
     pub const MaxDeadlineBlocks: u64 = 100;
     pub const MaxBlockWait: u64 = 20;
-    pub const MinReward: Balance = 10;
     pub const EscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"py/qcmpe");
     pub const ResultTtlBlocks: u64 = 10;
     pub const OrderRetentionBlocks: u64 = 20;

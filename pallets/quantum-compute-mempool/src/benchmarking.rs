@@ -1326,6 +1326,58 @@ mod benchmarks {
         assert!(failed.is_empty(), "at MinBlockWait 4: {failed:?}");
     }
 
+    /// D3: the mock's economics hide what the runtimes do -- its order
+    /// deposit rates are 0 (nothing stays reserved on a proposer), its ED is
+    /// 1, its `MinReward` 10 and its `MinBlockWait` 1. Run every registered
+    /// benchmark, the `extra` ones included, with the runtimes' economics:
+    /// `MinReward` 1 UNIT, ED 1 milli-UNIT (`EXISTENTIAL_DEPOSIT`), order
+    /// deposit rates of 200 milli-UNIT per item and 10 micro-UNIT per byte
+    /// (`StorageDepositPerItem`/`PerByte`), and `MinBlockWait` 4 (1 UNIT =
+    /// 10^12). `claim_reward_dust` failed `benchmark-weights` on the
+    /// reference machine this way while every mock run passed.
+    #[cfg(test)]
+    #[test]
+    fn every_benchmark_runs_with_runtime_like_economics() {
+        use crate::mock::{
+            new_test_ext, ExistentialDeposit, MinBlockWait, MinReward, OrderDepositPerByte,
+            OrderDepositPerItem, Test,
+        };
+        use frame_benchmarking::Benchmarking;
+        let names: Vec<Vec<u8>> = <Pallet<Test> as Benchmarking>::benchmarks(true)
+            .into_iter()
+            .map(|benchmark| benchmark.name)
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.as_slice() == b"claim_reward_dust"),
+            "the extra benchmarks are run"
+        );
+        // A benchmark's setup asserts panic rather than return an error:
+        // catch each one, so every failing benchmark is listed.
+        let mut failed = Vec::new();
+        for name in names {
+            let outcome = std::panic::catch_unwind(|| {
+                new_test_ext().execute_with(|| {
+                    const UNIT: u128 = 1_000_000_000_000;
+                    MinBlockWait::set(4);
+                    MinReward::set(UNIT);
+                    ExistentialDeposit::set(UNIT / 1_000);
+                    OrderDepositPerItem::set(200 * UNIT / 1_000);
+                    OrderDepositPerByte::set(10 * UNIT / 1_000_000);
+                    Pallet::<Test>::test_bench_by_name(&name)
+                })
+            });
+            let label = String::from_utf8_lossy(&name).into_owned();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failed.push(format!("{label}: {error:?}")),
+                Err(_) => failed.push(format!("{label}: panicked")),
+            }
+        }
+        assert!(failed.is_empty(), "with runtime-like economics: {failed:?}");
+    }
+
     /// W3-001 B5d: a reveal -- `submit_solution_with_payee`'s worst case (a
     /// full ranking and answer index), plus reading the commitment, hashing
     /// the submitted solutions for the preimage and consuming the commitment.
