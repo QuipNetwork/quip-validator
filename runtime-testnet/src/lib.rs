@@ -2335,9 +2335,10 @@ mod tests {
     /// when it is pruned, 129.7 entries of the cleanup's half-share drain
     /// in all. Four minimal orders a block already push the drain below
     /// the inflow (1,442 against 1,515); eight, at their proposal fees,
-    /// sustain the worst. The queue then grows by about 1,522 - 921 = 601
-    /// entries a block, and that growth is priced by those fees and the
-    /// commit fees. An ordinary block drains about 1,960, but that is
+    /// sustain the worst. The queue then grows by at most about 1,522 - 921
+    /// = 601 entries a block (eight orders a block in steady state drain
+    /// 923 against an inflow of 1,507; the worst also needs a lagging
+    /// cursor), and that growth is priced by those fees and the commit fees. An ordinary block drains about 1,960, but that is
     /// normal-load capacity only, never protection against spam.
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
