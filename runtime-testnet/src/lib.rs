@@ -2108,6 +2108,62 @@ mod tests {
         (max_block - init, max_block - normal - init)
     }
 
+    /// The mempool's worst `on_initialize` (E1), from the runtime's own
+    /// `WeightInfo`, composed exactly as `on_initialize` composes it
+    /// (`pallets/quantum-compute-mempool/src/lib.rs`, `fn on_initialize`):
+    /// k = `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
+    /// expiry-bucket visits, each auto-closed and each queuing its
+    /// commitments, plus `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over
+    /// 8 prune-bucket visits. Ref time only.
+    fn worst_mempool_on_initialize() -> u64 {
+        use pallet_quantum_compute_mempool::{
+            types::{
+                MAX_FINALISED_ORDERS_PER_BLOCK as FINALISED, MAX_PRUNED_ORDERS_PER_BLOCK as PRUNED,
+            },
+            weights::{
+                closed_order_pruning_weight, commitment_cleanup_push_weight,
+                solution_pruning_weight, WeightInfo as _,
+            },
+        };
+        type W = <Runtime as pallet_quantum_compute_mempool::Config>::WeightInfo;
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        let buckets = u64::from(FINALISED);
+        W::finalise_expired_orders(FINALISED)
+            .saturating_add(db.reads_writes(1 + 2 * buckets, 1))
+            .saturating_add(Weight::from_parts(50_000_000, 5_000 + 5_000 * buckets))
+            .saturating_add(solution_pruning_weight::<Runtime>().saturating_mul(buckets))
+            .saturating_add(W::auto_close_unsolved(FINALISED))
+            .saturating_add(commitment_cleanup_push_weight::<Runtime>().saturating_mul(buckets))
+            .saturating_add(
+                W::prune_closed_orders(PRUNED).max(closed_order_pruning_weight::<Runtime>(
+                    PRUNED,
+                    u64::from(PRUNED),
+                )),
+            )
+            .ref_time()
+    }
+
+    /// The non-Normal headroom of a block whose Normal class is full and
+    /// whose initialisation is the measured worst case (E1): `max_block`
+    /// less the Normal maximum, the mempool's worst `on_initialize` and the
+    /// base block weight -- not the 10% average initialisation allowance,
+    /// which the measured worst case exceeds.
+    fn worst_case_headroom() -> u64 {
+        use frame_support::dispatch::DispatchClass;
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let normal = limits
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        limits
+            .max_block
+            .ref_time()
+            .saturating_sub(normal)
+            .saturating_sub(worst_mempool_on_initialize())
+            .saturating_sub(limits.base_block.ref_time())
+    }
+
     /// `on_idle` cleanup's cost of draining `n` entries of one queued order
     /// (W3-001 rework): the counter read plus one pass and the pass's read
     /// past its limit.
@@ -2123,11 +2179,12 @@ mod tests {
 
     /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
     /// one pass's fixed cost, its extra read and one entry -- fits its half
-    /// share of the non-Normal headroom, so even a block whose Normal class
-    /// is full makes progress.
+    /// share of the non-Normal headroom left by a full Normal class and the
+    /// worst measured initialisation (E1), so even such a block makes
+    /// progress.
     #[test]
     fn commitment_cleanup_reserve_fits_a_full_normal_block() {
-        let (_, headroom) = cleanup_room();
+        let headroom = worst_case_headroom();
         assert!(
             cleanup_cost(1) <= headroom / 2,
             "{} > {}",
@@ -2155,8 +2212,9 @@ mod tests {
     }
 
     /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: with
-    /// the Normal class full and the initialisation allowance taken, the
-    /// cleanup's half share of what is left still drains at least 900
+    /// the Normal class full and the worst measured initialisation (E1:
+    /// `worst_case_headroom`), the cleanup's half share of what is left
+    /// still drains at least 900
     /// entries per block (about 1,000 at the hand placeholders). Sustained
     /// commit spam outpaces that -- at about 949 us a commit, a block admits
     /// about 1,580 -- and the backlog it leaves is fee-priced (about
@@ -2165,7 +2223,7 @@ mod tests {
     /// below 900, this fails and the commit price is revisited.
     #[test]
     fn commitment_cleanup_drains_at_least_900_a_full_normal_block() {
-        let (_, headroom) = cleanup_room();
+        let headroom = worst_case_headroom();
         let fixed = cleanup_cost(0);
         let per_entry = cleanup_cost(1) - fixed;
         let cap =
