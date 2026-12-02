@@ -36,8 +36,6 @@
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
 use quip_transaction_crypto_core::account_id_from_public_bytes;
-#[cfg(feature = "std")]
-use quip_transaction_crypto_core::HybridTxSignatureBytes;
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -162,20 +160,23 @@ impl HybridTxSignature {
     ///
     /// `message` is signed exactly as given. The H4 domain prefix is applied
     /// intrinsically by the scheme (callers must not pre-apply it), and this
-    /// does not hash long messages — applying Substrate's `SignedPayload`
-    /// >256-byte `blake2_256` rule is the caller's responsibility.
+    /// does not hash long messages. Substrate's `SignedPayload` rule, which
+    /// signs the `blake2_256` digest of a payload longer than 256 bytes, is
+    /// the caller's responsibility.
+    ///
+    /// Use `try_sign` for caller-controlled payloads that can exceed the H4 frame limit.
     #[cfg(feature = "std")]
     pub fn sign(pair: &HybridPair, message: &[u8]) -> Self {
-        let envelope =
-            HybridTxSignatureBytes::new(pair.public().as_ref(), pair.sign(message).as_ref())
-                .expect("pair-produced public/signature bytes are valid");
+        Self::try_sign(pair, message).expect("legacy signing requires a supported H4 frame length")
+    }
 
-        Self {
-            public: HybridPublic::decode(&mut &envelope.public[..])
-                .expect("validated public bytes decode into runtime wrapper"),
-            signature: HybridSignatureBytes::decode(&mut &envelope.signature[..])
-                .expect("validated signature bytes decode into runtime wrapper"),
-        }
+    /// Sign a caller-supplied payload, reporting an unsupported H4 frame length.
+    #[cfg(feature = "std")]
+    pub fn try_sign(
+        pair: &HybridPair,
+        message: &[u8],
+    ) -> Result<Self, quip_crypto_primitives::SigningError> {
+        Ok(Self::new(pair.public(), pair.try_sign(message)?))
     }
 
     /// Returns the derived compact account id for the embedded public key.

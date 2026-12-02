@@ -30,7 +30,7 @@ use codec::{Decode, DecodeWithMemTracking, Encode};
 use pqhybridsign::mnemonic::{self, HybridSuite};
 use pqhybridsign::suite::DeltaSuite;
 use pqhybridsign::{classical::Sr25519, component::ClassicalScheme};
-use pqhybridsign::{composite_delta, derive};
+use pqhybridsign::{composite_delta, derive, message};
 use pqhybridsign::{SrFn512, MIN_FALCON512_SIG_LEN};
 use zeroize::Zeroizing;
 
@@ -79,6 +79,8 @@ pub enum HybridTxCryptoError {
     /// The secret URI contained `/`-prefixed derivation junctions, which the
     /// browser signer intentionally does not support.
     UnsupportedDerivationPath,
+    /// The payload and H4 framing exceed the transcript length limit.
+    PayloadTooLong,
 }
 
 /// Messages carry no part of the input, so a rejected secret URI is never
@@ -105,6 +107,7 @@ impl core::fmt::Display for HybridTxCryptoError {
                  elsewhere (for example with the node's `key inspect`) and import its 0x \
                  secret seed instead",
             ),
+            Self::PayloadTooLong => f.write_str("payload exceeds the H4 transcript length limit"),
         }
     }
 }
@@ -367,13 +370,28 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
     }
 }
 
+/// Checks that a payload of `len` bytes fits the H4 signing frame.
+///
+/// The frame `M'` holds the library header (prefix, suite label, public-key
+/// commitment and context) followed by the payload, and sr25519 refuses a
+/// transcript field longer than its limit. Callers run this before they copy
+/// or decode a payload, so an oversized payload costs nothing.
+pub fn check_payload_len(len: usize) -> HybridResult<()> {
+    let header = message::m_prime_len(SrFn512::LABEL, SUBSTRATE_PAIR_SIGNATURE_CONTEXT, &[])
+        .map_err(|_| HybridTxCryptoError::PayloadTooLong)?;
+    match header.checked_add(len) {
+        Some(frame) if frame <= Sr25519::MAX_TRANSCRIPT_FIELD_LEN => Ok(()),
+        _ => Err(HybridTxCryptoError::PayloadTooLong),
+    }
+}
+
 /// Signs raw payload bytes with a 32-byte root seed or 64-byte component seeds
 /// and returns the bytes-level envelope.
 ///
 /// # Payload contract
 ///
-/// `payload` is signed **exactly as given** — this function performs no hashing
-/// and no length check. Two caller obligations follow:
+/// `payload` is signed **exactly as given** after [`check_payload_len`]. This
+/// function performs no hashing. Two caller obligations follow:
 ///
 /// - **H4 domain separation is intrinsic; do NOT pre-apply it.** The H4 scheme
 ///   frames every message internally, with the suite label, the full hybrid
@@ -390,6 +408,7 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
 ///   gets a signature the runtime silently rejects. Hash first, then sign the
 ///   32-byte digest.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
+    check_payload_len(payload.len())?;
     let mut secret = Zeroizing::new([0u8; HYBRID_SECRET_LEN]);
     let mut public = [0u8; HYBRID_PUBLIC_LEN];
     keypair_from_seed_bytes(seed, &mut secret, &mut public)?;
@@ -399,7 +418,7 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
 /// Signs raw payload bytes with expanded H4 secret bytes and matching public bytes.
 ///
 /// The payload contract is identical to [`sign_payload_from_seed`]: the bytes
-/// are signed verbatim (no hashing, no length check), the H4 domain separation
+/// are length-checked and signed verbatim with no hashing, the H4 domain separation
 /// is applied intrinsically by the scheme, and applying Substrate's >256-byte
 /// `blake2_256` rule is the caller's responsibility.
 pub fn sign_payload_from_secret(
@@ -407,6 +426,7 @@ pub fn sign_payload_from_secret(
     public: &[u8],
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
+    check_payload_len(payload.len())?;
     let public = check_sr25519_public(public)?;
     sign_payload_with_arrays(exact_array(secret)?, public, payload)
 }
@@ -671,6 +691,25 @@ mod tests {
         assert_eq!(
             seed_from_secret_uri("not a real mnemonic phrase at all").map(|seed| *seed),
             Err(HybridTxCryptoError::InvalidMnemonic)
+        );
+    }
+
+    /// The frame is the prefix and context-length bytes, the suite label, the
+    /// 32-byte public-key commitment, the context and the payload. A 32-bit
+    /// `usize` cannot exceed the sr25519 limit.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn h4_payload_limit_includes_the_signature_frame() {
+        let header = 2 + SrFn512::LABEL.len() + 32 + SUBSTRATE_PAIR_SIGNATURE_CONTEXT.len();
+        let max_payload = u32::MAX as usize - header;
+        assert_eq!(check_payload_len(max_payload), Ok(()));
+        assert_eq!(
+            check_payload_len(max_payload + 1),
+            Err(HybridTxCryptoError::PayloadTooLong)
+        );
+        assert_eq!(
+            check_payload_len(usize::MAX),
+            Err(HybridTxCryptoError::PayloadTooLong)
         );
     }
 

@@ -69,8 +69,8 @@ fn seed_from_mnemonic<'py>(py: Python<'py>, secret_uri: &str) -> PyResult<Bound<
 /// returning the
 /// SCALE-encoded `HybridTxSignature` envelope.
 ///
-/// `payload` is signed **exactly as given**: this binding never hashes and never
-/// length-checks. The H4 framing (suite label, public key and context) is
+/// `payload` is signed **exactly as given**: the signer checks the H4 frame
+/// length, never hashes, and signs the raw bytes. The H4 framing (suite label, public key and context) is
 /// applied intrinsically by the signing scheme, so do NOT pre-apply it — doing so double-frames the
 /// message and the runtime rejects the signature.
 ///
@@ -154,7 +154,7 @@ impl HybridSigner {
 
     /// Signs raw payload bytes, returning the SCALE-encoded envelope.
     ///
-    /// `payload` is signed exactly as given: no hashing, no length check. The H4
+    /// `payload` is length-checked and signed verbatim, with no hashing. The H4
     /// domain prefix is applied intrinsically by the scheme (do not pre-apply
     /// it). Applying Substrate's >256-byte `blake2_256` `SignedPayload` rule is
     /// the caller's responsibility — see [`sign_payload_from_seed`].

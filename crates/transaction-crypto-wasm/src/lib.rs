@@ -35,7 +35,7 @@ fn encode_hex(bytes: impl AsRef<[u8]>) -> String {
 fn decode_seed(value: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let hex = strip_hex_prefix(value);
     let len = hex.len() / 2;
-    if hex.len() % 2 != 0 || (len != ROOT_SEED_LEN && len != COMPONENT_SEEDS_LEN) {
+    if !hex.len().is_multiple_of(2) || (len != ROOT_SEED_LEN && len != COMPONENT_SEEDS_LEN) {
         return Err(format!(
             "seed must be {ROOT_SEED_LEN} or {COMPONENT_SEEDS_LEN} bytes encoded as hex"
         ));
@@ -73,7 +73,14 @@ fn seed_from_mnemonic_impl(secret_uri: &str) -> Result<String, String> {
     Ok(encode_hex(&seed[..]))
 }
 
+/// Checks the payload length from its hex before the payload is decoded.
+fn check_payload_hex_len(payload: &str) -> Result<(), String> {
+    quip_transaction_crypto_core::check_payload_len(strip_hex_prefix(payload).len() / 2)
+        .map_err(|error| crypto_error("invalid payload", error))
+}
+
 fn sign_payload_from_seed_impl(seed_hex: &str, payload_hex: &str) -> Result<String, String> {
+    check_payload_hex_len(payload_hex)?;
     let seed = decode_seed(seed_hex)?;
     let payload = decode_hex("payload", payload_hex)?;
     let envelope = core_sign_payload_from_seed(&seed, &payload)
@@ -87,6 +94,9 @@ fn verify_envelope_impl(
     envelope_hex: &str,
     account_id_hex: &str,
 ) -> Result<bool, String> {
+    if check_payload_hex_len(payload_hex).is_err() {
+        return Ok(false);
+    }
     let payload = decode_hex("payload", payload_hex)?;
     let envelope_bytes = decode_hex("envelope", envelope_hex)?;
     let account_id = decode_hex("accountId", account_id_hex)?;
@@ -146,7 +156,8 @@ pub fn wasm_seed_from_mnemonic(secret_uri: String) -> Result<js_sys::JsString, J
 /// Sign SCALE-encoded transaction payload bytes and return a SCALE-encoded
 /// `HybridTxSignature` envelope.
 ///
-/// The payload hex is signed **exactly as given**: no hashing, no length check.
+/// The decoded payload is signed verbatim after checking the H4 frame length,
+/// with no hashing.
 /// The H4 framing (suite label, public key and context) is applied
 /// intrinsically by the scheme, so callers must not pre-apply it.
 /// Substrate's `SignedPayload` rule — `blake2_256(payload)` when the encoded
