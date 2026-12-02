@@ -241,9 +241,10 @@ pub mod pallet {
             // is set only at genesis. At 0 (an early return) this
             // extrapolates the measured fit (r in 1..=32) to its base terms:
             // 13.9 us, 4 reads and 1 write. They cover every early return,
-            // which reads at most `Enabled`, the clock and `StartAt`, and
-            // writes at most `StartAt`.
-            T::WeightInfo::accrue(walked)
+            // which reads at most `Enabled` and `StartAt`, and writes at most
+            // `StartAt`. The clock read above is charged separately: the
+            // benchmark calls `accrue` directly, so its fit never contains it.
+            T::WeightInfo::accrue(walked).saturating_add(T::DbWeight::get().reads(1))
         }
         fn integrity_test() {
             assert!(
