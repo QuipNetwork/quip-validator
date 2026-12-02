@@ -73,6 +73,8 @@ pub enum HybridTxCryptoError {
     InvalidSecretKey,
     InvalidSeed,
     SigningFailed,
+    /// The payload and H4 framing exceed the transcript length limit.
+    PayloadTooLong,
     /// The phrase was not a valid English BIP-39 mnemonic, was empty, or held
     /// a character outside the secret-URI phrase class (ASCII letters, digits
     /// and spaces).
@@ -97,6 +99,7 @@ impl core::fmt::Display for HybridTxCryptoError {
             Self::InvalidSeed => {
                 f.write_str("invalid seed: expected 0x followed by 64 hex digits (32 bytes)")
             }
+            Self::PayloadTooLong => f.write_str("payload exceeds the H4 transcript length limit"),
             Self::SigningFailed => f.write_str("signing failed"),
             Self::InvalidMnemonic => f.write_str(
                 "invalid secret phrase: expected an English BIP-39 mnemonic of ASCII words \
@@ -368,12 +371,22 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
     }
 }
 
+/// Validate the complete H4 signing frame before copying or expanding a payload.
+pub fn check_payload_len(len: usize) -> HybridResult<()> {
+    #[cfg(not(quip_local_v2_genesis))]
+    use pqhybridsign::message::m_prime_len_for as frame_len;
+    #[cfg(quip_local_v2_genesis)]
+    use pqhybridsign::message::m_prime_v2_len_for as frame_len;
+    frame_len::<Sr25519>(SrFn512::LABEL, SUBSTRATE_PAIR_SIGNATURE_CONTEXT, len)
+        .map(|_| ())
+        .map_err(|_| HybridTxCryptoError::PayloadTooLong)
+}
+
 /// Signs raw payload bytes with a 32-byte H4 master seed and returns the bytes-level envelope.
 ///
 /// # Payload contract
 ///
-/// `payload` is signed **exactly as given** — this function performs no hashing
-/// and no length check. Two caller obligations follow:
+/// `payload` is signed **exactly as given** after checking the H4 frame length.
 ///
 /// - **H4 domain separation is intrinsic; do NOT pre-apply it.** The H4 scheme
 ///   frames every message internally as
@@ -391,6 +404,7 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
 ///   gets a signature the runtime silently rejects. Hash first, then sign the
 ///   32-byte digest.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
+    check_payload_len(payload.len())?;
     let seed = exact_array::<MASTER_SEED_LEN>(seed)?;
     let mut secret = Zeroizing::new([0u8; HYBRID_SECRET_LEN]);
     let mut public = [0u8; HYBRID_PUBLIC_LEN];
@@ -402,7 +416,7 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
 /// Signs raw payload bytes with expanded H4 secret bytes and matching public bytes.
 ///
 /// The payload contract is identical to [`sign_payload_from_seed`]: the bytes
-/// are signed verbatim (no hashing, no length check), the H4 domain separation
+/// are length-checked and signed verbatim, the H4 domain separation
 /// is applied intrinsically by the scheme, and applying Substrate's >256-byte
 /// `blake2_256` rule is the caller's responsibility.
 pub fn sign_payload_from_secret(
@@ -410,6 +424,7 @@ pub fn sign_payload_from_secret(
     public: &[u8],
     payload: &[u8],
 ) -> HybridResult<HybridTxSignatureBytes> {
+    check_payload_len(payload.len())?;
     let public = check_sr25519_public(public)?;
     sign_payload_with_arrays(exact_array(secret)?, public, payload)
 }
@@ -452,6 +467,19 @@ fn sign_payload_with_arrays(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn h4_payload_limit_includes_the_selected_signature_frame() {
+        let commitment = if cfg!(quip_local_v2_genesis) { 32 } else { 0 };
+        let max_payload = u32::MAX as usize
+            - (2 + SrFn512::LABEL.len() + SUBSTRATE_PAIR_SIGNATURE_CONTEXT.len() + commitment);
+        assert_eq!(check_payload_len(max_payload), Ok(()));
+        assert_eq!(
+            check_payload_len(max_payload + 1),
+            Err(HybridTxCryptoError::PayloadTooLong)
+        );
+    }
 
     #[test]
     fn account_id_domain_is_pinned() {
