@@ -1723,6 +1723,32 @@ fn on_initialize_charges_proof_weight_when_no_order_expires() {
     });
 }
 
+/// E1f: the hook charges every expiry bucket its finalise pass visits, even
+/// an empty one -- in `weights::on_initialize_weight`, two reads and 5,000 B
+/// of proof a visit -- not only the orders it finalises.
+#[test]
+fn on_initialize_charges_each_empty_expiry_bucket_it_visits() {
+    use crate::weights::on_initialize_weight;
+    use frame_support::weights::Weight;
+    new_test_ext().execute_with(|| {
+        System::set_block_number(3);
+        assert_eq!(NextExpiryBucket::<Test>::get(), 0);
+        assert_eq!(crate::NextPruneBucket::<Test>::get(), None);
+        let charged = QuantumComputeMempool::on_initialize(3);
+        // Buckets 0 to 3, all empty: four visits, nothing finalised, and
+        // no prune pass (no prune bucket is scheduled).
+        let visited = NextExpiryBucket::<Test>::get();
+        assert_eq!(visited, 4);
+        assert_eq!(charged, on_initialize_weight::<Test>(0, visited, 0, 0));
+        let db = <Test as frame_system::Config>::DbWeight::get();
+        assert_eq!(
+            charged.saturating_sub(on_initialize_weight::<Test>(0, 0, 0, 0)),
+            db.reads(2 * visited)
+                .saturating_add(Weight::from_parts(0, 5_000 * visited))
+        );
+    });
+}
+
 #[test]
 fn on_initialize_expires_order_at_hard_deadline_without_a_touching_extrinsic() {
     new_test_ext().execute_with(|| {
