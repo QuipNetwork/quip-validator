@@ -416,7 +416,7 @@ pub mod pallet {
 
         /// The most leftover answer commitments `on_idle` deletes in one block
         /// (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a
-        /// block's length admits (about 1,580 by weight). It keeps the cleanup
+        /// block's length admits (about 1,522 by weight). It keeps the cleanup
         /// inside its benchmarked range and leaves spare weight for other
         /// pallets' `on_idle`. At least 1.
         #[pallet::constant]

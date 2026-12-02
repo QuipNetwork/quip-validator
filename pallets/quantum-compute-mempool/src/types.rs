@@ -79,11 +79,15 @@ pub enum MinerType {
     TypeInfo,
 )]
 pub enum RewardResolution {
-    /// Winner-take-all.
+    /// Winner-take-all. Cannot be diluted by near-copies from other accounts.
     SingleBest,
-    /// Split proportionally among the top N solvers.
+    /// Split by rank among the top N solvers (weights N, N-1, ..., 1).
+    /// On an open order, near-copies of a revealed answer from other accounts
+    /// each take a share; use `SingleBest` or Bid mode if that matters (QUI-2583).
     TopNWeighted { n: u32 },
-    /// Split equally among the top N solvers.
+    /// Split equally among the top N solvers. On an open order, near-copies of
+    /// a revealed answer from other accounts each take an equal share; use
+    /// `SingleBest` or Bid mode if that matters (QUI-2583).
     TopNEqual { n: u32 },
 }
 
