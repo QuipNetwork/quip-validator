@@ -135,8 +135,18 @@ pub fn on_initialize_weight<T: crate::Config>(
         )
         // W3-001: any finalised order may queue its commitments.
         .saturating_add(commitment_cleanup_push_weight::<T>().saturating_mul(u64::from(finalised)))
+        // P1: the benchmark measures one prune-bucket visit, and every further
+        // visit reads one more key (an empty bucket, or the read past a
+        // bucket's end). The measured term wins the max on ref time whenever
+        // an order is pruned, so the visits are added to it, as finalise adds
+        // its own: one read and 5,000 B of proof a visit, the first included.
         .saturating_add(
             <<T as crate::Config>::WeightInfo as WeightInfo>::prune_closed_orders(pruned)
+                .saturating_add(T::DbWeight::get().reads(prune_buckets))
+                .saturating_add(Weight::from_parts(
+                    0,
+                    5_000u64.saturating_mul(prune_buckets),
+                ))
                 .max(closed_order_pruning_weight::<T>(pruned, prune_buckets)),
         )
 }

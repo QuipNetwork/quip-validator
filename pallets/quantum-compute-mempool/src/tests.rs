@@ -3646,21 +3646,22 @@ fn pruning_weight_providers_cover_every_bounded_cleanup_shape() {
     }
 }
 
-/// The retention sweep's charge (A12). `on_initialize` charges
-/// `prune_closed_orders(pruned).max(closed_order_pruning_weight(pruned,
-/// buckets))` componentwise: the provider for the orders pruned and the hand
-/// floor for the shape actually visited. The bucket dimension is priced by
-/// the hand floor alone (benchmarking bucket visits is a follow-up). Driven
-/// at no orders in one bucket, no orders across the eight-bucket bound, and
-/// the most orders across the most buckets.
+/// The retention sweep's charge (A12, P1). `on_initialize` charges the
+/// provider for the orders pruned plus one read and 5,000 B of proof per
+/// bucket visited, floored componentwise by the hand bound at the shape
+/// actually visited. Driven at no orders in one bucket, no orders across the
+/// eight-bucket bound, and the most orders across the most buckets.
 #[test]
 fn the_retention_sweep_charges_the_provider_and_the_floor_at_the_visited_shape() {
     use crate::weights::{closed_order_pruning_weight, WeightInfo};
+    use frame_support::weights::Weight;
     type Provider = <Test as crate::Config>::WeightInfo;
     let max = crate::types::MAX_PRUNED_ORDERS_PER_BLOCK;
     let check = |now: u64, orders: u32, buckets: u64| {
         let charged = QuantumComputeMempool::on_initialize(now);
         let expected = Provider::prune_closed_orders(orders)
+            .saturating_add(<Test as frame_system::Config>::DbWeight::get().reads(buckets))
+            .saturating_add(Weight::from_parts(0, 5_000 * buckets))
             .max(closed_order_pruning_weight::<Test>(orders, buckets));
         assert!(
             charged.all_gte(expected),
@@ -3701,6 +3702,57 @@ fn the_retention_sweep_charges_the_provider_and_the_floor_at_the_visited_shape()
         System::set_block_number(last);
         check(last, max, u64::from(max));
         assert_eq!(JobOrders::<Test>::iter_keys().count(), 0);
+    });
+}
+
+/// P1: the prune walk's bucket visits are charged even when the measured
+/// `prune_closed_orders` wins the max, as it does whenever an order is
+/// pruned. One closed order two empty buckets behind the cursor: three
+/// visits, one order. The old composition charged
+/// `prune_closed_orders(1).max(floor)` and dropped the visits' reads.
+#[test]
+fn on_initialize_charges_the_prune_buckets_it_visits_on_the_measured_side() {
+    use crate::weights::{closed_order_pruning_weight, on_initialize_weight, WeightInfo};
+    use frame_support::weights::Weight;
+    type Provider = <Test as crate::Config>::WeightInfo;
+    let db = <Test as frame_system::Config>::DbWeight::get();
+    // The prune term as P1 composes it, computed here independently.
+    let prune = |orders: u32, visits: u64| {
+        Provider::prune_closed_orders(orders)
+            .saturating_add(db.reads(visits))
+            .saturating_add(Weight::from_parts(0, 5_000 * visits))
+            .max(closed_order_pruning_weight::<Test>(orders, visits))
+    };
+    new_test_ext().execute_with(|| {
+        let id = propose_single_best(1, 1, 1);
+        run_to_block(2);
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().status,
+            OrderStatus::Closed
+        );
+        let bucket = 2 + <Test as crate::Config>::OrderRetentionBlocks::get();
+        assert!(crate::OrdersPrunableAt::<Test>::contains_key(bucket, id));
+        run_to_block(bucket - 1);
+        // The cursor lags by two empty buckets.
+        crate::NextPruneBucket::<Test>::put(bucket - 2);
+        let expiry = NextExpiryBucket::<Test>::get();
+        System::set_block_number(bucket);
+        let charged = QuantumComputeMempool::on_initialize(bucket);
+        assert!(JobOrders::<Test>::get(id).is_none(), "the order is pruned");
+        // One expiry-bucket visit, nothing finalised.
+        assert_eq!(NextExpiryBucket::<Test>::get(), expiry + 1);
+        let finalise = on_initialize_weight::<Test>(0, 1, 0, 0).saturating_sub(prune(0, 0));
+        assert_eq!(charged, finalise.saturating_add(prune(1, 3)));
+        // The measured term wins the max on ref time, so a `.max`-only
+        // composition would drop the three visits' reads.
+        assert!(
+            Provider::prune_closed_orders(1).ref_time()
+                > closed_order_pruning_weight::<Test>(1, 3).ref_time()
+        );
+        assert_eq!(
+            charged.ref_time() - finalise.ref_time() - Provider::prune_closed_orders(1).ref_time(),
+            db.reads(3).ref_time()
+        );
     });
 }
 
@@ -7418,7 +7470,9 @@ mod w3_001_cap_displacement {
 
 /// E1c: `weights::on_initialize_weight` is `on_initialize`'s composition as
 /// it stood before it moved into the weights module, at the empty, the
-/// worst and some mixed shapes, so the move changed no weight.
+/// worst and some mixed shapes, so the move changed no weight. P1 changes it
+/// on purpose: the prune-bucket visits (one read and 5,000 B of proof each)
+/// are added to the measured `prune_closed_orders`, inside the max.
 #[test]
 fn on_initialize_weight_pins_the_composition_it_replaced() {
     use crate::weights::{self, WeightInfo};
@@ -7442,9 +7496,17 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
                 weights::commitment_cleanup_push_weight::<Test>()
                     .saturating_mul(u64::from(finalised)),
             )
-            .saturating_add(W::prune_closed_orders(pruned).max(
-                weights::closed_order_pruning_weight::<Test>(pruned, prune_buckets),
-            ))
+            .saturating_add(
+                W::prune_closed_orders(pruned)
+                    .saturating_add(
+                        <Test as frame_system::Config>::DbWeight::get().reads(prune_buckets),
+                    )
+                    .saturating_add(Weight::from_parts(0, 5_000 * prune_buckets))
+                    .max(weights::closed_order_pruning_weight::<Test>(
+                        pruned,
+                        prune_buckets,
+                    )),
+            )
     }
     let worst = (
         crate::types::MAX_FINALISED_ORDERS_PER_BLOCK,

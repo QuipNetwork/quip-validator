@@ -200,7 +200,8 @@ check_wrapper_guard() {
   # `on_initialize_weight_floor` defined first is not extracted instead.
   local on_initialize_weight
   on_initialize_weight="$(awk '/^pub fn on_initialize_weight</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
-  if [[ "$on_initialize_weight" != *'WeightInfo>::prune_closed_orders(pruned).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
+  # P1: the prune-bucket visits are added to the measured side, inside the max.
+  if [[ "$on_initialize_weight" != *'WeightInfo>::prune_closed_orders(pruned).saturating_add(T::DbWeight::get().reads(prune_buckets)).saturating_add(Weight::from_parts(0,5_000u64.saturating_mul(prune_buckets))).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
     echo "ERROR: closed-order hook lost its componentwise pruning floor" >&2
     return 1
   fi
