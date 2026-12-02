@@ -501,6 +501,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 			.saturating_add(T::DbWeight::get().writes((104_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
+			// BENCHMARK-PLACEHOLDER(B8b-5): until the next `benchmark-weights` run,
+			// each pruned order's own deposit release, which the measured case
+			// above does only once: its `OrderDeposit` and its proposer's
+			// `System::Account` read and written (2 reads, 2 writes per k).
+			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().writes((2_u64).saturating_mul(k.into())))
 	}
 	/// Storage: `System::Account` (r:16 w:16)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
@@ -1057,6 +1063,12 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 			.saturating_add(RocksDbWeight::get().writes((104_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
+			// BENCHMARK-PLACEHOLDER(B8b-5): until the next `benchmark-weights` run,
+			// each pruned order's own deposit release, which the measured case
+			// above does only once: its `OrderDeposit` and its proposer's
+			// `System::Account` read and written (2 reads, 2 writes per k).
+			.saturating_add(RocksDbWeight::get().reads((2_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().writes((2_u64).saturating_mul(k.into())))
 	}
 	/// Storage: `System::Account` (r:16 w:16)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)

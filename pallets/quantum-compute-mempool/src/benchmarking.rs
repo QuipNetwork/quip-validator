@@ -1279,8 +1279,29 @@ mod benchmarks {
             .saturating_add(T::OrderRetentionBlocks::get());
         OrdersPrunableAt::<T>::remove(now, template_id);
         NextPruneBucket::<T>::put(now);
+        // B8b-5: the template's own deposit is released here, not measured;
+        // each pruned order below carries its own.
+        if let Some(deposit) = OrderDeposit::<T>::take(template_id) {
+            T::Currency::unreserve(&order.proposer, deposit);
+        }
         let first = winners.first().expect("nonempty winners");
+        let mut proposers = Vec::new();
         for id in 0..u64::from(k) {
+            // B8b-5: every pruned order releases its storage deposit to its
+            // own proposer -- up to `MAX_PRUNED_ORDERS_PER_BLOCK` distinct
+            // accounts, each read and written -- at the size the pallet's
+            // own formula charges for the order.
+            let proposer: T::AccountId = account("prune-proposer", id as u32, 0);
+            let mut order = order.clone();
+            order.proposer = proposer.clone();
+            let deposit = QuantumComputeMempool::<T>::order_deposit(&order);
+            fund_account::<T>(
+                &proposer,
+                deposit.saturating_add(T::Currency::minimum_balance().saturating_mul(2u32.into())),
+            );
+            assert!(T::Currency::reserve(&proposer, deposit).is_ok());
+            OrderDeposit::<T>::insert(id, deposit);
+            proposers.push((proposer, deposit));
             JobOrders::<T>::insert(id, &order);
             OrderResults::<T>::insert(id, &result);
             OrderTopSolvers::<T>::insert(id, &ranking);
@@ -1352,6 +1373,18 @@ mod benchmarks {
             assert!(OrderPayees::<T>::iter_key_prefix(id).next().is_none());
             assert!(OrderSolutions::<T>::iter_key_prefix(id).next().is_none());
             assert!(OrderAnswers::<T>::iter_key_prefix(id).next().is_none());
+            let (proposer, deposit) = &proposers[id as usize];
+            assert!(!OrderDeposit::<T>::contains_key(id));
+            assert!(T::Currency::reserved_balance(proposer).is_zero());
+            assert!(frame_system::Pallet::<T>::events()
+                .iter()
+                .any(|record| record.event
+                    == Event::<T>::OrderDepositReleased {
+                        order_id: id,
+                        proposer: proposer.clone(),
+                        amount: *deposit,
+                    }
+                    .into()));
         }
         assert!(!NextPruneBucket::<T>::exists());
     }
