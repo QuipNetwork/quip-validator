@@ -236,8 +236,14 @@ pub mod pallet {
         fn on_initialize(_: BlockNumberFor<T>) -> Weight {
             // Timestamp is the previous block's consensus timestamp here. The
             // one-block lag avoids wall-clock input and is independent of proofs.
-            Self::accrue(T::Clock::now().as_secs());
-            T::WeightInfo::accrue(T::MaxSubnets::get())
+            let walked = Self::accrue(T::Clock::now().as_secs());
+            // Charge the routes actually walked, not `MaxSubnets`. `Routes`
+            // is set only at genesis. At 0 (an early return) this
+            // extrapolates the measured fit (r in 1..=32) to its base terms:
+            // 13.9 us, 4 reads and 1 write. They cover every early return,
+            // which reads at most `Enabled`, the clock and `StartAt`, and
+            // writes at most `StartAt`.
+            T::WeightInfo::accrue(walked)
         }
         fn integrity_test() {
             assert!(
@@ -300,18 +306,26 @@ pub mod pallet {
                 annual.checked_mul(u128::from(elapsed % YEAR_SECONDS))? / u128::from(YEAR_SECONDS);
             years.checked_add(fraction)
         }
-        pub fn accrue(now: u64) {
+        /// Mint each route's share of the cumulative entitlement up to `now`.
+        ///
+        /// Returns the number of routes walked, which `on_initialize` charges
+        /// as `WeightInfo::accrue(walked)`. Every early return walks none:
+        /// emission disabled, `now == 0`, the first block (which only puts
+        /// `StartAt`), and an entitlement that overflows.
+        pub fn accrue(now: u64) -> u32 {
             if !Enabled::<T>::get() || now == 0 {
-                return;
+                return 0;
             }
             let Some(start) = StartAt::<T>::get() else {
                 StartAt::<T>::put(now);
-                return;
+                return 0;
             };
             let Some(total) = Self::entitlement(now.saturating_sub(start)) else {
-                return;
+                return 0;
             };
-            for (subnet, share) in Routes::<T>::get() {
+            let routes = Routes::<T>::get();
+            let walked = u32::try_from(routes.len()).unwrap_or(u32::MAX);
+            for (subnet, share) in routes {
                 let target = share.mul_floor(total);
                 let amount = target.saturating_sub(SubnetIssued::<T>::get(subnet));
                 if amount != 0 {
@@ -324,6 +338,7 @@ pub mod pallet {
                     }
                 }
             }
+            walked
         }
         #[transactional]
         fn fund_subnet(subnet: u32, amount: u128) -> DispatchResult {
