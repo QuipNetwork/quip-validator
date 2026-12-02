@@ -7389,3 +7389,61 @@ mod w3_001_cap_displacement {
         });
     }
 }
+
+/// E1c: `weights::on_initialize_weight` is `on_initialize`'s composition as
+/// it stood before it moved into the weights module, at the empty, the
+/// worst and some mixed shapes, so the move changed no weight.
+#[test]
+fn on_initialize_weight_pins_the_composition_it_replaced() {
+    use crate::weights::{self, WeightInfo};
+    use frame_support::weights::Weight;
+    type W = <Test as crate::Config>::WeightInfo;
+    fn replaced(finalised: u32, buckets_visited: u64, pruned: u32, prune_buckets: u64) -> Weight {
+        W::finalise_expired_orders(finalised)
+            .saturating_add(
+                <Test as frame_system::Config>::DbWeight::get()
+                    .reads_writes(1 + 2 * buckets_visited, 1),
+            )
+            .saturating_add(Weight::from_parts(
+                50_000_000,
+                5_000 + 5_000 * buckets_visited,
+            ))
+            .saturating_add(
+                weights::solution_pruning_weight::<Test>().saturating_mul(u64::from(finalised)),
+            )
+            .saturating_add(W::auto_close_unsolved(finalised))
+            .saturating_add(
+                weights::commitment_cleanup_push_weight::<Test>()
+                    .saturating_mul(u64::from(finalised)),
+            )
+            .saturating_add(W::prune_closed_orders(pruned).max(
+                weights::closed_order_pruning_weight::<Test>(pruned, prune_buckets),
+            ))
+    }
+    let worst = (
+        crate::types::MAX_FINALISED_ORDERS_PER_BLOCK,
+        u64::from(crate::types::MAX_FINALISED_ORDERS_PER_BLOCK),
+        crate::types::MAX_PRUNED_ORDERS_PER_BLOCK,
+        u64::from(crate::types::MAX_PRUNED_ORDERS_PER_BLOCK),
+    );
+    assert_eq!(worst, (8, 8, 8, 8));
+    for (f, b, p, pb) in [
+        (0, 0, 0, 0),
+        (0, 1, 0, 1),
+        (1, 3, 0, 0),
+        (0, 0, 2, 5),
+        (3, 8, 8, 1),
+        worst,
+    ] {
+        assert_eq!(
+            weights::on_initialize_weight::<Test>(f, b, p, pb),
+            replaced(f, b, p, pb),
+            "({f}, {b}, {p}, {pb})"
+        );
+    }
+    assert!(
+        weights::on_initialize_weight::<Test>(8, 8, 8, 8)
+            .all_gt(weights::on_initialize_weight::<Test>(0, 0, 0, 0)),
+        "the worst case is heavier than the empty one in both dimensions"
+    );
+}

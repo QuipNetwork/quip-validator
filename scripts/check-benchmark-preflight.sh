@@ -190,7 +190,15 @@ check_wrapper_guard() {
     fi
   done
 
-  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'WeightInfo::prune_closed_orders(pruned).max(weights::closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
+  # E1c: `on_initialize` charges the one composition in the weights module,
+  # and that composition's prune term keeps the componentwise floor.
+  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'weights::on_initialize_weight::<T>(finalised,buckets_visited,pruned,prune_buckets)'* ]]; then
+    echo "ERROR: on_initialize no longer charges weights::on_initialize_weight" >&2
+    return 1
+  fi
+  local on_initialize_weight
+  on_initialize_weight="$(awk '/^pub fn on_initialize_weight/ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
+  if [[ "$on_initialize_weight" != *'WeightInfo>::prune_closed_orders(pruned).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
     echo "ERROR: closed-order hook lost its componentwise pruning floor" >&2
     return 1
   fi

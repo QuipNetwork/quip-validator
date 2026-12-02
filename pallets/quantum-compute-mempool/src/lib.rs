@@ -1441,26 +1441,7 @@ pub mod pallet {
         fn on_initialize(now: BlockNumberFor<T>) -> Weight {
             let (finalised, buckets_visited) = Self::finalise_expired_orders(now);
             let (pruned, prune_buckets) = Self::prune_closed_orders(now);
-            <T as Config>::WeightInfo::finalise_expired_orders(finalised)
-                // Extra cursor plus the bounded look-ahead key on every visit.
-                .saturating_add(T::DbWeight::get().reads_writes(1 + 2 * buckets_visited, 1))
-                .saturating_add(Weight::from_parts(
-                    50_000_000,
-                    5_000 + 5_000 * buckets_visited,
-                ))
-                .saturating_add(
-                    weights::solution_pruning_weight::<T>().saturating_mul(u64::from(finalised)),
-                )
-                // W3-006: any finalised order may be auto-closed.
-                .saturating_add(<T as Config>::WeightInfo::auto_close_unsolved(finalised))
-                // W3-001: any finalised order may queue its commitments.
-                .saturating_add(
-                    weights::commitment_cleanup_push_weight::<T>()
-                        .saturating_mul(u64::from(finalised)),
-                )
-                .saturating_add(<T as Config>::WeightInfo::prune_closed_orders(pruned).max(
-                    weights::closed_order_pruning_weight::<T>(pruned, prune_buckets),
-                ))
+            weights::on_initialize_weight::<T>(finalised, buckets_visited, pruned, prune_buckets)
         }
     }
 

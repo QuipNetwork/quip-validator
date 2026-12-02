@@ -2109,37 +2109,21 @@ mod tests {
     }
 
     /// The mempool's worst `on_initialize` (E1), from the runtime's own
-    /// `WeightInfo`, composed exactly as `on_initialize` composes it
-    /// (`pallets/quantum-compute-mempool/src/lib.rs`, `fn on_initialize`):
-    /// k = `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
+    /// `WeightInfo`, through the composition `on_initialize` itself charges
+    /// (`weights::on_initialize_weight`, E1c): k =
+    /// `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
     /// expiry-bucket visits, each auto-closed and each queuing its
     /// commitments, plus `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over
-    /// 8 prune-bucket visits. Ref time only.
+    /// 8 prune-bucket visits. Every term is non-decreasing in its inputs and
+    /// each visit loop stops at 8, so this is the maximum. Ref time only.
     fn worst_mempool_on_initialize() -> u64 {
         use pallet_quantum_compute_mempool::{
             types::{
                 MAX_FINALISED_ORDERS_PER_BLOCK as FINALISED, MAX_PRUNED_ORDERS_PER_BLOCK as PRUNED,
             },
-            weights::{
-                closed_order_pruning_weight, commitment_cleanup_push_weight,
-                solution_pruning_weight, WeightInfo as _,
-            },
+            weights::on_initialize_weight,
         };
-        type W = <Runtime as pallet_quantum_compute_mempool::Config>::WeightInfo;
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        let buckets = u64::from(FINALISED);
-        W::finalise_expired_orders(FINALISED)
-            .saturating_add(db.reads_writes(1 + 2 * buckets, 1))
-            .saturating_add(Weight::from_parts(50_000_000, 5_000 + 5_000 * buckets))
-            .saturating_add(solution_pruning_weight::<Runtime>().saturating_mul(buckets))
-            .saturating_add(W::auto_close_unsolved(FINALISED))
-            .saturating_add(commitment_cleanup_push_weight::<Runtime>().saturating_mul(buckets))
-            .saturating_add(
-                W::prune_closed_orders(PRUNED).max(closed_order_pruning_weight::<Runtime>(
-                    PRUNED,
-                    u64::from(PRUNED),
-                )),
-            )
+        on_initialize_weight::<Runtime>(FINALISED, u64::from(FINALISED), PRUNED, u64::from(PRUNED))
             .ref_time()
     }
 

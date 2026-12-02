@@ -110,6 +110,37 @@ fn closed_order_pruning_weight_with(db: RuntimeDbWeight, orders: u32, buckets: u
         .saturating_add(solution_pruning_weight_with(db).saturating_mul(orders))
 }
 
+/// `on_initialize`'s weight: `finalised` orders finalised over
+/// `buckets_visited` expiry-bucket visits, then `pruned` orders pruned over
+/// `prune_buckets` prune-bucket visits. This is the one composition that
+/// `on_initialize` charges; the runtimes' cleanup tests price its worst case
+/// through it rather than a copy (E1c).
+pub fn on_initialize_weight<T: crate::Config>(
+    finalised: u32,
+    buckets_visited: u64,
+    pruned: u32,
+    prune_buckets: u64,
+) -> Weight {
+    <<T as crate::Config>::WeightInfo as WeightInfo>::finalise_expired_orders(finalised)
+        // Extra cursor plus the bounded look-ahead key on every visit.
+        .saturating_add(T::DbWeight::get().reads_writes(1 + 2 * buckets_visited, 1))
+        .saturating_add(Weight::from_parts(
+            50_000_000,
+            5_000 + 5_000 * buckets_visited,
+        ))
+        .saturating_add(solution_pruning_weight::<T>().saturating_mul(u64::from(finalised)))
+        // W3-006: any finalised order may be auto-closed.
+        .saturating_add(
+            <<T as crate::Config>::WeightInfo as WeightInfo>::auto_close_unsolved(finalised),
+        )
+        // W3-001: any finalised order may queue its commitments.
+        .saturating_add(commitment_cleanup_push_weight::<T>().saturating_mul(u64::from(finalised)))
+        .saturating_add(
+            <<T as crate::Config>::WeightInfo as WeightInfo>::prune_closed_orders(pruned)
+                .max(closed_order_pruning_weight::<T>(pruned, prune_buckets)),
+        )
+}
+
 /// The sweep's provider (A12): the measured `prune_closed_orders(k)`, floored
 /// componentwise by the hand bound at the maximum bucket visits. The benchmark
 /// varies orders only, with one bucket visit, so the bucket dimension is
