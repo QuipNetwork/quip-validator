@@ -1445,6 +1445,17 @@ mod benchmarks {
             .map(|benchmark| benchmark.name)
             .collect();
         assert!(names.len() > 10, "the benchmarks are listed");
+        // B8b: the cap-displacement cases are swept too.
+        for displacement in [
+            &b"submit_solution_displacement"[..],
+            b"reveal_solution_displacement",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_slice() == displacement),
+                "{} is run",
+                String::from_utf8_lossy(displacement)
+            );
+        }
         // The `extra` benchmarks, so the inventory cannot silently shrink.
         for extra in [
             &b"submit_solution_replacement"[..],
@@ -1496,6 +1507,17 @@ mod benchmarks {
                 .any(|name| name.as_slice() == b"claim_reward_dust"),
             "the extra benchmarks are run"
         );
+        // B8b: the cap-displacement cases are swept too.
+        for displacement in [
+            &b"submit_solution_displacement"[..],
+            b"reveal_solution_displacement",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_slice() == displacement),
+                "{} is run",
+                String::from_utf8_lossy(displacement)
+            );
+        }
         // A benchmark's setup asserts panic rather than return an error:
         // catch each one, so every failing benchmark is listed.
         let mut failed = Vec::new();
@@ -1764,8 +1786,8 @@ mod benchmarks {
     /// `clear_prefix` over the `n` entries and the pop. The entries are
     /// committed to the backend before the measured block, as they are for a
     /// finalised order. `n` runs to the runtimes' `MaxCommitmentCleanupPerBlock`
-    /// (4,096), the most one block deletes. BENCHMARK-PLACEHOLDER: B8b
-    /// measures it.
+    /// (4,096), the most one block deletes. Measured on the reference
+    /// machine since `1a8f5d2`.
     #[benchmark]
     fn cleanup_commitments(n: Linear<0, 4_096>) {
         assert!(

@@ -3021,6 +3021,46 @@ fn submission_wrapper_covers_every_full_measured_case_without_double_charging_db
     );
 }
 
+/// B8b: the public submission and reveal weights cover the cap-displacement
+/// case and keep their proof floors. For a grid of dimensions including the
+/// mock's maxima: both submission calls' weight is at least
+/// `submit_solution_displacement`, the reveal weight at least both
+/// `reveal_solution` (eviction) and `reveal_solution_displacement`, and the
+/// proof parts stay at or above `SUBMIT_SOLUTION_PROOF_FLOOR`, the reveal
+/// proof envelope and `REVEAL_SOLUTION_PROOF_FLOOR` -- so taking the max
+/// dropped no floor. On the generic weights and on `()`.
+#[test]
+fn public_weights_cover_displacement_and_keep_their_proof_floors() {
+    use crate::weights::{
+        reveal_solution_proof_envelope, REVEAL_SOLUTION_PROOF_FLOOR, SUBMIT_SOLUTION_PROOF_FLOOR,
+    };
+    use crate::{benchmark_weights::WeightInfo as Measured, weights::WeightInfo as Public};
+    fn check<W: Measured, P: Public>() {
+        let max = (
+            <Test as crate::Config>::MaxNodes::get(),
+            <Test as crate::Config>::MaxEdges::get(),
+            <Test as crate::Config>::MaxSolutions::get(),
+        );
+        for (n, e, s) in [(2, 1, 1), max, (5_000, 50_000, 20)] {
+            for public in [
+                P::submit_solution(n, e, s),
+                P::submit_solution_with_payee(n, e, s),
+            ] {
+                assert!(public.all_gte(W::submit_solution_displacement(n, e, s)));
+                assert!(public.proof_size() >= SUBMIT_SOLUTION_PROOF_FLOOR);
+            }
+            let reveal = P::reveal_solution(n, e, s);
+            assert!(reveal.all_gte(W::reveal_solution(n, e, s)));
+            assert!(reveal.all_gte(W::reveal_solution_displacement(n, e, s)));
+            assert!(reveal.proof_size() >= reveal_solution_proof_envelope::<Test>());
+            assert!(reveal.proof_size() >= REVEAL_SOLUTION_PROOF_FLOOR);
+        }
+    }
+    check::<(), ()>();
+    check::<crate::benchmark_weights::SubstrateWeight<Test>, crate::weights::SubstrateWeight<Test>>(
+    );
+}
+
 #[path = "vm_tests.rs"]
 mod vm_tests;
 
