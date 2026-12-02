@@ -252,8 +252,10 @@ fn seed_answer_index<T: Config>(order_id: u64) {
 /// the cap and the arrival counter is past them. Incumbent `i` is at energy
 /// `1e9 + i`, so incumbent 31 is the worst by the full rank key and any real
 /// answer ranks strictly better. The worst's solution is at maximum
-/// dimensions because its removal, and the proof, grow with its size.
-/// Returns the worst.
+/// dimensions, though its size changes neither ref time nor proof:
+/// `OrderSolutions::remove` is a kill, which reads nothing, and under state
+/// version 1 a large value sits behind its hash, so deleting it does not
+/// bring the value into the proof. Returns the worst.
 fn fill_order_to_cap<T: Config>(order_id: u64) -> T::AccountId {
     let cap = types::MAX_SOLVERS_PER_OPEN_ORDER;
     let payee = types::WinnerPayee::V1 {
@@ -1016,8 +1018,9 @@ mod benchmarks {
         // reaped then (D2): the order's storage deposit (W3-006) stays
         // reserved on it until `prune_closed_orders`, after the claim; a
         // reserved balance keeps the account alive, and while anything is
-        // reserved its free balance cannot fall below ED. So the poorest
-        // reachable proposer holds exactly ED free plus the deposit. (With
+        // reserved its free balance cannot fall below ED (with no other
+        // provider). So the poorest reachable proposer holds exactly ED free
+        // plus the deposit. (With
         // zero deposit rates, as in the mock by default, nothing is reserved
         // and the poorest is a reaped account.) Settlement must still pay
         // every winner from the escrow, burn nothing, leave the deposit
@@ -1522,6 +1525,7 @@ mod benchmarks {
     /// (`StorageDepositPerItem`/`PerByte`), and `MinBlockWait` 4 (1 UNIT =
     /// 10^12). `claim_reward_dust` failed `benchmark-weights` on the
     /// reference machine this way while every mock run passed.
+    /// `metadata_v16` pins these five; change them together.
     #[cfg(test)]
     #[test]
     fn every_benchmark_runs_with_runtime_like_economics() {

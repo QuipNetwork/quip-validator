@@ -37,13 +37,17 @@
 //!    later.
 //! 4. **Cleanup in spare block time.** `on_idle` deletes queued orders'
 //!    leftover commitments, best-effort: with half of a block's spare weight
-//!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block. A
-//!    block whose Normal class is full still drains about 1,000; sustained
-//!    commit spam outpaces that and leaves a backlog whose storage is
-//!    fee-priced (roughly 20 UNIT/MB, about 9 UNIT/MB if the Operational
-//!    class is filled too, QUI-2579), which drains once the spam stops. The
-//!    figures are estimates at the hand placeholder weights; B8b re-measures
-//!    them.
+//!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block.
+//!    At the reference-machine weights (bot `9e9633d`, with P1) a block admits
+//!    about 1,522 commits. Under sustained spam, assume the worst block: a few
+//!    minimal unsolved orders a block force the mempool's worst
+//!    `on_initialize`, and a block whose Normal class is full then drains
+//!    about 921, so the backlog grows by about 601 entries a block. Its
+//!    storage is fee-priced (roughly 20 UNIT/MB, about 9 UNIT/MB if the
+//!    Operational class is filled too, QUI-2579), and it drains once the spam
+//!    stops. An ordinary block drains about 1,960: that is capacity under
+//!    normal load, not protection against spam. The exceptions are listed on
+//!    `cleanup_commitments`.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
@@ -89,6 +93,37 @@
 //!   transform program if it has one: a transform need not satisfy
 //!   T(-s) = -T(s), so two submitted rows that are flips of each other are
 //!   twins only when their transformed rows are.
+//!
+//! ## Sybil resistance: what extra accounts buy an attacker
+//!
+//! Nothing, for:
+//! - **storage spam:** every commitment pays its own fee, whoever sends it;
+//! - **locking solvers out:** commitments have no cap, and at the 32-solver
+//!   cap a better answer displaces the worst;
+//! - **front-running a reveal:** the hash hides the answer;
+//! - **crowding out good answers:** worse answers are displaced by better ones.
+//!
+//! Solver registration only locks the minimum balance (refundable), and none
+//! of the above relies on it.
+//!
+//! **The exception: multi-winner payouts.** Once revealed, an answer is
+//! public. Another account can submit a near-copy, for example the same
+//! answer with an energy-neutral spin flipped. That counts as a different
+//! answer, so it isn't rejected as a duplicate. It ranks behind the original
+//! but takes a share of a TopN payout:
+//!
+//! | Copies of the top answer | Original's share, `TopNEqual` | Original's share, `TopNWeighted` |
+//! |---|---|---|
+//! | 0 | 100% | 100% |
+//! | 3 | 25% | 40% |
+//! | 31 | 3% | 6% |
+//!
+//! **Choosing a payout:**
+//! - `SingleBest` cannot be diluted;
+//! - Bid mode limits an order to listed miners;
+//! - on an open order, a smaller N limits the damage.
+//!
+//! A fix is tracked in QUI-2583 (solution TBD).
 
 extern crate alloc;
 
@@ -2604,7 +2639,10 @@ pub mod pallet {
         ///   delete nothing and stall the head). An order not emptied stays at
         ///   the head until a later block: a second `clear_prefix` on the same
         ///   prefix in one block finds nothing new, and the returned cursor is
-        ///   only read as "more remain", never fed back.
+        ///   only read as "more remain", never fed back. The charge overcounts
+        ///   safely: the measured `cleanup_commitments(n)` is the whole call,
+        ///   the counter's read and write included, so the separate reads add
+        ///   at most about 50 µs a call and about 150 µs for each further pass.
         /// - **Same-block keys.** `clear_prefix` counts backend keys only (the
         ///   limit and `unique` both); keys written in the current block are
         ///   deleted outside that count. An order queued in this block is left
@@ -2613,14 +2651,36 @@ pub mod pallet {
         ///   order expired, which refuses commitments, given `block_wait >= 1`
         ///   (`MinBlockWait >= 1`, asserted in `integrity_test`) -- so every key
         ///   a pass meets is in the backend.
-        /// - **Liveness: best-effort.** With the Normal class full the half
-        ///   share drains about 1,000 entries per block; ordinary blocks drain
-        ///   more, up to the cap. Sustained commit spam outpaces that and
-        ///   leaves a backlog whose storage is fee-priced: roughly 20 UNIT/MB,
-        ///   or about 9 UNIT/MB if the attacker also fills the Operational
-        ///   class, which stops the cleanup (QUI-2579). The backlog drains
-        ///   once the spam stops. These figures are estimates at the hand
-        ///   placeholder weights; B8b re-measures them.
+        /// - **Liveness: best-effort.** At the reference-machine weights (bot
+        ///   `9e9633d`, with P1) a block admits about 1,522 commits by weight.
+        ///   Drains below are of the half share, with the Normal class full.
+        ///   - **Under sustained spam, assume the worst block.** The worst
+        ///     `on_initialize` is cheap to force: each minimal unsolved order is
+        ///     charged at its measured maximum when it is finalised and again
+        ///     when it is pruned, 129.7 entries of the cleanup's half-share
+        ///     drain. Three orders a block leave a drain of 1,572 against an
+        ///     inflow of 1,517, so the queue still shrinks; four minimal orders
+        ///     a block already push the drain below the inflow (1,442 against
+        ///     1,515); eight sustain the worst, 921 outside session rotations
+        ///     and the era's two election-snapshot blocks. The backlog then
+        ///     grows by about 601 entries a block. Its storage is fee-priced:
+        ///     roughly 20 UNIT/MB, or about 9 UNIT/MB if the attacker also
+        ///     fills the Operational class, which stops the cleanup
+        ///     (QUI-2579). The backlog drains once the spam stops.
+        ///   - **Normal load.** An ordinary block drains about 1,960, more than
+        ///     it admits. That is capacity under normal load, never protection
+        ///     against spam.
+        ///   - **Exceptions.** A session rotation admits no commits and runs no
+        ///     `on_idle`, so it adds no backlog. The era's two election-snapshot
+        ///     blocks carry 84.3 ms and 134.2 ms of Mandatory weight outside
+        ///     `on_initialize`: with the worst hook they drain 588 and 390 (289
+        ///     at 1,024 nominators), and with an ordinary hook the
+        ///     voter-snapshot block drains 1,429 (1,328), a net +93 to +194.
+        ///     `on_idle` starts at pallet `n % 32`, so in 4 of every 32 blocks
+        ///     miner-registry runs first; a full participation-prune pass, about
+        ///     126.5 ms, leaves an ordinary block draining 1,460 (net +62) and
+        ///     the worst block 420. That needs at least 1,000 participants in a
+        ///     qblock past retention, and about 80,000 to recur every block.
         ///
         /// Returns the weight used, never more than `remaining`.
         pub(crate) fn cleanup_commitments(now: BlockNumberFor<T>, remaining: Weight) -> Weight {
