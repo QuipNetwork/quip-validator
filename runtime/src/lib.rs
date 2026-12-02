@@ -2127,11 +2127,54 @@ mod tests {
             .ref_time()
     }
 
-    /// The non-Normal headroom of a block whose Normal class is full and
-    /// whose initialisation is the measured worst case (E1): `max_block`
-    /// less the Normal maximum, the mempool's worst `on_initialize` and the
-    /// base block weight -- not the 10% average initialisation allowance,
-    /// which the measured worst case exceeds.
+    /// Every other pallet's `on_initialize` (E1b): `AllPalletsWithSystem`'s
+    /// on genesis state at block 2, less the mempool's own call on the same
+    /// state, each on a fresh copy of it. The mempool's share is priced at
+    /// its worst by `worst_mempool_on_initialize` instead. Most of it is
+    /// emission-controller's `accrue(MaxSubnets)`, charged every block
+    /// whatever the routes. Ref time only.
+    fn other_pallets_on_initialize() -> u64 {
+        use frame_support::traits::OnInitialize;
+        fn at_block_2(on_initialize: impl FnOnce() -> Weight) -> u64 {
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                frame_system::Pallet::<Runtime>::set_block_number(2);
+                on_initialize().ref_time()
+            })
+        }
+        let all =
+            at_block_2(|| <AllPalletsWithSystem as OnInitialize<BlockNumber>>::on_initialize(2));
+        let mempool =
+            at_block_2(|| <QuantumComputeMempool as OnInitialize<BlockNumber>>::on_initialize(2));
+        let others = all
+            .checked_sub(mempool)
+            .expect("the mempool is one of all the pallets");
+        assert!(others > 0, "other pallets charge on_initialize every block");
+        others
+    }
+
+    /// The timestamp inherent every block carries (E1b): `Timestamp::set`'s
+    /// weight plus the Mandatory class's base extrinsic weight. Ref time
+    /// only.
+    fn timestamp_inherent() -> u64 {
+        use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let set =
+            RuntimeCall::Timestamp(pallet_timestamp::Call::set { now: 0 }).get_dispatch_info();
+        assert_eq!(set.class, DispatchClass::Mandatory);
+        set.call_weight
+            .saturating_add(limits.get(DispatchClass::Mandatory).base_extrinsic)
+            .ref_time()
+    }
+
+    /// The non-Normal headroom of the worst block (E1, E1b): `max_block`
+    /// less the Normal maximum, the mempool's worst `on_initialize`, every
+    /// other pallet's `on_initialize`, the timestamp inherent and the base
+    /// block weight -- what `on_idle` is left with when the Normal class is
+    /// full. Not the 10% average initialisation allowance, which the worst
+    /// case exceeds.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
@@ -2145,6 +2188,8 @@ mod tests {
             .ref_time()
             .saturating_sub(normal)
             .saturating_sub(worst_mempool_on_initialize())
+            .saturating_sub(other_pallets_on_initialize())
+            .saturating_sub(timestamp_inherent())
             .saturating_sub(limits.base_block.ref_time())
     }
 
@@ -2163,9 +2208,8 @@ mod tests {
 
     /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
     /// one pass's fixed cost, its extra read and one entry -- fits its half
-    /// share of the non-Normal headroom left by a full Normal class and the
-    /// worst measured initialisation (E1), so even such a block makes
-    /// progress.
+    /// share of the worst block's non-Normal headroom (E1b:
+    /// `worst_case_headroom`), so even such a block makes progress.
     #[test]
     fn commitment_cleanup_reserve_fits_a_full_normal_block() {
         let headroom = worst_case_headroom();
@@ -2195,18 +2239,23 @@ mod tests {
         );
     }
 
-    /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: with
-    /// the Normal class full and the worst measured initialisation (E1:
-    /// `worst_case_headroom`), the cleanup's half share of what is left
-    /// still drains at least 900
-    /// entries per block (about 1,000 at the hand placeholders). Sustained
-    /// commit spam outpaces that -- at about 949 us a commit, a block admits
-    /// about 1,580 -- and the backlog it leaves is fee-priced (about
-    /// 20 UNIT/MB); that is accepted (owner decision, option (i)), and the
-    /// backlog drains once the spam stops. If B8b's weights push the drain
-    /// below 900, this fails and the commit price is revisited.
+    /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: in the
+    /// worst block -- the Normal class full, the mempool's worst
+    /// `on_initialize`, every other pallet's `on_initialize` and the
+    /// timestamp inherent (E1b: `worst_case_headroom`) -- the cleanup's half
+    /// share of what is left still drains at least 850 entries.
+    ///
+    /// Why 850 (owner decision): at the reference-machine weights (bot
+    /// `1a8f5d2`) a block admits about 1,522 commits, so in such a block
+    /// commitment storage grows by at most about 1,522 - 850 = 672 entries,
+    /// against about 590 on E1's basis, which left out the other pallets
+    /// and the timestamp inherent. claude's R8 probe found 891 on this
+    /// basis (934 on E1's). Blocks without the worst initialisation drain
+    /// more and are unaffected, and the backlog drains once the spam stops
+    /// (owner decision, option (i)). The commit price cannot raise this
+    /// figure: it sets what the spam costs, not what a block drains.
     #[test]
-    fn commitment_cleanup_drains_at_least_900_a_full_normal_block() {
+    fn commitment_cleanup_drains_at_least_850_in_the_worst_full_normal_block() {
         let headroom = worst_case_headroom();
         let fixed = cleanup_cost(0);
         let per_entry = cleanup_cost(1) - fixed;
@@ -2215,8 +2264,8 @@ mod tests {
             );
         let drained = ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
         assert!(
-            drained >= 900,
-            "drained {drained} per full Normal block < 900"
+            drained >= 850,
+            "drained {drained} in the worst full Normal block < 850"
         );
     }
 
