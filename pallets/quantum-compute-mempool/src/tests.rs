@@ -3007,6 +3007,7 @@ fn submission_wrapper_covers_every_full_measured_case_without_double_charging_db
                 .max(W::submit_solution_with_payee(n, e, s))
                 .max(W::submit_solution_replacement(n, e, s))
                 .max(W::submit_solution_clear_payee(n, e, s))
+                .max(W::submit_solution_displacement(n, e, s))
                 .max(Weight::from_parts(
                     0,
                     crate::weights::SUBMIT_SOLUTION_PROOF_FLOOR,

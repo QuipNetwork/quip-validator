@@ -405,12 +405,27 @@ fn claim_reward_weight<W: BenchmarkWeightInfo>() -> Weight {
     with_claim_reward_proof_floor(W::claim_reward().max(W::claim_reward_dust()))
 }
 
+/// The public submission weight, shared by `submit_solution` and
+/// `submit_solution_with_payee`: the max over the measured variants -- a
+/// first submission, with a payee, a same-solver replacement, a payee
+/// clear, and (B8b) a new solver displacing the worst at the 32-solver cap
+/// -- then the submission proof floor.
 fn submit_solution_weight<W: BenchmarkWeightInfo>(n: u32, e: u32, s: u32) -> Weight {
     with_submit_solution_proof_floor(
         W::submit_solution(n, e, s)
             .max(W::submit_solution_with_payee(n, e, s))
             .max(W::submit_solution_replacement(n, e, s))
-            .max(W::submit_solution_clear_payee(n, e, s)),
+            .max(W::submit_solution_clear_payee(n, e, s))
+            .max(W::submit_solution_displacement(n, e, s)),
+    )
+}
+
+/// The public reveal weight (B8b): the max, not the sum, of the eviction case
+/// (`reveal_solution`) and the cap-displacement case, which are exclusive,
+/// then the reveal proof floor.
+fn reveal_solution_weight<W: BenchmarkWeightInfo>(n: u32, e: u32, s: u32) -> Weight {
+    with_reveal_solution_proof_floor(
+        W::reveal_solution(n, e, s).max(W::reveal_solution_displacement(n, e, s)),
     )
 }
 
@@ -502,11 +517,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         )
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
-        with_reveal_solution_proof_floor(
-            <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::reveal_solution(
-                n, e, s,
-            ),
-        )
+        reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n, e, s)
     }
 }
 impl WeightInfo for () {
@@ -569,6 +580,6 @@ impl WeightInfo for () {
         <() as BenchmarkWeightInfo>::reveal_solution_displacement(n, e, s)
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
-        with_reveal_solution_proof_floor(<() as BenchmarkWeightInfo>::reveal_solution(n, e, s))
+        reveal_solution_weight::<()>(n, e, s)
     }
 }

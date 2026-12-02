@@ -138,7 +138,11 @@ check_quantum_compute_mempool_wrapper() {
     'with_propose_job_proof_floor(<()asBenchmarkWeightInfo>::propose_job_with_payee_requirement(' \
     'pubconstSUBMIT_SOLUTION_PROOF_FLOOR:u64=1024*1024+256*1024;' \
     'weight.max(Weight::from_parts(0,SUBMIT_SOLUTION_PROOF_FLOOR))' \
-    'with_submit_solution_proof_floor(W::submit_solution(n,e,s).max(W::submit_solution_with_payee(n,e,s)).max(W::submit_solution_replacement(n,e,s)).max(W::submit_solution_clear_payee(n,e,s)))' \
+    'with_submit_solution_proof_floor(W::submit_solution(n,e,s).max(W::submit_solution_with_payee(n,e,s)).max(W::submit_solution_replacement(n,e,s)).max(W::submit_solution_clear_payee(n,e,s)).max(W::submit_solution_displacement(n,e,s)))' \
+    'pubconstREVEAL_SOLUTION_PROOF_FLOOR:u64=1024*1024+256*1024;' \
+    'with_reveal_solution_proof_floor(W::reveal_solution(n,e,s).max(W::reveal_solution_displacement(n,e,s)))' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<()>(n,e,s)}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution_with_payee(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<()>(n,e,s)}' \
