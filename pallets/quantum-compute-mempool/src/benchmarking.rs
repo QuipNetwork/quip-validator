@@ -246,6 +246,73 @@ fn seed_answer_index<T: Config>(order_id: u64) {
     }
 }
 
+/// B8b (W3-001 cap displacement): fill an order to the solver cap with a
+/// displaceable worst. Every incumbent gets its answer-index entry, its
+/// ranking entry, a payee and a maximum-size solution; `solution_count` is at
+/// the cap and the arrival counter is past them. Incumbent `i` is at energy
+/// `1e9 + i`, so incumbent 31 is the worst by the full rank key and any real
+/// answer ranks strictly better. The worst's solution is at maximum
+/// dimensions because its removal, and the proof, grow with its size.
+/// Returns the worst.
+fn fill_order_to_cap<T: Config>(order_id: u64) -> T::AccountId {
+    let cap = types::MAX_SOLVERS_PER_OPEN_ORDER;
+    let payee = types::WinnerPayee::V1 {
+        chain_id: 20033,
+        address: sp_core::H160::repeat_byte(2),
+    };
+    let mut ranked = Vec::new();
+    for index in 0..cap {
+        let incumbent: T::AccountId = account("incumbent", index, 0);
+        let energy = 1_000_000_000_i64.saturating_add(i64::from(index));
+        let answer = synthetic_answer(index);
+        OrderAnswers::<T>::insert(
+            order_id,
+            answer,
+            types::AnswerOwner {
+                solver: incumbent.clone(),
+                best_energy_milli: energy,
+                effective_at: Zero::zero(),
+                seq: index,
+            },
+        );
+        OrderSolutions::<T>::insert(
+            order_id,
+            &incumbent,
+            types::JobSolution {
+                solver: incumbent.clone(),
+                solver_type: types::MinerType::Cpu,
+                solutions: solutions_with_dimensions::<T>(
+                    T::MaxNodes::get(),
+                    T::MaxSolutions::get(),
+                ),
+                best_energy_milli: energy,
+                diversity_milli: 0,
+                num_valid: T::MaxSolutions::get(),
+                submitted_at: Zero::zero(),
+                answer,
+                effective_at: Zero::zero(),
+                seq: index,
+            },
+        );
+        OrderPayees::<T>::insert(order_id, &incumbent, payee);
+        ranked.push(types::RankedSolver {
+            solver: incumbent,
+            energy_milli: energy,
+            answer,
+            effective_at: Zero::zero(),
+            seq: index,
+        });
+    }
+    OrderTopSolvers::<T>::insert(order_id, bounded::<_, _>(ranked));
+    NextSubmissionSeq::<T>::insert(order_id, cap);
+    JobOrders::<T>::mutate(order_id, |order| {
+        if let Some(order) = order {
+            order.solution_count = cap;
+        }
+    });
+    account("incumbent", cap.saturating_sub(1), 0)
+}
+
 /// One row: the `index`-th row of `distinct_rows(node_count, _, 1)`, so
 /// different indices are different answers (W1-012) on a connected topology.
 fn nth_distinct_solution<T: Config>(node_count: u32, index: u32) -> SolutionsOf<T> {
@@ -782,6 +849,82 @@ mod benchmarks {
 
         assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
         assert_eq!(OrderPayees::<T>::get(order_id, &solver), Some(payee));
+    }
+
+    /// B8b (W3-001 cap displacement, owner decision E2): a NEW solver's
+    /// submission to an order at the 32-solver cap that ranks strictly better
+    /// than the worst incumbent, which it displaces -- the path the other
+    /// submission benchmarks never reach: a miss on the answer index, a scan
+    /// of all 32 index entries for the worst, the worst's index entry,
+    /// solution and payee removed, and the ranking rebuilt from the index.
+    ///
+    /// Worst case, and why:
+    /// - `submit_solution_with_payee`: the plain call does the same
+    ///   displacement work and no more -- both read the payee requirement;
+    ///   the payee call adds the destination checks, the `OrderPayees` write
+    ///   and `SolutionPayeeSet`, while a fresh solver's plain submission
+    ///   writes no payee. The public submission weight is shared by both
+    ///   calls, so it rests on this.
+    /// - `TopNEqual { n: 32 }`: `recompute_ranking` writes all 32 ranked
+    ///   entries; `TopNWeighted` takes the same branch (same cost) and
+    ///   `SingleBest` writes only the front runner.
+    /// - The worst's solution at maximum dimensions (`fill_order_to_cap`).
+    #[benchmark]
+    fn submit_solution_displacement(
+        n: Linear<2, { T::MaxNodes::get() }>,
+        e: Linear<1, { T::MaxEdges::get() }>,
+        s: Linear<1, { T::MaxSolutions::get() }>,
+    ) {
+        let proposer: T::AccountId = whitelisted_caller();
+        let solver: T::AccountId = account("solver", 0, 0);
+        register_solver_for::<T>(&solver);
+        let min_solutions = achievable_distinct(n, s);
+        let order_id = propose_order_for::<T>(
+            &proposer,
+            params_with_dimensions::<T>(n, e, Some(min_solutions)),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::TopNEqual {
+                n: types::MAX_REWARD_WINNERS,
+            },
+            types::ResultDelivery::OnChainOnly,
+        );
+        let worst = fill_order_to_cap::<T>(order_id);
+        OrderPayeeRequirements::<T>::insert(order_id, 20033);
+        let payee = types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(1),
+        };
+
+        #[extrinsic_call]
+        QuantumComputeMempool::submit_solution_with_payee(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            solutions_with_dimensions::<T>(n, s),
+            payee,
+        );
+
+        assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
+        assert!(!OrderSolutions::<T>::contains_key(order_id, &worst));
+        assert!(!OrderPayees::<T>::contains_key(order_id, &worst));
+        assert!(!OrderAnswers::<T>::iter_prefix_values(order_id).any(|owner| owner.solver == worst));
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
+        );
+        assert_eq!(
+            JobOrders::<T>::get(order_id).expect("order").solution_count,
+            types::MAX_SOLVERS_PER_OPEN_ORDER
+        );
+        assert!(frame_system::Pallet::<T>::events()
+            .iter()
+            .any(|record| record.event
+                == Event::<T>::SolutionDisplaced {
+                    order_id,
+                    displaced: worst.clone(),
+                    by: solver.clone(),
+                }
+                .into()));
     }
 
     // Reading/replacing the largest previously accepted payload is a separate

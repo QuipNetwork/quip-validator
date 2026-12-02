@@ -72,6 +72,7 @@ pub trait WeightInfo {
 	fn reveal_solution(n: u32, e: u32, s: u32, ) -> Weight;
 	fn commit_answer() -> Weight;
 	fn cleanup_commitments(n: u32, ) -> Weight;
+	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight;
 }
 
 /// Weights for `pallet_quantum_compute_mempool` using the Substrate node and recommended hardware.
@@ -599,6 +600,21 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
+	/// UNMEASURED until the second `benchmark-weights` run (B8b): a new
+	/// solver displacing the worst of 32 incumbents at the cap.
+	/// Derivation: the measured `submit_solution_with_payee(n, e, s)` plus
+	/// B8's hand allowance for what displacement adds -- the 32-entry answer
+	/// index scan for the worst (32 reads, about 6 us per entry of ref time
+	/// and 1 KB of proof each: `from_parts(200_000_000, 32_400)` in all), and
+	/// the worst's index entry, solution and payee removed (3 writes). The
+	/// ranking rebuild is already in `_with_payee`'s measured worst case.
+	// BENCHMARK-PLACEHOLDER(B8b): submit_solution_displacement, added by hand; regenerate (benchmark-weights job).
+	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
+		Self::submit_solution_with_payee(n, e, s)
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(T::DbWeight::get().reads(32_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -1124,5 +1140,20 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
+	}
+	/// UNMEASURED until the second `benchmark-weights` run (B8b): a new
+	/// solver displacing the worst of 32 incumbents at the cap.
+	/// Derivation: the measured `submit_solution_with_payee(n, e, s)` plus
+	/// B8's hand allowance for what displacement adds -- the 32-entry answer
+	/// index scan for the worst (32 reads, about 6 us per entry of ref time
+	/// and 1 KB of proof each: `from_parts(200_000_000, 32_400)` in all), and
+	/// the worst's index entry, solution and payee removed (3 writes). The
+	/// ranking rebuild is already in `_with_payee`'s measured worst case.
+	// BENCHMARK-PLACEHOLDER(B8b): submit_solution_displacement, added by hand; regenerate (benchmark-weights job).
+	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
+		Self::submit_solution_with_payee(n, e, s)
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(RocksDbWeight::get().reads(32_u64))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
 	}
 }
