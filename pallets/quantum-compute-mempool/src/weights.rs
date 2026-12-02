@@ -431,6 +431,7 @@ pub trait WeightInfo {
     fn commit_answer() -> Weight;
     fn cleanup_commitments(n: u32) -> Weight;
     fn submit_solution_displacement(n: u32, e: u32, s: u32) -> Weight;
+    fn reveal_solution_displacement(n: u32, e: u32, s: u32) -> Weight;
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight;
 }
 
@@ -492,6 +493,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
     fn submit_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::submit_solution_displacement(
+            n, e, s,
+        )
+    }
+    fn reveal_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::reveal_solution_displacement(
             n, e, s,
         )
     }
@@ -558,6 +564,9 @@ impl WeightInfo for () {
     }
     fn submit_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
         <() as BenchmarkWeightInfo>::submit_solution_displacement(n, e, s)
+    }
+    fn reveal_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
+        <() as BenchmarkWeightInfo>::reveal_solution_displacement(n, e, s)
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
         with_reveal_solution_proof_floor(<() as BenchmarkWeightInfo>::reveal_solution(n, e, s))

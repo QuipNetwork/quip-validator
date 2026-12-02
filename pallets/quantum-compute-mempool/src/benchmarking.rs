@@ -1630,6 +1630,98 @@ mod benchmarks {
         );
     }
 
+    /// B8b (W3-001 cap displacement): a reveal by a NEW solver at the
+    /// 32-solver cap whose answer no one holds, so there is no eviction, and
+    /// which ranks strictly better than the worst incumbent: it displaces the
+    /// worst. Measured beside `reveal_solution`'s eviction case because it
+    /// does more -- the same commitment read, preimage hash and consumption,
+    /// the same removals and ranking rebuild, plus a miss on the answer index
+    /// and a scan of all 32 entries for the worst, and one more index
+    /// removal. Same worst case as `submit_solution_displacement`: a payee,
+    /// `TopNEqual { 32 }`, the worst's solution at maximum dimensions.
+    #[benchmark]
+    fn reveal_solution_displacement(
+        n: Linear<2, { T::MaxNodes::get() }>,
+        e: Linear<1, { T::MaxEdges::get() }>,
+        s: Linear<1, { T::MaxSolutions::get() }>,
+    ) {
+        let proposer: T::AccountId = whitelisted_caller();
+        let solver: T::AccountId = account("solver", 0, 0);
+        register_solver_for::<T>(&solver);
+        let min_solutions = achievable_distinct(n, s);
+        let order_id = propose_order_for::<T>(
+            &proposer,
+            params_with_dimensions::<T>(n, e, Some(min_solutions)),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::TopNEqual {
+                n: types::MAX_REWARD_WINNERS,
+            },
+            types::ResultDelivery::OnChainOnly,
+        );
+        let worst = fill_order_to_cap::<T>(order_id);
+        OrderPayeeRequirements::<T>::insert(order_id, 20033);
+        let payee = types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(1),
+        };
+        // The commitment, made in this block and revealed in the next.
+        let solutions = solutions_with_dimensions::<T>(n, s);
+        let salt = [7u8; 32];
+        let now = frame_system::Pallet::<T>::block_number();
+        AnswerCommitments::<T>::insert(
+            order_id,
+            &solver,
+            types::AnswerCommitment {
+                commitment: QuantumComputeMempool::<T>::answer_commitment(
+                    order_id,
+                    &solver,
+                    &solutions,
+                    &Some(payee),
+                    &salt,
+                ),
+                commit_block: now,
+            },
+        );
+        frame_system::Pallet::<T>::set_block_number(now.saturating_add(One::one()));
+
+        #[extrinsic_call]
+        QuantumComputeMempool::reveal_solution(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            solutions,
+            Some(payee),
+            salt,
+        );
+
+        assert!(!AnswerCommitments::<T>::contains_key(order_id, &solver));
+        assert_eq!(
+            OrderSolutions::<T>::get(order_id, &solver)
+                .expect("revealed")
+                .effective_at,
+            now
+        );
+        assert!(!OrderSolutions::<T>::contains_key(order_id, &worst));
+        assert!(!OrderPayees::<T>::contains_key(order_id, &worst));
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
+        );
+        assert_eq!(
+            JobOrders::<T>::get(order_id).expect("order").solution_count,
+            types::MAX_SOLVERS_PER_OPEN_ORDER
+        );
+        assert!(frame_system::Pallet::<T>::events()
+            .iter()
+            .any(|record| record.event
+                == Event::<T>::SolutionDisplaced {
+                    order_id,
+                    displaced: worst.clone(),
+                    by: solver.clone(),
+                }
+                .into()));
+    }
+
     /// W3-001 B5c: a FIRST commitment (a new entry) by a registered solver on
     /// a maximum-size open order -- the worst `commit_answer`.
     #[benchmark]

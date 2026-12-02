@@ -73,6 +73,7 @@ pub trait WeightInfo {
 	fn commit_answer() -> Weight;
 	fn cleanup_commitments(n: u32, ) -> Weight;
 	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight;
+	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight;
 }
 
 /// Weights for `pallet_quantum_compute_mempool` using the Substrate node and recommended hardware.
@@ -615,6 +616,21 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(32_u64))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
+	/// UNMEASURED until the second `benchmark-weights` run (B8b): a reveal
+	/// by a new solver that displaces the worst of 32 incumbents at the cap.
+	/// Derivation: the measured `reveal_solution(n, e, s)` (the eviction case:
+	/// the commitment, the preimage hash, the removals and the ranking
+	/// rebuild) plus what displacement adds over eviction -- the 32-entry
+	/// answer-index scan for the worst, at B8's allowance (32 reads,
+	/// `from_parts(200_000_000, 32_400)`), and one more index removal
+	/// (1 write).
+	// BENCHMARK-PLACEHOLDER(B8b): reveal_solution_displacement, added by hand; regenerate (benchmark-weights job).
+	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
+		Self::reveal_solution(n, e, s)
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(T::DbWeight::get().reads(32_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -1155,5 +1171,20 @@ impl WeightInfo for () {
 			.saturating_add(Weight::from_parts(200_000_000, 32_400))
 			.saturating_add(RocksDbWeight::get().reads(32_u64))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
+	}
+	/// UNMEASURED until the second `benchmark-weights` run (B8b): a reveal
+	/// by a new solver that displaces the worst of 32 incumbents at the cap.
+	/// Derivation: the measured `reveal_solution(n, e, s)` (the eviction case:
+	/// the commitment, the preimage hash, the removals and the ranking
+	/// rebuild) plus what displacement adds over eviction -- the 32-entry
+	/// answer-index scan for the worst, at B8's allowance (32 reads,
+	/// `from_parts(200_000_000, 32_400)`), and one more index removal
+	/// (1 write).
+	// BENCHMARK-PLACEHOLDER(B8b): reveal_solution_displacement, added by hand; regenerate (benchmark-weights job).
+	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
+		Self::reveal_solution(n, e, s)
+			.saturating_add(Weight::from_parts(200_000_000, 32_400))
+			.saturating_add(RocksDbWeight::get().reads(32_u64))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 }
