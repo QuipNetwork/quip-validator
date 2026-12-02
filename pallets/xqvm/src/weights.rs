@@ -76,10 +76,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `59`
 		//  Estimated: `69037`
-		// Minimum execution time: 69_301_000 picoseconds.
-		Weight::from_parts(122_998_940, 69037)
+		// Minimum execution time: 68_379_000 picoseconds.
+		Weight::from_parts(128_832_678, 69037)
 			// Standard Error: 35
-			.saturating_add(Weight::from_parts(50_239, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(49_914, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
@@ -91,12 +91,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `70 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 19_547_000 picoseconds.
-		Weight::from_parts(16_383_937, 69037)
-			// Standard Error: 4
-			.saturating_add(Weight::from_parts(9_524, 0).saturating_mul(s.into()))
-			// Standard Error: 1_191
-			.saturating_add(Weight::from_parts(14_083, 0).saturating_mul(o.into()))
+		// Minimum execution time: 19_006_000 picoseconds.
+		Weight::from_parts(17_399_170, 69037)
+			// Standard Error: 7
+			.saturating_add(Weight::from_parts(9_387, 0).saturating_mul(s.into()))
+			// Standard Error: 2_039
+			.saturating_add(Weight::from_parts(17_931, 0).saturating_mul(o.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::Programs` (r:1 w:0)
@@ -106,10 +106,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `130`
 		//  Estimated: `69037`
-		// Minimum execution time: 18_375_000 picoseconds.
-		Weight::from_parts(18_909_346, 69037)
+		// Minimum execution time: 17_604_000 picoseconds.
+		Weight::from_parts(17_630_399, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(14_845, 0).saturating_mul(t.into()))
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(t.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::ProgramOwner` (r:1 w:1)
@@ -125,10 +125,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 64_542_000 picoseconds.
-		Weight::from_parts(65_241_136, 69037)
+		// Minimum execution time: 62_588_000 picoseconds.
+		Weight::from_parts(63_741_221, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(482, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(474, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
@@ -145,8 +145,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 64_131_000 picoseconds.
-		Weight::from_parts(65_597_349, 69037)
+		// Minimum execution time: 62_578_000 picoseconds.
+		Weight::from_parts(63_973_132, 69037)
 			// Standard Error: 1
 			.saturating_add(Weight::from_parts(466, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
@@ -170,10 +170,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `59`
 		//  Estimated: `69037`
-		// Minimum execution time: 69_301_000 picoseconds.
-		Weight::from_parts(122_998_940, 69037)
+		// Minimum execution time: 68_379_000 picoseconds.
+		Weight::from_parts(128_832_678, 69037)
 			// Standard Error: 35
-			.saturating_add(Weight::from_parts(50_239, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(49_914, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
 	}
@@ -185,12 +185,12 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `70 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 19_547_000 picoseconds.
-		Weight::from_parts(16_383_937, 69037)
-			// Standard Error: 4
-			.saturating_add(Weight::from_parts(9_524, 0).saturating_mul(s.into()))
-			// Standard Error: 1_191
-			.saturating_add(Weight::from_parts(14_083, 0).saturating_mul(o.into()))
+		// Minimum execution time: 19_006_000 picoseconds.
+		Weight::from_parts(17_399_170, 69037)
+			// Standard Error: 7
+			.saturating_add(Weight::from_parts(9_387, 0).saturating_mul(s.into()))
+			// Standard Error: 2_039
+			.saturating_add(Weight::from_parts(17_931, 0).saturating_mul(o.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::Programs` (r:1 w:0)
@@ -200,10 +200,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `130`
 		//  Estimated: `69037`
-		// Minimum execution time: 18_375_000 picoseconds.
-		Weight::from_parts(18_909_346, 69037)
+		// Minimum execution time: 17_604_000 picoseconds.
+		Weight::from_parts(17_630_399, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(14_845, 0).saturating_mul(t.into()))
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(t.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::ProgramOwner` (r:1 w:1)
@@ -219,10 +219,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 64_542_000 picoseconds.
-		Weight::from_parts(65_241_136, 69037)
+		// Minimum execution time: 62_588_000 picoseconds.
+		Weight::from_parts(63_741_221, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(482, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(474, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
 	}
@@ -239,8 +239,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 64_131_000 picoseconds.
-		Weight::from_parts(65_597_349, 69037)
+		// Minimum execution time: 62_578_000 picoseconds.
+		Weight::from_parts(63_973_132, 69037)
 			// Standard Error: 1
 			.saturating_add(Weight::from_parts(466, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
