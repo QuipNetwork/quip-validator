@@ -2127,32 +2127,85 @@ mod tests {
             .ref_time()
     }
 
-    /// Every other pallet's `on_initialize` (E1b): `AllPalletsWithSystem`'s
-    /// on genesis state at block 2, less the mempool's own call on the same
-    /// state, each on a fresh copy of it. The mempool's share is priced at
-    /// its worst by `worst_mempool_on_initialize` instead. Most of it is
-    /// emission-controller's `accrue(MaxSubnets)`, charged every block
-    /// whatever the routes. Ref time only.
+    /// Production-like state for probing a block's hooks (E1d): the local
+    /// preset (`validator_onboarding::tests::ext`, built the way
+    /// `build_state` builds it), so emission is enabled with the two routes
+    /// every preset carries. The presets leave `StartAt` unset, so the
+    /// chain sets it at the first block whose hooks read a nonzero time,
+    /// block 2 (`Now` lags one block); emission-controller's hook runs
+    /// there. Returned at block 3 with a later time: from here on the chain
+    /// walks both routes every block.
+    fn production_like_ext() -> sp_io::TestExternalities {
+        use frame_support::traits::OnInitialize;
+        let mut ext = configs::validator_onboarding::tests::ext();
+        ext.execute_with(|| {
+            System::set_block_number(2);
+            pallet_timestamp::Now::<Runtime>::put(MILLI_SECS_PER_BLOCK);
+            <EmissionController as OnInitialize<BlockNumber>>::on_initialize(2);
+            assert!(pallet_emission_controller::StartAt::<Runtime>::get().is_some());
+            System::set_block_number(3);
+            pallet_timestamp::Now::<Runtime>::put(2 * MILLI_SECS_PER_BLOCK);
+        });
+        ext
+    }
+
+    /// Every other pallet's `on_initialize` (E1b, E1d):
+    /// `AllPalletsWithSystem`'s on `production_like_ext` at block 3, less
+    /// the mempool's own call on the same state, each on a fresh copy of
+    /// it. The mempool's share is priced at its worst by
+    /// `worst_mempool_on_initialize` instead. Emission-controller's share is
+    /// pinned to what the chain charges: `accrue` over the presets' two
+    /// routes plus the clock read (EC1, EC1b). Ref time only.
     fn other_pallets_on_initialize() -> u64 {
         use frame_support::traits::OnInitialize;
-        fn at_block_2(on_initialize: impl FnOnce() -> Weight) -> u64 {
-            let mut ext = sp_io::TestExternalities::new(
-                RuntimeGenesisConfig::default().build_storage().unwrap(),
-            );
-            ext.execute_with(|| {
-                frame_system::Pallet::<Runtime>::set_block_number(2);
-                on_initialize().ref_time()
-            })
+        use pallet_emission_controller::weights::WeightInfo as _;
+        fn at_block_3(on_initialize: impl FnOnce() -> Weight) -> Weight {
+            production_like_ext().execute_with(on_initialize)
         }
         let all =
-            at_block_2(|| <AllPalletsWithSystem as OnInitialize<BlockNumber>>::on_initialize(2));
+            at_block_3(|| <AllPalletsWithSystem as OnInitialize<BlockNumber>>::on_initialize(3));
         let mempool =
-            at_block_2(|| <QuantumComputeMempool as OnInitialize<BlockNumber>>::on_initialize(2));
+            at_block_3(|| <QuantumComputeMempool as OnInitialize<BlockNumber>>::on_initialize(3));
+        let emission =
+            at_block_3(|| <EmissionController as OnInitialize<BlockNumber>>::on_initialize(3));
+        assert_eq!(
+            emission,
+            <Runtime as pallet_emission_controller::Config>::WeightInfo::accrue(2)
+                .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(1)),
+            "emission walks the presets' two routes"
+        );
         let others = all
-            .checked_sub(mempool)
+            .ref_time()
+            .checked_sub(mempool.ref_time())
             .expect("the mempool is one of all the pallets");
-        assert!(others > 0, "other pallets charge on_initialize every block");
+        assert!(others >= emission.ref_time(), "the others include emission");
         others
+    }
+
+    /// An ordinary block's Mandatory weight between the inherents and the
+    /// Normal extrinsics (E1d): `PostInherents` and every pallet's
+    /// `on_poll`, on `production_like_ext` at block 3, with the election
+    /// `Off`. Measured as the executive charges it: what the hooks register,
+    /// plus what `on_poll` consumes from its meter. Ref time only.
+    fn ordinary_post_inherents_and_on_poll() -> u64 {
+        use frame_support::traits::{OnPoll, PostInherents};
+        use pallet_election_provider_multi_block::{CurrentPhase, Phase};
+        let max_block = <Runtime as frame_system::Config>::BlockWeights::get().max_block;
+        production_like_ext().execute_with(|| {
+            assert_eq!(CurrentPhase::<Runtime>::get(), Phase::Off);
+            let registered = || {
+                frame_system::BlockWeight::<Runtime>::get()
+                    .total()
+                    .ref_time()
+            };
+            let before = registered();
+            <Runtime as frame_system::Config>::PostInherents::post_inherents();
+            let mut meter = frame_support::weights::WeightMeter::with_limit(max_block);
+            <AllPalletsWithSystem as OnPoll<BlockNumber>>::on_poll(3, &mut meter);
+            let charged = (registered() - before) + meter.consumed().ref_time();
+            assert!(charged > 0, "an ordinary block polls the election");
+            charged
+        })
     }
 
     /// The timestamp inherent every block carries (E1b): `Timestamp::set`'s
@@ -2169,12 +2222,27 @@ mod tests {
             .ref_time()
     }
 
-    /// The non-Normal headroom of the worst block (E1, E1b): `max_block`
-    /// less the Normal maximum, the mempool's worst `on_initialize`, every
-    /// other pallet's `on_initialize`, the timestamp inherent and the base
-    /// block weight -- what `on_idle` is left with when the Normal class is
-    /// full. Not the 10% average initialisation allowance, which the worst
-    /// case exceeds.
+    /// The non-Normal headroom of the worst block outside session rotations
+    /// and the era's two election-snapshot blocks (E1, E1b, E1d):
+    /// `max_block` less the Normal maximum, the mempool's worst
+    /// `on_initialize`, every other pallet's `on_initialize`, the timestamp
+    /// inherent, an ordinary block's `PostInherents` and `on_poll`, and the
+    /// base block weight -- what `on_idle` is left with when the Normal
+    /// class is full. Not the 10% average initialisation allowance, which
+    /// the worst case exceeds.
+    ///
+    /// Not modelled:
+    /// - Session rotations. Session's `on_initialize` returns `max_block`
+    ///   when it rotates, so the block admits no Normal commits and skips
+    ///   `on_poll` and `on_idle`: it adds no backlog. It is left out
+    ///   because this model cannot represent it, not because it is worse.
+    /// - The era's two election-snapshot blocks, the two ordinary blocks
+    ///   after `PlanningSession`'s rotation. They carry Mandatory weight
+    ///   outside `on_initialize` -- `PostInherents`
+    ///   (`RestartZeroWeightSnapshot`), the election's `on_poll` and its
+    ///   data provider -- of 84.3 ms and 134.2 ms. claude's R8 figures, at
+    ///   the reference weights: test C there would drain 591 and 394 (292
+    ///   at 1,024 nominators). The owner decides whether to price them.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
@@ -2190,6 +2258,7 @@ mod tests {
             .saturating_sub(worst_mempool_on_initialize())
             .saturating_sub(other_pallets_on_initialize())
             .saturating_sub(timestamp_inherent())
+            .saturating_sub(ordinary_post_inherents_and_on_poll())
             .saturating_sub(limits.base_block.ref_time())
     }
 
@@ -2208,10 +2277,11 @@ mod tests {
 
     /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
     /// one pass's fixed cost, its extra read and one entry -- fits its half
-    /// share of the worst block's non-Normal headroom (E1b:
+    /// share of the non-Normal headroom of the worst block outside session
+    /// rotations and the era's two election-snapshot blocks (E1b, E1d:
     /// `worst_case_headroom`), so even such a block makes progress.
     #[test]
-    fn commitment_cleanup_reserve_fits_a_full_normal_block() {
+    fn commitment_cleanup_reserve_fits_the_worst_block_outside_rotations_and_snapshots() {
         let headroom = worst_case_headroom();
         assert!(
             cleanup_cost(1) <= headroom / 2,
@@ -2240,22 +2310,40 @@ mod tests {
     }
 
     /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: in the
-    /// worst block -- the Normal class full, the mempool's worst
-    /// `on_initialize`, every other pallet's `on_initialize` and the
-    /// timestamp inherent (E1b: `worst_case_headroom`) -- the cleanup's half
-    /// share of what is left still drains at least 850 entries.
+    /// worst block outside session rotations and the era's two
+    /// election-snapshot blocks (E1d) -- the Normal class full, the
+    /// mempool's worst `on_initialize`, every other pallet's
+    /// `on_initialize`, the timestamp inherent and an ordinary block's
+    /// `PostInherents` and `on_poll`, on production-like state (E1b, E1d:
+    /// `worst_case_headroom`) -- the cleanup's half share of what is left
+    /// still drains at least 850 entries. It drains 924 at the
+    /// reference-machine weights (bot `1a8f5d2`).
     ///
-    /// Why 850 (owner decision): at the reference-machine weights (bot
-    /// `1a8f5d2`) a block admits about 1,522 commits, so in such a block
-    /// commitment storage grows by at most about 1,522 - 850 = 672 entries,
-    /// against about 590 on E1's basis, which left out the other pallets
-    /// and the timestamp inherent. claude's R8 probe found 891 on this
-    /// basis (934 on E1's). Blocks without the worst initialisation drain
-    /// more and are unaffected, and the backlog drains once the spam stops
-    /// (owner decision, option (i)). The commit price cannot raise this
-    /// figure: it sets what the spam costs, not what a block drains.
+    /// Why 850 (owner decision): at those weights a block admits about
+    /// 1,522 commits, so in such a block commitment storage grows by at
+    /// most about 1,522 - 850 = 672 entries. The backlog drains once the
+    /// spam stops (owner decision, option (i)). The commit price cannot
+    /// raise this figure: it sets what the spam costs, not what a block
+    /// drains.
+    ///
+    /// Under sustained spam, assume this block, not an ordinary one. The
+    /// worst `on_initialize` is cheap to force: unsolved orders do it,
+    /// each charged at its measured maximum when it is finalised and again
+    /// when it is pruned, about 129 entries of drain in all. Eight minimal
+    /// orders a block, at their proposal fees, sustain the worst. The
+    /// queue then grows by about 1,522 - 924 = 598 entries a block, and
+    /// that growth is priced by those fees and the commit fees. An
+    /// ordinary block drains about 1,960, but that is normal-load capacity
+    /// only, never protection against spam.
+    ///
+    /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
+    /// every 32 blocks miner-registry runs before the mempool; with a
+    /// retention backlog its pass takes about 126.5 ms, and an ordinary
+    /// block then drains 1,459 (net +63). Revive's deletion queue cannot
+    /// be filled by an attacker since `d02e6a6`. The voter-snapshot block
+    /// with an ordinary hook drains 1,429 (net +93 to +194).
     #[test]
-    fn commitment_cleanup_drains_at_least_850_in_the_worst_full_normal_block() {
+    fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
         let headroom = worst_case_headroom();
         let fixed = cleanup_cost(0);
         let per_entry = cleanup_cost(1) - fixed;
@@ -2265,7 +2353,7 @@ mod tests {
         let drained = ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
         assert!(
             drained >= 850,
-            "drained {drained} in the worst full Normal block < 850"
+            "drained {drained} in the worst block outside rotations and snapshots < 850"
         );
     }
 
