@@ -126,7 +126,7 @@ check_regenerated_mempool_guard() {
   verify_regenerated_mempool_weights "$valid"
   for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders; do
     for occurrence in 1 2 3; do
-      awk -v name="$name" -v occurrence="$occurrence" '$0 ~ "fn " name {seen++; if (seen == occurrence) next} {print}' "$valid" > "$invalid"
+      awk -v name="$name" -v occurrence="$occurrence" '$0 ~ "fn " name "\\(" {seen++; if (seen == occurrence) next} {print}' "$valid" > "$invalid"
       if verify_regenerated_mempool_weights "$invalid" >/dev/null 2>&1; then
         echo "ERROR: missing declaration/implementation $occurrence of $name passed regeneration guard" >&2
         return 1
