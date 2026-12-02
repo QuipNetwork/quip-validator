@@ -2130,11 +2130,13 @@ mod tests {
     /// Production-like state for probing a block's hooks (E1d): the local
     /// preset (`validator_onboarding::tests::ext`, built the way
     /// `build_state` builds it), so emission is enabled with the two routes
-    /// every preset carries. The presets leave `StartAt` unset, so the
-    /// chain sets it at the first block whose hooks read a nonzero time,
-    /// block 2 (`Now` lags one block); emission-controller's hook runs
-    /// there. Returned at block 3 with a later time: from here on the chain
-    /// walks both routes every block.
+    /// every preset carries. The dev and local presets leave `StartAt`
+    /// unset, so the chain sets it at the first block whose hooks read a
+    /// nonzero time, block 2 (`Now` lags one block); emission-controller's
+    /// hook runs there (the export-blocked presets set it to the launch
+    /// instant and walk the same two routes from block 2). Returned at
+    /// block 3 with a later time: from here on the chain walks both routes
+    /// every block.
     fn production_like_ext() -> sp_io::TestExternalities {
         use frame_support::traits::OnInitialize;
         let mut ext = configs::validator_onboarding::tests::ext();
@@ -2241,8 +2243,9 @@ mod tests {
     ///   outside `on_initialize` -- `PostInherents`
     ///   (`RestartZeroWeightSnapshot`), the election's `on_poll` and its
     ///   data provider -- of 84.3 ms and 134.2 ms. claude's R8 figures, at
-    ///   the reference weights: test C there would drain 591 and 394 (292
-    ///   at 1,024 nominators). The owner decides whether to price them.
+    ///   the reference weights (bot `9e9633d`, with P1): test C there would
+    ///   drain 588 and 390 (289 at 1,024 nominators). The owner decides
+    ///   whether to price them.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
@@ -2316,8 +2319,8 @@ mod tests {
     /// `on_initialize`, the timestamp inherent and an ordinary block's
     /// `PostInherents` and `on_poll`, on production-like state (E1b, E1d:
     /// `worst_case_headroom`) -- the cleanup's half share of what is left
-    /// still drains at least 850 entries. It drains 924 at the
-    /// reference-machine weights (bot `1a8f5d2`).
+    /// still drains at least 850 entries. It drains 921 at the
+    /// reference-machine weights (bot `9e9633d`, with P1).
     ///
     /// Why 850 (owner decision): at those weights a block admits about
     /// 1,522 commits, so in such a block commitment storage grows by at
@@ -2329,19 +2332,21 @@ mod tests {
     /// Under sustained spam, assume this block, not an ordinary one. The
     /// worst `on_initialize` is cheap to force: unsolved orders do it,
     /// each charged at its measured maximum when it is finalised and again
-    /// when it is pruned, about 129 entries of drain in all. Eight minimal
-    /// orders a block, at their proposal fees, sustain the worst. The
-    /// queue then grows by about 1,522 - 924 = 598 entries a block, and
-    /// that growth is priced by those fees and the commit fees. An
-    /// ordinary block drains about 1,960, but that is normal-load capacity
-    /// only, never protection against spam.
+    /// when it is pruned, 129.7 entries of the cleanup's half-share drain
+    /// in all. Four minimal orders a block already push the drain below
+    /// the inflow (1,442 against 1,515); eight, at their proposal fees,
+    /// sustain the worst. The queue then grows by about 1,522 - 921 = 601
+    /// entries a block, and that growth is priced by those fees and the
+    /// commit fees. An ordinary block drains about 1,960, but that is
+    /// normal-load capacity only, never protection against spam.
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
     /// every 32 blocks miner-registry runs before the mempool; with a
     /// retention backlog its pass takes about 126.5 ms, and an ordinary
-    /// block then drains 1,459 (net +63). Revive's deletion queue cannot
-    /// be filled by an attacker since `d02e6a6`. The voter-snapshot block
-    /// with an ordinary hook drains 1,429 (net +93 to +194).
+    /// block then drains 1,460 (net +62), the worst block 420. Revive's
+    /// deletion queue cannot be filled by an attacker since `d02e6a6`. The
+    /// voter-snapshot block with an ordinary hook drains 1,429 (net +93 to
+    /// +194).
     #[test]
     fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
         let headroom = worst_case_headroom();
