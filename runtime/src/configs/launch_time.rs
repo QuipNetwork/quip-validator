@@ -19,7 +19,7 @@ impl OnTimestampSet<u64> for TimestampFloor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Balance, EmissionController, Staking, UNIT};
+    use crate::EmissionController;
     use codec::Encode;
     use frame_support::assert_ok;
     use sp_runtime::traits::Header as _;
@@ -105,7 +105,9 @@ mod tests {
     #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn vv_poc_low_slot_era_start_backfills_staking() {
-        use crate::{AccountId, BlockNumber, RuntimeOrigin, System, Timestamp};
+        use crate::{
+            AccountId, Balance, BlockNumber, RuntimeOrigin, Staking, System, Timestamp, UNIT,
+        };
         use codec::Encode;
         use frame_support::{assert_ok, traits::Hooks, weights::WeightMeter};
         use sp_runtime::traits::Header as _;
