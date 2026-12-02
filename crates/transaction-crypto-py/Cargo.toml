@@ -38,4 +38,4 @@ panic = "unwind"
 
 # This standalone workspace needs its own patch to match the node's pqhybridsign revision.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "47976898329145d6fab4d6394459a49777581f96" }
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "03acf025e694127608e39288dc8fbfa457dd9266" }
