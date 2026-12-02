@@ -39,13 +39,15 @@
 //!    leftover commitments, best-effort: with half of a block's spare weight
 //!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block.
 //!    At the reference-machine weights (bot `9e9633d`, with P1) a block admits
-//!    about 1,522 commits. Under sustained spam, assume the worst block: a few
-//!    minimal unsolved orders a block force the mempool's worst
-//!    `on_initialize`, and a block whose Normal class is full then drains
-//!    about 921, so the backlog grows by about 601 entries a block. Its
-//!    storage is fee-priced (roughly 20 UNIT/MB, about 9 UNIT/MB if the
-//!    Operational class is filled too, QUI-2579), and it drains once the spam
-//!    stops. An ordinary block drains about 1,960: that is capacity under
+//!    about 1,522 commits. Under sustained spam, assume the worst block:
+//!    eight minimal unsolved orders a block force the worst `on_initialize`
+//!    (four already push the drain below the inflow), and a block whose
+//!    Normal class is full then drains about 921, so the backlog grows by at
+//!    most about 601 entries a block. Its storage is fee-priced: roughly 21
+//!    UNIT/MB, or about 11 UNIT/MB (8.3 of it commit fees) if the attacker
+//!    also fills the Operational class, which stops the cleanup (QUI-2579).
+//!    The backlog drains once the spam stops. An ordinary block drains about
+//!    1,960: that is capacity under
 //!    normal load, not protection against spam. The exceptions are listed on
 //!    `cleanup_commitments`.
 //!
@@ -110,13 +112,17 @@
 //! public. Another account can submit a near-copy, for example the same
 //! answer with an energy-neutral spin flipped. That counts as a different
 //! answer, so it isn't rejected as a duplicate. It ranks behind the original
-//! but takes a share of a TopN payout:
+//! but takes a share of a TopN payout (only the original and its copies
+//! ranked, N ≥ copies + 1):
 //!
 //! | Copies of the top answer | Original's share, `TopNEqual` | Original's share, `TopNWeighted` |
 //! |---|---|---|
 //! | 0 | 100% | 100% |
 //! | 3 | 25% | 40% |
 //! | 31 | 3% | 6% |
+//!
+//! Other legitimate winners change the split: the copies then take shares
+//! that would otherwise go to the original and to honest solvers.
 //!
 //! **Choosing a payout:**
 //! - `SingleBest` cannot be diluted;
@@ -2642,7 +2648,8 @@ pub mod pallet {
         ///   only read as "more remain", never fed back. The charge overcounts
         ///   safely: the measured `cleanup_commitments(n)` is the whole call,
         ///   the counter's read and write included, so the separate reads add
-        ///   at most about 50 µs a call and about 150 µs for each further pass.
+        ///   about 50 µs a call, and each further pass counts the counter's
+        ///   read and write again, about 150 µs in all.
         /// - **Same-block keys.** `clear_prefix` counts backend keys only (the
         ///   limit and `unique` both); keys written in the current block are
         ///   deleted outside that count. An order queued in this block is left
@@ -2663,10 +2670,13 @@ pub mod pallet {
         ///     a block already push the drain below the inflow (1,442 against
         ///     1,515); eight sustain the worst, 921 outside session rotations
         ///     and the era's two election-snapshot blocks. The backlog then
-        ///     grows by about 601 entries a block. Its storage is fee-priced:
-        ///     roughly 20 UNIT/MB, or about 9 UNIT/MB if the attacker also
-        ///     fills the Operational class, which stops the cleanup
-        ///     (QUI-2579). The backlog drains once the spam stops.
+        ///     grows by at most about 601 entries a block (eight orders a block
+        ///     in steady state drain 923 against an inflow of 1,507; the worst
+        ///     also needs a lagging cursor). Its storage is fee-priced:
+        ///     roughly 21 UNIT/MB, or about 11 UNIT/MB (8.3 of it commit
+        ///     fees) if the attacker also fills the Operational class, which
+        ///     stops the cleanup (QUI-2579). The backlog drains once the spam
+        ///     stops.
         ///   - **Normal load.** An ordinary block drains about 1,960, more than
         ///     it admits. That is capacity under normal load, never protection
         ///     against spam.
