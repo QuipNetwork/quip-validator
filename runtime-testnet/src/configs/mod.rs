@@ -388,8 +388,10 @@ parameter_types! {
     /// `TargetedFeeAdjustment` moves each block toward keeping the Normal
     /// class at `FeeTargetBlockFullness`: a full Normal block raises it by a
     /// factor of 1 + 2.0002e-4 (about x17.8 a day of full blocks; the floor to
-    /// the cap in about 33 hours), an empty one lowers it by 1 - 1.9998e-4
-    /// (from the cap back to the floor in about 1.4 days idle).
+    /// the cap in about 33 hours), an empty one lowers it by 1 - 1.9998e-4.
+    /// Recovery from the cap is slower the closer the load stays to the
+    /// target (mythos): about 32.6 hours of idle blocks, about 3.4 days at 30%
+    /// Normal fullness, about 13.6 days at 45%.
     ///
     /// - It reads the Normal class only: filling the Operational class
     ///   (QUI-2579) pays the multiplier but does not raise it, and a block full
@@ -398,9 +400,14 @@ parameter_types! {
     ///   (`TransactionByteFee`) do not: length-bound spam stays a byte-fee
     ///   matter.
     /// - Revive's gas price follows it (`evm_base_fee` is 1 gwei at the floor,
-    ///   50 gwei at the cap), so an Ethereum wallet that quotes exactly
-    ///   `eth_gasPrice` can fail if the multiplier rises before inclusion (by at
-    ///   most 0.02% a block).
+    ///   50 gwei at the cap). `eth_gasPrice` returns the base fee with no
+    ///   margin, and a transaction priced below the base fee is
+    ///   `InvalidTransaction::Payment`: rejected, not queued. So a wallet that
+    ///   quotes exactly `eth_gasPrice` fails under congestion when its
+    ///   transaction misses the next block and the multiplier has risen (by
+    ///   at most 0.02% a block); any margin of 0.02% a block or more covers it.
+    /// - Ref time is always the limiting dimension (the block's proof limit is
+    ///   `u64::MAX`), so the mempool's proof floors never move the multiplier.
     /// - The fee figures quoted in this runtime and the mempool's storage price
     ///   ("UNIT/MB", the commit fee) are at the floor, a multiplier of 1.
     ///
