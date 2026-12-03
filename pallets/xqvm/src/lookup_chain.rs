@@ -92,15 +92,17 @@ pub fn chain_size(shape: ChainShape, max_memory: u64) -> i64 {
 
 /// Steps the VM charges per link of `shape`'s chain under `max_memory`.
 pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
-    use xqvm::metering::{BASE_STEPS, GRID_CELL_STEPS, MODEL_LOOKUP_STEPS};
+    use xqvm::metering::{
+        BASE_STEPS, GRID_CELL_STEPS, MODEL_LOOKUP_STEPS, MODEL_QUAD_LOOKUP_STEPS, VEC_LOOKUP_STEPS,
+    };
     match shape {
         ChainShape::ModelLine => BASE_STEPS + MODEL_LOOKUP_STEPS,
-        ChainShape::ModelQuad => 2 * BASE_STEPS + MODEL_LOOKUP_STEPS,
+        ChainShape::ModelQuad => 2 * BASE_STEPS + MODEL_QUAD_LOOKUP_STEPS,
         ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
             let rows = (chain_size(shape, max_memory) / chain_columns(shape, max_memory)) as u64;
             3 * BASE_STEPS + rows * GRID_CELL_STEPS
         }
-        ChainShape::IntegerSample | ChainShape::Vector => BASE_STEPS,
+        ChainShape::IntegerSample | ChainShape::Vector => BASE_STEPS + VEC_LOOKUP_STEPS,
     }
 }
 

@@ -524,7 +524,7 @@ mod benchmarks {
         .is_ok());
     }
 
-    /// `GETLINE` on a model just under the VM memory cap (4 steps a link).
+    /// `GETLINE` on a model just under the VM memory cap (12 steps a link).
     #[benchmark]
     fn execute_model_getline_chain(c: Linear<0, 16_384>) {
         #[block]
@@ -533,7 +533,7 @@ mod benchmarks {
         }
     }
 
-    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (5 steps a
+    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (21 steps a
     /// link).
     #[benchmark]
     fn execute_model_getquad_chain(c: Linear<0, 8_192>) {
@@ -564,8 +564,8 @@ mod benchmarks {
         }
     }
 
-    /// `GETLINE` on the largest integer sample under the VM memory cap (1 step
-    /// a link).
+    /// `GETLINE` on the largest integer sample under the VM memory cap (9
+    /// steps a link).
     #[benchmark]
     fn execute_sample_getline_chain(c: Linear<0, 16_384>) {
         #[block]
@@ -575,7 +575,7 @@ mod benchmarks {
     }
 
     /// `VECGET` on the largest `vec<int>` under the VM memory cap, at most
-    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (1 step a link).
+    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (9 steps a link).
     #[benchmark]
     fn execute_vecget_chain(c: Linear<0, 16_384>) {
         #[block]
