@@ -156,6 +156,18 @@ pub(crate) fn scatter_step(m: i64) -> i64 {
     coprime_step(m, i64::try_from(golden).unwrap_or(i64::MAX))
 }
 
+/// The multiplier of `ENERGY`'s term insertion order over `q` terms (claude
+/// R8 on W8h, W8k): the `k`-th term inserted is `t = k * step mod q`.
+/// `ENERGY` walks its terms in key order; inserted in that order, the
+/// quadratic `BTreeMap`'s leaves would be allocated in key order too, and the
+/// walk would read them almost sequentially in memory. A program may insert
+/// in any order, so the benches insert in golden-ratio order and the leaves'
+/// addresses are unrelated to their keys.
+#[cfg(feature = "runtime-benchmarks")]
+pub(crate) fn energy_insert_step(q: i64) -> i64 {
+    scatter_step(q)
+}
+
 /// The `k`-th entry of the scattered visit order over `m` entries:
 /// `k * scatter_step(m) mod m`. A dependent chain that starts at 0 and stores
 /// `x + step mod m` at every `x` visits the same entries in the same order.
@@ -338,37 +350,59 @@ mod tests {
     /// keys.
     const KEY_DISTANCE: i64 = 11;
 
+    /// How many visits apart two visits can be in flight together.
+    const MAX_LAG: usize = 64;
+
+    /// How many insertions apart two `ENERGY` terms are checked for sharing a
+    /// leaf. Insertion order matters for where leaves are allocated, not for
+    /// visits in flight, so the window is shorter: golden-ratio order over
+    /// `EnergySparse`'s 1,637 terms keeps 29 keys apart within 34 insertions
+    /// but comes back to 2 apart at the Fibonacci lag 55, where an integer
+    /// step's rounding error (55 times a fraction of a key) exceeds the
+    /// ideal spacing of `q / (sqrt(5) * 55)`, about 13.
+    const INSERT_LAG: usize = 34;
+
     /// The visits of `shape`'s measured part under `max_memory`, as
     /// `build_chain_program` makes them, at most `count` of each sequence,
-    /// with the least distance each must keep: `(label, visits, distance)`.
+    /// with the least distance each must keep within its lag window:
+    /// `(label, visits, distance, window)`.
     /// Empty for the column scans, which walk a column at a fixed stride by
     /// design and are priced as grid cells.
     fn visit_sequences(
         shape: ChainShape,
         max_memory: u64,
         count: i64,
-    ) -> Vec<(&'static str, Vec<i64>, i64)> {
+    ) -> Vec<(&'static str, Vec<i64>, i64, usize)> {
         let walk = |m: i64, offset: i64, visits: i64| -> Vec<i64> {
             (0..visits.min(count))
                 .map(|k| offset + scatter_index(m, k))
                 .collect()
         };
+        // The terms' insertion order, by `t`, which ranks their keys.
+        let insertions = |q: i64| -> Vec<i64> {
+            let step = energy_insert_step(q);
+            (0..q.min(count)).map(|k| k * step % q).collect()
+        };
         let n = chain_size(shape, max_memory);
         match shape {
-            ChainShape::ModelLine => vec![("key", walk(n, 0, n), KEY_DISTANCE)],
+            ChainShape::ModelLine => vec![("key", walk(n, 0, n), KEY_DISTANCE, MAX_LAG)],
             // Pairs `(k, n - 1)` for `k < n - 1`, walked by `k`.
-            ChainShape::ModelQuad => vec![("key", walk(n - 1, 0, n - 1), KEY_DISTANCE)],
+            ChainShape::ModelQuad => vec![("key", walk(n - 1, 0, n - 1), KEY_DISTANCE, MAX_LAG)],
             ChainShape::IntegerSample
             | ChainShape::Vector
             | ChainShape::VectorWrite
             | ChainShape::SampleWrite
-            | ChainShape::SampleAdd => vec![("index", walk(n, 0, n), VALUE_DISTANCE)],
+            | ChainShape::SampleAdd => vec![("index", walk(n, 0, n), VALUE_DISTANCE, MAX_LAG)],
             // `ENERGY` reads its terms in key order, `t` ascending; term `t`
             // reads the sample at `i = t` (a forward sweep, by design) and at
-            // `j = q + scatter_index(n - q, t)`.
+            // `j = q + scatter_index(n - q, t)`. Its terms are inserted in
+            // `energy_insert_step` order, keyed by `t`.
             ChainShape::EnergyScattered => {
                 let (n, q) = energy_shape(max_memory);
-                vec![("j", walk(n - q, q, q), VALUE_DISTANCE)]
+                vec![
+                    ("j", walk(n - q, q, q), VALUE_DISTANCE, MAX_LAG),
+                    ("insert", insertions(q), KEY_DISTANCE, INSERT_LAG),
+                ]
             }
             // Term `t` reads `i = t * ENERGY_SPARSE_GAP` and `j = q *
             // ENERGY_SPARSE_GAP + scatter_index(r, t)`.
@@ -377,8 +411,9 @@ mod tests {
                 let low = q * ENERGY_SPARSE_GAP;
                 let i = (0..q.min(count)).map(|t| t * ENERGY_SPARSE_GAP).collect();
                 vec![
-                    ("i", i, VALUE_DISTANCE),
-                    ("j", walk(n - low, low, q), VALUE_DISTANCE),
+                    ("i", i, VALUE_DISTANCE, MAX_LAG),
+                    ("j", walk(n - low, low, q), VALUE_DISTANCE, MAX_LAG),
+                    ("insert", insertions(q), KEY_DISTANCE, INSERT_LAG),
                 ]
             }
             ChainShape::ColumnScan | ChainShape::ColumnScanWide => Vec::new(),
@@ -390,18 +425,18 @@ mod tests {
     /// whichever is less; an `ENERGY` link walks all its terms, so its first
     /// 4,096 `j`s, and `EnergySparse`'s 1,637 `i`s and `j`s), no two visits up
     /// to 64 apart are closer than the sequence's least distance: 16 values
-    /// (128 B) for samples and vecs, 11 keys for models. Structural: no
-    /// timing.
+    /// (128 B) for samples and vecs, 11 keys for models. W8k: and no two
+    /// `ENERGY` terms inserted up to `INSERT_LAG` (34) apart are within 11
+    /// keys. Structural: no timing.
     #[test]
     fn scattered_walks_keep_nearby_visits_apart() {
         const MAX_MEMORY: u64 = 1_048_576;
         const VISITS: i64 = 4_096;
-        const MAX_LAG: usize = 64;
         let (mut checked, mut under) = (0, Vec::new());
         for shape in ALL_SHAPES {
-            for (label, visits, distance) in visit_sequences(shape, MAX_MEMORY, VISITS) {
+            for (label, visits, distance, window) in visit_sequences(shape, MAX_MEMORY, VISITS) {
                 let (mut closest, mut at) = (i64::MAX, (0, 0));
-                for lag in 1..=MAX_LAG.min(visits.len().saturating_sub(1)) {
+                for lag in 1..=window.min(visits.len().saturating_sub(1)) {
                     for k in 0..(visits.len() - lag) {
                         let apart = (visits[k + lag] - visits[k]).abs();
                         if apart < closest {
@@ -420,6 +455,6 @@ mod tests {
             }
         }
         assert!(under.is_empty(), "{}", under.join("; "));
-        assert_eq!(checked, 10, "every scattered sequence is checked");
+        assert_eq!(checked, 12, "every scattered sequence is checked");
     }
 }

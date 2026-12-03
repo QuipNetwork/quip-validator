@@ -261,8 +261,8 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
 }
 
 use crate::lookup_chain::{
-    chain_columns, chain_size, coprime_step, energy_shape, energy_sparse_shape, scatter_index,
-    scatter_step, ChainShape,
+    chain_columns, chain_size, coprime_step, energy_insert_step, energy_shape, energy_sparse_shape,
+    scatter_index, scatter_step, ChainShape,
 };
 
 /// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
@@ -283,7 +283,12 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
     let mut b = InstructionBuilder::new();
     let (s0, s1) = (R(0), R(1));
     // The fill loop: for j in 0..count, push `k = j * a mod m` (and for the
-    // pointer shapes `next = k + s mod m`) and store it.
+    // pointer shapes `next = k + s mod m`) and store it. Its order only
+    // decides where the structure's nodes are allocated; the read chains'
+    // visits scatter in key space (`scatter_step`), and keys far apart sit in
+    // different nodes, so the visits scatter in address too, whatever this
+    // order. `ENERGY`, which walks in key order, inserts its terms scattered
+    // instead (`energy_insert_step`).
     let fill = |b: &mut InstructionBuilder,
                 count: i64,
                 m: i64,
@@ -404,12 +409,19 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
         ChainShape::EnergyScattered => {
             // Terms `(t, q + scatter_index(n - q, t))`: `i` ascends, `j`
             // scatters.
+            // Inserted in scattered order: the `k`-th is term `t = k * st mod
+            // q` (`energy_insert_step`).
             let (n, q) = energy_shape(max_memory);
             let a = scatter_step(n - q);
             b.emit_push(n).emit(I::Bqmx { reg: s0 });
             b.emit_push(0).emit_push(q).emit(I::Range {});
             b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
-            b.emit(I::Load { reg: s1 })
+            b.emit_push(energy_insert_step(q))
+                .emit(I::Mul {})
+                .emit_push(q)
+                .emit(I::Modulo {});
+            // t t -> t j
+            b.emit(I::Copy {})
                 .emit_push(a)
                 .emit(I::Mul {})
                 .emit_push(n - q)
@@ -436,15 +448,25 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             let a = scatter_step(n - low);
             b.emit_push(n).emit(I::Bqmx { reg: s0 });
             b.emit_push(0).emit_push(q).emit(I::Range {});
-            b.emit(I::LVal { reg: s1 });
-            b.emit(I::Load { reg: s1 }).emit_push(g).emit(I::Mul {});
-            b.emit(I::Load { reg: s1 })
+            // Inserted in scattered order, as `EnergyScattered`'s.
+            b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
+            b.emit_push(energy_insert_step(q))
+                .emit(I::Mul {})
+                .emit_push(q)
+                .emit(I::Modulo {});
+            // t t -> t j
+            b.emit(I::Copy {})
                 .emit_push(a)
                 .emit(I::Mul {})
                 .emit_push(n - low)
                 .emit(I::Modulo {})
                 .emit_push(low)
                 .emit(I::Add {});
+            // t j -> j i -> i j
+            b.emit(I::Swap {})
+                .emit_push(g)
+                .emit(I::Mul {})
+                .emit(I::Swap {});
             b.emit_push(1).emit(I::SetQuad { reg: s0 });
             b.emit(I::Next {});
             b.emit_push(n).emit(I::Bsmx { reg: R(2) });
