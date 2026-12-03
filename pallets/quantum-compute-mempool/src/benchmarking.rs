@@ -1466,6 +1466,208 @@ mod benchmarks {
         }
     }
 
+    /// U1 (owner decision 2, 2026-12-03): `on_initialize` finalising `k`
+    /// unsolved orders, the path a minimal unsolved order takes through
+    /// `finalise_order`: the status write, the `OpenOrders` removal, the
+    /// commitment probe and the cleanup-queue push (every order carries a
+    /// commitment, the attack's own path), and the auto-close -- the escrow
+    /// refund that reaps the escrow, the `JobOrders` re-write, the slot
+    /// release from a full `ProposerOrders` index and the pruning schedule.
+    /// Maximum-size orders (a bid list and `CallbackWithPoll` with a maximum
+    /// endpoint), each from its own cold proposer, all in one expiry bucket,
+    /// measured through the whole hook so the cursor reads and the bucket
+    /// visit are inside the fit.
+    #[benchmark]
+    fn finalise_unsolved_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        // `CallbackWithPoll` needs a bid list; the miner never submits.
+        let bid_miner: T::AccountId = account("bid-miner", 0, 0);
+        register_solver_for::<T>(&bid_miner);
+        let mut proposers = Vec::new();
+        let mut order_ids = Vec::new();
+        for i in 0..k {
+            let proposer: T::AccountId = account("proposer", i, 0);
+            // Reward plus a maximum-size order's storage deposit.
+            fund_account::<T>(
+                &proposer,
+                benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+            );
+            let order_id = NextOrderId::<T>::get();
+            assert!(QuantumComputeMempool::<T>::propose_job(
+                RawOrigin::Signed(proposer.clone()).into(),
+                spec_id,
+                params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+                benchmark_reward::<T>(),
+                types::JobMode::Bid {
+                    miners: Some(bounded(vec![bid_miner.clone()])),
+                    miner_types: None,
+                },
+                types::RewardResolution::SingleBest,
+                T::MinBlockWait::get().max(One::one()),
+                T::MinBlockWait::get().max(One::one()),
+                types::ResultDelivery::CallbackWithPoll {
+                    endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
+                },
+            )
+            .is_ok());
+            full_index_containing::<T>(&proposer, order_id);
+            // A payee requirement, as a proposal with one leaves it.
+            OrderPayeeRequirements::<T>::insert(order_id, 20033);
+            // One commitment never revealed: finalisation probes the prefix
+            // and queues the order for cleanup.
+            AnswerCommitments::<T>::insert(
+                order_id,
+                account::<T::AccountId>("committer", i, 0),
+                types::AnswerCommitment {
+                    commitment: sp_core::H256::repeat_byte(i as u8),
+                    commit_block: Zero::zero(),
+                },
+            );
+            proposers.push(proposer);
+            order_ids.push(order_id);
+        }
+        // With no solution, each order expires at its hard deadline.
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(expiry_block);
+        // Measure one full bucket, not the empty buckets before it.
+        NextExpiryBucket::<T>::put(expiry_block);
+        OldestExpiryBucket::<T>::put(expiry_block);
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::on_initialize(expiry_block);
+        }
+
+        assert_eq!(
+            CommitmentCleanupCounter::<T>::get().insert,
+            u64::from(k),
+            "every finalised order is queued for cleanup"
+        );
+        let events = frame_system::Pallet::<T>::events();
+        let emitted = |event: Event<T>| {
+            let event: <T as frame_system::Config>::RuntimeEvent = event.into();
+            events.iter().any(|record| record.event == event)
+        };
+        for (&id, proposer) in order_ids.iter().zip(&proposers) {
+            let order = JobOrders::<T>::get(id).expect("order exists");
+            assert_eq!(order.status, types::OrderStatus::Closed);
+            assert_eq!(order.solution_count, 0);
+            // The four events of the unsolved path.
+            assert!(emitted(Event::<T>::OrderExpired { order_id: id }));
+            assert!(emitted(Event::<T>::EscrowReleased {
+                order_id: id,
+                escrow: QuantumComputeMempool::<T>::escrow_account(id),
+                to_proposer: order.reward,
+            }));
+            assert!(emitted(Event::<T>::RewardReclaimed {
+                order_id: id,
+                proposer: proposer.clone(),
+                amount: order.reward,
+            }));
+            assert!(emitted(Event::<T>::OrderClosed {
+                order_id: id,
+                successful: false
+            }));
+            assert!(!OpenOrders::<T>::contains_key(id));
+            assert!(
+                T::Currency::total_balance(&QuantumComputeMempool::<T>::escrow_account(id))
+                    .is_zero()
+            );
+            let index = ProposerOrders::<T>::get(proposer);
+            assert!(!index.contains(&id));
+            assert_eq!(index.len() as u32, T::MaxOrdersPerProposer::get() - 1);
+        }
+    }
+
+    /// U1: `on_initialize` pruning `k` closed unsolved orders, through the
+    /// whole hook: what pruning an unsolved order touches -- the queue entry,
+    /// the maximum-size record (a bid list and `CallbackWithPoll` with a
+    /// maximum endpoint), the deposit released to its own cold proposer, the
+    /// payee requirement, and the three empty solution, answer and payee
+    /// prefix probes. Each order reaches `Closed` through `finalise_order`'s
+    /// own auto-close.
+    #[benchmark]
+    fn prune_unsolved_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        // `CallbackWithPoll` needs a bid list; the miner never submits.
+        let bid_miner: T::AccountId = account("bid-miner", 0, 0);
+        register_solver_for::<T>(&bid_miner);
+        let mut proposers = Vec::new();
+        let mut order_ids = Vec::new();
+        for i in 0..k {
+            let proposer: T::AccountId = account("prune-proposer", i, 0);
+            fund_account::<T>(
+                &proposer,
+                benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+            );
+            let order_id = NextOrderId::<T>::get();
+            assert!(QuantumComputeMempool::<T>::propose_job(
+                RawOrigin::Signed(proposer.clone()).into(),
+                spec_id,
+                params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+                benchmark_reward::<T>(),
+                types::JobMode::Bid {
+                    miners: Some(bounded(vec![bid_miner.clone()])),
+                    miner_types: None,
+                },
+                types::RewardResolution::SingleBest,
+                T::MinBlockWait::get().max(One::one()),
+                T::MinBlockWait::get().max(One::one()),
+                types::ResultDelivery::CallbackWithPoll {
+                    endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
+                },
+            )
+            .is_ok());
+            OrderPayeeRequirements::<T>::insert(order_id, 20033);
+            proposers.push(proposer);
+            order_ids.push(order_id);
+        }
+        // Expire and auto-close every order through the hook.
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(expiry_block);
+        QuantumComputeMempool::<T>::on_initialize(expiry_block);
+        let deposits: Vec<_> = order_ids
+            .iter()
+            .map(|&id| {
+                let order = JobOrders::<T>::get(id).expect("order exists");
+                assert_eq!(order.status, types::OrderStatus::Closed);
+                OrderDeposit::<T>::get(id).expect("order deposit held")
+            })
+            .collect();
+        let now = expiry_block.saturating_add(T::OrderRetentionBlocks::get());
+        frame_system::Pallet::<T>::set_block_number(now);
+        // Nothing left to finalise; one prune bucket holds every order.
+        NextExpiryBucket::<T>::put(now.saturating_add(One::one()));
+        OldestExpiryBucket::<T>::put(now.saturating_add(One::one()));
+        if k > 0 {
+            assert_eq!(NextPruneBucket::<T>::get(), Some(now));
+        }
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::on_initialize(now);
+        }
+
+        for ((&id, proposer), deposit) in order_ids.iter().zip(&proposers).zip(&deposits) {
+            assert!(!JobOrders::<T>::contains_key(id));
+            assert!(!OrderDeposit::<T>::contains_key(id));
+            assert!(!OrderPayeeRequirements::<T>::contains_key(id));
+            assert!(T::Currency::reserved_balance(proposer).is_zero());
+            assert!(frame_system::Pallet::<T>::events()
+                .iter()
+                .any(|record| record.event
+                    == Event::<T>::OrderDepositReleased {
+                        order_id: id,
+                        proposer: proposer.clone(),
+                        amount: *deposit,
+                    }
+                    .into()));
+        }
+        assert!(!NextPruneBucket::<T>::exists());
+    }
+
     /// B5a2 (R8 on B5a): the mock's `MinBlockWait` is 1, so the suite above
     /// would not notice a setup proposing below the runtimes' minimum of 4
     /// (C3; `benchmark-preflight` and `benchmark-weights` run at 4), as a

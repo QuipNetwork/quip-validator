@@ -70,6 +70,8 @@ pub trait WeightInfo {
 	fn finalise_expired_orders(k: u32, ) -> Weight;
 	fn prune_closed_orders(k: u32, ) -> Weight;
 	fn auto_close_unsolved(k: u32, ) -> Weight;
+	fn finalise_unsolved_orders(k: u32, ) -> Weight;
+	fn prune_unsolved_orders(k: u32, ) -> Weight;
 	fn reveal_solution(n: u32, e: u32, s: u32, ) -> Weight;
 	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight;
 	fn commit_answer() -> Weight;
@@ -564,6 +566,40 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 			.saturating_add(T::DbWeight::get().writes((5_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 5206).saturating_mul(k.into()))
+	}
+	/// UNMEASURED: handwritten allowance for `on_initialize` finalising `k`
+	/// unsolved orders (U1): until measured, each is charged what a finalised
+	/// order costs today -- `finalise_expired_orders` and `auto_close_unsolved`
+	/// per order, plus the solution-pruning allowance (100 us, 4 MiB, 66 reads,
+	/// 65 writes) and the cleanup-queue push (2 reads, 2 writes) -- so nothing
+	/// is charged less before the reference machine measures it. Measured by
+	/// the `finalise_unsolved_orders` benchmark.
+	// BENCHMARK-PLACEHOLDER(U1): finalise_unsolved_orders, added by hand; regenerate (benchmark-weights job).
+	fn finalise_unsolved_orders(k: u32, ) -> Weight {
+		Weight::from_parts(15_901_000, 4982)
+			.saturating_add(Weight::from_parts(1_389_967_719, 0).saturating_mul(k.into()))
+			.saturating_add(T::DbWeight::get().reads(5_u64))
+			.saturating_add(T::DbWeight::get().reads((139_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+			.saturating_add(T::DbWeight::get().writes((141_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 7485302).saturating_mul(k.into()))
+	}
+	/// UNMEASURED: handwritten allowance for `on_initialize` pruning `k`
+	/// closed unsolved orders (U1): until measured, each is charged today's
+	/// per-order pruning maximum, componentwise the larger of the measured
+	/// `prune_closed_orders` and the hand floor (`closed_order_pruning_weight`:
+	/// 50 us base, 6 MiB proof per order), so nothing is charged less before
+	/// the reference machine measures it. Measured by the
+	/// `prune_unsolved_orders` benchmark.
+	// BENCHMARK-PLACEHOLDER(U1): prune_unsolved_orders, added by hand; regenerate (benchmark-weights job).
+	fn prune_unsolved_orders(k: u32, ) -> Weight {
+		Weight::from_parts(50_000_000, 10000)
+			.saturating_add(Weight::from_parts(683_541_841, 0).saturating_mul(k.into()))
+			.saturating_add(T::DbWeight::get().reads(3_u64))
+			.saturating_add(T::DbWeight::get().reads((101_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(T::DbWeight::get().writes((106_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 6291456).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)
@@ -1168,6 +1204,40 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 			.saturating_add(RocksDbWeight::get().writes((5_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 5206).saturating_mul(k.into()))
+	}
+	/// UNMEASURED: handwritten allowance for `on_initialize` finalising `k`
+	/// unsolved orders (U1): until measured, each is charged what a finalised
+	/// order costs today -- `finalise_expired_orders` and `auto_close_unsolved`
+	/// per order, plus the solution-pruning allowance (100 us, 4 MiB, 66 reads,
+	/// 65 writes) and the cleanup-queue push (2 reads, 2 writes) -- so nothing
+	/// is charged less before the reference machine measures it. Measured by
+	/// the `finalise_unsolved_orders` benchmark.
+	// BENCHMARK-PLACEHOLDER(U1): finalise_unsolved_orders, added by hand; regenerate (benchmark-weights job).
+	fn finalise_unsolved_orders(k: u32, ) -> Weight {
+		Weight::from_parts(15_901_000, 4982)
+			.saturating_add(Weight::from_parts(1_389_967_719, 0).saturating_mul(k.into()))
+			.saturating_add(RocksDbWeight::get().reads(5_u64))
+			.saturating_add(RocksDbWeight::get().reads((139_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
+			.saturating_add(RocksDbWeight::get().writes((141_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 7485302).saturating_mul(k.into()))
+	}
+	/// UNMEASURED: handwritten allowance for `on_initialize` pruning `k`
+	/// closed unsolved orders (U1): until measured, each is charged today's
+	/// per-order pruning maximum, componentwise the larger of the measured
+	/// `prune_closed_orders` and the hand floor (`closed_order_pruning_weight`:
+	/// 50 us base, 6 MiB proof per order), so nothing is charged less before
+	/// the reference machine measures it. Measured by the
+	/// `prune_unsolved_orders` benchmark.
+	// BENCHMARK-PLACEHOLDER(U1): prune_unsolved_orders, added by hand; regenerate (benchmark-weights job).
+	fn prune_unsolved_orders(k: u32, ) -> Weight {
+		Weight::from_parts(50_000_000, 10000)
+			.saturating_add(Weight::from_parts(683_541_841, 0).saturating_mul(k.into()))
+			.saturating_add(RocksDbWeight::get().reads(3_u64))
+			.saturating_add(RocksDbWeight::get().reads((101_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(RocksDbWeight::get().writes((106_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 6291456).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)

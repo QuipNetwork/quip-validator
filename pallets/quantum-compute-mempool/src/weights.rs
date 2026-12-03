@@ -484,6 +484,10 @@ pub trait WeightInfo {
     fn finalise_expired_orders(k: u32) -> Weight;
     fn prune_closed_orders(k: u32) -> Weight;
     fn auto_close_unsolved(k: u32) -> Weight;
+    /// U1: `on_initialize` finalising `k` unsolved orders (or orders it skips).
+    fn finalise_unsolved_orders(k: u32) -> Weight;
+    /// U1: `on_initialize` pruning `k` closed unsolved orders.
+    fn prune_unsolved_orders(k: u32) -> Weight;
     fn commit_answer() -> Weight;
     fn cleanup_commitments(n: u32) -> Weight;
     fn submit_solution_displacement(n: u32, e: u32, s: u32) -> Weight;
@@ -540,6 +544,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::auto_close_unsolved(k)
+    }
+    fn finalise_unsolved_orders(k: u32) -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::finalise_unsolved_orders(k)
+    }
+    fn prune_unsolved_orders(k: u32) -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::prune_unsolved_orders(k)
     }
     fn commit_answer() -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::commit_answer()
@@ -607,6 +617,12 @@ impl WeightInfo for () {
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <() as BenchmarkWeightInfo>::auto_close_unsolved(k)
+    }
+    fn finalise_unsolved_orders(k: u32) -> Weight {
+        <() as BenchmarkWeightInfo>::finalise_unsolved_orders(k)
+    }
+    fn prune_unsolved_orders(k: u32) -> Weight {
+        <() as BenchmarkWeightInfo>::prune_unsolved_orders(k)
     }
     fn commit_answer() -> Weight {
         <() as BenchmarkWeightInfo>::commit_answer()
