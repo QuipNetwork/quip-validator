@@ -1123,6 +1123,11 @@ mod tests {
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state::<crate::RuntimeGenesisConfig>(bytes)
                 .expect("genesis preset builds storage without panic");
+            // F1: genesis starts congestion pricing at its floor, today's fee.
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1402,6 +1407,10 @@ mod tests {
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id

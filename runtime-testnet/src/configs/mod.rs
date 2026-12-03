@@ -37,10 +37,10 @@ use frame_support::{
     },
 };
 use frame_system::limits::{BlockLength, BlockWeights};
-use pallet_transaction_payment::{ConstFeeMultiplier, FungibleAdapter, Multiplier};
+use pallet_transaction_payment::{FungibleAdapter, Multiplier, TargetedFeeAdjustment};
 use sp_runtime::{
     traits::{BlakeTwo256, ConvertInto, One, OpaqueKeys},
-    FixedU128, Perbill,
+    FixedPointNumber, FixedU128, Perbill, Perquintill,
 };
 use sp_version::RuntimeVersion;
 
@@ -383,13 +383,48 @@ impl pallet_proxy::Config for Runtime {
 // recorded proxy relationship, which is the standard pure-proxy custody flow.
 
 parameter_types! {
-    pub FeeMultiplier: Multiplier = Multiplier::one();
+    /// F1 (owner decision 1c, 2026-12-03): congestion pricing. The weight part
+    /// of every fee is multiplied by `NextFeeMultiplier`, which
+    /// `TargetedFeeAdjustment` moves each block toward keeping the Normal
+    /// class at `FeeTargetBlockFullness`: a full Normal block raises it by a
+    /// factor of 1 + 2.0002e-4 (about x17.8 a day of full blocks; the floor to
+    /// the cap in about 33 hours), an empty one lowers it by 1 - 1.9998e-4
+    /// (from the cap back to the floor in about 1.4 days idle).
+    ///
+    /// - It reads the Normal class only: filling the Operational class
+    ///   (QUI-2579) pays the multiplier but does not raise it, and a block full
+    ///   of Mandatory and Operational weight leaves it unchanged or lower.
+    /// - Only the weight part scales. The base fee and the length fee
+    ///   (`TransactionByteFee`) do not: length-bound spam stays a byte-fee
+    ///   matter.
+    /// - Revive's gas price follows it (`evm_base_fee` is 1 gwei at the floor,
+    ///   50 gwei at the cap), so an Ethereum wallet that quotes exactly
+    ///   `eth_gasPrice` can fail if the multiplier rises before inclusion (by at
+    ///   most 0.02% a block).
+    /// - The fee figures quoted in this runtime and the mempool's storage price
+    ///   ("UNIT/MB", the commit fee) are at the floor, a multiplier of 1.
+    ///
+    /// Target 50% of the Normal class (mythos): honest load below about eight
+    /// `submit_solution`s a block never raises fees; above it, honest load
+    /// pays congestion pricing too.
+    pub const FeeTargetBlockFullness: Perquintill = Perquintill::from_percent(50);
+    /// How fast the multiplier moves: 4/10,000 (owner).
+    pub FeeAdjustmentVariable: Multiplier = Multiplier::saturating_from_rational(4, 10_000);
+    /// The floor is today's multiplier, 1: fees never fall below today's, and
+    /// genesis (`NextFeeMultiplier` defaults to 1) is unchanged.
+    pub FeeMinimumMultiplier: Multiplier = Multiplier::one();
+    /// The cap, 50x (owner): bounds the eth gas price and the fee arithmetic.
+    /// At 50 a `set_code` council close (about 8.5 QUIP) still fits the
+    /// 10 QUIP float, and a quantum-pow proof (about 0.28 QUIP) stays under
+    /// the 1 QUIP block reward.
+    pub FeeMaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(50);
     /// The length fee (W3-005): a tenth of a `MICRO_UNIT` per encoded byte of
     /// an extrinsic, signature included (the owner's rate). Before it was one
     /// planck per byte (`IdentityFee`), so a block filled with bytes cost
     /// almost nothing beyond weight: one remark the size of a 3.5 MiB Normal
     /// block cost about 0.041 QUIP, now about 0.41 QUIP (0.37 of it length).
-    /// Measured on real signed extrinsics (release runtime, 2026-11-26):
+    /// Measured on real signed extrinsics (release runtime, 2026-11-26), at
+    /// the floor fee multiplier (F1: the weight parts scale with it, up to 50x):
     /// - every signed extrinsic carries about 1,700 B of hybrid H4 signature
     ///   and extensions, so it pays at least about 0.00017 QUIP for length: a
     ///   transfer is about 0.0012 QUIP (was 0.00098);
@@ -425,7 +460,13 @@ impl pallet_transaction_payment::Config for Runtime {
     type OperationalFeeMultiplier = ConstU8<5>;
     type WeightToFee = pallet_revive::evm::fees::BlockRatioFee<1, 1, Runtime, Balance>;
     type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
-    type FeeMultiplierUpdate = ConstFeeMultiplier<FeeMultiplier>;
+    type FeeMultiplierUpdate = TargetedFeeAdjustment<
+        Self,
+        FeeTargetBlockFullness,
+        FeeAdjustmentVariable,
+        FeeMinimumMultiplier,
+        FeeMaximumMultiplier,
+    >;
     type WeightInfo = pallet_transaction_payment::weights::SubstrateWeight<Runtime>;
 }
 
@@ -1855,6 +1896,159 @@ mod xqvm_weights {
             "MaxStepLimit {} cannot run the largest chain setup (about 1.62M steps)",
             MaxStepLimit::get()
         );
+    }
+}
+
+/// F1 (owner decision 1c): congestion pricing through `TargetedFeeAdjustment`.
+#[cfg(test)]
+mod fee_multiplier {
+    use super::*;
+    use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+    use sp_runtime::traits::Convert;
+
+    type Update = <Runtime as pallet_transaction_payment::Config>::FeeMultiplierUpdate;
+
+    fn ext() -> sp_io::TestExternalities {
+        use sp_runtime::BuildStorage;
+        let mut ext = sp_io::TestExternalities::new(
+            crate::RuntimeGenesisConfig::default()
+                .build_storage()
+                .unwrap(),
+        );
+        ext.execute_with(|| crate::System::set_block_number(1));
+        ext
+    }
+
+    fn normal_max() -> Weight {
+        RuntimeBlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+    }
+
+    /// The next multiplier after a block whose classes consumed `normal`,
+    /// `operational` and `mandatory`.
+    fn next(
+        previous: Multiplier,
+        normal: Weight,
+        operational: Weight,
+        mandatory: Weight,
+    ) -> Multiplier {
+        frame_system::BlockWeight::<Runtime>::mutate(|consumed| {
+            consumed.set(normal, DispatchClass::Normal);
+            consumed.set(operational, DispatchClass::Operational);
+            consumed.set(mandatory, DispatchClass::Mandatory);
+        });
+        Update::convert(previous)
+    }
+
+    fn ratio(after: Multiplier, before: Multiplier) -> f64 {
+        after.to_float() / before.to_float()
+    }
+
+    /// A full Normal block raises the multiplier by 1 + v/2 + (v/2)^2/2 =
+    /// 1 + 2.0002e-4, an empty one lowers it by 1 - 1.9998e-4 (v = 4e-4,
+    /// target 50%).
+    #[test]
+    fn full_normal_blocks_raise_the_multiplier_and_empty_ones_lower_it() {
+        ext().execute_with(|| {
+            let start = Multiplier::saturating_from_integer(2);
+            let up = ratio(
+                next(start, normal_max(), Weight::zero(), Weight::zero()),
+                start,
+            );
+            assert!((up - (1.0 + 2.0002e-4)).abs() < 1e-9, "full block: x{up}");
+            let down = ratio(
+                next(start, Weight::zero(), Weight::zero(), Weight::zero()),
+                start,
+            );
+            assert!(
+                (down - (1.0 - 1.9998e-4)).abs() < 1e-9,
+                "empty block: x{down}"
+            );
+            // At the target it holds.
+            let held = next(start, normal_max() / 2, Weight::zero(), Weight::zero());
+            assert!((ratio(held, start) - 1.0).abs() < 1e-9);
+        });
+    }
+
+    /// Never below 1 (today's fee), never above 50.
+    #[test]
+    fn the_multiplier_stays_between_one_and_fifty() {
+        ext().execute_with(|| {
+            let one = Multiplier::one();
+            let cap = FeeMaximumMultiplier::get();
+            assert_eq!(cap, Multiplier::saturating_from_integer(50));
+            assert_eq!(
+                next(one, Weight::zero(), Weight::zero(), Weight::zero()),
+                one
+            );
+            assert_eq!(next(cap, normal_max(), Weight::zero(), Weight::zero()), cap);
+            // A day and a half of full blocks reaches the cap and stops there.
+            let mut m = one;
+            for _ in 0..21_600 {
+                m = next(m, normal_max(), Weight::zero(), Weight::zero());
+            }
+            assert_eq!(m, cap);
+            for _ in 0..28_800 {
+                m = next(m, Weight::zero(), Weight::zero(), Weight::zero());
+            }
+            assert_eq!(m, one);
+        });
+    }
+
+    /// mythos: only the Normal class moves it. A block full of Operational and
+    /// Mandatory weight leaves the multiplier unchanged or lower.
+    #[test]
+    fn operational_and_mandatory_weight_do_not_raise_the_multiplier() {
+        ext().execute_with(|| {
+            let start = Multiplier::saturating_from_integer(2);
+            let max_block = RuntimeBlockWeights::get().max_block;
+            let after = next(start, Weight::zero(), max_block, max_block);
+            assert!(after <= start, "{after:?} > {start:?}");
+        });
+    }
+
+    /// The weight part of a commit's fee scales with the multiplier; the base
+    /// fee and the length fee do not.
+    #[test]
+    fn only_the_weight_part_of_a_fee_scales() {
+        ext().execute_with(|| {
+            let call = crate::RuntimeCall::QuantumComputeMempool(
+                pallet_quantum_compute_mempool::Call::commit_answer {
+                    order_id: 0,
+                    commitment: sp_core::H256::zero(),
+                },
+            );
+            let info = call.get_dispatch_info();
+            let fee_at = |m: u32| {
+                pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                    Multiplier::saturating_from_integer(m),
+                );
+                crate::TransactionPayment::compute_fee_details(200, &info, 0)
+                    .inclusion_fee
+                    .expect("a signed call pays an inclusion fee")
+            };
+            let (floor, capped) = (fee_at(1), fee_at(50));
+            assert_eq!(capped.base_fee, floor.base_fee);
+            assert_eq!(capped.len_fee, floor.len_fee);
+            assert!(floor.adjusted_weight_fee > 0);
+            assert_eq!(capped.adjusted_weight_fee, 50 * floor.adjusted_weight_fee);
+        });
+    }
+
+    /// Revive's gas price follows the multiplier: 1 gwei at the floor, 50 at
+    /// the cap.
+    #[test]
+    fn the_eth_gas_price_follows_the_multiplier() {
+        ext().execute_with(|| {
+            let gwei = sp_core::U256::from(1_000_000_000u64);
+            assert_eq!(crate::Revive::evm_base_fee(), gwei);
+            pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                FeeMaximumMultiplier::get(),
+            );
+            assert_eq!(crate::Revive::evm_base_fee(), gwei * 50);
+        });
     }
 }
 

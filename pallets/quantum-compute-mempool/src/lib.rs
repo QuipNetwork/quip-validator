@@ -43,9 +43,11 @@
 //!    eight minimal unsolved orders a block force the worst `on_initialize`
 //!    (four already push the drain below the inflow), and a block whose
 //!    Normal class is full then drains about 921, so the backlog grows by at
-//!    most about 601 entries a block. Its storage is fee-priced: roughly 21
-//!    UNIT/MB, or about 11 UNIT/MB (8.3 of it commit fees) if the attacker
-//!    also fills the Operational class, which stops the cleanup (QUI-2579).
+//!    most about 601 entries a block. Its storage is fee-priced, at the floor
+//!    fee multiplier: roughly 21 UNIT/MB, or about 11 UNIT/MB (8.3 of it
+//!    commit fees) if the attacker also fills the Operational class, which
+//!    stops the cleanup (QUI-2579). Sustained spam in the Normal class raises
+//!    the weight part of every fee (F1, up to 50x); Operational fill does not.
 //!    The backlog drains once the spam stops. An ordinary block drains about
 //!    1,960: that is capacity under
 //!    normal load, not protection against spam. The exceptions are listed on
@@ -2698,11 +2700,13 @@ pub mod pallet {
         ///     and the era's two election-snapshot blocks. The backlog then
         ///     grows by at most about 601 entries a block (eight orders a block
         ///     in steady state drain 923 against an inflow of 1,507; the worst
-        ///     also needs a lagging cursor). Its storage is fee-priced:
-        ///     roughly 21 UNIT/MB, or about 11 UNIT/MB (8.3 of it commit
-        ///     fees) if the attacker also fills the Operational class, which
-        ///     stops the cleanup (QUI-2579). The backlog drains once the spam
-        ///     stops.
+        ///     also needs a lagging cursor). Its storage is fee-priced, at
+        ///     the floor fee multiplier: roughly 21 UNIT/MB, or about 11
+        ///     UNIT/MB (8.3 of it commit fees) if the attacker also fills the
+        ///     Operational class, which stops the cleanup (QUI-2579).
+        ///     Sustained spam in the Normal class raises the weight part of
+        ///     every fee (F1, up to 50x); Operational fill does not. The
+        ///     backlog drains once the spam stops.
         ///   - **Normal load.** An ordinary block drains about 1,960, more than
         ///     it admits. That is capacity under normal load, never protection
         ///     against spam.
