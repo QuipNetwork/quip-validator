@@ -445,6 +445,35 @@ fn fill_proposer_index<T: Config>(proposer: &T::AccountId, order_id: u64) {
 /// A full `ProposerOrders` index for `proposer` that contains `order_id`; the
 /// fillers count down from `u64::MAX`, so they never name a real order. A slot
 /// release then scans the whole bound.
+/// A bid allow-list at its bounds, so an order's record is maximum-size
+/// (architect R4 on U1a): `MaxBidMiners` distinct accounts with `first`
+/// among them, and `miner_types` at its bound of 8. Benches set it after
+/// proposing, as the claim setup rotates its allow-list.
+fn full_bid_mode<T: Config>(first: &T::AccountId) -> JobModeOf<T> {
+    let mut miners = vec![first.clone()];
+    miners.extend((1..T::MaxBidMiners::get()).map(|i| account::<T::AccountId>("bid-miner", i, 0)));
+    let miner_types = vec![
+        types::MinerType::Cpu,
+        types::MinerType::Gpu,
+        types::MinerType::QpuDwave,
+        types::MinerType::QpuIbm,
+        types::MinerType::QpuIonq,
+        types::MinerType::QpuPasqal,
+        types::MinerType::Asic,
+        types::MinerType::Cpu,
+    ];
+    let mode = types::JobMode::Bid {
+        miners: Some(bounded(miners)),
+        miner_types: Some(bounded(miner_types)),
+    };
+    assert_eq!(
+        codec::Encode::encoded_size(&mode),
+        <JobModeOf<T> as codec::MaxEncodedLen>::max_encoded_len(),
+        "the bid allow-list is at its bounds"
+    );
+    mode
+}
+
 fn full_index_containing<T: Config>(proposer: &T::AccountId, order_id: u64) {
     let mut ids = vec![order_id];
     let mut filler = u64::MAX;
@@ -1473,14 +1502,15 @@ mod benchmarks {
     /// commitment, the attack's own path), and the auto-close -- the escrow
     /// refund that reaps the escrow, the `JobOrders` re-write, the slot
     /// release from a full `ProposerOrders` index and the pruning schedule.
-    /// Maximum-size orders (a bid list and `CallbackWithPoll` with a maximum
-    /// endpoint), each from its own cold proposer, all in one expiry bucket,
-    /// measured through the whole hook so the cursor reads and the bucket
-    /// visit are inside the fit.
+    /// Maximum-size orders (a full bid allow-list and `CallbackWithPoll` with
+    /// a maximum endpoint), each from its own cold proposer, all in one expiry
+    /// bucket, measured through the whole hook so the cursor reads and the
+    /// bucket visit are inside the fit.
     #[benchmark]
     fn finalise_unsolved_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
         let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
-        // `CallbackWithPoll` needs a bid list; the miner never submits.
+        // `CallbackWithPoll` needs a bid list; the miner never submits, and
+        // the list is filled to its bounds after proposing.
         let bid_miner: T::AccountId = account("bid-miner", 0, 0);
         register_solver_for::<T>(&bid_miner);
         let mut proposers = Vec::new();
@@ -1510,6 +1540,10 @@ mod benchmarks {
                 },
             )
             .is_ok());
+            JobOrders::<T>::mutate(order_id, |maybe_order| {
+                maybe_order.as_mut().expect("benchmark order exists").mode =
+                    full_bid_mode::<T>(&bid_miner);
+            });
             full_index_containing::<T>(&proposer, order_id);
             // A payee requirement, as a proposal with one leaves it.
             OrderPayeeRequirements::<T>::insert(order_id, 20033);
@@ -1582,15 +1616,16 @@ mod benchmarks {
 
     /// U1: `on_initialize` pruning `k` closed unsolved orders, through the
     /// whole hook: what pruning an unsolved order touches -- the queue entry,
-    /// the maximum-size record (a bid list and `CallbackWithPoll` with a
-    /// maximum endpoint), the deposit released to its own cold proposer, the
-    /// payee requirement, and the three empty solution, answer and payee
-    /// prefix probes. Each order reaches `Closed` through `finalise_order`'s
+    /// the maximum-size record (a full bid allow-list and `CallbackWithPoll`
+    /// with a maximum endpoint), the deposit released to its own cold
+    /// proposer, the payee requirement, and the three empty solution, answer
+    /// and payee prefix probes. Each order reaches `Closed` through `finalise_order`'s
     /// own auto-close.
     #[benchmark]
     fn prune_unsolved_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
         let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
-        // `CallbackWithPoll` needs a bid list; the miner never submits.
+        // `CallbackWithPoll` needs a bid list; the miner never submits, and
+        // the list is filled to its bounds after proposing.
         let bid_miner: T::AccountId = account("bid-miner", 0, 0);
         register_solver_for::<T>(&bid_miner);
         let mut proposers = Vec::new();
@@ -1619,6 +1654,10 @@ mod benchmarks {
                 },
             )
             .is_ok());
+            JobOrders::<T>::mutate(order_id, |maybe_order| {
+                maybe_order.as_mut().expect("benchmark order exists").mode =
+                    full_bid_mode::<T>(&bid_miner);
+            });
             OrderPayeeRequirements::<T>::insert(order_id, 20033);
             proposers.push(proposer);
             order_ids.push(order_id);
