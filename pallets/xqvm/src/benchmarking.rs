@@ -260,7 +260,7 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
     bytes
 }
 
-use crate::lookup_chain::{chain_columns, chain_size, coprime_step, ChainShape};
+use crate::lookup_chain::{chain_columns, chain_size, coprime_step, energy_shape, ChainShape};
 
 /// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
 /// under the VM's memory cap, then walk `links` links of it, fully unrolled.
@@ -370,6 +370,56 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             b.emit_push(0);
             for _ in 0..links {
                 b.emit(I::VecGet { reg: s0 });
+            }
+        }
+        ChainShape::VectorWrite => {
+            // A zeroed vec, then writes at independent pseudo-random indices.
+            b.emit(I::VecI { reg: s0 });
+            b.emit_push(0).emit_push(n).emit(I::Range {});
+            b.emit_push(0).emit(I::VecPush { reg: s0 });
+            b.emit(I::Next {});
+            let a = coprime_step(n, n / 3 + 1);
+            for link in 0..i64::from(links) {
+                b.emit_push(link * a % n).emit_push(1);
+                b.emit(I::VecSet { reg: s0 });
+            }
+        }
+        ChainShape::SampleWrite | ChainShape::SampleAdd => {
+            // An integer sample whose domain fits any number of `+1`s the
+            // chain can make at one index.
+            b.emit_push(n).emit_push(1 << 20).emit(I::Xsmx { reg: s0 });
+            let a = coprime_step(n, n / 3 + 1);
+            for link in 0..i64::from(links) {
+                b.emit_push(link * a % n).emit_push(1);
+                b.emit(match shape {
+                    ChainShape::SampleWrite => I::SetLine { reg: s0 },
+                    _ => I::AddLine { reg: s0 },
+                });
+            }
+        }
+        ChainShape::EnergyScattered => {
+            // Terms `(t, q + (t * a mod (n - q)))`: `i` ascends, `j` scatters.
+            let (n, q) = energy_shape(max_memory);
+            let a = coprime_step(n - q, (n - q) / 3 + 1);
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            b.emit_push(0).emit_push(q).emit(I::Range {});
+            b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
+            b.emit(I::Load { reg: s1 })
+                .emit_push(a)
+                .emit(I::Mul {})
+                .emit_push(n - q)
+                .emit(I::Modulo {})
+                .emit_push(q)
+                .emit(I::Add {});
+            b.emit_push(1).emit(I::SetQuad { reg: s0 });
+            b.emit(I::Next {});
+            b.emit_push(n).emit(I::Bsmx { reg: R(2) });
+            for _ in 0..links {
+                b.emit(I::Energy {
+                    model: s0,
+                    sample: R(2),
+                });
+                b.emit(I::Pop {});
             }
         }
     }
@@ -561,6 +611,46 @@ mod benchmarks {
         #[block]
         {
             execute_chain::<T>(ChainShape::ColumnScanWide, c);
+        }
+    }
+
+    /// `PUSH i; PUSH 1; VECSET` at independent pseudo-random indices of the
+    /// largest `vec<int>` under the VM memory cap (6 steps a link).
+    #[benchmark]
+    fn execute_vecset_scattered(c: Linear<0, 4_096>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::VectorWrite, c);
+        }
+    }
+
+    /// `PUSH i; PUSH 1; SETLINE` at independent pseudo-random indices of the
+    /// largest integer sample under the VM memory cap (6 steps a link).
+    #[benchmark]
+    fn execute_sample_setline_scattered(c: Linear<0, 4_096>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::SampleWrite, c);
+        }
+    }
+
+    /// As `execute_sample_setline_scattered`, with `ADDLINE`.
+    #[benchmark]
+    fn execute_sample_addline_scattered(c: Linear<0, 4_096>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::SampleAdd, c);
+        }
+    }
+
+    /// `ENERGY; POP` over a model of only quadratic terms whose `j`s scatter
+    /// across a sample, the two splitting the VM memory cap (28,664 variables
+    /// and 9,554 terms at 1 MiB): `c` evaluations.
+    #[benchmark]
+    fn execute_energy_scattered(c: Linear<0, 64>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::EnergyScattered, c);
         }
     }
 

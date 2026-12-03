@@ -1899,7 +1899,7 @@ mod xqvm_weights {
         ] {
             // A fit that failed and returned 0 must not pass as cheap (mythos).
             assert!(measured > 0, "{shape:?}: no measured slope");
-            let others = chain_non_lookup_ops(shape);
+            let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
             let steps = chain_steps_per_link(shape, MaxVmMemory::get()) - others;
             let lookup = measured.saturating_sub(step.saturating_mul(others));
             let priced = per_step.saturating_mul(steps);

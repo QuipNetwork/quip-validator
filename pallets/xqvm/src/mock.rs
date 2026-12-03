@@ -128,6 +128,18 @@ impl crate::WeightInfo for TestXqvmWeights {
     fn execute_vecget_chain(c: u32) -> Weight {
         <() as crate::WeightInfo>::execute_vecget_chain(c)
     }
+    fn execute_vecset_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_vecset_scattered(c)
+    }
+    fn execute_sample_setline_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_setline_scattered(c)
+    }
+    fn execute_sample_addline_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_addline_scattered(c)
+    }
+    fn execute_energy_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_energy_scattered(c)
+    }
 }
 
 /// Balance every test account starts with. Comfortably above the largest

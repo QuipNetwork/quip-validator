@@ -23,6 +23,17 @@ pub enum ChainShape {
     IntegerSample,
     /// `VECGET` on a `vec<int>`: a vec index per link.
     Vector,
+    /// `PUSH i; PUSH v; VECSET` on a `vec<int>` at independent pseudo-random
+    /// indices: an indexed write per link.
+    VectorWrite,
+    /// `PUSH i; PUSH v; SETLINE` on an integer sample at independent
+    /// pseudo-random indices: an indexed write per link.
+    SampleWrite,
+    /// As `SampleWrite` with `ADDLINE`, a separate read-modify-write path.
+    SampleAdd,
+    /// `ENERGY; POP` over a model of only quadratic terms whose `j`s scatter
+    /// across a sample at the cap: every term reads the sample twice.
+    EnergyScattered,
 }
 
 /// Columns of the `ColumnScan` grid: consecutive cells of a column are this
@@ -52,8 +63,28 @@ pub fn chain_columns(shape: ChainShape, max_memory: u64) -> i64 {
 /// memory cap at `bytes` each, leaving the rest to the registers, the stack
 /// and allocator rounding.
 fn chain_entries(max_memory: u64, bytes: u64) -> i64 {
-    let budget = (max_memory / 8).saturating_mul(7).saturating_sub(256);
-    i64::try_from(budget / bytes).unwrap_or(i64::MAX).max(2)
+    i64::try_from(chain_budget(max_memory) / bytes)
+        .unwrap_or(i64::MAX)
+        .max(2)
+}
+
+/// Seven eighths of the VM's memory cap, less a small reserve.
+fn chain_budget(max_memory: u64) -> u64 {
+    (max_memory / 8).saturating_mul(7).saturating_sub(256)
+}
+
+/// `EnergyScattered`'s shape under `max_memory`: the model's (and the
+/// sample's) variable count `n`, and its quadratic term count `q`. The
+/// variables and the sample take half the budget (16 B a variable), the
+/// terms the other half (48 B each). Each term is `(t, q + (t * a mod (n -
+/// q)))` for `t < q`, so `i` ascends and `j` scatters over the variables
+/// above them, and `q < n`.
+pub fn energy_shape(max_memory: u64) -> (i64, i64) {
+    let budget = chain_budget(max_memory);
+    let n = i64::try_from(budget / 32).unwrap_or(i64::MAX).max(4);
+    let half = budget.saturating_sub(16 * n as u64);
+    let q = i64::try_from(half / 48).unwrap_or(i64::MAX).clamp(1, n - 1);
+    (n, q)
 }
 
 /// The smallest step `>= from` coprime to `n`, so `x -> x * step mod n` and
@@ -86,14 +117,19 @@ pub fn chain_size(shape: ChainShape, max_memory: u64) -> i64 {
         // One 8 B assignment each.
         ChainShape::IntegerSample => chain_entries(max_memory, 8),
         // 16 B a `VECPUSH`, at most 65,536 elements: 57,328 at 1 MiB.
-        ChainShape::Vector => chain_entries(max_memory, 16).min(65_536),
+        ChainShape::Vector | ChainShape::VectorWrite => chain_entries(max_memory, 16).min(65_536),
+        // One 8 B assignment each.
+        ChainShape::SampleWrite | ChainShape::SampleAdd => chain_entries(max_memory, 8),
+        // The model's and the sample's variable count.
+        ChainShape::EnergyScattered => energy_shape(max_memory).0,
     }
 }
 
 /// Steps the VM charges per link of `shape`'s chain under `max_memory`.
 pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
     use xqvm::metering::{
-        BASE_STEPS, GRID_CELL_STEPS, MODEL_LOOKUP_STEPS, MODEL_QUAD_LOOKUP_STEPS, VEC_LOOKUP_STEPS,
+        BASE_STEPS, GRID_CELL_STEPS, MODEL_LOOKUP_STEPS, MODEL_QUAD_LOOKUP_STEPS,
+        MODEL_QUAD_TERM_STEPS, SAMPLE_COPY_STEPS, VEC_LOOKUP_STEPS, VEC_WRITE_STEPS,
     };
     match shape {
         ChainShape::ModelLine => BASE_STEPS + MODEL_LOOKUP_STEPS,
@@ -103,28 +139,46 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
             3 * BASE_STEPS + rows * GRID_CELL_STEPS
         }
         ChainShape::IntegerSample | ChainShape::Vector => BASE_STEPS + VEC_LOOKUP_STEPS,
+        ChainShape::VectorWrite | ChainShape::SampleWrite | ChainShape::SampleAdd => {
+            3 * BASE_STEPS + VEC_WRITE_STEPS
+        }
+        ChainShape::EnergyScattered => {
+            let (n, q) = energy_shape(max_memory);
+            2 * BASE_STEPS + n as u64 * SAMPLE_COPY_STEPS + q as u64 * MODEL_QUAD_TERM_STEPS
+        }
     }
 }
 
 /// The one-step opcodes in a link besides the lookup itself (claude R8 on
 /// W8): the `PUSH j` before `GETQUAD`, the `PUSH col` and `POP` around
-/// `COLSUM`. Each costs about one `execute_step` step and charges one step,
-/// so the runtime's guard takes them out before holding the lookup to its own
-/// steps.
-pub fn chain_non_lookup_ops(shape: ChainShape) -> u64 {
+/// `COLSUM`, the two `PUSH`es before a write. Each costs about one
+/// `execute_step` step and charges one step, so the runtime's guard takes
+/// them out before holding the lookup to its own steps. For `ENERGY` the
+/// lookups are its quadratic terms: its dispatch, its sequential read of the
+/// sample (one step an element) and the `POP` are the rest.
+pub fn chain_non_lookup_ops(shape: ChainShape, max_memory: u64) -> u64 {
     match shape {
         ChainShape::ModelQuad => 1,
-        ChainShape::ColumnScan | ChainShape::ColumnScanWide => 2,
+        ChainShape::ColumnScan
+        | ChainShape::ColumnScanWide
+        | ChainShape::VectorWrite
+        | ChainShape::SampleWrite
+        | ChainShape::SampleAdd => 2,
         ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 0,
+        ChainShape::EnergyScattered => 2 + energy_shape(max_memory).0 as u64,
     }
 }
 
 /// Every shape, in benchmark order.
-pub const ALL_SHAPES: [ChainShape; 6] = [
+pub const ALL_SHAPES: [ChainShape; 10] = [
     ChainShape::ModelLine,
     ChainShape::ModelQuad,
     ChainShape::ColumnScan,
     ChainShape::ColumnScanWide,
     ChainShape::IntegerSample,
     ChainShape::Vector,
+    ChainShape::VectorWrite,
+    ChainShape::SampleWrite,
+    ChainShape::SampleAdd,
+    ChainShape::EnergyScattered,
 ];
