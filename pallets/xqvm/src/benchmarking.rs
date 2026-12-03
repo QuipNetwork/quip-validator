@@ -261,7 +261,8 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
 }
 
 use crate::lookup_chain::{
-    chain_columns, chain_size, coprime_step, energy_shape, scatter_index, scatter_step, ChainShape,
+    chain_columns, chain_size, coprime_step, energy_shape, energy_sparse_shape, scatter_index,
+    scatter_step, ChainShape,
 };
 
 /// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
@@ -414,6 +415,35 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
                 .emit_push(n - q)
                 .emit(I::Modulo {})
                 .emit_push(q)
+                .emit(I::Add {});
+            b.emit_push(1).emit(I::SetQuad { reg: s0 });
+            b.emit(I::Next {});
+            b.emit_push(n).emit(I::Bsmx { reg: R(2) });
+            for _ in 0..links {
+                b.emit(I::Energy {
+                    model: s0,
+                    sample: R(2),
+                });
+                b.emit(I::Pop {});
+            }
+        }
+        ChainShape::EnergySparse => {
+            // Terms `(t * g, q * g + scatter_index(q * g, t))`: the `i`s
+            // 128 B apart, the `j`s scattered over the upper half.
+            let (n, q) = energy_sparse_shape(max_memory);
+            let g = crate::lookup_chain::ENERGY_SPARSE_GAP;
+            let low = q * g;
+            let a = scatter_step(n - low);
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            b.emit_push(0).emit_push(q).emit(I::Range {});
+            b.emit(I::LVal { reg: s1 });
+            b.emit(I::Load { reg: s1 }).emit_push(g).emit(I::Mul {});
+            b.emit(I::Load { reg: s1 })
+                .emit_push(a)
+                .emit(I::Mul {})
+                .emit_push(n - low)
+                .emit(I::Modulo {})
+                .emit_push(low)
                 .emit(I::Add {});
             b.emit_push(1).emit(I::SetQuad { reg: s0 });
             b.emit(I::Next {});
@@ -655,6 +685,18 @@ mod benchmarks {
         #[block]
         {
             execute_chain::<T>(ChainShape::EnergyScattered, c);
+        }
+    }
+
+    /// `ENERGY; POP` over a model of only quadratic terms whose `i`s are 16
+    /// variables (128 B of sample) apart and whose `j`s scatter over as many
+    /// variables above them, so both reads of a term miss (kimi R8): 52,384
+    /// variables and 1,637 terms at 1 MiB, `c` evaluations.
+    #[benchmark]
+    fn execute_energy_sparse(c: Linear<0, 64>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::EnergySparse, c);
         }
     }
 

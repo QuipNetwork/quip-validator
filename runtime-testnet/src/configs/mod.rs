@@ -1911,6 +1911,7 @@ mod xqvm_weights {
                 ChainShape::EnergyScattered,
                 slope(W::execute_energy_scattered),
             ),
+            (ChainShape::EnergySparse, slope(W::execute_energy_sparse)),
         ] {
             // A fit that failed and returned 0 must not pass as cheap (mythos).
             assert!(measured > 0, "{shape:?}: no measured slope");

@@ -32,9 +32,19 @@ pub enum ChainShape {
     /// As `SampleWrite` with `ADDLINE`, a separate read-modify-write path.
     SampleAdd,
     /// `ENERGY; POP` over a model of only quadratic terms whose `j`s scatter
-    /// across a sample at the cap: every term reads the sample twice.
+    /// across a sample at the cap: every term reads the sample twice. Its
+    /// `i`s are dense (`i = t`), so their reads sweep forward: the most terms.
     EnergyScattered,
+    /// As `EnergyScattered` with both reads of a term scattered (kimi R8 on
+    /// W8): the `i`s `ENERGY_SPARSE_GAP` (16) variables apart, 128 B of
+    /// sample, and the `j`s scattered over as many variables above them. Fewer
+    /// terms (1,637 against 9,554 at 1 MiB), each one dearer.
+    EnergySparse,
 }
+
+/// The gap between consecutive `i`s of `EnergySparse`: 16 sample values of
+/// 8 B, 128 B, two cache lines.
+pub const ENERGY_SPARSE_GAP: i64 = 16;
 
 /// Columns of the `ColumnScan` grid: consecutive cells of a column are this
 /// many keys apart, past one `BTreeMap` node's eleven, so a column walk does
@@ -105,6 +115,24 @@ pub(crate) fn coprime_step(n: i64, from: i64) -> i64 {
     step
 }
 
+/// `EnergySparse`'s shape under `max_memory`: the variable count `n` and the
+/// quadratic term count `q`. Term `t` is `(t * ENERGY_SPARSE_GAP, q *
+/// ENERGY_SPARSE_GAP + scatter_index(r, t))` with `r = n - q *
+/// ENERGY_SPARSE_GAP`: the `i`s spread over the lower half of the variables
+/// and the `j`s scatter over the upper half, so no `j` is an `i` and every
+/// `j > i`, which a quadratic key needs to keep `i` first (keys are stored
+/// with `i <= j`, and `ENERGY` walks them in key order). Each variable costs
+/// 16 B (model and sample), each term 48 B, and the halves are equal (`r = q
+/// * ENERGY_SPARSE_GAP`), so a term takes `2 * 16 * 16 + 48 = 560` B of the
+/// budget: `q = 1,637` and `n = 52,384` at 1 MiB.
+pub fn energy_sparse_shape(max_memory: u64) -> (i64, i64) {
+    let per_term = 2 * ENERGY_SPARSE_GAP as u64 * 16 + 48;
+    let q = i64::try_from(chain_budget(max_memory) / per_term)
+        .unwrap_or(i64::MAX)
+        .max(1);
+    (2 * ENERGY_SPARSE_GAP * q, q)
+}
+
 /// The step every scattered visit order takes over `m` entries (W8h,
 /// architect R4): `round(m * 0.6180339887)`, the golden-ratio fraction of
 /// `m`, moved up to the next value coprime to `m` so `k -> k * step mod m`
@@ -154,6 +182,7 @@ pub fn chain_size(shape: ChainShape, max_memory: u64) -> i64 {
         ChainShape::SampleWrite | ChainShape::SampleAdd => chain_entries(max_memory, 8),
         // The model's and the sample's variable count.
         ChainShape::EnergyScattered => energy_shape(max_memory).0,
+        ChainShape::EnergySparse => energy_sparse_shape(max_memory).0,
     }
 }
 
@@ -174,8 +203,11 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
         ChainShape::VectorWrite | ChainShape::SampleWrite | ChainShape::SampleAdd => {
             3 * BASE_STEPS + VEC_WRITE_STEPS
         }
-        ChainShape::EnergyScattered => {
-            let (n, q) = energy_shape(max_memory);
+        ChainShape::EnergyScattered | ChainShape::EnergySparse => {
+            let (n, q) = match shape {
+                ChainShape::EnergySparse => energy_sparse_shape(max_memory),
+                _ => energy_shape(max_memory),
+            };
             2 * BASE_STEPS + n as u64 * SAMPLE_COPY_STEPS + q as u64 * MODEL_QUAD_TERM_STEPS
         }
     }
@@ -198,11 +230,12 @@ pub fn chain_non_lookup_ops(shape: ChainShape, max_memory: u64) -> u64 {
         | ChainShape::SampleAdd => 2,
         ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 0,
         ChainShape::EnergyScattered => 2 + energy_shape(max_memory).0 as u64,
+        ChainShape::EnergySparse => 2 + energy_sparse_shape(max_memory).0 as u64,
     }
 }
 
 /// Every shape, in benchmark order.
-pub const ALL_SHAPES: [ChainShape; 10] = [
+pub const ALL_SHAPES: [ChainShape; 11] = [
     ChainShape::ModelLine,
     ChainShape::ModelQuad,
     ChainShape::ColumnScan,
@@ -213,98 +246,111 @@ pub const ALL_SHAPES: [ChainShape; 10] = [
     ChainShape::SampleWrite,
     ChainShape::SampleAdd,
     ChainShape::EnergyScattered,
+    ChainShape::EnergySparse,
 ];
 
 #[cfg(all(test, feature = "runtime-benchmarks"))]
 mod tests {
     use super::*;
 
-    /// The scattered visits of `shape`'s measured part under `max_memory`,
-    /// as `build_chain_program` makes them: the modulus `m` and the offset
-    /// added to `scatter_index(m, k)`. `None` for the column scans, which walk
-    /// a column at a fixed stride by design and are priced as grid cells.
-    fn scatter_domain(shape: ChainShape, max_memory: u64) -> Option<(i64, i64)> {
+    /// The largest index distance two visits can be apart and still share a
+    /// 128 B cache-line pair, plus one, for an 8 B value: a sample's
+    /// assignment, or a `vec<int>` value (`Vec<i64>`; the 16 B
+    /// `VEC_ELEMENT_BYTES` is the memory charge, not the access width).
+    const VALUE_DISTANCE: i64 = 16;
+
+    /// The least key distance that puts two model keys in different
+    /// `BTreeMap` leaves. A node holds at most `2 * B - 1 = 11` keys (`B =
+    /// 6`). Every key in `0..m` is present (the fill writes them all;
+    /// `ModelQuad`'s keys `(k, n - 1)` rank by `k`), so a leaf holds a run of
+    /// at most 11 consecutive keys, and two keys 11 or more apart are never
+    /// in one leaf. Leaves are separate allocations, made in the fill's
+    /// scattered insertion order, so their addresses are unrelated to their
+    /// keys.
+    const KEY_DISTANCE: i64 = 11;
+
+    /// The visits of `shape`'s measured part under `max_memory`, as
+    /// `build_chain_program` makes them, at most `count` of each sequence,
+    /// with the least distance each must keep: `(label, visits, distance)`.
+    /// Empty for the column scans, which walk a column at a fixed stride by
+    /// design and are priced as grid cells.
+    fn visit_sequences(
+        shape: ChainShape,
+        max_memory: u64,
+        count: i64,
+    ) -> Vec<(&'static str, Vec<i64>, i64)> {
+        let walk = |m: i64, offset: i64, visits: i64| -> Vec<i64> {
+            (0..visits.min(count))
+                .map(|k| offset + scatter_index(m, k))
+                .collect()
+        };
         let n = chain_size(shape, max_memory);
         match shape {
-            ChainShape::ModelLine
-            | ChainShape::IntegerSample
+            ChainShape::ModelLine => vec![("key", walk(n, 0, n), KEY_DISTANCE)],
+            // Pairs `(k, n - 1)` for `k < n - 1`, walked by `k`.
+            ChainShape::ModelQuad => vec![("key", walk(n - 1, 0, n - 1), KEY_DISTANCE)],
+            ChainShape::IntegerSample
             | ChainShape::Vector
             | ChainShape::VectorWrite
             | ChainShape::SampleWrite
-            | ChainShape::SampleAdd => Some((n, 0)),
-            // Pairs `(k, n - 1)` for `k < n - 1`, walked by `k`.
-            ChainShape::ModelQuad => Some((n - 1, 0)),
-            // `ENERGY` reads its terms in key order, `t` ascending; term `t`'s
-            // `j` is `q + scatter_index(n - q, t)`.
+            | ChainShape::SampleAdd => vec![("index", walk(n, 0, n), VALUE_DISTANCE)],
+            // `ENERGY` reads its terms in key order, `t` ascending; term `t`
+            // reads the sample at `i = t` (a forward sweep, by design) and at
+            // `j = q + scatter_index(n - q, t)`.
             ChainShape::EnergyScattered => {
                 let (n, q) = energy_shape(max_memory);
-                Some((n - q, q))
+                vec![("j", walk(n - q, q, q), VALUE_DISTANCE)]
             }
-            ChainShape::ColumnScan | ChainShape::ColumnScanWide => None,
+            // Term `t` reads `i = t * ENERGY_SPARSE_GAP` and `j = q *
+            // ENERGY_SPARSE_GAP + scatter_index(r, t)`.
+            ChainShape::EnergySparse => {
+                let (n, q) = energy_sparse_shape(max_memory);
+                let low = q * ENERGY_SPARSE_GAP;
+                let i = (0..q.min(count)).map(|t| t * ENERGY_SPARSE_GAP).collect();
+                vec![
+                    ("i", i, VALUE_DISTANCE),
+                    ("j", walk(n - low, low, q), VALUE_DISTANCE),
+                ]
+            }
+            ChainShape::ColumnScan | ChainShape::ColumnScanWide => Vec::new(),
         }
     }
 
-    /// The least index distance between two visits that puts them in
-    /// different cache-line pairs, or in different `BTreeMap` leaves.
-    ///
-    /// - A vec element is 16 B and a sample assignment 8 B, so 8 or 16
-    ///   indices are 128 B: two 64 B cache lines, the pair an adjacent-line
-    ///   prefetcher fetches together.
-    /// - A model's coefficients live in a `BTreeMap` whose nodes hold at most
-    ///   `2 * B - 1 = 11` keys (`B = 6`). Every key in `0..m` is present (the
-    ///   fill writes them all; `ModelQuad`'s keys `(k, n - 1)` rank by `k`),
-    ///   so a leaf holds a run of at most 11 consecutive keys, and two keys 11
-    ///   or more apart are never in one leaf. Leaves are separate
-    ///   allocations, made in the fill's scattered insertion order, so their
-    ///   addresses are unrelated to their keys.
-    fn min_distance(shape: ChainShape) -> i64 {
-        match shape {
-            ChainShape::Vector | ChainShape::VectorWrite => 8,
-            ChainShape::IntegerSample
-            | ChainShape::SampleWrite
-            | ChainShape::SampleAdd
-            | ChainShape::EnergyScattered => 16,
-            ChainShape::ModelLine | ChainShape::ModelQuad => 11,
-            ChainShape::ColumnScan | ChainShape::ColumnScanWide => 0,
-        }
-    }
-
-    /// W8h (architect R4): within the first 4,096 visits of every scattered
-    /// walk at 1 MiB (each bench's largest `c` or 4,096, whichever is less;
-    /// `ENERGY`'s 64 links each walk 9,554 terms, so its first 4,096 `j`s),
-    /// no two visits up to 64 apart land within `min_distance` of each other.
-    /// Structural: no timing.
+    /// W8h (architect R4), W8i (kimi R8): within the first 4,096 visits of
+    /// every scattered walk at 1 MiB (each bench's largest `c` or 4,096,
+    /// whichever is less; an `ENERGY` link walks all its terms, so its first
+    /// 4,096 `j`s, and `EnergySparse`'s 1,637 `i`s and `j`s), no two visits up
+    /// to 64 apart are closer than the sequence's least distance: 16 values
+    /// (128 B) for samples and vecs, 11 keys for models. Structural: no
+    /// timing.
     #[test]
     fn scattered_walks_keep_nearby_visits_apart() {
         const MAX_MEMORY: u64 = 1_048_576;
         const VISITS: i64 = 4_096;
-        const MAX_LAG: i64 = 64;
-        let mut checked = 0;
+        const MAX_LAG: usize = 64;
+        let (mut checked, mut under) = (0, Vec::new());
         for shape in ALL_SHAPES {
-            let Some((m, offset)) = scatter_domain(shape, MAX_MEMORY) else {
-                continue;
-            };
-            let visits: Vec<i64> = (0..VISITS).map(|k| offset + scatter_index(m, k)).collect();
-            let (mut closest, mut at) = (i64::MAX, (0, 0));
-            for lag in 1..=MAX_LAG {
-                for k in 0..(VISITS - lag) {
-                    let (a, b) = (visits[k as usize], visits[(k + lag) as usize]);
-                    if (b - a).abs() < closest {
-                        closest = (b - a).abs();
-                        at = (k, lag);
+            for (label, visits, distance) in visit_sequences(shape, MAX_MEMORY, VISITS) {
+                let (mut closest, mut at) = (i64::MAX, (0, 0));
+                for lag in 1..=MAX_LAG.min(visits.len().saturating_sub(1)) {
+                    for k in 0..(visits.len() - lag) {
+                        let apart = (visits[k + lag] - visits[k]).abs();
+                        if apart < closest {
+                            (closest, at) = (apart, (k, lag));
+                        }
                     }
                 }
+                if closest < distance {
+                    under.push(format!(
+                        "{shape:?} {label}: visits {} and {} are {closest} apart, under {distance}",
+                        at.0,
+                        at.0 + at.1,
+                    ));
+                }
+                checked += 1;
             }
-            assert!(
-                closest >= min_distance(shape),
-                "{shape:?}: visits {} and {} are {closest} apart (step {} over {m}), under {}",
-                at.0,
-                at.0 + at.1,
-                scatter_step(m),
-                min_distance(shape),
-            );
-            checked += 1;
         }
-        assert_eq!(checked, 8, "every scattered shape is checked");
+        assert!(under.is_empty(), "{}", under.join("; "));
+        assert_eq!(checked, 10, "every scattered sequence is checked");
     }
 }

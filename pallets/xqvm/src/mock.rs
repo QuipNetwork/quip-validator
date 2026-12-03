@@ -140,6 +140,9 @@ impl crate::WeightInfo for TestXqvmWeights {
     fn execute_energy_scattered(c: u32) -> Weight {
         <() as crate::WeightInfo>::execute_energy_scattered(c)
     }
+    fn execute_energy_sparse(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_energy_sparse(c)
+    }
 }
 
 /// Balance every test account starts with. Comfortably above the largest

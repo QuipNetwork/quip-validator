@@ -65,6 +65,7 @@ pub trait WeightInfo {
 	fn execute_sample_setline_scattered(c: u32, ) -> Weight;
 	fn execute_sample_addline_scattered(c: u32, ) -> Weight;
 	fn execute_energy_scattered(c: u32, ) -> Weight;
+	fn execute_energy_sparse(c: u32, ) -> Weight;
 	fn remove_program(s: u32, ) -> Weight;
 	fn evict_program(s: u32, ) -> Weight;
 }
@@ -284,6 +285,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(Weight::from_parts(841_861_680, 0).saturating_mul(c.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
+	/// UNMEASURED: handwritten allowance for one W8 chain (QUI-2543) of `c`
+	/// links, `execute_step`'s base plus `execute_step`'s per-step slope times
+	/// the 57,297 step(s) a link charges at 1 MiB -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_energy_sparse` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_energy_sparse, added by hand; regenerate (benchmark-weights job).
+	fn execute_energy_sparse(c: u32, ) -> Weight {
+		Weight::from_parts(17_543_063, 69037)
+			.saturating_add(Weight::from_parts(841_406_445, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -498,6 +510,17 @@ impl WeightInfo for () {
 	fn execute_energy_scattered(c: u32, ) -> Weight {
 		Weight::from_parts(17_543_063, 69037)
 			.saturating_add(Weight::from_parts(841_861_680, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 chain (QUI-2543) of `c`
+	/// links, `execute_step`'s base plus `execute_step`'s per-step slope times
+	/// the 57,297 step(s) a link charges at 1 MiB -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_energy_sparse` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_energy_sparse, added by hand; regenerate (benchmark-weights job).
+	fn execute_energy_sparse(c: u32, ) -> Weight {
+		Weight::from_parts(17_543_063, 69037)
+			.saturating_add(Weight::from_parts(841_406_445, 0).saturating_mul(c.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 }
