@@ -60,6 +60,7 @@ pub trait WeightInfo {
 	fn execute_model_getline_chain(c: u32, ) -> Weight;
 	fn execute_model_getquad_chain(c: u32, ) -> Weight;
 	fn execute_strided_colsum(c: u32, ) -> Weight;
+	fn execute_strided_colsum_wide(c: u32, ) -> Weight;
 	fn execute_sample_getline_chain(c: u32, ) -> Weight;
 	fn execute_vecget_chain(c: u32, ) -> Weight;
 }
@@ -188,6 +189,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn execute_strided_colsum(c: u32, ) -> Weight {
 		Weight::from_parts(17_630_399, 69037)
 			.saturating_add(Weight::from_parts(91_604_475, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 480 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_strided_colsum_wide` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_strided_colsum_wide, added by hand; regenerate (benchmark-weights job).
+	fn execute_strided_colsum_wide(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(7_029_600, 0).saturating_mul(c.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
@@ -337,6 +349,17 @@ impl WeightInfo for () {
 	fn execute_strided_colsum(c: u32, ) -> Weight {
 		Weight::from_parts(17_630_399, 69037)
 			.saturating_add(Weight::from_parts(91_604_475, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 480 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_strided_colsum_wide` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_strided_colsum_wide, added by hand; regenerate (benchmark-weights job).
+	fn execute_strided_colsum_wide(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(7_029_600, 0).saturating_mul(c.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)

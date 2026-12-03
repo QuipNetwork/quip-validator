@@ -1878,6 +1878,10 @@ mod xqvm_weights {
             (ChainShape::ModelQuad, slope(W::execute_model_getquad_chain)),
             (ChainShape::ColumnScan, slope(W::execute_strided_colsum)),
             (
+                ChainShape::ColumnScanWide,
+                slope(W::execute_strided_colsum_wide),
+            ),
+            (
                 ChainShape::IntegerSample,
                 slope(W::execute_sample_getline_chain),
             ),

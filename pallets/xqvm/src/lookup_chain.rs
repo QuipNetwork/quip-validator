@@ -13,8 +13,12 @@ pub enum ChainShape {
     ModelLine,
     /// `PUSH j; GETQUAD` on a model: a sparse-map lookup per link.
     ModelQuad,
-    /// `PUSH col; COLSUM; POP` over a model grid: a full column per link.
+    /// `PUSH col; COLSUM; POP` over a model grid: a full column per link,
+    /// consecutive cells `SCAN_COLUMNS` (11) keys apart.
     ColumnScan,
+    /// As `ColumnScan`, with consecutive cells `SCAN_COLUMNS_WIDE` (144) keys
+    /// apart, so every cell is in a different internal node's subtree.
+    ColumnScanWide,
     /// `GETLINE` on an integer sample: a vec index per link.
     IntegerSample,
     /// `VECGET` on a `vec<int>`: a vec index per link.
@@ -25,6 +29,24 @@ pub enum ChainShape {
 /// many keys apart, past one `BTreeMap` node's eleven, so a column walk does
 /// not stay in one leaf.
 pub const SCAN_COLUMNS: i64 = 11;
+
+/// Columns of the `ColumnScanWide` grid (claude R8 on W8): a `BTreeMap`
+/// subtree of height one -- an internal node and its at most 12 leaves --
+/// holds at most 12 * 11 + 11 = 143 keys, so cells 144 keys apart never share
+/// one and every lookup of a column walk descends through a different
+/// internal node. About the square root of the grid at 1 MiB (22,931 cells),
+/// so a column is still about 159 cells long.
+pub const SCAN_COLUMNS_WIDE: i64 = 144;
+
+/// The columns of a grid shape's model under `max_memory`: its stride, or the
+/// whole grid when the cap holds fewer cells (the mock's 1 KiB).
+pub fn chain_columns(shape: ChainShape, max_memory: u64) -> i64 {
+    let stride = match shape {
+        ChainShape::ColumnScanWide => SCAN_COLUMNS_WIDE,
+        _ => SCAN_COLUMNS,
+    };
+    stride.min(chain_size(shape, max_memory))
+}
 
 /// The structure's entry count: as many as fit in seven eighths of the VM's
 /// memory cap at `bytes` each, leaving the rest to the registers, the stack
@@ -56,7 +78,9 @@ pub(crate) fn coprime_step(n: i64, from: i64) -> i64 {
 pub fn chain_size(shape: ChainShape, max_memory: u64) -> i64 {
     match shape {
         // A variable (8 B) and a linear entry (32 B) each.
-        ChainShape::ModelLine | ChainShape::ColumnScan => chain_entries(max_memory, 40),
+        ChainShape::ModelLine | ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
+            chain_entries(max_memory, 40)
+        }
         // A variable (8 B) and a quadratic entry (48 B) each.
         ChainShape::ModelQuad => chain_entries(max_memory, 56),
         // One 8 B assignment each.
@@ -72,8 +96,8 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
     match shape {
         ChainShape::ModelLine => BASE_STEPS + MODEL_LOOKUP_STEPS,
         ChainShape::ModelQuad => 2 * BASE_STEPS + MODEL_LOOKUP_STEPS,
-        ChainShape::ColumnScan => {
-            let rows = (chain_size(shape, max_memory) / SCAN_COLUMNS) as u64;
+        ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
+            let rows = (chain_size(shape, max_memory) / chain_columns(shape, max_memory)) as u64;
             3 * BASE_STEPS + rows * GRID_CELL_STEPS
         }
         ChainShape::IntegerSample | ChainShape::Vector => BASE_STEPS,
@@ -81,10 +105,11 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
 }
 
 /// Every shape, in benchmark order.
-pub const ALL_SHAPES: [ChainShape; 5] = [
+pub const ALL_SHAPES: [ChainShape; 6] = [
     ChainShape::ModelLine,
     ChainShape::ModelQuad,
     ChainShape::ColumnScan,
+    ChainShape::ColumnScanWide,
     ChainShape::IntegerSample,
     ChainShape::Vector,
 ];

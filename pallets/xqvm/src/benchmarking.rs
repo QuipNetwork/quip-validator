@@ -260,7 +260,7 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
     bytes
 }
 
-use crate::lookup_chain::{chain_size, coprime_step, ChainShape, SCAN_COLUMNS};
+use crate::lookup_chain::{chain_columns, chain_size, coprime_step, ChainShape};
 
 /// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
 /// under the VM's memory cap, then walk `links` links of it, fully unrolled.
@@ -326,19 +326,20 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
                 b.emit_push(m).emit(I::GetQuad { reg: s0 });
             }
         }
-        ChainShape::ColumnScan => {
-            let rows = n / SCAN_COLUMNS;
-            let cells = rows * SCAN_COLUMNS;
+        ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
+            let columns = chain_columns(shape, max_memory);
+            let rows = n / columns;
+            let cells = rows * columns;
             b.emit_push(cells).emit(I::Bqmx { reg: s0 });
             // Every cell populated (value 1), so every lookup of a scan hits.
             fill(&mut b, cells, cells, &|b| {
                 b.emit_push(1).emit(I::SetLine { reg: s0 });
             });
             b.emit_push(rows)
-                .emit_push(SCAN_COLUMNS)
+                .emit_push(columns)
                 .emit(I::Resize { reg: s0 });
             for link in 0..links {
-                b.emit_push(i64::from(link) % SCAN_COLUMNS);
+                b.emit_push(i64::from(link) % columns);
                 b.emit(I::ColSum { reg: s0 }).emit(I::Pop {});
             }
         }
@@ -549,6 +550,17 @@ mod benchmarks {
         #[block]
         {
             execute_chain::<T>(ChainShape::ColumnScan, c);
+        }
+    }
+
+    /// `PUSH col; COLSUM; POP` over the largest grid under the VM memory cap,
+    /// 144 columns (claude R8 on W8): each scan walks every row at a stride
+    /// of 144 keys, so every cell sits under a different internal node.
+    #[benchmark]
+    fn execute_strided_colsum_wide(c: Linear<0, 1_024>) {
+        #[block]
+        {
+            execute_chain::<T>(ChainShape::ColumnScanWide, c);
         }
     }
 

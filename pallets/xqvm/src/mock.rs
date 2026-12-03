@@ -117,6 +117,9 @@ impl crate::WeightInfo for TestXqvmWeights {
     fn execute_strided_colsum(c: u32) -> Weight {
         <() as crate::WeightInfo>::execute_strided_colsum(c)
     }
+    fn execute_strided_colsum_wide(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_strided_colsum_wide(c)
+    }
     fn execute_sample_getline_chain(c: u32) -> Weight {
         <() as crate::WeightInfo>::execute_sample_getline_chain(c)
     }
