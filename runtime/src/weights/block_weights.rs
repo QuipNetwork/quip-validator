@@ -1,5 +1,5 @@
 //! THIS FILE WAS AUTO-GENERATED USING THE SUBSTRATE BENCHMARK CLI VERSION 54.0.0
-//! DATE: 2026-12-02 (Y/M/D)
+//! DATE: 2026-12-03 (Y/M/D)
 //! HOSTNAME: `runner-qkwqxw0vd-project-80034548-concurrent-0`, CPU: `AMD Ryzen 7 3700X 8-Core Processor`
 //!
 //! SHORT-NAME: `block`, LONG-NAME: `BlockExecution`, RUNTIME: `Development`
@@ -29,17 +29,17 @@ parameter_types! {
     /// Calculated by multiplying the *Average* with `1.0` and adding `0`.
     ///
     /// Stats nanoseconds:
-    ///   Min, Max: 450_000, 465_660
-    ///   Average:  455_741
-    ///   Median:   455_720
-    ///   Std-Dev:  3314.16
+    ///   Min, Max: 444_528, 468_213
+    ///   Average:  450_165
+    ///   Median:   449_738
+    ///   Std-Dev:  3601.44
     ///
     /// Percentiles nanoseconds:
-    ///   99th: 464_618
-    ///   95th: 461_462
-    ///   75th: 457_945
+    ///   99th: 462_873
+    ///   95th: 454_747
+    ///   75th: 452_473
     pub const BlockExecutionWeight: Weight =
-        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(455_741), 0);
+        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(450_165), 0);
 }
 
 #[cfg(test)]
