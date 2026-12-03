@@ -1815,6 +1815,47 @@ mod xqvm_weights {
             XqvmWeightPerStep::get().ref_time(),
         );
     }
+
+    /// W8 (QUI-2543): every one-step opcode whose work is a lookup, walked as
+    /// a dependent chain over a structure just under `MaxVmMemory`
+    /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
+    /// it charges are priced at. The slopes come from the generated weights
+    /// (hand placeholders until the reference machine measures them); if one
+    /// exceeds the price, raise the opcode's step charge in xqvm or
+    /// `XqvmWeightPerStep` -- a decision for the architect.
+    #[test]
+    fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
+        use pallet_xqvm::{
+            lookup_chain::{chain_steps_per_link, ChainShape},
+            SubstrateWeight, WeightInfo,
+        };
+        type W = SubstrateWeight<Runtime>;
+        let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
+        let per_step = XqvmWeightPerStep::get().ref_time();
+        for (shape, measured) in [
+            (ChainShape::ModelLine, slope(W::execute_model_getline_chain)),
+            (ChainShape::ModelQuad, slope(W::execute_model_getquad_chain)),
+            (ChainShape::ColumnScan, slope(W::execute_strided_colsum)),
+            (
+                ChainShape::IntegerSample,
+                slope(W::execute_sample_getline_chain),
+            ),
+            (ChainShape::Vector, slope(W::execute_vecget_chain)),
+        ] {
+            let steps = chain_steps_per_link(shape, MaxVmMemory::get());
+            let priced = per_step.saturating_mul(steps);
+            assert!(
+                measured <= priced,
+                "{shape:?}: a link costs {measured} ps, priced {priced} ps ({steps} steps)"
+            );
+        }
+        // The benchmarks run every chain's setup inside one `execute`.
+        assert!(
+            MaxStepLimit::get() >= 2_000_000,
+            "MaxStepLimit {} cannot run the largest chain setup (about 1.62M steps)",
+            MaxStepLimit::get()
+        );
+    }
 }
 
 pub mod election;

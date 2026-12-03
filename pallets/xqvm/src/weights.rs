@@ -57,6 +57,11 @@ pub trait WeightInfo {
 	fn execute_step(t: u32, ) -> Weight;
 	fn remove_program(s: u32, ) -> Weight;
 	fn evict_program(s: u32, ) -> Weight;
+	fn execute_model_getline_chain(c: u32, ) -> Weight;
+	fn execute_model_getquad_chain(c: u32, ) -> Weight;
+	fn execute_strided_colsum(c: u32, ) -> Weight;
+	fn execute_sample_getline_chain(c: u32, ) -> Weight;
+	fn execute_vecget_chain(c: u32, ) -> Weight;
 }
 
 /// Weights for `pallet_xqvm` using the Substrate node and recommended hardware.
@@ -152,6 +157,61 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 4 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_model_getline_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_model_getline_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_model_getline_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(58_580, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 5 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_model_getquad_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_model_getquad_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_model_getquad_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(73_225, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 6,255 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_strided_colsum` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_strided_colsum, added by hand; regenerate (benchmark-weights job).
+	fn execute_strided_colsum(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(91_604_475, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 1 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_sample_getline_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_sample_getline_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_sample_getline_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 1 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_vecget_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_vecget_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_vecget_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -245,5 +305,60 @@ impl WeightInfo for () {
 			.saturating_add(Weight::from_parts(466, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 4 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_model_getline_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_model_getline_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_model_getline_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(58_580, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 5 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_model_getquad_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_model_getquad_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_model_getquad_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(73_225, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 6,255 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_strided_colsum` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_strided_colsum, added by hand; regenerate (benchmark-weights job).
+	fn execute_strided_colsum(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(91_604_475, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 1 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_sample_getline_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_sample_getline_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_sample_getline_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+	}
+	/// UNMEASURED: handwritten allowance for one W8 lookup chain (QUI-2543)
+	/// of `c` links, `execute_step`'s base plus `execute_step`'s per-step slope
+	/// times the 1 step(s) a link charges -- half `XqvmWeightPerStep` per
+	/// charged step, so the runtime's guard passes until the reference machine
+	/// measures it. Measured by the `execute_vecget_chain` benchmark.
+	// BENCHMARK-PLACEHOLDER(W8): execute_vecget_chain, added by hand; regenerate (benchmark-weights job).
+	fn execute_vecget_chain(c: u32, ) -> Weight {
+		Weight::from_parts(17_630_399, 69037)
+			.saturating_add(Weight::from_parts(14_645, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 }

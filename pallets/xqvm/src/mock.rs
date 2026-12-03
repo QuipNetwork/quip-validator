@@ -108,6 +108,21 @@ impl crate::WeightInfo for TestXqvmWeights {
     fn evict_program(s: u32) -> Weight {
         <() as crate::WeightInfo>::evict_program(s)
     }
+    fn execute_model_getline_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_model_getline_chain(c)
+    }
+    fn execute_model_getquad_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_model_getquad_chain(c)
+    }
+    fn execute_strided_colsum(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_strided_colsum(c)
+    }
+    fn execute_sample_getline_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_getline_chain(c)
+    }
+    fn execute_vecget_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_vecget_chain(c)
+    }
 }
 
 /// Balance every test account starts with. Comfortably above the largest
