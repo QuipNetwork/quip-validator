@@ -218,20 +218,46 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
 /// `COLSUM`, the two `PUSH`es before a write. Each costs about one
 /// `execute_step` step and charges one step, so the runtime's guard takes
 /// them out before holding the lookup to its own steps. For `ENERGY` the
-/// lookups are its quadratic terms: its dispatch, its sequential read of the
-/// sample (one step an element) and the `POP` are the rest.
-pub fn chain_non_lookup_ops(shape: ChainShape, max_memory: u64) -> u64 {
+/// lookups are its quadratic terms, and the rest of the work is its dispatch
+/// and the `POP` (claude R8 on W8h: no sample read; see
+/// `chain_unworked_steps`).
+pub fn chain_non_lookup_ops(shape: ChainShape, _max_memory: u64) -> u64 {
     match shape {
         ChainShape::ModelQuad => 1,
         ChainShape::ColumnScan
         | ChainShape::ColumnScanWide
         | ChainShape::VectorWrite
         | ChainShape::SampleWrite
-        | ChainShape::SampleAdd => 2,
+        | ChainShape::SampleAdd
+        | ChainShape::EnergyScattered
+        | ChainShape::EnergySparse => 2,
         ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 0,
-        ChainShape::EnergyScattered => 2 + energy_shape(max_memory).0 as u64,
-        ChainShape::EnergySparse => 2 + energy_sparse_shape(max_memory).0 as u64,
     }
+}
+
+/// Steps a link charges for work the VM never does (claude R8 on W8h, W8j):
+/// `ENERGY`'s `sample_len * SAMPLE_COPY_STEPS`. `exec_energy` reads the
+/// sample in place and its loop visits only the model's entries, so those
+/// steps buy nothing. The guard neither credits them at the `execute_step`
+/// slope nor prices them: they are a safe overcharge it ignores. Zero for
+/// every other shape.
+pub fn chain_unworked_steps(shape: ChainShape, max_memory: u64) -> u64 {
+    use xqvm::metering::SAMPLE_COPY_STEPS;
+    match shape {
+        ChainShape::EnergyScattered => energy_shape(max_memory).0 as u64 * SAMPLE_COPY_STEPS,
+        ChainShape::EnergySparse => energy_sparse_shape(max_memory).0 as u64 * SAMPLE_COPY_STEPS,
+        _ => 0,
+    }
+}
+
+/// The steps a link charges for its lookups alone, which the guard holds the
+/// link's measured lookup cost to: its charged steps less its other
+/// one-step opcodes and its unworked steps. For `ENERGY`, `q *
+/// MODEL_QUAD_TERM_STEPS`.
+pub fn chain_lookup_steps(shape: ChainShape, max_memory: u64) -> u64 {
+    chain_steps_per_link(shape, max_memory)
+        - chain_non_lookup_ops(shape, max_memory)
+        - chain_unworked_steps(shape, max_memory)
 }
 
 /// Every shape, in benchmark order.
@@ -248,6 +274,49 @@ pub const ALL_SHAPES: [ChainShape; 11] = [
     ChainShape::EnergyScattered,
     ChainShape::EnergySparse,
 ];
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+    use xqvm::metering::MODEL_QUAD_TERM_STEPS;
+
+    /// W8j: the unworked-steps split changes only the `ENERGY` shapes. Every
+    /// other shape's lookup steps are its charged steps less its other
+    /// opcodes, as before; an `ENERGY` link's are its quadratic terms alone,
+    /// and its credit is its dispatch and `POP`.
+    #[test]
+    fn only_energy_has_unworked_steps() {
+        for max_memory in [1_024, 1_048_576] {
+            for shape in ALL_SHAPES {
+                let steps = chain_steps_per_link(shape, max_memory);
+                let others = chain_non_lookup_ops(shape, max_memory);
+                let q = match shape {
+                    ChainShape::EnergyScattered => Some(energy_shape(max_memory).1),
+                    ChainShape::EnergySparse => Some(energy_sparse_shape(max_memory).1),
+                    _ => None,
+                };
+                match q {
+                    None => {
+                        assert_eq!(chain_unworked_steps(shape, max_memory), 0, "{shape:?}");
+                        assert_eq!(
+                            chain_lookup_steps(shape, max_memory),
+                            steps - others,
+                            "{shape:?} at {max_memory} B"
+                        );
+                    }
+                    Some(q) => {
+                        assert_eq!(others, 2, "{shape:?}");
+                        assert_eq!(
+                            chain_lookup_steps(shape, max_memory),
+                            q as u64 * MODEL_QUAD_TERM_STEPS,
+                            "{shape:?} at {max_memory} B"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[cfg(all(test, feature = "runtime-benchmarks"))]
 mod tests {

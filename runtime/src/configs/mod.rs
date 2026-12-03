@@ -1871,14 +1871,17 @@ mod xqvm_weights {
     /// taken out at the measured `execute_step` slope first, so the lookup is
     /// held to its own steps (claude R8). Scattered indexed writes and
     /// `ENERGY`'s quadratic terms are held to their (provisional) charges the
-    /// same way: per write, and per quadratic term. The slopes come from the generated weights
+    /// same way: per write, and per quadratic term. `ENERGY`'s per-sample
+    /// steps buy no work, so they are neither credited nor priced
+    /// (`chain_unworked_steps`, W8j): its link is held to `measured - 2 *
+    /// execute_step <= q * MODEL_QUAD_TERM_STEPS * XqvmWeightPerStep`. The slopes come from the generated weights
     /// (hand placeholders until the reference machine measures them); if one
     /// exceeds the price, raise the opcode's step charge in xqvm or
     /// `XqvmWeightPerStep` -- a decision for the architect.
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
         use pallet_xqvm::{
-            lookup_chain::{chain_non_lookup_ops, chain_steps_per_link, ChainShape},
+            lookup_chain::{chain_lookup_steps, chain_non_lookup_ops, ChainShape},
             SubstrateWeight, WeightInfo,
         };
         type W = SubstrateWeight<Runtime>;
@@ -1916,7 +1919,7 @@ mod xqvm_weights {
             // A fit that failed and returned 0 must not pass as cheap (mythos).
             assert!(measured > 0, "{shape:?}: no measured slope");
             let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
-            let steps = chain_steps_per_link(shape, MaxVmMemory::get()) - others;
+            let steps = chain_lookup_steps(shape, MaxVmMemory::get());
             let lookup = measured.saturating_sub(step.saturating_mul(others));
             let priced = per_step.saturating_mul(steps);
             assert!(
