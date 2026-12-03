@@ -1869,7 +1869,9 @@ mod xqvm_weights {
     /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
     /// it charges are priced at. A link's other opcodes (`PUSH`, `POP`) are
     /// taken out at the measured `execute_step` slope first, so the lookup is
-    /// held to its own steps (claude R8). The slopes come from the generated weights
+    /// held to its own steps (claude R8). Scattered indexed writes and
+    /// `ENERGY`'s quadratic terms are held to their (provisional) charges the
+    /// same way: per write, and per quadratic term. The slopes come from the generated weights
     /// (hand placeholders until the reference machine measures them); if one
     /// exceeds the price, raise the opcode's step charge in xqvm or
     /// `XqvmWeightPerStep` -- a decision for the architect.
@@ -1896,6 +1898,19 @@ mod xqvm_weights {
                 slope(W::execute_sample_getline_chain),
             ),
             (ChainShape::Vector, slope(W::execute_vecget_chain)),
+            (ChainShape::VectorWrite, slope(W::execute_vecset_scattered)),
+            (
+                ChainShape::SampleWrite,
+                slope(W::execute_sample_setline_scattered),
+            ),
+            (
+                ChainShape::SampleAdd,
+                slope(W::execute_sample_addline_scattered),
+            ),
+            (
+                ChainShape::EnergyScattered,
+                slope(W::execute_energy_scattered),
+            ),
         ] {
             // A fit that failed and returned 0 must not pass as cheap (mythos).
             assert!(measured > 0, "{shape:?}: no measured slope");
