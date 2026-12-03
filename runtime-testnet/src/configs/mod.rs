@@ -1860,19 +1860,22 @@ mod xqvm_weights {
     /// W8 (QUI-2543): every one-step opcode whose work is a lookup, walked as
     /// a dependent chain over a structure just under `MaxVmMemory`
     /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
-    /// it charges are priced at. The slopes come from the generated weights
+    /// it charges are priced at. A link's other opcodes (`PUSH`, `POP`) are
+    /// taken out at the measured `execute_step` slope first, so the lookup is
+    /// held to its own steps (claude R8). The slopes come from the generated weights
     /// (hand placeholders until the reference machine measures them); if one
     /// exceeds the price, raise the opcode's step charge in xqvm or
     /// `XqvmWeightPerStep` -- a decision for the architect.
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
         use pallet_xqvm::{
-            lookup_chain::{chain_steps_per_link, ChainShape},
+            lookup_chain::{chain_non_lookup_ops, chain_steps_per_link, ChainShape},
             SubstrateWeight, WeightInfo,
         };
         type W = SubstrateWeight<Runtime>;
         let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
         let per_step = XqvmWeightPerStep::get().ref_time();
+        let step = slope(W::execute_step);
         for (shape, measured) in [
             (ChainShape::ModelLine, slope(W::execute_model_getline_chain)),
             (ChainShape::ModelQuad, slope(W::execute_model_getquad_chain)),
@@ -1887,11 +1890,13 @@ mod xqvm_weights {
             ),
             (ChainShape::Vector, slope(W::execute_vecget_chain)),
         ] {
-            let steps = chain_steps_per_link(shape, MaxVmMemory::get());
+            let others = chain_non_lookup_ops(shape);
+            let steps = chain_steps_per_link(shape, MaxVmMemory::get()) - others;
+            let lookup = measured.saturating_sub(step.saturating_mul(others));
             let priced = per_step.saturating_mul(steps);
             assert!(
-                measured <= priced,
-                "{shape:?}: a link costs {measured} ps, priced {priced} ps ({steps} steps)"
+                lookup <= priced,
+                "{shape:?}: a link's lookup costs {lookup} ps, priced {priced} ps ({steps} steps)"
             );
         }
         // The benchmarks run every chain's setup inside one `execute`.

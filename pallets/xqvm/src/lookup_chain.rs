@@ -104,6 +104,19 @@ pub fn chain_steps_per_link(shape: ChainShape, max_memory: u64) -> u64 {
     }
 }
 
+/// The one-step opcodes in a link besides the lookup itself (claude R8 on
+/// W8): the `PUSH j` before `GETQUAD`, the `PUSH col` and `POP` around
+/// `COLSUM`. Each costs about one `execute_step` step and charges one step,
+/// so the runtime's guard takes them out before holding the lookup to its own
+/// steps.
+pub fn chain_non_lookup_ops(shape: ChainShape) -> u64 {
+    match shape {
+        ChainShape::ModelQuad => 1,
+        ChainShape::ColumnScan | ChainShape::ColumnScanWide => 2,
+        ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 0,
+    }
+}
+
 /// Every shape, in benchmark order.
 pub const ALL_SHAPES: [ChainShape; 6] = [
     ChainShape::ModelLine,
