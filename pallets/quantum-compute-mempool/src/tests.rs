@@ -1739,10 +1739,13 @@ fn on_initialize_charges_each_empty_expiry_bucket_it_visits() {
         // no prune pass (no prune bucket is scheduled).
         let visited = NextExpiryBucket::<Test>::get();
         assert_eq!(visited, 4);
-        assert_eq!(charged, on_initialize_weight::<Test>(0, visited, 0, 0));
+        assert_eq!(
+            charged,
+            on_initialize_weight::<Test>(0, 0, visited, 0, 0, 0)
+        );
         let db = <Test as frame_system::Config>::DbWeight::get();
         assert_eq!(
-            charged.saturating_sub(on_initialize_weight::<Test>(0, 0, 0, 0)),
+            charged.saturating_sub(on_initialize_weight::<Test>(0, 0, 0, 0, 0, 0)),
             db.reads(2 * visited)
                 .saturating_add(Weight::from_parts(0, 5_000 * visited))
         );
@@ -3709,19 +3712,27 @@ fn the_retention_sweep_charges_the_provider_and_the_floor_at_the_visited_shape()
 /// `prune_closed_orders` wins the max, as it does whenever an order is
 /// pruned. One closed order two empty buckets behind the cursor: three
 /// visits, one order. The old composition charged
-/// `prune_closed_orders(1).max(floor)` and dropped the visits' reads.
+/// `prune_closed_orders(1).max(floor)` and dropped the visits' reads. (U1:
+/// the order is unsolved, so it is priced by `prune_unsolved_orders`.)
 #[test]
 fn on_initialize_charges_the_prune_buckets_it_visits_on_the_measured_side() {
     use crate::weights::{closed_order_pruning_weight, on_initialize_weight, WeightInfo};
     use frame_support::weights::Weight;
     type Provider = <Test as crate::Config>::WeightInfo;
     let db = <Test as frame_system::Config>::DbWeight::get();
-    // The prune term as P1 composes it, computed here independently.
-    let prune = |orders: u32, visits: u64| {
-        Provider::prune_closed_orders(orders)
+    // The prune term as P1 and U1 compose it for unsolved orders, computed
+    // here independently.
+    let measured = |unsolved: u32| {
+        Provider::prune_closed_orders(0).saturating_add(
+            Provider::prune_unsolved_orders(unsolved)
+                .saturating_sub(Provider::prune_unsolved_orders(0)),
+        )
+    };
+    let prune = |unsolved: u32, visits: u64| {
+        measured(unsolved)
             .saturating_add(db.reads(visits))
             .saturating_add(Weight::from_parts(0, 5_000 * visits))
-            .max(closed_order_pruning_weight::<Test>(orders, visits))
+            .max(closed_order_pruning_weight::<Test>(0, visits))
     };
     new_test_ext().execute_with(|| {
         let id = propose_single_best(1, 1, 1);
@@ -3741,16 +3752,13 @@ fn on_initialize_charges_the_prune_buckets_it_visits_on_the_measured_side() {
         assert!(JobOrders::<Test>::get(id).is_none(), "the order is pruned");
         // One expiry-bucket visit, nothing finalised.
         assert_eq!(NextExpiryBucket::<Test>::get(), expiry + 1);
-        let finalise = on_initialize_weight::<Test>(0, 1, 0, 0).saturating_sub(prune(0, 0));
+        let finalise = on_initialize_weight::<Test>(0, 0, 1, 0, 0, 0).saturating_sub(prune(0, 0));
         assert_eq!(charged, finalise.saturating_add(prune(1, 3)));
         // The measured term wins the max on ref time, so a `.max`-only
         // composition would drop the three visits' reads.
-        assert!(
-            Provider::prune_closed_orders(1).ref_time()
-                > closed_order_pruning_weight::<Test>(1, 3).ref_time()
-        );
+        assert!(measured(1).ref_time() > closed_order_pruning_weight::<Test>(0, 3).ref_time());
         assert_eq!(
-            charged.ref_time() - finalise.ref_time() - Provider::prune_closed_orders(1).ref_time(),
+            charged.ref_time() - finalise.ref_time() - measured(1).ref_time(),
             db.reads(3).ref_time()
         );
     });
@@ -7470,20 +7478,22 @@ mod w3_001_cap_displacement {
 
 /// E1c: `weights::on_initialize_weight` is `on_initialize`'s composition as
 /// it stood before it moved into the weights module, at the empty, the
-/// worst and some mixed shapes, so the move changed no weight. P1 changes it
+/// worst and some mixed shapes, so the move changed no weight. P1 changed it
 /// on purpose: the prune-bucket visits (one read and 5,000 B of proof each)
-/// are added to the measured `prune_closed_orders`, inside the max.
+/// are added to the measured `prune_closed_orders`, inside the max. U1
+/// changes it on purpose again: orders are counted by path; a solved order no
+/// longer pays for an auto-close it never runs, and unsolved orders are
+/// charged their measured per-order slope on both sides.
 #[test]
 fn on_initialize_weight_pins_the_composition_it_replaced() {
     use crate::weights::{self, WeightInfo};
     use frame_support::weights::Weight;
     type W = <Test as crate::Config>::WeightInfo;
-    fn replaced(finalised: u32, buckets_visited: u64, pruned: u32, prune_buckets: u64) -> Weight {
+    let db = <Test as frame_system::Config>::DbWeight::get();
+    // P1's composition, with every finalised order charged as solved.
+    let p1 = |finalised: u32, buckets_visited: u64, pruned: u32, prune_buckets: u64| {
         W::finalise_expired_orders(finalised)
-            .saturating_add(
-                <Test as frame_system::Config>::DbWeight::get()
-                    .reads_writes(1 + 2 * buckets_visited, 1),
-            )
+            .saturating_add(db.reads_writes(1 + 2 * buckets_visited, 1))
             .saturating_add(Weight::from_parts(
                 50_000_000,
                 5_000 + 5_000 * buckets_visited,
@@ -7498,16 +7508,35 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
             )
             .saturating_add(
                 W::prune_closed_orders(pruned)
-                    .saturating_add(
-                        <Test as frame_system::Config>::DbWeight::get().reads(prune_buckets),
-                    )
+                    .saturating_add(db.reads(prune_buckets))
                     .saturating_add(Weight::from_parts(0, 5_000 * prune_buckets))
                     .max(weights::closed_order_pruning_weight::<Test>(
                         pruned,
                         prune_buckets,
                     )),
             )
-    }
+    };
+    let slope = |f: fn(u32) -> Weight, k: u32| f(k).saturating_sub(f(0));
+    // U1's composition, computed here independently.
+    let u1 = |solved: u32, unsolved: u32, b: u64, pruned: u32, pruned_unsolved: u32, pb: u64| {
+        W::finalise_expired_orders(solved)
+            .saturating_add(db.reads_writes(1 + 2 * b, 1))
+            .saturating_add(Weight::from_parts(50_000_000, 5_000 + 5_000 * b))
+            .saturating_add(
+                weights::solution_pruning_weight::<Test>().saturating_mul(u64::from(solved)),
+            )
+            .saturating_add(
+                weights::commitment_cleanup_push_weight::<Test>().saturating_mul(u64::from(solved)),
+            )
+            .saturating_add(slope(W::finalise_unsolved_orders, unsolved))
+            .saturating_add(
+                W::prune_closed_orders(pruned)
+                    .saturating_add(slope(W::prune_unsolved_orders, pruned_unsolved))
+                    .saturating_add(db.reads(pb))
+                    .saturating_add(Weight::from_parts(0, 5_000 * pb))
+                    .max(weights::closed_order_pruning_weight::<Test>(pruned, pb)),
+            )
+    };
     let worst = (
         crate::types::MAX_FINALISED_ORDERS_PER_BLOCK,
         u64::from(crate::types::MAX_FINALISED_ORDERS_PER_BLOCK),
@@ -7523,15 +7552,181 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
         (3, 8, 8, 1),
         worst,
     ] {
+        // All solved: P1's composition less the auto-close it never runs.
         assert_eq!(
-            weights::on_initialize_weight::<Test>(f, b, p, pb),
-            replaced(f, b, p, pb),
-            "({f}, {b}, {p}, {pb})"
+            weights::on_initialize_weight::<Test>(f, 0, b, p, 0, pb),
+            p1(f, b, p, pb).saturating_sub(W::auto_close_unsolved(f)),
+            "solved ({f}, {b}, {p}, {pb})"
         );
+        for (fs, ps) in [(0, 0), (f / 2, p / 2), (f, p)] {
+            let (fu, pu) = (f - fs, p - ps);
+            assert_eq!(
+                weights::on_initialize_weight::<Test>(fs, fu, b, ps, pu, pb),
+                u1(fs, fu, b, ps, pu, pb),
+                "({fs}+{fu}, {b}, {ps}+{pu}, {pb})"
+            );
+        }
     }
     assert!(
-        weights::on_initialize_weight::<Test>(8, 8, 8, 8)
-            .all_gt(weights::on_initialize_weight::<Test>(0, 0, 0, 0)),
+        weights::on_initialize_weight::<Test>(8, 0, 8, 8, 0, 8)
+            .all_gt(weights::on_initialize_weight::<Test>(0, 0, 0, 0, 0, 0)),
         "the worst case is heavier than the empty one in both dimensions"
     );
+}
+
+/// U1: `on_initialize` counts finalised and pruned orders by the path each
+/// took and charges each its own term: one solved order and two unsolved
+/// ones expiring together, then pruned together.
+#[test]
+fn on_initialize_charges_solved_and_unsolved_orders_by_path() {
+    use crate::weights::on_initialize_weight;
+    new_test_ext().execute_with(|| {
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(2),
+            MinerType::Cpu
+        ));
+        // Block 1: one order solved now, closing at 1 + 2; two never solved,
+        // at their hard deadline 1 + 2.
+        let solved = propose_single_best(1, 4, 2);
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(2),
+            solved,
+            sample_solution(),
+        ));
+        let unsolved = [propose_single_best(1, 2, 2), propose_single_best(3, 2, 2)];
+        assert_eq!(bucket_ids(3), vec![solved, unsolved[0], unsolved[1]]);
+        run_to_block(2);
+        let before = NextExpiryBucket::<Test>::get();
+        System::set_block_number(3);
+        let charged = QuantumComputeMempool::on_initialize(3);
+        let visits = NextExpiryBucket::<Test>::get() - before;
+        assert_eq!(
+            JobOrders::<Test>::get(solved).unwrap().status,
+            OrderStatus::Expired
+        );
+        for id in unsolved {
+            assert_eq!(
+                JobOrders::<Test>::get(id).unwrap().status,
+                OrderStatus::Closed
+            );
+        }
+        assert_eq!(charged, on_initialize_weight::<Test>(1, 2, visits, 0, 0, 0));
+        // The solved order closes when its winner claims; all three are then
+        // pruned in one bucket.
+        assert_ok!(QuantumComputeMempool::claim_reward(
+            RuntimeOrigin::signed(2),
+            solved
+        ));
+        assert_eq!(
+            JobOrders::<Test>::get(solved).unwrap().status,
+            OrderStatus::Closed
+        );
+        let bucket = 3 + <Test as crate::Config>::OrderRetentionBlocks::get();
+        run_to_block(bucket - 1);
+        let expiry_before = NextExpiryBucket::<Test>::get();
+        let prune_before = crate::NextPruneBucket::<Test>::get();
+        assert_eq!(prune_before, Some(bucket));
+        System::set_block_number(bucket);
+        let charged = QuantumComputeMempool::on_initialize(bucket);
+        for id in [solved, unsolved[0], unsolved[1]] {
+            assert!(JobOrders::<Test>::get(id).is_none());
+        }
+        let visits = NextExpiryBucket::<Test>::get() - expiry_before;
+        assert_eq!(charged, on_initialize_weight::<Test>(0, 0, visits, 1, 2, 1));
+        // The paths are priced differently, so a swapped count is caught.
+        assert_ne!(
+            on_initialize_weight::<Test>(1, 2, 1, 1, 2, 1),
+            on_initialize_weight::<Test>(2, 1, 1, 2, 1, 1)
+        );
+    });
+}
+
+/// U1: an expiry entry naming a missing order, or one no longer `Opened`, is
+/// skipped before any write and charged as unsolved, never free.
+#[test]
+fn a_skipped_expiry_entry_is_charged_as_unsolved_and_writes_nothing() {
+    use crate::weights::on_initialize_weight;
+    new_test_ext().execute_with(|| {
+        let closed = propose_single_best(1, 2, 2);
+        run_to_block(3);
+        let record = JobOrders::<Test>::get(closed).unwrap();
+        assert_eq!(record.status, OrderStatus::Closed);
+        // Stale entries in bucket 5: a missing order and the closed one.
+        OrdersExpiringAt::<Test>::insert(5, 999, ());
+        OrdersExpiringAt::<Test>::insert(5, closed, ());
+        run_to_block(4);
+        let counter = crate::CommitmentCleanupCounter::<Test>::get();
+        System::reset_events();
+        let before = NextExpiryBucket::<Test>::get();
+        System::set_block_number(5);
+        let charged = QuantumComputeMempool::on_initialize(5);
+        let visits = NextExpiryBucket::<Test>::get() - before;
+        assert!(bucket_ids(5).is_empty(), "both entries are consumed");
+        assert_eq!(charged, on_initialize_weight::<Test>(0, 2, visits, 0, 0, 0));
+        // Nothing else was written: no record, no event, no queue push.
+        assert!(JobOrders::<Test>::get(999).is_none());
+        assert_eq!(JobOrders::<Test>::get(closed).unwrap(), record);
+        assert!(System::events().is_empty());
+        assert_eq!(crate::CommitmentCleanupCounter::<Test>::get(), counter);
+    });
+}
+
+/// U1 (kimi R9): a prune entry naming a missing order, or one not `Closed`,
+/// still costs its reads, so it is charged as unsolved, never free.
+#[test]
+fn a_stale_prune_entry_is_charged_as_unsolved() {
+    use crate::weights::on_initialize_weight;
+    new_test_ext().execute_with(|| {
+        let open = propose_single_best(1, 50, 2);
+        assert_eq!(
+            JobOrders::<Test>::get(open).unwrap().status,
+            OrderStatus::Opened
+        );
+        crate::OrdersPrunableAt::<Test>::insert(4, 999, ());
+        crate::OrdersPrunableAt::<Test>::insert(4, open, ());
+        crate::NextPruneBucket::<Test>::put(4);
+        run_to_block(3);
+        let before = NextExpiryBucket::<Test>::get();
+        System::set_block_number(4);
+        let charged = QuantumComputeMempool::on_initialize(4);
+        let visits = NextExpiryBucket::<Test>::get() - before;
+        assert!(crate::OrdersPrunableAt::<Test>::iter_key_prefix(4)
+            .next()
+            .is_none());
+        assert_eq!(
+            JobOrders::<Test>::get(open).unwrap().status,
+            OrderStatus::Opened
+        );
+        assert_eq!(charged, on_initialize_weight::<Test>(0, 0, visits, 0, 2, 1));
+    });
+}
+
+/// U1: with no solved order pruned, the hand floor is the floor of the bucket
+/// visits alone, and the prune term is the larger of it and the measured side
+/// (unsolved slope and visits), so the visits are never priced below it.
+#[test]
+fn the_prune_floor_prices_bucket_visits_with_no_solved_order() {
+    use crate::weights::{closed_order_pruning_weight, on_initialize_weight, WeightInfo};
+    use frame_support::weights::Weight;
+    type W = <Test as crate::Config>::WeightInfo;
+    let db = <Test as frame_system::Config>::DbWeight::get();
+    // The finalise part with nothing finalised and no expiry bucket visited.
+    let finalise = W::finalise_expired_orders(0)
+        .saturating_add(db.reads_writes(1, 1))
+        .saturating_add(Weight::from_parts(50_000_000, 5_000));
+    for pb in 1..=u64::from(crate::types::MAX_PRUNED_ORDERS_PER_BLOCK) {
+        for unsolved in [0, 1, 8] {
+            let prune =
+                on_initialize_weight::<Test>(0, 0, 0, 0, unsolved, pb).saturating_sub(finalise);
+            let floor = closed_order_pruning_weight::<Test>(0, pb);
+            let measured = W::prune_closed_orders(0)
+                .saturating_add(
+                    W::prune_unsolved_orders(unsolved).saturating_sub(W::prune_unsolved_orders(0)),
+                )
+                .saturating_add(db.reads(pb))
+                .saturating_add(Weight::from_parts(0, 5_000 * pb));
+            assert!(prune.all_gte(floor), "({unsolved}, {pb})");
+            assert_eq!(prune, measured.max(floor), "({unsolved}, {pb})");
+        }
+    }
 }

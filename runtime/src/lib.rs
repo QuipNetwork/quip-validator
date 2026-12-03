@@ -2134,10 +2134,12 @@ mod tests {
     /// `WeightInfo`, through the composition `on_initialize` itself charges
     /// (`weights::on_initialize_weight`, E1c): k =
     /// `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
-    /// expiry-bucket visits, each auto-closed and each queuing its
-    /// commitments, plus `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over
-    /// 8 prune-bucket visits. Every term is non-decreasing in its inputs and
-    /// each visit loop stops at 8, so this is the maximum. Ref time only.
+    /// expiry-bucket visits, each queuing its commitments, plus
+    /// `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over 8 prune-bucket
+    /// visits. Since U1 each order is charged by its path, solved or
+    /// unsolved, so the worst is the largest over every split of the 8 and
+    /// the 8. Every term is non-decreasing in its inputs and each visit loop
+    /// stops at 8, so this is the maximum. Ref time only.
     fn worst_mempool_on_initialize() -> u64 {
         use pallet_quantum_compute_mempool::{
             types::{
@@ -2145,8 +2147,21 @@ mod tests {
             },
             weights::on_initialize_weight,
         };
-        on_initialize_weight::<Runtime>(FINALISED, u64::from(FINALISED), PRUNED, u64::from(PRUNED))
-            .ref_time()
+        (0..=FINALISED)
+            .flat_map(|solved| (0..=PRUNED).map(move |pruned| (solved, pruned)))
+            .map(|(solved, pruned)| {
+                on_initialize_weight::<Runtime>(
+                    solved,
+                    FINALISED - solved,
+                    u64::from(FINALISED),
+                    pruned,
+                    PRUNED - pruned,
+                    u64::from(PRUNED),
+                )
+                .ref_time()
+            })
+            .max()
+            .expect("at least one split")
     }
 
     /// Production-like state for probing a block's hooks (E1d): the local

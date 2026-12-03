@@ -21,6 +21,49 @@ pub const EXPIRY_BUCKET_SHARE: u32 = 4;
 
 /// Maximum closed orders and expiry buckets inspected by one retention sweep.
 pub const MAX_PRUNED_ORDERS_PER_BLOCK: u32 = 8;
+
+/// The path `finalise_order` took with an order (U1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinaliseOutcome {
+    /// Expired with accepted solutions: payouts, result, solution pruning.
+    Solved,
+    /// Expired with none: auto-closed and scheduled for pruning.
+    Unsolved,
+    /// Missing or no longer `Opened`: returned before any write.
+    Skipped,
+}
+
+/// The orders one `on_initialize` pass handled, by the path they took (U1).
+/// Solved orders are charged at their measured maximum; unsolved ones, and
+/// stale entries (missing, or not in the state the pass expects), which do a
+/// subset of an unsolved order's work and are never free, at the unsolved
+/// path's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderCounts {
+    pub solved: u32,
+    pub unsolved: u32,
+}
+
+impl OrderCounts {
+    pub fn total(&self) -> u32 {
+        self.solved.saturating_add(self.unsolved)
+    }
+
+    /// Count a finalised order; a skipped one is priced as unsolved.
+    pub fn note(&mut self, outcome: FinaliseOutcome) {
+        match outcome {
+            FinaliseOutcome::Solved => self.solved = self.solved.saturating_add(1),
+            FinaliseOutcome::Unsolved | FinaliseOutcome::Skipped => {
+                self.unsolved = self.unsolved.saturating_add(1)
+            }
+        }
+    }
+
+    pub fn add(&mut self, other: OrderCounts) {
+        self.solved = self.solved.saturating_add(other.solved);
+        self.unsolved = self.unsolved.saturating_add(other.unsolved);
+    }
+}
 const _: () =
     assert!(EXPIRY_BUCKET_SHARE > 0 && EXPIRY_BUCKET_SHARE < MAX_FINALISED_ORDERS_PER_BLOCK);
 

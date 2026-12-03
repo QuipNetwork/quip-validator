@@ -192,7 +192,7 @@ check_wrapper_guard() {
 
   # E1c: `on_initialize` charges the one composition in the weights module,
   # and that composition's prune term keeps the componentwise floor.
-  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'weights::on_initialize_weight::<T>(finalised,buckets_visited,pruned,prune_buckets)'* ]]; then
+  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'weights::on_initialize_weight::<T>(finalised.solved,finalised.unsolved,buckets_visited,pruned.solved,pruned.unsolved,prune_buckets)'* ]]; then
     echo "ERROR: on_initialize no longer charges weights::on_initialize_weight" >&2
     return 1
   fi
@@ -201,8 +201,20 @@ check_wrapper_guard() {
   local on_initialize_weight
   on_initialize_weight="$(awk '/^pub fn on_initialize_weight</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
   # P1: the prune-bucket visits are added to the measured side, inside the max.
-  if [[ "$on_initialize_weight" != *'WeightInfo>::prune_closed_orders(pruned).saturating_add(T::DbWeight::get().reads(prune_buckets)).saturating_add(Weight::from_parts(0,5_000u64.saturating_mul(prune_buckets))).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
+  # U1: unsolved orders join the measured side at their per-order slope.
+  if [[ "$on_initialize_weight" != *'WeightInfo>::prune_closed_orders(pruned).saturating_add(per_order::<T>(<<Tascrate::Config>::WeightInfoasWeightInfo>::prune_unsolved_orders,pruned_unsolved)).saturating_add(T::DbWeight::get().reads(prune_buckets)).saturating_add(Weight::from_parts(0,5_000u64.saturating_mul(prune_buckets))).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
     echo "ERROR: closed-order hook lost its componentwise pruning floor" >&2
+    return 1
+  fi
+  # U1: unsolved finalised orders are charged their measured path.
+  if [[ "$on_initialize_weight" != *'.saturating_add(per_order::<T>(<<Tascrate::Config>::WeightInfoasWeightInfo>::finalise_unsolved_orders,finalised_unsolved))'* ]]; then
+    echo "ERROR: on_initialize_weight no longer charges unsolved finalised orders" >&2
+    return 1
+  fi
+  local per_order
+  per_order="$(awk '/^fn per_order</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
+  if [[ "$per_order" != *'fnper_order<T:crate::Config>(f:fn(u32)->Weight,k:u32)->Weight{f(k).saturating_sub(f(0))}'* ]]; then
+    echo "ERROR: per_order is no longer a measured slope" >&2
     return 1
   fi
 

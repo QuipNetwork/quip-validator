@@ -1482,7 +1482,14 @@ pub mod pallet {
         fn on_initialize(now: BlockNumberFor<T>) -> Weight {
             let (finalised, buckets_visited) = Self::finalise_expired_orders(now);
             let (pruned, prune_buckets) = Self::prune_closed_orders(now);
-            weights::on_initialize_weight::<T>(finalised, buckets_visited, pruned, prune_buckets)
+            weights::on_initialize_weight::<T>(
+                finalised.solved,
+                finalised.unsolved,
+                buckets_visited,
+                pruned.solved,
+                pruned.unsolved,
+                prune_buckets,
+            )
         }
     }
 
@@ -2407,7 +2414,7 @@ pub mod pallet {
         /// bucket and finalise it now, exactly as the queue would.
         fn finalise_due(order_id: u64, order: &JobOrderOf<T>) {
             OrdersExpiringAt::<T>::remove(Self::bucket_of(order), order_id);
-            Self::finalise_order(order_id)
+            let _ = Self::finalise_order(order_id);
         }
 
         /// Block whose `on_initialize` must finalise an order with `expiry`.
@@ -2467,7 +2474,10 @@ pub mod pallet {
         /// first, then the saved scan serves later due buckets. If the scan is
         /// caught up, unused capacity returns to the head. Only two cursors are
         /// stored; processed keys are removed, so no per-bucket list is needed.
-        fn finalise_expired_orders(now: BlockNumberFor<T>) -> (u32, u64) {
+        /// Returns the orders finalised, by the path each took (U1), and the
+        /// expiry buckets visited.
+        fn finalise_expired_orders(now: BlockNumberFor<T>) -> (types::OrderCounts, u64) {
+            let mut finalised = types::OrderCounts::default();
             let mut remaining = types::MAX_FINALISED_ORDERS_PER_BLOCK;
             let mut visits = types::MAX_FINALISED_ORDERS_PER_BLOCK;
             let mut head_share = types::EXPIRY_BUCKET_SHARE;
@@ -2476,6 +2486,8 @@ pub mod pallet {
             let mut overflow = false;
             while head <= now && head_share > 0 && visits > 0 {
                 let (taken, drained) = Self::drain_expiry_bucket(head, head_share);
+                finalised.add(taken);
+                let taken = taken.total();
                 remaining -= taken;
                 head_share -= taken;
                 visits -= 1;
@@ -2499,7 +2511,8 @@ pub mod pallet {
             while scan <= now && remaining > 0 && visits > 0 {
                 let (taken, drained) =
                     Self::drain_expiry_bucket(scan, remaining.min(types::EXPIRY_BUCKET_SHARE));
-                remaining -= taken;
+                finalised.add(taken);
+                remaining -= taken.total();
                 visits -= 1;
                 if scan == head && drained {
                     head = head.saturating_add(One::one());
@@ -2508,7 +2521,8 @@ pub mod pallet {
             }
             if overflow && scan > now && remaining > 0 && visits > 0 {
                 let (taken, drained) = Self::drain_expiry_bucket(head, remaining);
-                remaining -= taken;
+                finalised.add(taken);
+                remaining -= taken.total();
                 visits -= 1;
                 if drained {
                     head = head.saturating_add(One::one());
@@ -2516,24 +2530,32 @@ pub mod pallet {
             }
             OldestExpiryBucket::<T>::put(head);
             NextExpiryBucket::<T>::put(scan);
+            debug_assert_eq!(
+                finalised.total(),
+                types::MAX_FINALISED_ORDERS_PER_BLOCK - remaining
+            );
             (
-                types::MAX_FINALISED_ORDERS_PER_BLOCK - remaining,
+                finalised,
                 u64::from(types::MAX_FINALISED_ORDERS_PER_BLOCK - visits),
             )
         }
 
-        /// Returns the orders taken and whether the bucket is drained.
-        fn drain_expiry_bucket(bucket: BlockNumberFor<T>, limit: u32) -> (u32, bool) {
+        /// Returns the orders taken, by the path each took, and whether the
+        /// bucket is drained.
+        fn drain_expiry_bucket(
+            bucket: BlockNumberFor<T>,
+            limit: u32,
+        ) -> (types::OrderCounts, bool) {
             // One extra key distinguishes a drained bucket from a full share.
             let mut ids: Vec<u64> = OrdersExpiringAt::<T>::iter_key_prefix(bucket)
                 .take(limit.saturating_add(1) as usize)
                 .collect();
             let drained = ids.len() <= limit as usize;
             ids.truncate(limit as usize);
-            let taken = ids.len() as u32;
+            let mut taken = types::OrderCounts::default();
             for order_id in ids {
                 OrdersExpiringAt::<T>::remove(bucket, order_id);
-                Self::finalise_order(order_id);
+                taken.note(Self::finalise_order(order_id));
             }
             (taken, drained)
         }
@@ -2553,12 +2575,15 @@ pub mod pallet {
         /// queue and the lazy settlement alike. This is the only exit from
         /// `Opened`, so no expired order's commitments are missed;
         /// `on_idle` deletes them later (`cleanup_commitments`).
-        fn finalise_order(order_id: u64) {
+        ///
+        /// Returns the path taken (U1): a missing or no longer `Opened` order
+        /// is skipped before any write.
+        fn finalise_order(order_id: u64) -> types::FinaliseOutcome {
             let Some(mut order) = JobOrders::<T>::get(order_id) else {
-                return;
+                return types::FinaliseOutcome::Skipped;
             };
             if order.status != types::OrderStatus::Opened {
-                return;
+                return types::FinaliseOutcome::Skipped;
             }
 
             order.status = types::OrderStatus::Expired;
@@ -2569,7 +2594,7 @@ pub mod pallet {
 
             if order.solution_count == 0 {
                 Self::auto_close_unsolved(order_id, order);
-                return;
+                return types::FinaliseOutcome::Unsolved;
             }
             match Self::compute_payouts(order_id, &order) {
                 Ok(payouts) => {
@@ -2584,6 +2609,7 @@ pub mod pallet {
                 }
             }
             Self::prune_solutions(order_id);
+            types::FinaliseOutcome::Solved
         }
 
         /// The commitment to an answer (W3-001): `blake2_256` of the SCALE
@@ -2791,12 +2817,19 @@ pub mod pallet {
         /// Retain closed records for at least the configured window. A bounded
         /// backlog can delay deletion further; unpaid expired orders are never
         /// queued. Cleanup also removes all sparse auxiliary per-order state.
-        pub(crate) fn prune_closed_orders(now: BlockNumberFor<T>) -> (u32, u64) {
+        ///
+        /// Returns the orders pruned, by path (U1), and the buckets visited. An
+        /// order counts as solved when its record says it had a solution
+        /// (`solution_count`, the number of `OrderSolutions` entries); an
+        /// unsolved one, and a stale entry (no record, or not `Closed`), which
+        /// does a subset of that work, counts as unsolved.
+        pub(crate) fn prune_closed_orders(now: BlockNumberFor<T>) -> (types::OrderCounts, u64) {
+            let mut pruned = types::OrderCounts::default();
             let Some(mut bucket) = NextPruneBucket::<T>::get() else {
-                return (0, 0);
+                return (pruned, 0);
             };
             if bucket > now {
-                return (0, 0);
+                return (pruned, 0);
             }
             let mut remaining = types::MAX_PRUNED_ORDERS_PER_BLOCK;
             let mut visits = 0u64;
@@ -2811,32 +2844,39 @@ pub mod pallet {
                 for order_id in ids {
                     OrdersPrunableAt::<T>::remove(bucket, order_id);
                     // Fail closed if an inconsistent queue entry names an unpaid order.
-                    if let Some(order) = JobOrders::<T>::get(order_id)
+                    let Some(order) = JobOrders::<T>::get(order_id)
                         .filter(|order| order.status == types::OrderStatus::Closed)
-                    {
-                        // W3-006: the deposit covered the record until now.
-                        // `take` releases it exactly once.
-                        if let Some(deposit) = OrderDeposit::<T>::take(order_id) {
-                            let missing = T::Currency::unreserve(&order.proposer, deposit);
-                            Self::deposit_event(Event::OrderDepositReleased {
-                                order_id,
-                                proposer: order.proposer,
-                                amount: deposit.saturating_sub(missing),
-                            });
-                        }
-                        JobOrders::<T>::remove(order_id);
-                        Self::prune_solutions(order_id);
-                        let _ = OrderPayees::<T>::clear_prefix(
+                    else {
+                        pruned.note(types::FinaliseOutcome::Skipped);
+                        continue;
+                    };
+                    pruned.note(if order.solution_count == 0 {
+                        types::FinaliseOutcome::Unsolved
+                    } else {
+                        types::FinaliseOutcome::Solved
+                    });
+                    // W3-006: the deposit covered the record until now.
+                    // `take` releases it exactly once.
+                    if let Some(deposit) = OrderDeposit::<T>::take(order_id) {
+                        let missing = T::Currency::unreserve(&order.proposer, deposit);
+                        Self::deposit_event(Event::OrderDepositReleased {
                             order_id,
-                            types::MAX_SOLVERS_PER_OPEN_ORDER,
-                            None,
-                        );
-                        OrderPayeeRequirements::<T>::remove(order_id);
-                        OrderFrontRunner::<T>::remove(order_id);
-                        OrderTopSolvers::<T>::remove(order_id);
-                        OrderResults::<T>::remove(order_id);
-                        OpenOrders::<T>::remove(order_id);
+                            proposer: order.proposer,
+                            amount: deposit.saturating_sub(missing),
+                        });
                     }
+                    JobOrders::<T>::remove(order_id);
+                    Self::prune_solutions(order_id);
+                    let _ = OrderPayees::<T>::clear_prefix(
+                        order_id,
+                        types::MAX_SOLVERS_PER_OPEN_ORDER,
+                        None,
+                    );
+                    OrderPayeeRequirements::<T>::remove(order_id);
+                    OrderFrontRunner::<T>::remove(order_id);
+                    OrderTopSolvers::<T>::remove(order_id);
+                    OrderResults::<T>::remove(order_id);
+                    OpenOrders::<T>::remove(order_id);
                 }
                 visits += 1;
                 let exhausted = taken == remaining;
@@ -2851,7 +2891,11 @@ pub mod pallet {
             } else {
                 NextPruneBucket::<T>::put(bucket);
             }
-            (types::MAX_PRUNED_ORDERS_PER_BLOCK - remaining, visits)
+            debug_assert_eq!(
+                pruned.total(),
+                types::MAX_PRUNED_ORDERS_PER_BLOCK - remaining
+            );
+            (pruned, visits)
         }
 
         /// Admission caps this prefix at 32 entries, including replacements.
