@@ -151,7 +151,7 @@ schnorrkel = { version = "0.11.5", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
 wasm-bindgen = { version = "0.2.117" }
-xqvm = { version = "=0.6.0", default-features = false }
+xqvm = { git = "https://gitlab.com/quip.network/xquad.git", rev = "e56985722b5d7543ba0e7b0c0b0e31a28cbffdec", default-features = false }
 
 [workspace.lints.rust]
 suspicious_double_ref_op = { level = "allow", priority = 2 }
