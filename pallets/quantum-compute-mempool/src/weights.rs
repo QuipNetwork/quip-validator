@@ -115,14 +115,7 @@ fn closed_order_pruning_weight_with(db: RuntimeDbWeight, orders: u32, buckets: u
 /// then `pruned` solved and `pruned_unsolved` unsolved orders pruned over
 /// `prune_buckets` prune-bucket visits. This is the one composition that
 /// `on_initialize` charges; the runtimes' cleanup tests price its worst case
-/// through it rather than a copy (E1c).
-///
-/// U1 (owner decision 2, 2026-12-03): each order is charged by the path it
-/// took. A solved order keeps its measured maximum; an unsolved one (and a
-/// stale entry, which does a subset of that work) is charged what
-/// `finalise_unsolved_orders`/`prune_unsolved_orders` measure per order. The
-/// unsolved terms add their per-order slope only: their runs' fixed cost
-/// (the cursors, one bucket) is the solved terms' own base, charged once.
+/// through it rather than a copy (E1c). See `on_initialize_weight_with`.
 pub fn on_initialize_weight<T: crate::Config>(
     finalised: u32,
     finalised_unsolved: u32,
@@ -131,7 +124,39 @@ pub fn on_initialize_weight<T: crate::Config>(
     pruned_unsolved: u32,
     prune_buckets: u64,
 ) -> Weight {
-    <<T as crate::Config>::WeightInfo as WeightInfo>::finalise_expired_orders(finalised)
+    on_initialize_weight_with::<T, <T as crate::Config>::WeightInfo>(
+        finalised,
+        finalised_unsolved,
+        buckets_visited,
+        pruned,
+        pruned_unsolved,
+        prune_buckets,
+    )
+}
+
+/// `on_initialize_weight` for an explicit `WeightInfo` `W`.
+///
+/// U1 (owner decision 2, 2026-12-03): each order is charged by the path it
+/// took. A solved order keeps its measured maximum; an unsolved one (and a
+/// stale entry, which does a subset of that work) is charged what
+/// `finalise_unsolved_orders`/`prune_unsolved_orders` measure per order.
+/// Each pass's fixed cost (the cursors, one bucket) is charged once, at the
+/// larger of the two benchmarks' intercepts componentwise, so no mix of paths
+/// is charged less than either benchmark measured; then each path adds its
+/// per-order slope.
+pub fn on_initialize_weight_with<T: crate::Config, W: WeightInfo>(
+    finalised: u32,
+    finalised_unsolved: u32,
+    buckets_visited: u64,
+    pruned: u32,
+    pruned_unsolved: u32,
+    prune_buckets: u64,
+) -> Weight {
+    W::finalise_expired_orders(0)
+        .max(W::finalise_unsolved_orders(0))
+        .saturating_add(per_order(W::finalise_expired_orders, finalised))
+        // U1: the unsolved path, auto-close and push included.
+        .saturating_add(per_order(W::finalise_unsolved_orders, finalised_unsolved))
         // Extra cursor plus the bounded look-ahead key on every visit.
         .saturating_add(T::DbWeight::get().reads_writes(1 + 2 * buckets_visited, 1))
         .saturating_add(Weight::from_parts(
@@ -142,11 +167,6 @@ pub fn on_initialize_weight<T: crate::Config>(
         // W3-001: a finalised order may queue its commitments. (U1: a solved
         // order is never auto-closed, so it no longer pays for one.)
         .saturating_add(commitment_cleanup_push_weight::<T>().saturating_mul(u64::from(finalised)))
-        // U1: the unsolved path, auto-close and push included.
-        .saturating_add(per_order::<T>(
-            <<T as crate::Config>::WeightInfo as WeightInfo>::finalise_unsolved_orders,
-            finalised_unsolved,
-        ))
         // P1: the benchmark measures one prune-bucket visit, and every further
         // visit reads one more key (an empty bucket, or the read past a
         // bucket's end). The measured term wins the max on ref time whenever
@@ -155,11 +175,10 @@ pub fn on_initialize_weight<T: crate::Config>(
         // U1: unsolved orders join the measured side; the hand floor prices
         // the solved ones.
         .saturating_add(
-            <<T as crate::Config>::WeightInfo as WeightInfo>::prune_closed_orders(pruned)
-                .saturating_add(per_order::<T>(
-                    <<T as crate::Config>::WeightInfo as WeightInfo>::prune_unsolved_orders,
-                    pruned_unsolved,
-                ))
+            W::prune_closed_orders(0)
+                .max(W::prune_unsolved_orders(0))
+                .saturating_add(per_order(W::prune_closed_orders, pruned))
+                .saturating_add(per_order(W::prune_unsolved_orders, pruned_unsolved))
                 .saturating_add(T::DbWeight::get().reads(prune_buckets))
                 .saturating_add(Weight::from_parts(
                     0,
@@ -171,7 +190,7 @@ pub fn on_initialize_weight<T: crate::Config>(
 
 /// A measured `f(k)`'s per-order part, `f(k) - f(0)`: what `k` more orders
 /// add to a run whose fixed cost is already charged.
-fn per_order<T: crate::Config>(f: fn(u32) -> Weight, k: u32) -> Weight {
+fn per_order(f: fn(u32) -> Weight, k: u32) -> Weight {
     f(k).saturating_sub(f(0))
 }
 

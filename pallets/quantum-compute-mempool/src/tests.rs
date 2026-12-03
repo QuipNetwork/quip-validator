@@ -3723,10 +3723,12 @@ fn on_initialize_charges_the_prune_buckets_it_visits_on_the_measured_side() {
     // The prune term as P1 and U1 compose it for unsolved orders, computed
     // here independently.
     let measured = |unsolved: u32| {
-        Provider::prune_closed_orders(0).saturating_add(
-            Provider::prune_unsolved_orders(unsolved)
-                .saturating_sub(Provider::prune_unsolved_orders(0)),
-        )
+        Provider::prune_closed_orders(0)
+            .max(Provider::prune_unsolved_orders(0))
+            .saturating_add(
+                Provider::prune_unsolved_orders(unsolved)
+                    .saturating_sub(Provider::prune_unsolved_orders(0)),
+            )
     };
     let prune = |unsolved: u32, visits: u64| {
         measured(unsolved)
@@ -7519,7 +7521,9 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
     let slope = |f: fn(u32) -> Weight, k: u32| f(k).saturating_sub(f(0));
     // U1's composition, computed here independently.
     let u1 = |solved: u32, unsolved: u32, b: u64, pruned: u32, pruned_unsolved: u32, pb: u64| {
-        W::finalise_expired_orders(solved)
+        W::finalise_expired_orders(0)
+            .max(W::finalise_unsolved_orders(0))
+            .saturating_add(slope(W::finalise_expired_orders, solved))
             .saturating_add(db.reads_writes(1 + 2 * b, 1))
             .saturating_add(Weight::from_parts(50_000_000, 5_000 + 5_000 * b))
             .saturating_add(
@@ -7530,7 +7534,9 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
             )
             .saturating_add(slope(W::finalise_unsolved_orders, unsolved))
             .saturating_add(
-                W::prune_closed_orders(pruned)
+                W::prune_closed_orders(0)
+                    .max(W::prune_unsolved_orders(0))
+                    .saturating_add(slope(W::prune_closed_orders, pruned))
                     .saturating_add(slope(W::prune_unsolved_orders, pruned_unsolved))
                     .saturating_add(db.reads(pb))
                     .saturating_add(Weight::from_parts(0, 5_000 * pb))
@@ -7552,10 +7558,18 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
         (3, 8, 8, 1),
         worst,
     ] {
-        // All solved: P1's composition less the auto-close it never runs.
-        assert_eq!(
-            weights::on_initialize_weight::<Test>(f, 0, b, p, 0, pb),
-            p1(f, b, p, pb).saturating_sub(W::auto_close_unsolved(f)),
+        // All solved: P1's composition less the auto-close it never runs,
+        // plus whatever the unsolved benches' intercepts add to the base.
+        let base_raise = W::finalise_expired_orders(0)
+            .max(W::finalise_unsolved_orders(0))
+            .saturating_sub(W::finalise_expired_orders(0));
+        let solved = weights::on_initialize_weight::<Test>(f, 0, b, p, 0, pb);
+        assert!(
+            solved.all_gte(
+                p1(f, b, p, pb)
+                    .saturating_sub(W::auto_close_unsolved(f))
+                    .saturating_add(base_raise)
+            ),
             "solved ({f}, {b}, {p}, {pb})"
         );
         for (fs, ps) in [(0, 0), (f / 2, p / 2), (f, p)] {
@@ -7572,6 +7586,101 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
             .all_gt(weights::on_initialize_weight::<Test>(0, 0, 0, 0, 0, 0)),
         "the worst case is heavier than the empty one in both dimensions"
     );
+}
+
+/// U1 (architect R4): once measured, the unsolved benchmarks' intercepts may
+/// come out larger than the solved ones. An all-unsolved block must still be
+/// charged at least what `finalise_unsolved_orders`/`prune_unsolved_orders`
+/// measure, so each pass's fixed cost is the larger intercept. A synthetic
+/// `WeightInfo` with a heavy unsolved intercept shows it.
+#[test]
+fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
+    use crate::weights::{on_initialize_weight_with, WeightInfo};
+    use frame_support::weights::Weight;
+    struct HeavyUnsolvedIntercept;
+    /// The unsolved benches' intercept, far above the solved ones'.
+    const INTERCEPT: Weight = Weight::from_parts(9_000_000_000, 9_000_000);
+    impl WeightInfo for HeavyUnsolvedIntercept {
+        fn propose_job_with_payee_requirement(n: u32, e: u32, b: u32, t: u32) -> Weight {
+            <() as WeightInfo>::propose_job_with_payee_requirement(n, e, b, t)
+        }
+        fn submit_solution_with_payee(n: u32, e: u32, s: u32) -> Weight {
+            <() as WeightInfo>::submit_solution_with_payee(n, e, s)
+        }
+        fn register_solver() -> Weight {
+            <() as WeightInfo>::register_solver()
+        }
+        fn deregister_solver() -> Weight {
+            <() as WeightInfo>::deregister_solver()
+        }
+        fn register_job_spec() -> Weight {
+            <() as WeightInfo>::register_job_spec()
+        }
+        fn propose_job(n: u32, e: u32, b: u32, t: u32) -> Weight {
+            <() as WeightInfo>::propose_job(n, e, b, t)
+        }
+        fn submit_solution(n: u32, e: u32, s: u32) -> Weight {
+            <() as WeightInfo>::submit_solution(n, e, s)
+        }
+        fn claim_reward() -> Weight {
+            <() as WeightInfo>::claim_reward()
+        }
+        fn reclaim_order() -> Weight {
+            <() as WeightInfo>::reclaim_order()
+        }
+        fn purge_result() -> Weight {
+            <() as WeightInfo>::purge_result()
+        }
+        fn finalise_expired_orders(k: u32) -> Weight {
+            <() as WeightInfo>::finalise_expired_orders(k)
+        }
+        fn prune_closed_orders(k: u32) -> Weight {
+            <() as WeightInfo>::prune_closed_orders(k)
+        }
+        fn auto_close_unsolved(k: u32) -> Weight {
+            <() as WeightInfo>::auto_close_unsolved(k)
+        }
+        fn finalise_unsolved_orders(k: u32) -> Weight {
+            let measured = <() as WeightInfo>::finalise_unsolved_orders(k);
+            INTERCEPT
+                .saturating_add(measured)
+                .saturating_sub(<() as WeightInfo>::finalise_unsolved_orders(0))
+        }
+        fn prune_unsolved_orders(k: u32) -> Weight {
+            let measured = <() as WeightInfo>::prune_unsolved_orders(k);
+            INTERCEPT
+                .saturating_add(measured)
+                .saturating_sub(<() as WeightInfo>::prune_unsolved_orders(0))
+        }
+        fn commit_answer() -> Weight {
+            <() as WeightInfo>::commit_answer()
+        }
+        fn cleanup_commitments(n: u32) -> Weight {
+            <() as WeightInfo>::cleanup_commitments(n)
+        }
+        fn submit_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
+            <() as WeightInfo>::submit_solution_displacement(n, e, s)
+        }
+        fn reveal_solution_displacement(n: u32, e: u32, s: u32) -> Weight {
+            <() as WeightInfo>::reveal_solution_displacement(n, e, s)
+        }
+        fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
+            <() as WeightInfo>::reveal_solution(n, e, s)
+        }
+    }
+    type W = HeavyUnsolvedIntercept;
+    assert!(W::finalise_unsolved_orders(0).all_gt(W::finalise_expired_orders(0)));
+    assert!(W::prune_unsolved_orders(0).all_gt(W::prune_closed_orders(0)));
+    for k in 0..=8 {
+        // Finalise and prune `k` unsolved orders each, one bucket visit each:
+        // at least both benches' measurements, both intercepts included.
+        let charged = on_initialize_weight_with::<Test, W>(0, k, 1, 0, k, 1);
+        let measured = W::finalise_unsolved_orders(k).saturating_add(W::prune_unsolved_orders(k));
+        assert!(charged.all_gte(measured), "{k}: {charged:?} < {measured:?}");
+    }
+    // An empty block still pays one base per pass, not two.
+    let empty = on_initialize_weight_with::<Test, W>(0, 0, 0, 0, 0, 0);
+    assert!(empty.all_lt(INTERCEPT.saturating_mul(2).saturating_add(INTERCEPT)));
 }
 
 /// U1: `on_initialize` counts finalised and pruned orders by the path each
@@ -7712,6 +7821,7 @@ fn the_prune_floor_prices_bucket_visits_with_no_solved_order() {
     let db = <Test as frame_system::Config>::DbWeight::get();
     // The finalise part with nothing finalised and no expiry bucket visited.
     let finalise = W::finalise_expired_orders(0)
+        .max(W::finalise_unsolved_orders(0))
         .saturating_add(db.reads_writes(1, 1))
         .saturating_add(Weight::from_parts(50_000_000, 5_000));
     for pb in 1..=u64::from(crate::types::MAX_PRUNED_ORDERS_PER_BLOCK) {
@@ -7720,6 +7830,7 @@ fn the_prune_floor_prices_bucket_visits_with_no_solved_order() {
                 on_initialize_weight::<Test>(0, 0, 0, 0, unsolved, pb).saturating_sub(finalise);
             let floor = closed_order_pruning_weight::<Test>(0, pb);
             let measured = W::prune_closed_orders(0)
+                .max(W::prune_unsolved_orders(0))
                 .saturating_add(
                     W::prune_unsolved_orders(unsolved).saturating_sub(W::prune_unsolved_orders(0)),
                 )
