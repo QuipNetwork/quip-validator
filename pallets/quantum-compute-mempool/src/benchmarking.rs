@@ -442,9 +442,6 @@ fn fill_proposer_index<T: Config>(proposer: &T::AccountId, order_id: u64) {
     ProposerOrders::<T>::insert(proposer, bounded::<_, T::MaxOrdersPerProposer>(ids));
 }
 
-/// A full `ProposerOrders` index for `proposer` that contains `order_id`; the
-/// fillers count down from `u64::MAX`, so they never name a real order. A slot
-/// release then scans the whole bound.
 /// A bid allow-list at its bounds, so an order's record is maximum-size
 /// (architect R4 on U1a): `MaxBidMiners` distinct accounts with `first`
 /// among them, and `miner_types` at its bound of 8. Benches set it after
@@ -474,6 +471,9 @@ fn full_bid_mode<T: Config>(first: &T::AccountId) -> JobModeOf<T> {
     mode
 }
 
+/// A full `ProposerOrders` index for `proposer` that contains `order_id`; the
+/// fillers count down from `u64::MAX`, so they never name a real order. A slot
+/// release then scans the whole bound.
 fn full_index_containing<T: Config>(proposer: &T::AccountId, order_id: u64) {
     let mut ids = vec![order_id];
     let mut filler = u64::MAX;
