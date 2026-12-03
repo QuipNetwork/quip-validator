@@ -579,6 +579,7 @@ mod tests {
     /// `cargo test` embeds the uncompressed debug Wasm instead (~8.9 MB, over
     /// every block length), so build the Wasm in release as CI's `cargo-test`
     /// does: `WASM_BUILD_TYPE=release cargo test`.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     fn shipped_wasm() -> &'static [u8] {
         ensure_shipped(WASM_BINARY.expect("tests build the Wasm runtime"))
     }
@@ -688,6 +689,7 @@ mod tests {
     mod block_length {
         use super::*;
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use sp_runtime::traits::Hash as _;
         use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity};
 
@@ -828,6 +830,8 @@ mod tests {
         /// carries the code is a member's `Foundation::propose` of
         /// `dispatch_as_root(set_code)` with this runtime's real Wasm: it is
         /// Operational and admitted at validation.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn the_foundation_upgrade_proposal_fits_the_operational_block_length() {
             let wasm = shipped_wasm();
@@ -915,8 +919,12 @@ mod tests {
     // W3-005 (B2, B2d): the length fee is a tenth of a `MICRO_UNIT` per encoded byte.
     mod byte_fee {
         use super::*;
-        use frame_support::{dispatch::GetDispatchInfo, traits::Currency as _};
+        use frame_support::dispatch::GetDispatchInfo;
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        use frame_support::traits::Currency as _;
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use sp_runtime::traits::{Dispatchable as _, Hash as _};
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use sp_runtime::transaction_validity::{
             InvalidTransaction, TransactionSource, TransactionValidity,
         };
@@ -929,6 +937,7 @@ mod tests {
             ext
         }
 
+        #[cfg(not(feature = "runtime-benchmarks"))]
         fn validate(xt: UncheckedExtrinsic) -> TransactionValidity {
             Executive::validate_transaction(TransactionSource::External, xt, System::block_hash(0))
         }
@@ -983,6 +992,7 @@ mod tests {
 
         /// Six Foundation members, `who` first, set the way governance sets
         /// them (membership reset, propagated to the collective).
+        #[cfg(not(feature = "runtime-benchmarks"))]
         fn seat_foundation(who: &AccountId) {
             let mut members: Vec<AccountId> = (1u8..=5).map(|i| AccountId::new([i; 32])).collect();
             members.push(who.clone());
@@ -997,6 +1007,7 @@ mod tests {
             );
         }
 
+        #[cfg(not(feature = "runtime-benchmarks"))]
         fn upgrade_motion(inner: RuntimeCall) -> (RuntimeCall, RuntimeCall) {
             let proposal: RuntimeCall =
                 pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
@@ -1022,6 +1033,8 @@ mod tests {
         /// proposer needs fee + ED: with one planck less validation refuses
         /// it (`Payment`); with fee + ED it validates and applies, and the
         /// motion is recorded -- the dispatch itself succeeds.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn the_foundation_upgrade_proposal_is_payable_from_a_funded_account() {
             let wasm = shipped_wasm();
@@ -1078,6 +1091,8 @@ mod tests {
         /// authorize_upgrade(hash))` (small extrinsics) authorizes the code,
         /// and the code itself then goes in as an unsigned
         /// `apply_authorized_upgrade`, which validates and pays no fee.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn an_authorized_upgrade_is_applied_unsigned_and_fee_free() {
             let wasm = shipped_wasm();
@@ -1160,6 +1175,7 @@ mod tests {
     // A10b (QUI-2548 follow-up): the `eth_transact` payload cap.
     mod eth_transact_cap {
         use super::*;
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use frame_support::assert_err_ignore_postinfo;
         use pallet_revive::evm::{
             Account as EthAccount, Bytes, TransactionLegacyUnsigned, TransactionUnsigned,
@@ -1373,6 +1389,8 @@ mod tests {
         /// `REVIVE_BLOB_BYTES` is `BlobTooLarge` and one at it is not, and call
         /// data one byte over `REVIVE_CALLDATA_BYTES` is `CallDataTooLarge`
         /// and at it is not.
+        // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn revive_limits_restated_here_match_dispatch() {
             use pallet_revive::Error;
@@ -1432,10 +1450,9 @@ mod tests {
     // QUI-2549: pallet-revive deployment is restricted to Root and Foundation
     // members (`configs::ReviveDeployOrigin`). These run in the normal build,
     // which pins the restriction against the `runtime-benchmarks` carve-out.
-    use frame_support::{
-        assert_ok, dispatch::DispatchResultWithPostInfo, traits::UnfilteredDispatchable,
-        weights::Weight,
-    };
+    #[cfg(not(feature = "runtime-benchmarks"))]
+    use frame_support::dispatch::DispatchResultWithPostInfo;
+    use frame_support::{assert_ok, traits::UnfilteredDispatchable, weights::Weight};
 
     /// claude_reviewer's EVM initcode wrapper (`z_revive_evm3`): copy the
     /// runtime code that follows a 12-byte prefix, and return it.
@@ -1451,6 +1468,7 @@ mod tests {
     /// claude_reviewer's recursion contract (`z_revive_evm3`, "mem 1 MiB +
     /// self-recursion"): touch memory at 1 MiB, then call itself with all
     /// remaining gas. The shape whose import the VM budget does not cover.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     fn recursion_contract() -> Vec<u8> {
         let mut runtime = vec![0x60_u8, 0x01, 0x62, 0x0F, 0xFF, 0xFF, 0x53];
         runtime.extend_from_slice(&[
@@ -1504,6 +1522,8 @@ mod tests {
     /// contract among them), `instantiate` of an existing hash, the Ethereum
     /// create path (`eth_instantiate_with_code`, what `eth_transact` with no
     /// `to` becomes) and `eth_substrate_call` wrapping a deploy.
+    // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn revive_deployment_is_refused_to_non_members_on_every_path() {
         use frame_support::{assert_err_ignore_postinfo, assert_noop};
@@ -1608,6 +1628,8 @@ mod tests {
     /// Root -- a council motion through `dispatch_as_root` -- deploys as the
     /// keyless `ReviveRootDeployer`: refused cleanly while it is unfunded (the
     /// storage deposit cannot be held), and accepted once governance funds it.
+    // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn revive_root_deploys_as_the_funded_root_deployer() {
         revive_ext().execute_with(|| {
