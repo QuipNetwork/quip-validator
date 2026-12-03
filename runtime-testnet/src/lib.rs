@@ -1608,6 +1608,97 @@ mod tests {
         });
     }
 
+    /// Make `who` the one Foundation member, funded and mapped.
+    fn foundation_member(who: &AccountId) {
+        funded(who);
+        pallet_membership::Members::<Runtime, pallet_membership::Instance1>::put(
+            frame_support::BoundedVec::try_from(vec![who.clone()]).unwrap(),
+        );
+        assert_ok!(Revive::map_account(RuntimeOrigin::signed(who.clone())));
+    }
+
+    /// EVM code that never returns: `JUMPDEST PUSH0 JUMP`.
+    const LOOPING_EVM: [u8; 3] = [0x5b, 0x5f, 0x56];
+
+    /// W4 (QUI-2541): the `ReviveApi` dry runs every RPC node serves clamp a
+    /// caller's weight limit to one block. A Foundation member may deploy, so
+    /// the dry run uploads the looping constructor itself: with twice the
+    /// block, then `Weight::MAX`, it runs out of gas within the block.
+    #[test]
+    fn a_revive_dry_run_is_clamped_to_one_block() {
+        use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
+        revive_ext().execute_with(|| {
+            let member = signer("//Bob");
+            foundation_member(&member);
+            let max_block = configs::RuntimeBlockWeights::get().max_block;
+            // Twice the block first: unclamped it overruns the block and fails
+            // here, where `Weight::MAX` would not return.
+            for limit in [max_block.saturating_mul(2), Weight::MAX] {
+                let result = <Runtime>::instantiate(
+                    member.clone(),
+                    0,
+                    Some(limit),
+                    None,
+                    pallet_revive::Code::Upload(LOOPING_EVM.to_vec()),
+                    vec![],
+                    None,
+                );
+                assert_eq!(
+                    result.result.map(|_| ()),
+                    Err(pallet_revive::Error::<Runtime>::OutOfGas.into())
+                );
+                let consumed = result.weight_consumed;
+                assert!(consumed.all_lte(max_block), "{consumed:?} > {max_block:?}");
+            }
+        });
+    }
+
+    /// W4 (QUI-2541): the eth dry run refuses, before dispatching, a pallet
+    /// call through `RUNTIME_PALLETS_ADDR` heavier than an Ethereum extrinsic
+    /// may be.
+    #[test]
+    fn an_eth_dry_run_refuses_an_over_weight_pallet_call() {
+        use codec::Encode;
+        use pallet_revive::AddressMapper as _;
+        revive_ext().execute_with(|| {
+            let member = signer("//Bob");
+            foundation_member(&member);
+            assert_ok!(instantiate_call(evm_initcode(&LOOPING_EVM), 1)
+                .dispatch_bypass_filter(RuntimeOrigin::signed(member.clone())));
+            let contract = System::events()
+                .into_iter()
+                .find_map(|record| match record.event {
+                    RuntimeEvent::Revive(pallet_revive::Event::Instantiated {
+                        contract, ..
+                    }) => Some(contract),
+                    _ => None,
+                })
+                .expect("the looping contract is deployed");
+            let limit = Revive::evm_max_extrinsic_weight().saturating_mul(2);
+            let call = RuntimeCall::Revive(pallet_revive::Call::call {
+                dest: contract,
+                value: 0,
+                weight_limit: limit,
+                storage_deposit_limit: 1_000 * UNIT,
+                data: vec![],
+            });
+            let tx = pallet_revive::evm::GenericTransaction {
+                from: Some(<Runtime as pallet_revive::Config>::AddressMapper::to_address(&member)),
+                to: Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+                input: call.encode().into(),
+                ..Default::default()
+            };
+            let result = Revive::dry_run_eth_transact(tx, Default::default());
+            match result {
+                Err(pallet_revive::EthTransactError::Message(message)) => assert!(
+                    message.starts_with("pallet-call weight") && message.contains("exceeds"),
+                    "{message}"
+                ),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        });
+    }
+
     /// A Foundation member deploys from its own signed extrinsic and owns the
     /// contract.
     #[test]
