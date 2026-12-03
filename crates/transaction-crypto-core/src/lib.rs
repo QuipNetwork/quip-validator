@@ -534,6 +534,21 @@ mod tests {
     }
 
     #[test]
+    fn long_raw_payload_verifies_through_the_transaction_envelope() {
+        let mut message = [0x51; 640];
+        let signed = sign_payload_from_seed(&[9; 32], &message).unwrap();
+        let mut envelope =
+            HybridTxSignatureBytes::decode_envelope(&signed.encode_envelope()).unwrap();
+        assert!(envelope.verify(&message));
+
+        message[639] ^= 1;
+        assert!(!envelope.verify(&message));
+        message[639] ^= 1;
+        envelope.signature[0] ^= 1;
+        assert!(!envelope.verify(&message));
+    }
+
+    #[test]
     fn envelope_decode_rejects_empty_bytes() {
         assert!(HybridTxSignatureBytes::decode_envelope(&[]).is_err());
     }
