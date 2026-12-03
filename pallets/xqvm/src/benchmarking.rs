@@ -260,7 +260,9 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
     bytes
 }
 
-use crate::lookup_chain::{chain_columns, chain_size, coprime_step, energy_shape, ChainShape};
+use crate::lookup_chain::{
+    chain_columns, chain_size, coprime_step, energy_shape, scatter_index, scatter_step, ChainShape,
+};
 
 /// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
 /// under the VM's memory cap, then walk `links` links of it, fully unrolled.
@@ -268,9 +270,12 @@ use crate::lookup_chain::{chain_columns, chain_size, coprime_step, energy_shape,
 /// The structure is filled in a pseudo-random insertion order (`j * a mod
 /// n`), and each entry holds the index of the next one to read (`k + s mod
 /// n`, one cycle through every entry), so every lookup depends on the one
-/// before it and the walk jumps across the structure: no prefetch, no warm
-/// path. `links` is the measured component; the structure is the same at
-/// every point, so the slope is the cost of one link.
+/// before it. `s` is `scatter_step` (W8h): the walk jumps across the
+/// structure and no visit within 64 of another lands within two cache lines
+/// or one `BTreeMap` leaf of it, so no prefetch and no warm path. The write
+/// shapes and `ENERGY`'s `j`s visit `scatter_index` the same way. `links` is
+/// the measured component; the structure is the same at every point, so the
+/// slope is the cost of one link.
 pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32) -> Vec<u8> {
     use xqvm::{Instruction as I, Register as R};
     let n = chain_size(shape, max_memory);
@@ -293,7 +298,7 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
         b.emit(I::Next {});
     };
     let next = |b: &mut InstructionBuilder, m: i64| {
-        let step = coprime_step(m, m * 5 / 8);
+        let step = scatter_step(m);
         b.emit(I::Copy {})
             .emit_push(step)
             .emit(I::Add {})
@@ -357,7 +362,7 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
         }
         ChainShape::Vector => {
             // `vec[j] = j + s mod n`, appended in index order.
-            let step = coprime_step(n, n * 5 / 8);
+            let step = scatter_step(n);
             b.emit(I::VecI { reg: s0 });
             b.emit_push(0).emit_push(n).emit(I::Range {});
             b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
@@ -378,9 +383,8 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             b.emit_push(0).emit_push(n).emit(I::Range {});
             b.emit_push(0).emit(I::VecPush { reg: s0 });
             b.emit(I::Next {});
-            let a = coprime_step(n, n / 3 + 1);
             for link in 0..i64::from(links) {
-                b.emit_push(link * a % n).emit_push(1);
+                b.emit_push(scatter_index(n, link)).emit_push(1);
                 b.emit(I::VecSet { reg: s0 });
             }
         }
@@ -388,9 +392,8 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             // An integer sample whose domain fits any number of `+1`s the
             // chain can make at one index.
             b.emit_push(n).emit_push(1 << 20).emit(I::Xsmx { reg: s0 });
-            let a = coprime_step(n, n / 3 + 1);
             for link in 0..i64::from(links) {
-                b.emit_push(link * a % n).emit_push(1);
+                b.emit_push(scatter_index(n, link)).emit_push(1);
                 b.emit(match shape {
                     ChainShape::SampleWrite => I::SetLine { reg: s0 },
                     _ => I::AddLine { reg: s0 },
@@ -398,9 +401,10 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             }
         }
         ChainShape::EnergyScattered => {
-            // Terms `(t, q + (t * a mod (n - q)))`: `i` ascends, `j` scatters.
+            // Terms `(t, q + scatter_index(n - q, t))`: `i` ascends, `j`
+            // scatters.
             let (n, q) = energy_shape(max_memory);
-            let a = coprime_step(n - q, (n - q) / 3 + 1);
+            let a = scatter_step(n - q);
             b.emit_push(n).emit(I::Bqmx { reg: s0 });
             b.emit_push(0).emit_push(q).emit(I::Range {});
             b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });

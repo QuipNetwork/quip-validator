@@ -76,8 +76,8 @@ fn chain_budget(max_memory: u64) -> u64 {
 /// `EnergyScattered`'s shape under `max_memory`: the model's (and the
 /// sample's) variable count `n`, and its quadratic term count `q`. The
 /// variables and the sample take half the budget (16 B a variable), the
-/// terms the other half (48 B each). Each term is `(t, q + (t * a mod (n -
-/// q)))` for `t < q`, so `i` ascends and `j` scatters over the variables
+/// terms the other half (48 B each). Each term is `(t, q + scatter_index(n
+/// - q, t))` for `t < q`, so `i` ascends and `j` scatters over the variables
 /// above them, and `q < n`.
 pub fn energy_shape(max_memory: u64) -> (i64, i64) {
     let budget = chain_budget(max_memory);
@@ -103,6 +103,38 @@ pub(crate) fn coprime_step(n: i64, from: i64) -> i64 {
         step += 1;
     }
     step
+}
+
+/// The step every scattered visit order takes over `m` entries (W8h,
+/// architect R4): `round(m * 0.6180339887)`, the golden-ratio fraction of
+/// `m`, moved up to the next value coprime to `m` so `k -> k * step mod m`
+/// visits every entry once.
+///
+/// Why the golden ratio: by the three-distance theorem, the points `k * step
+/// mod m` for `k < L` fall at most three gap lengths apart, and two visits
+/// come close only at Fibonacci lags `F`, about `m / (sqrt(5) * F)` apart.
+/// Within the 64 visits a CPU can have in flight the worst is `F = 55`:
+/// `m / 123`, 186 keys of `ModelLine`'s 22,931 at 1 MiB. The steps used
+/// before, `m / 3 + 1` and `5 * m / 8`, came back within a few entries every
+/// third or eighth visit, so a chain was three or eight interleaved, almost
+/// sequential streams: the same cache line, or the next, and prefetchable.
+///
+/// Each step moves about 0.38 or 0.62 of the structure (hundreds of KiB at
+/// 1 MiB), across pages, so the hardware prefetchers, which follow streams
+/// within a page, cannot follow it.
+#[cfg(feature = "runtime-benchmarks")]
+pub(crate) fn scatter_step(m: i64) -> i64 {
+    let golden = (i128::from(m) * 6_180_339_887 + 5_000_000_000) / 10_000_000_000;
+    coprime_step(m, i64::try_from(golden).unwrap_or(i64::MAX))
+}
+
+/// The `k`-th entry of the scattered visit order over `m` entries:
+/// `k * scatter_step(m) mod m`. A dependent chain that starts at 0 and stores
+/// `x + step mod m` at every `x` visits the same entries in the same order.
+#[cfg(feature = "runtime-benchmarks")]
+pub(crate) fn scatter_index(m: i64, k: i64) -> i64 {
+    let index = i128::from(k) * i128::from(scatter_step(m)) % i128::from(m);
+    i64::try_from(index).unwrap_or(0)
 }
 
 /// The entry count a shape uses under `max_memory`.
@@ -182,3 +214,97 @@ pub const ALL_SHAPES: [ChainShape; 10] = [
     ChainShape::SampleAdd,
     ChainShape::EnergyScattered,
 ];
+
+#[cfg(all(test, feature = "runtime-benchmarks"))]
+mod tests {
+    use super::*;
+
+    /// The scattered visits of `shape`'s measured part under `max_memory`,
+    /// as `build_chain_program` makes them: the modulus `m` and the offset
+    /// added to `scatter_index(m, k)`. `None` for the column scans, which walk
+    /// a column at a fixed stride by design and are priced as grid cells.
+    fn scatter_domain(shape: ChainShape, max_memory: u64) -> Option<(i64, i64)> {
+        let n = chain_size(shape, max_memory);
+        match shape {
+            ChainShape::ModelLine
+            | ChainShape::IntegerSample
+            | ChainShape::Vector
+            | ChainShape::VectorWrite
+            | ChainShape::SampleWrite
+            | ChainShape::SampleAdd => Some((n, 0)),
+            // Pairs `(k, n - 1)` for `k < n - 1`, walked by `k`.
+            ChainShape::ModelQuad => Some((n - 1, 0)),
+            // `ENERGY` reads its terms in key order, `t` ascending; term `t`'s
+            // `j` is `q + scatter_index(n - q, t)`.
+            ChainShape::EnergyScattered => {
+                let (n, q) = energy_shape(max_memory);
+                Some((n - q, q))
+            }
+            ChainShape::ColumnScan | ChainShape::ColumnScanWide => None,
+        }
+    }
+
+    /// The least index distance between two visits that puts them in
+    /// different cache-line pairs, or in different `BTreeMap` leaves.
+    ///
+    /// - A vec element is 16 B and a sample assignment 8 B, so 8 or 16
+    ///   indices are 128 B: two 64 B cache lines, the pair an adjacent-line
+    ///   prefetcher fetches together.
+    /// - A model's coefficients live in a `BTreeMap` whose nodes hold at most
+    ///   `2 * B - 1 = 11` keys (`B = 6`). Every key in `0..m` is present (the
+    ///   fill writes them all; `ModelQuad`'s keys `(k, n - 1)` rank by `k`),
+    ///   so a leaf holds a run of at most 11 consecutive keys, and two keys 11
+    ///   or more apart are never in one leaf. Leaves are separate
+    ///   allocations, made in the fill's scattered insertion order, so their
+    ///   addresses are unrelated to their keys.
+    fn min_distance(shape: ChainShape) -> i64 {
+        match shape {
+            ChainShape::Vector | ChainShape::VectorWrite => 8,
+            ChainShape::IntegerSample
+            | ChainShape::SampleWrite
+            | ChainShape::SampleAdd
+            | ChainShape::EnergyScattered => 16,
+            ChainShape::ModelLine | ChainShape::ModelQuad => 11,
+            ChainShape::ColumnScan | ChainShape::ColumnScanWide => 0,
+        }
+    }
+
+    /// W8h (architect R4): within the first 4,096 visits of every scattered
+    /// walk at 1 MiB (each bench's largest `c` or 4,096, whichever is less;
+    /// `ENERGY`'s 64 links each walk 9,554 terms, so its first 4,096 `j`s),
+    /// no two visits up to 64 apart land within `min_distance` of each other.
+    /// Structural: no timing.
+    #[test]
+    fn scattered_walks_keep_nearby_visits_apart() {
+        const MAX_MEMORY: u64 = 1_048_576;
+        const VISITS: i64 = 4_096;
+        const MAX_LAG: i64 = 64;
+        let mut checked = 0;
+        for shape in ALL_SHAPES {
+            let Some((m, offset)) = scatter_domain(shape, MAX_MEMORY) else {
+                continue;
+            };
+            let visits: Vec<i64> = (0..VISITS).map(|k| offset + scatter_index(m, k)).collect();
+            let (mut closest, mut at) = (i64::MAX, (0, 0));
+            for lag in 1..=MAX_LAG {
+                for k in 0..(VISITS - lag) {
+                    let (a, b) = (visits[k as usize], visits[(k + lag) as usize]);
+                    if (b - a).abs() < closest {
+                        closest = (b - a).abs();
+                        at = (k, lag);
+                    }
+                }
+            }
+            assert!(
+                closest >= min_distance(shape),
+                "{shape:?}: visits {} and {} are {closest} apart (step {} over {m}), under {}",
+                at.0,
+                at.0 + at.1,
+                scatter_step(m),
+                min_distance(shape),
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 8, "every scattered shape is checked");
+    }
+}
