@@ -288,14 +288,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	}
 	/// UNMEASURED: handwritten allowance for one W8 chain (QUI-2543) of `c`
 	/// links, `execute_step`'s base plus `execute_step`'s per-step slope times
-	/// its dispatch, `POP` and quadratic-term steps at 1 MiB, 4,913 (2 + 3 * 1,637) --
+	/// its dispatch, `POP` and quadratic-term steps at 1 MiB, 2,096 (2 + 3 * 698) --
 	/// half `XqvmWeightPerStep` per step the guard prices or credits (its
 	/// per-sample steps buy no work; W8j), so the runtime's guard passes until
 	/// the reference machine measures it. Measured by the `execute_energy_sparse` benchmark.
 	// BENCHMARK-PLACEHOLDER(W8): execute_energy_sparse, added by hand; regenerate (benchmark-weights job).
 	fn execute_energy_sparse(c: u32, ) -> Weight {
 		Weight::from_parts(17_543_063, 69037)
-			.saturating_add(Weight::from_parts(72_147_405, 0).saturating_mul(c.into()))
+			.saturating_add(Weight::from_parts(30_779_760, 0).saturating_mul(c.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 }
@@ -517,14 +517,14 @@ impl WeightInfo for () {
 	}
 	/// UNMEASURED: handwritten allowance for one W8 chain (QUI-2543) of `c`
 	/// links, `execute_step`'s base plus `execute_step`'s per-step slope times
-	/// its dispatch, `POP` and quadratic-term steps at 1 MiB, 4,913 (2 + 3 * 1,637) --
+	/// its dispatch, `POP` and quadratic-term steps at 1 MiB, 2,096 (2 + 3 * 698) --
 	/// half `XqvmWeightPerStep` per step the guard prices or credits (its
 	/// per-sample steps buy no work; W8j), so the runtime's guard passes until
 	/// the reference machine measures it. Measured by the `execute_energy_sparse` benchmark.
 	// BENCHMARK-PLACEHOLDER(W8): execute_energy_sparse, added by hand; regenerate (benchmark-weights job).
 	fn execute_energy_sparse(c: u32, ) -> Weight {
 		Weight::from_parts(17_543_063, 69037)
-			.saturating_add(Weight::from_parts(72_147_405, 0).saturating_mul(c.into()))
+			.saturating_add(Weight::from_parts(30_779_760, 0).saturating_mul(c.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 }

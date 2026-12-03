@@ -36,15 +36,30 @@ pub enum ChainShape {
     /// `i`s are dense (`i = t`), so their reads sweep forward: the most terms.
     EnergyScattered,
     /// As `EnergyScattered` with both reads of a term scattered (kimi R8 on
-    /// W8): the `i`s `ENERGY_SPARSE_GAP` (16) variables apart, 128 B of
-    /// sample, and the `j`s scattered over as many variables above them. Fewer
-    /// terms (1,637 against 9,554 at 1 MiB), each one dearer.
+    /// W8): the `i`s at irregular gaps of 16 to 63 variables (128 to 504 B of
+    /// sample, `energy_sparse_gap`; W8l), so a stride prefetcher has no
+    /// constant stride to lock onto, and the `j`s scattered over as many
+    /// variables above them. Fewer terms (698 against 9,554 at 1 MiB), each
+    /// one dearer.
     EnergySparse,
 }
 
-/// The gap between consecutive `i`s of `EnergySparse`: 16 sample values of
-/// 8 B, 128 B, two cache lines.
+/// The least gap between consecutive `i`s of `EnergySparse`: 16 sample
+/// values of 8 B, 128 B, two cache lines.
 pub const ENERGY_SPARSE_GAP: i64 = 16;
+
+/// The spread of `EnergySparse`'s gaps above `ENERGY_SPARSE_GAP`: gaps run
+/// from 16 to 16 + 47 = 63 values, 39.5 on average.
+pub const ENERGY_SPARSE_SPREAD: i64 = 48;
+
+/// The gap between `EnergySparse`'s `i_t` and `i_(t+1)` (architect R4 on
+/// W8k, W8l): `ENERGY_SPARSE_GAP + scatter_index(ENERGY_SPARSE_SPREAD, t)`.
+/// Consecutive gaps differ by `scatter_step(48)` = 31 mod 48, never 0, so no
+/// two consecutive gaps are equal, and the sequence runs through all 48
+/// gaps in golden-ratio order: quasi-random, at least two cache lines.
+pub fn energy_sparse_gap(t: i64) -> i64 {
+    ENERGY_SPARSE_GAP + scatter_index(ENERGY_SPARSE_SPREAD, t)
+}
 
 /// Columns of the `ColumnScan` grid: consecutive cells of a column are this
 /// many keys apart, past one `BTreeMap` node's eleven, so a column walk does
@@ -99,7 +114,6 @@ pub fn energy_shape(max_memory: u64) -> (i64, i64) {
 
 /// The smallest step `>= from` coprime to `n`, so `x -> x * step mod n` and
 /// `x -> x + step mod n` are permutations (the latter a single cycle).
-#[cfg(feature = "runtime-benchmarks")]
 pub(crate) fn coprime_step(n: i64, from: i64) -> i64 {
     fn gcd(a: i64, b: i64) -> i64 {
         if b == 0 {
@@ -116,21 +130,45 @@ pub(crate) fn coprime_step(n: i64, from: i64) -> i64 {
 }
 
 /// `EnergySparse`'s shape under `max_memory`: the variable count `n` and the
-/// quadratic term count `q`. Term `t` is `(t * ENERGY_SPARSE_GAP, q *
-/// ENERGY_SPARSE_GAP + scatter_index(r, t))` with `r = n - q *
-/// ENERGY_SPARSE_GAP`: the `i`s spread over the lower half of the variables
-/// and the `j`s scatter over the upper half, so no `j` is an `i` and every
+/// quadratic term count `q`. The `i`s are the prefix sums of
+/// `energy_sparse_gap` over the lower half of the variables, `low = n / 2`
+/// of them (`i_0 = 0`, `low` = the sum of the `q` gaps), and the `j`s scatter
+/// over the upper half (`energy_sparse_terms`), so no `j` is an `i` and every
 /// `j > i`, which a quadratic key needs to keep `i` first (keys are stored
 /// with `i <= j`, and `ENERGY` walks them in key order). Each variable costs
-/// 16 B (model and sample), each term 48 B, and the halves are equal (`r = q
-/// * ENERGY_SPARSE_GAP`), so a term takes `2 * 16 * 16 + 48 = 560` B of the
-/// budget: `q = 1,637` and `n = 52,384` at 1 MiB.
+/// 16 B (model and sample) and each term 48 B; `q` is the most terms whose
+/// two halves fit the budget: `q = 698` and `n = 55,158` at 1 MiB (about
+/// 1,312 B a term at the mean gap).
 pub fn energy_sparse_shape(max_memory: u64) -> (i64, i64) {
-    let per_term = 2 * ENERGY_SPARSE_GAP as u64 * 16 + 48;
-    let q = i64::try_from(chain_budget(max_memory) / per_term)
-        .unwrap_or(i64::MAX)
-        .max(1);
-    (2 * ENERGY_SPARSE_GAP * q, q)
+    let budget = chain_budget(max_memory);
+    let (mut q, mut low) = (0_i64, 0_i64);
+    loop {
+        let next = low + energy_sparse_gap(q);
+        if 32 * next as u64 + 48 * (q as u64 + 1) > budget {
+            break;
+        }
+        (q, low) = (q + 1, next);
+    }
+    if q == 0 {
+        (q, low) = (1, energy_sparse_gap(0));
+    }
+    (2 * low, q)
+}
+
+/// `EnergySparse`'s terms `(i_t, j_t)` for `t < q`: `i_t` the sum of the
+/// first `t` gaps, `j_t = low + scatter_index(low, t)` with `low = n / 2`.
+#[cfg(feature = "runtime-benchmarks")]
+pub(crate) fn energy_sparse_terms(max_memory: u64) -> alloc::vec::Vec<(i64, i64)> {
+    let (n, q) = energy_sparse_shape(max_memory);
+    let low = n / 2;
+    let mut i = 0;
+    (0..q)
+        .map(|t| {
+            let term = (i, low + scatter_index(low, t));
+            i += energy_sparse_gap(t);
+            term
+        })
+        .collect()
 }
 
 /// The step every scattered visit order takes over `m` entries (W8h,
@@ -150,7 +188,6 @@ pub fn energy_sparse_shape(max_memory: u64) -> (i64, i64) {
 /// Each step moves about 0.38 or 0.62 of the structure (hundreds of KiB at
 /// 1 MiB), across pages, so the hardware prefetchers, which follow streams
 /// within a page, cannot follow it.
-#[cfg(feature = "runtime-benchmarks")]
 pub(crate) fn scatter_step(m: i64) -> i64 {
     let golden = (i128::from(m) * 6_180_339_887 + 5_000_000_000) / 10_000_000_000;
     coprime_step(m, i64::try_from(golden).unwrap_or(i64::MAX))
@@ -171,7 +208,6 @@ pub(crate) fn energy_insert_step(q: i64) -> i64 {
 /// The `k`-th entry of the scattered visit order over `m` entries:
 /// `k * scatter_step(m) mod m`. A dependent chain that starts at 0 and stores
 /// `x + step mod m` at every `x` visits the same entries in the same order.
-#[cfg(feature = "runtime-benchmarks")]
 pub(crate) fn scatter_index(m: i64, k: i64) -> i64 {
     let index = i128::from(k) * i128::from(scatter_step(m)) % i128::from(m);
     i64::try_from(index).unwrap_or(0)
@@ -354,13 +390,14 @@ mod tests {
     const MAX_LAG: usize = 64;
 
     /// How many insertions apart two `ENERGY` terms are checked for sharing a
-    /// leaf. Insertion order matters for where leaves are allocated, not for
-    /// visits in flight, so the window is shorter: golden-ratio order over
-    /// `EnergySparse`'s 1,637 terms keeps 29 keys apart within 34 insertions
-    /// but comes back to 2 apart at the Fibonacci lag 55, where an integer
-    /// step's rounding error (55 times a fraction of a key) exceeds the
-    /// ideal spacing of `q / (sqrt(5) * 55)`, about 13.
-    const INSERT_LAG: usize = 34;
+    /// leaf. Insertion order matters only for where leaves are allocated, not
+    /// for visits in flight, so the window is shorter. Golden-ratio order
+    /// over `q` terms comes back near itself only at Fibonacci lags `F`,
+    /// about `q / (sqrt(5) * F)` keys apart, which stays at 11 keys or more
+    /// for `F <= q / (11 * sqrt(5))`: 28 for `EnergySparse`'s 698 terms, so
+    /// the largest Fibonacci lag under it, 21. (It keeps 19 keys apart within
+    /// 21 insertions, and comes back to 4 at lag 34.)
+    const INSERT_LAG: usize = 21;
 
     /// The visits of `shape`'s measured part under `max_memory`, as
     /// `build_chain_program` makes them, at most `count` of each sequence,
@@ -404,15 +441,16 @@ mod tests {
                     ("insert", insertions(q), KEY_DISTANCE, INSERT_LAG),
                 ]
             }
-            // Term `t` reads `i = t * ENERGY_SPARSE_GAP` and `j = q *
-            // ENERGY_SPARSE_GAP + scatter_index(r, t)`.
+            // Term `t` reads `i_t` and `j_t` (`energy_sparse_terms`).
             ChainShape::EnergySparse => {
-                let (n, q) = energy_sparse_shape(max_memory);
-                let low = q * ENERGY_SPARSE_GAP;
-                let i = (0..q.min(count)).map(|t| t * ENERGY_SPARSE_GAP).collect();
+                let terms = energy_sparse_terms(max_memory);
+                let q = terms.len() as i64;
+                let take = |f: fn(&(i64, i64)) -> i64| -> Vec<i64> {
+                    terms.iter().take(count as usize).map(f).collect()
+                };
                 vec![
-                    ("i", i, VALUE_DISTANCE, MAX_LAG),
-                    ("j", walk(n - low, low, q), VALUE_DISTANCE, MAX_LAG),
+                    ("i", take(|term| term.0), VALUE_DISTANCE, MAX_LAG),
+                    ("j", take(|term| term.1), VALUE_DISTANCE, MAX_LAG),
                     ("insert", insertions(q), KEY_DISTANCE, INSERT_LAG),
                 ]
             }
@@ -456,5 +494,36 @@ mod tests {
         }
         assert!(under.is_empty(), "{}", under.join("; "));
         assert_eq!(checked, 12, "every scattered sequence is checked");
+    }
+
+    /// W8l (architect R4 on W8k): `EnergySparse`'s `i`s advance by at least
+    /// 16 values (two cache lines) and by an irregular stride: no two
+    /// consecutive gaps are equal over its first 4,096 terms (all 698 at
+    /// 1 MiB), so a stride prefetcher has nothing to lock onto. The terms
+    /// are `ENERGY`'s walk order, `i` ascending.
+    #[test]
+    fn energy_sparse_gaps_are_wide_and_irregular() {
+        for max_memory in [1_024, 1_048_576] {
+            let terms = energy_sparse_terms(max_memory);
+            let (n, q) = energy_sparse_shape(max_memory);
+            assert_eq!(terms.len() as i64, q);
+            assert!(terms.iter().all(|&(i, j)| i < n / 2 && n / 2 <= j && j < n));
+            let gaps: Vec<i64> = terms
+                .iter()
+                .take(4_096)
+                .zip(terms.iter().skip(1))
+                .map(|(a, b)| b.0 - a.0)
+                .collect();
+            if let Some(t) = gaps.iter().position(|&gap| gap < ENERGY_SPARSE_GAP) {
+                panic!("at {max_memory} B: gap {t} is {}, under 16", gaps[t]);
+            }
+            if let Some(t) = gaps.windows(2).position(|pair| pair[0] == pair[1]) {
+                panic!(
+                    "at {max_memory} B: gaps {t} and {} are both {}",
+                    t + 1,
+                    gaps[t]
+                );
+            }
+        }
     }
 }

@@ -261,7 +261,7 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
 }
 
 use crate::lookup_chain::{
-    chain_columns, chain_size, coprime_step, energy_insert_step, energy_shape, energy_sparse_shape,
+    chain_columns, chain_size, coprime_step, energy_insert_step, energy_shape, energy_sparse_terms,
     scatter_index, scatter_step, ChainShape,
 };
 
@@ -440,35 +440,19 @@ pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32
             }
         }
         ChainShape::EnergySparse => {
-            // Terms `(t * g, q * g + scatter_index(q * g, t))`: the `i`s
-            // 128 B apart, the `j`s scattered over the upper half.
-            let (n, q) = energy_sparse_shape(max_memory);
-            let g = crate::lookup_chain::ENERGY_SPARSE_GAP;
-            let low = q * g;
-            let a = scatter_step(n - low);
+            // Terms `(i_t, j_t)` from `energy_sparse_terms`: the `i`s at
+            // irregular gaps of 16 to 63 values, the `j`s scattered over the
+            // upper half. Inserted in `energy_insert_step` order, unrolled:
+            // `i_t` is a prefix sum the VM could not form out of order.
+            let terms = energy_sparse_terms(max_memory);
+            let q = terms.len() as i64;
+            let step = energy_insert_step(q);
             b.emit_push(n).emit(I::Bqmx { reg: s0 });
-            b.emit_push(0).emit_push(q).emit(I::Range {});
-            // Inserted in scattered order, as `EnergyScattered`'s.
-            b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
-            b.emit_push(energy_insert_step(q))
-                .emit(I::Mul {})
-                .emit_push(q)
-                .emit(I::Modulo {});
-            // t t -> t j
-            b.emit(I::Copy {})
-                .emit_push(a)
-                .emit(I::Mul {})
-                .emit_push(n - low)
-                .emit(I::Modulo {})
-                .emit_push(low)
-                .emit(I::Add {});
-            // t j -> j i -> i j
-            b.emit(I::Swap {})
-                .emit_push(g)
-                .emit(I::Mul {})
-                .emit(I::Swap {});
-            b.emit_push(1).emit(I::SetQuad { reg: s0 });
-            b.emit(I::Next {});
+            for k in 0..q {
+                let (i, j) = terms[(k * step % q) as usize];
+                b.emit_push(i).emit_push(j).emit_push(1);
+                b.emit(I::SetQuad { reg: s0 });
+            }
             b.emit_push(n).emit(I::Bsmx { reg: R(2) });
             for _ in 0..links {
                 b.emit(I::Energy {
@@ -710,10 +694,11 @@ mod benchmarks {
         }
     }
 
-    /// `ENERGY; POP` over a model of only quadratic terms whose `i`s are 16
-    /// variables (128 B of sample) apart and whose `j`s scatter over as many
-    /// variables above them, so both reads of a term miss (kimi R8): 52,384
-    /// variables and 1,637 terms at 1 MiB, `c` evaluations.
+    /// `ENERGY; POP` over a model of only quadratic terms whose `i`s are 16 to
+    /// 63 variables (128 to 504 B of sample) apart at irregular gaps and
+    /// whose `j`s scatter over as many variables above them, so both reads of
+    /// a term miss and no stride prefetch helps (kimi R8, W8l): 55,158
+    /// variables and 698 terms at 1 MiB, `c` evaluations.
     #[benchmark]
     fn execute_energy_sparse(c: Linear<0, 64>) {
         #[block]
