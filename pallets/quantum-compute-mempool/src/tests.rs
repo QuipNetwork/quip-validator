@@ -3653,7 +3653,10 @@ fn pruning_weight_providers_cover_every_bounded_cleanup_shape() {
 /// provider for the orders pruned plus one read and 5,000 B of proof per
 /// bucket visited, floored componentwise by the hand bound at the shape
 /// actually visited. Driven at no orders in one bucket, no orders across the
-/// eight-bucket bound, and the most orders across the most buckets.
+/// eight-bucket bound, and the most orders across the most buckets. (U1: the
+/// orders here close unsolved at expiry, so they are priced by the measured
+/// `prune_unsolved_orders`, and the hand bound, which prices solved orders,
+/// covers the bucket visits alone.)
 #[test]
 fn the_retention_sweep_charges_the_provider_and_the_floor_at_the_visited_shape() {
     use crate::weights::{closed_order_pruning_weight, WeightInfo};
@@ -3662,10 +3665,10 @@ fn the_retention_sweep_charges_the_provider_and_the_floor_at_the_visited_shape()
     let max = crate::types::MAX_PRUNED_ORDERS_PER_BLOCK;
     let check = |now: u64, orders: u32, buckets: u64| {
         let charged = QuantumComputeMempool::on_initialize(now);
-        let expected = Provider::prune_closed_orders(orders)
+        let expected = Provider::prune_unsolved_orders(orders)
             .saturating_add(<Test as frame_system::Config>::DbWeight::get().reads(buckets))
             .saturating_add(Weight::from_parts(0, 5_000 * buckets))
-            .max(closed_order_pruning_weight::<Test>(orders, buckets));
+            .max(closed_order_pruning_weight::<Test>(0, buckets));
         assert!(
             charged.all_gte(expected),
             "{orders} orders, {buckets} buckets: charged {charged:?} < {expected:?}"
@@ -4881,9 +4884,11 @@ mod w3_006_auto_close {
         });
     }
 
-    /// `on_initialize` charges the auto-close allowance (transfer,
-    /// `ProposerOrders` mutate, pruning insert) on every finalised order, on
-    /// top of the measured finalisation and solution pruning.
+    /// `on_initialize` charges the auto-close (transfer, `ProposerOrders`
+    /// mutate, pruning insert) on every finalised order. U1: the orders are
+    /// unsolved, and `finalise_unsolved_orders` measures their whole path,
+    /// auto-close and commitment push included, so it is the floor; the
+    /// solved path's finalisation and solution pruning are not charged.
     #[test]
     fn on_initialize_charges_the_auto_close_per_finalised_order() {
         new_test_ext().execute_with(|| {
@@ -4891,15 +4896,7 @@ mod w3_006_auto_close {
             System::set_block_number(2);
             let charged = QuantumComputeMempool::on_initialize(2);
             assert_eq!(status_count(&ids, OrderStatus::Closed), 8);
-            let floor = <<Test as crate::Config>::WeightInfo>::finalise_expired_orders(8)
-                .saturating_add(crate::weights::solution_pruning_weight::<Test>().saturating_mul(8))
-                .saturating_add(<<Test as crate::Config>::WeightInfo>::auto_close_unsolved(
-                    8,
-                ))
-                // W3-001 rework: any finalised order may queue its commitments.
-                .saturating_add(
-                    crate::weights::commitment_cleanup_push_weight::<Test>().saturating_mul(8),
-                );
+            let floor = <<Test as crate::Config>::WeightInfo>::finalise_unsolved_orders(8);
             assert!(charged.all_gte(floor), "charged {charged:?} < {floor:?}");
         });
     }
