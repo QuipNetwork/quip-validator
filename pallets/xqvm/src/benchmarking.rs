@@ -574,7 +574,8 @@ mod benchmarks {
         }
     }
 
-    /// `VECGET` on a `vec<int>` of up to 65,536 elements (1 step a link).
+    /// `VECGET` on the largest `vec<int>` under the VM memory cap, at most
+    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (1 step a link).
     #[benchmark]
     fn execute_vecget_chain(c: Linear<0, 16_384>) {
         #[block]

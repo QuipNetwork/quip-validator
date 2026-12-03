@@ -85,7 +85,7 @@ pub fn chain_size(shape: ChainShape, max_memory: u64) -> i64 {
         ChainShape::ModelQuad => chain_entries(max_memory, 56),
         // One 8 B assignment each.
         ChainShape::IntegerSample => chain_entries(max_memory, 8),
-        // 16 B a `VECPUSH`, at most 65,536 elements.
+        // 16 B a `VECPUSH`, at most 65,536 elements: 57,328 at 1 MiB.
         ChainShape::Vector => chain_entries(max_memory, 16).min(65_536),
     }
 }
