@@ -35,13 +35,13 @@ resolver = "2"
 
 [workspace.dependencies]
 log = { version = "0.4.29", default-features = false }
-pallet-collective = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-membership = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-staking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-election-provider-support = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-npos-elections = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-election-provider-multi-block = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-staking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+pallet-collective = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-membership = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-staking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-election-provider-support = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-npos-elections = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-election-provider-multi-block = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-staking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 
 pallet-slash-policy = { path = "./pallets/slash-policy", default-features = false }
 pallet-validator-admission = { path = "./pallets/validator-admission", default-features = false }
@@ -59,9 +59,9 @@ quip-transaction-crypto-core = { path = "./crates/transaction-crypto-core", defa
 quip-transaction-crypto-wasm = { path = "./crates/transaction-crypto-wasm", default-features = false }
 quip-transaction-crypto = { path = "./crates/transaction-crypto", default-features = false }
 clap = { version = "4.5.13" }
-frame-benchmarking-cli = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-metadata-hash-extension = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-system = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+frame-benchmarking-cli = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-metadata-hash-extension = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-system = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 fips204 = { version = "0.4", default-features = false, features = ["ml-dsa-44"] }
 pqhybridsign = { version = "=0.1.0", default-features = false, features = ["alloc"] }
 futures = { version = "0.3.31" }
@@ -69,40 +69,40 @@ getrandom = { version = "0.2.17", default-features = false }
 hkdf = { version = "0.12", default-features = false }
 jsonrpsee = { version = "0.24.3" }
 rpassword = { version = "7.4.0" }
-pallet-transaction-payment = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-utility = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-transaction-payment-rpc = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-basic-authorship = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-cli = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-client-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-consensus = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-consensus-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-consensus-babe-rpc = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-consensus-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-executor = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-keystore = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-network = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-offchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-service = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-telemetry = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-transaction-pool = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sc-transaction-pool-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-application-crypto = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-block-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-blockchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-consensus = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-consensus-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-core = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-genesis-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-inherents = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-io = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-keystore = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-keyring = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-runtime = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-timestamp = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-substrate-frame-rpc-system = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-substrate-build-script-utils = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+pallet-transaction-payment = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-utility = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-transaction-payment-rpc = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-basic-authorship = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-cli = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-client-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-consensus = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-consensus-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-consensus-babe-rpc = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-consensus-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-executor = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-keystore = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-network = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-offchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-service = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-telemetry = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-transaction-pool = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sc-transaction-pool-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-application-crypto = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-block-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-blockchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-consensus = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-consensus-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-core = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-genesis-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-inherents = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-io = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-keystore = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-keyring = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-runtime = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-timestamp = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+substrate-frame-rpc-system = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+substrate-build-script-utils = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 codec = { version = "3.7.5", default-features = false, package = "parity-scale-codec" }
 blake2 = { version = "0.10", default-features = false }
 # `alloc`/`std` features are intentionally omitted: they pull in
@@ -113,39 +113,39 @@ hex = { version = "0.4.3", default-features = false }
 # tests; versions match what the SDK fork resolves transitively.
 frame-metadata = { version = "23.0.1", default-features = false, features = ["std", "current"] }
 subxt-core = { version = "0.44.3", default-features = false, features = ["std"] }
-frame-benchmarking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-executive = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-support = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-system-benchmarking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-system-rpc-runtime-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-frame-try-runtime = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-authorship = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-offences = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-balances = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-multisig = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-vesting = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-proxy = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-revive = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-session = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-timestamp = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-pallet-transaction-payment-rpc-runtime-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+frame-benchmarking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-executive = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-support = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-system-benchmarking = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-system-rpc-runtime-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+frame-try-runtime = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-authorship = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-babe = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-offences = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-balances = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-multisig = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-vesting = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-proxy = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-revive = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-session = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-timestamp = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+pallet-transaction-payment-rpc-runtime-api = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 scale-info = { version = "2.11.6", default-features = false }
 serde = { version = "1.0.228", default-features = false, features = ["alloc", "derive"] }
-sc-executor-common = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+sc-executor-common = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 serde_json = { version = "1.0.132", default-features = false }
 rand_core = { version = "0.6", default-features = false }
-sp-consensus-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-offchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-session = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-storage = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-transaction-pool = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-version = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-sp-weights = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-substrate-wasm-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-quip-crypto-primitives = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
-quip-crypto-primitives-core = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "a3a99c6aedb1da06f388c5d84f4972c836ac5939", default-features = false }
+sp-consensus-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-offchain = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-session = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-storage = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-transaction-pool = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-version = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+sp-weights = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+substrate-wasm-builder = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+quip-crypto-primitives = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
+quip-crypto-primitives-core = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "06e9d5e57edbc2e1f4cdcd9e06a4223cecf7b839", default-features = false }
 schnorrkel = { version = "0.11.5", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["derive"] }
@@ -203,4 +203,4 @@ lto = true
 # Use the QPA-07 entropy handling revision for the SDK and transaction signers.
 # Keep the standalone Python workspace on the same commit.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "03acf025e694127608e39288dc8fbfa457dd9266" }
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "9cb87f804ea070456825e3b90dde988fde8f48d4" }
