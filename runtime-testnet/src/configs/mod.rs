@@ -1884,6 +1884,60 @@ mod xqvm_weights {
         );
     }
 
+    /// Every W8 lookup-chain row at the generated weights: its shape, its
+    /// link's measured lookup cost -- the bench's slope less the link's other
+    /// opcodes at the `execute_step` slope and its program load at
+    /// `execute`'s per-byte slope, one byte an instruction (W8q) -- and the
+    /// steps the VM charges for that lookup (`chain_lookup_steps`). Shared by
+    /// the 1.0x guard and the rule check (R1).
+    fn lookup_chain_rows() -> Vec<(pallet_xqvm::lookup_chain::ChainShape, u64, u64)> {
+        use pallet_xqvm::{
+            lookup_chain::{
+                chain_link_instructions, chain_lookup_steps, chain_non_lookup_ops, ChainShape,
+                ALL_SHAPES,
+            },
+            SubstrateWeight, WeightInfo,
+        };
+        type W = SubstrateWeight<Runtime>;
+        let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
+        let step = slope(W::execute_step);
+        // `execute`'s weight per program byte (W8p).
+        let per_byte = W::execute(1, 0).saturating_sub(W::execute(0, 0)).ref_time();
+        ALL_SHAPES
+            .into_iter()
+            .map(|shape| {
+                // An exhaustive match, so a shape added to `ALL_SHAPES` can't
+                // be left out of the guard (claude R8 item 5 on W8n).
+                let bench: fn(u32) -> Weight = match shape {
+                    ChainShape::ModelLine => W::execute_model_getline_chain,
+                    ChainShape::ModelQuad => W::execute_model_getquad_chain,
+                    ChainShape::ColumnScan => W::execute_strided_colsum,
+                    ChainShape::ColumnScanWide => W::execute_strided_colsum_wide,
+                    ChainShape::IntegerSample => W::execute_sample_getline_chain,
+                    ChainShape::Vector => W::execute_vecget_chain,
+                    ChainShape::VectorWrite => W::execute_vecset_scattered,
+                    ChainShape::SampleWrite => W::execute_sample_setline_scattered,
+                    ChainShape::SampleAdd => W::execute_sample_addline_scattered,
+                    ChainShape::EnergyScattered => W::execute_energy_scattered,
+                    ChainShape::EnergySparse => W::execute_energy_sparse,
+                };
+                let measured = slope(bench);
+                // A fit that failed and returned 0 must not pass as cheap
+                // (mythos).
+                assert!(measured > 0, "{shape:?}: no measured slope");
+                let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
+                // W8q: `execute(s, o)` charges a link's program load; credit
+                // its sound lower bound, one `NOP`-calibrated byte an
+                // instruction.
+                let credit = chain_link_instructions(shape).saturating_mul(per_byte);
+                let lookup = measured
+                    .saturating_sub(step.saturating_mul(others))
+                    .saturating_sub(credit);
+                (shape, lookup, chain_lookup_steps(shape, MaxVmMemory::get()))
+            })
+            .collect()
+    }
+
     /// W8 (QUI-2543): every one-step opcode whose work is a lookup, walked as
     /// a dependent chain over a structure just under `MaxVmMemory`
     /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
@@ -1902,46 +1956,9 @@ mod xqvm_weights {
     /// `XqvmWeightPerStep` -- a decision for the architect.
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
-        use pallet_xqvm::{
-            lookup_chain::{
-                chain_link_instructions, chain_lookup_steps, chain_non_lookup_ops, ChainShape,
-                ALL_SHAPES, CHAIN_STEP_FLOOR,
-            },
-            SubstrateWeight, WeightInfo,
-        };
-        type W = SubstrateWeight<Runtime>;
-        let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
+        use pallet_xqvm::lookup_chain::CHAIN_STEP_FLOOR;
         let per_step = XqvmWeightPerStep::get().ref_time();
-        let step = slope(W::execute_step);
-        // `execute`'s weight per program byte (W8p).
-        let per_byte = W::execute(1, 0).saturating_sub(W::execute(0, 0)).ref_time();
-        for shape in ALL_SHAPES {
-            // An exhaustive match, so a shape added to `ALL_SHAPES` can't be
-            // left out of the guard (claude R8 item 5 on W8n).
-            let bench: fn(u32) -> Weight = match shape {
-                ChainShape::ModelLine => W::execute_model_getline_chain,
-                ChainShape::ModelQuad => W::execute_model_getquad_chain,
-                ChainShape::ColumnScan => W::execute_strided_colsum,
-                ChainShape::ColumnScanWide => W::execute_strided_colsum_wide,
-                ChainShape::IntegerSample => W::execute_sample_getline_chain,
-                ChainShape::Vector => W::execute_vecget_chain,
-                ChainShape::VectorWrite => W::execute_vecset_scattered,
-                ChainShape::SampleWrite => W::execute_sample_setline_scattered,
-                ChainShape::SampleAdd => W::execute_sample_addline_scattered,
-                ChainShape::EnergyScattered => W::execute_energy_scattered,
-                ChainShape::EnergySparse => W::execute_energy_sparse,
-            };
-            let measured = slope(bench);
-            // A fit that failed and returned 0 must not pass as cheap (mythos).
-            assert!(measured > 0, "{shape:?}: no measured slope");
-            let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
-            let steps = chain_lookup_steps(shape, MaxVmMemory::get());
-            // W8q: `execute(s, o)` charges a link's program load; credit its
-            // sound lower bound, one `NOP`-calibrated byte an instruction.
-            let credit = chain_link_instructions(shape).saturating_mul(per_byte);
-            let lookup = measured
-                .saturating_sub(step.saturating_mul(others))
-                .saturating_sub(credit);
+        for (shape, lookup, steps) in lookup_chain_rows() {
             let priced = per_step.saturating_mul(steps);
             assert!(
                 lookup <= priced,
@@ -1959,6 +1976,37 @@ mod xqvm_weights {
             MaxStepLimit::get() >= CHAIN_STEP_FLOOR,
             "MaxStepLimit {} cannot run the largest chain bench ({CHAIN_STEP_FLOOR} steps)",
             MaxStepLimit::get()
+        );
+    }
+
+    /// R1 (architect, claude R8 on the final charges): every lookup's charge
+    /// follows the rule the xqvm charges were set by, not just the guard's
+    /// 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)` steps, plus
+    /// the cache margin: a one-line vec or sample read (`IntegerSample`,
+    /// `Vector`) at least 2 steps, a model descent (`ModelLine`, `ModelQuad`)
+    /// one step above the rule. Lists every row under its floor.
+    #[test]
+    fn xqvm_lookup_charges_follow_the_rule() {
+        use pallet_xqvm::lookup_chain::ChainShape;
+        let per_step = XqvmWeightPerStep::get().ref_time();
+        let under: Vec<String> = lookup_chain_rows()
+            .into_iter()
+            .filter_map(|(shape, lookup, steps)| {
+                let rule = lookup
+                    .saturating_mul(5)
+                    .div_ceil(per_step.saturating_mul(4));
+                let floor = match shape {
+                    ChainShape::ModelLine | ChainShape::ModelQuad => rule + 1,
+                    ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
+                    _ => rule,
+                };
+                (steps < floor)
+                    .then(|| format!("{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"))
+            })
+            .collect();
+        assert!(
+            under.is_empty(),
+            "lookup charges under the rule: {under:#?}"
         );
     }
 }
