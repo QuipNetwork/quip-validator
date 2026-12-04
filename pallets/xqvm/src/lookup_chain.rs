@@ -180,7 +180,8 @@ pub(crate) fn energy_sparse_terms(max_memory: u64) -> alloc::vec::Vec<(i64, i64)
 /// mod m` for `k < L` fall at most three gap lengths apart, and two visits
 /// come close only at Fibonacci lags `F`, about `m / (sqrt(5) * F)` apart.
 /// Within the 64 visits a CPU can have in flight the worst is `F = 55`:
-/// `m / 123`, 186 keys of `ModelLine`'s 22,931 at 1 MiB. The steps used
+/// `m / 123`, 186 keys of `ModelLine`'s 22,931 at 1 MiB; within 512 visits,
+/// about L1's reuse window for a dependent chain, `F = 233`, 12 keys. The steps used
 /// before, `m / 3 + 1` and `5 * m / 8`, came back within a few entries every
 /// third or eighth visit, so a chain was three or eight interleaved, almost
 /// sequential streams: the same cache line, or the next, and prefetchable.
@@ -396,8 +397,13 @@ mod tests {
     /// walk is in key order.)
     const KEY_DISTANCE: i64 = 11;
 
-    /// How many visits apart two visits can be in flight together.
-    const MAX_LAG: usize = 64;
+    /// How many visits apart two visits of a walk are checked (claude R8
+    /// finding 5c on W8h). A dependent chain reuses whatever is still in L1,
+    /// not just the 64 lookups a CPU has in flight: 512 visits at a line or
+    /// two each is most of a 32 to 64 KiB L1, so visits this close must not
+    /// share a line either. Golden-ratio order first comes back within a
+    /// bound at lags of 749 and beyond.
+    const MAX_LAG: usize = 512;
 
     /// How many insertions apart two `ENERGY` terms are checked for sharing a
     /// leaf. Insertion order matters only for where leaves are allocated, not
@@ -468,14 +474,14 @@ mod tests {
         }
     }
 
-    /// W8h (architect R4), W8i (kimi R8): within the first 4,096 visits of
-    /// every scattered walk at 1 MiB (each bench's largest `c` or 4,096,
-    /// whichever is less; an `ENERGY` link walks all its terms, so its first
-    /// 4,096 `j`s, and `EnergySparse`'s 1,637 `i`s and `j`s), no two visits up
-    /// to 64 apart are closer than the sequence's least distance: 16 values
-    /// (128 B) for samples and vecs, 11 keys for models. W8k: and no two
-    /// `ENERGY` terms inserted up to `INSERT_LAG` (34) apart are within 11
-    /// keys. Structural: no timing.
+    /// W8h (architect R4), W8i (kimi R8), W8n (claude R8): within the first
+    /// 4,096 visits of every scattered walk at 1 MiB (each bench's largest
+    /// `c` or 4,096, whichever is less; an `ENERGY` link walks all its terms,
+    /// so its first 4,096 `j`s, and `EnergySparse`'s 698 `i`s and `j`s), no
+    /// two visits up to `MAX_LAG` (512) apart are closer than the sequence's
+    /// least distance: 16 values (128 B) for samples and vecs, 11 keys for
+    /// models. W8k: and no two `ENERGY` terms inserted up to `INSERT_LAG`
+    /// (21) apart are within 11 keys. Structural: no timing.
     #[test]
     fn scattered_walks_keep_nearby_visits_apart() {
         const MAX_MEMORY: u64 = 1_048_576;
