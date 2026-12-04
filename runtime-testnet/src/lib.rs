@@ -2494,27 +2494,31 @@ mod tests {
     /// `on_initialize`, the timestamp inherent and an ordinary block's
     /// `PostInherents` and `on_poll`, on production-like state (E1b, E1d:
     /// `worst_case_headroom`) -- the cleanup's half share of what is left
-    /// still drains at least 850 entries. It drains 921 at the
-    /// reference-machine weights (bot `9e9633d`, with P1).
+    /// still drains at least 850 entries. It drains 949 at the
+    /// reference-machine weights (bot `0cc95c2`: `worst_case_headroom`,
+    /// `cleanup_cost`), the worst `on_initialize` being eight solved orders
+    /// finalised and eight pruned, over eight bucket visits each.
     ///
-    /// Why 850 (owner decision): at those weights a block admits about
-    /// 1,522 commits, so in such a block commitment storage grows by at
-    /// most about 1,522 - 850 = 672 entries. The backlog drains once the
-    /// spam stops (owner decision, option (i)). The commit price cannot
-    /// raise this figure: it sets what the spam costs, not what a block
-    /// drains.
+    /// Why 850 (owner decision): a full Normal class admits about 1,006
+    /// signed commits (`commit_block_weight`, B4a: extension weight
+    /// included), so in such a block commitment storage grows by at most
+    /// about 1,006 - 850 = 156 entries. The backlog drains once the spam
+    /// stops (owner decision, option (i)). The commit price cannot raise this
+    /// figure: it sets what the spam costs, not what a block drains.
     ///
-    /// Under sustained spam, assume this block, not an ordinary one. The
-    /// worst `on_initialize` is cheap to force: unsolved orders do it,
-    /// each charged at its measured maximum when it is finalised and again
-    /// when it is pruned, 129.7 entries of the cleanup's half-share drain
-    /// in all. Four minimal orders a block already push the drain below
-    /// the inflow (1,442 against 1,515); eight, at their proposal fees,
-    /// sustain the worst. The queue then grows by at most about 1,522 - 921
-    /// = 601 entries a block (eight orders a block in steady state drain
-    /// 923 against an inflow of 1,507; the worst also needs a lagging
-    /// cursor), and that growth is priced by those fees and the commit fees. An ordinary block drains about 1,960, but that is
-    /// normal-load capacity only, never protection against spam.
+    /// Under sustained spam, assume this block, not an ordinary one. Since U1
+    /// the worst `on_initialize` is not cheap to force: each order is charged
+    /// by the path it took, an unsolved one 14.6 entries of the cleanup's
+    /// half-share drain (finalised and pruned), a solved one 125.4
+    /// (`on_initialize_weight`). Only eight solved orders a block, the
+    /// per-block cap, reach this block, and each needs a winning solution as
+    /// well as its proposal and escrow. Their extrinsics leave room for about
+    /// 960 commits against this block's drain of 949, so the worst
+    /// `on_initialize` alone grows the queue by at most about 11 entries a
+    /// block, and only at the cap: seven solved orders a block leave the
+    /// drain (1,078) above the inflow (about 965). An ordinary block drains
+    /// about 1,960, but that is normal-load capacity only, never protection
+    /// against spam.
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
     /// every 32 blocks miner-registry runs before the mempool; with a
