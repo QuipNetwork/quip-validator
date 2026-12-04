@@ -2671,6 +2671,23 @@ mod tests {
                 frame_system::BlockWeight::<Runtime>::kill();
                 let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
                 let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
+                // D9 (claude): pin the fit. The plain form's marginal is a
+                // commit's call weight plus `batch_all`'s per-call slope, so a
+                // fit that drifts -- low errs toward passing the bound test --
+                // fails here (within 0.1%).
+                {
+                    use pallet_utility::WeightInfo as _;
+                    type U = <Runtime as pallet_utility::Config>::WeightInfo;
+                    let marginal = (large - small) / (543 - 32);
+                    let expected =
+                        pallet_quantum_compute_mempool::weights::commit_answer_call_weight::<Runtime>()
+                            .ref_time()
+                            + (U::batch_all(1).ref_time() - U::batch_all(0).ref_time());
+                    assert!(
+                        marginal.abs_diff(expected).saturating_mul(1_000) <= expected,
+                        "the plain form's fitted marginal is {marginal} ps, expected {expected} ps"
+                    );
+                }
                 forms.push(("plain", ceiling(32, 543, small, large)));
                 forms
             })
