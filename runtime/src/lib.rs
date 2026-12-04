@@ -2373,9 +2373,10 @@ mod tests {
     ///   data provider -- of 84.3 ms and 134.2 ms (claude's R8 measurements
     ///   at bot `9e9633d`, not re-measured since). With them, at bot
     ///   `0cc95c2`, test C there would drain 616 and 418 (318 at 1,024
-    ///   nominators), against a batched inflow of about 1,651: about 1,035
-    ///   to 1,333 entries of growth in each of those two blocks an era. The
-    ///   owner decides whether to price them.
+    ///   nominators), against an inflow of about 2,125 (the bound less the
+    ///   eight solved orders' calls): about 1,509 to 1,807 entries of growth
+    ///   in each of those two blocks an era. The owner decides whether to
+    ///   price them.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
@@ -2782,12 +2783,12 @@ mod tests {
     /// every 32 blocks miner-registry runs before the mempool; with a
     /// retention backlog its pass takes about 126.5 ms (its
     /// `prune_participation` of 1,000 entries, bot `0cc95c2`). Against the
-    /// batched inflow (`commit_inflow_ceiling`, about 1,732), an ordinary
-    /// block then drains 1,460, so the queue grows by about 272 entries in
-    /// each such block, and the worst block 449 against about 1,651, about
-    /// 1,200. Revive's deletion queue cannot be filled by an attacker since
+    /// inflow bound (`commit_inflow_bound`, about 2,209), an ordinary block
+    /// then drains 1,460, so the queue grows by about 749 entries in each such
+    /// block, and the worst block 449 against about 2,125, about 1,676.
+    /// Revive's deletion queue cannot be filled by an attacker since
     /// `d02e6a6`. The voter-snapshot block with an ordinary hook drains 1,429
-    /// (1,329 at 1,024 nominators): the queue grows by about 300 (400).
+    /// (1,329 at 1,024 nominators): the queue grows by about 780 (880).
     #[test]
     fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
         let headroom = worst_case_headroom();

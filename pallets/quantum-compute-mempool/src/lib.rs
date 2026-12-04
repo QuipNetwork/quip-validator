@@ -2736,14 +2736,14 @@ pub mod pallet {
         ///     blocks carry 84.3 ms and 134.2 ms of Mandatory weight outside
         ///     `on_initialize` (measured at bot `9e9633d`): with the worst hook
         ///     they drain 616 and 418 (318 at 1,024 nominators) against about
-        ///     1,651 batched commits, about 1,035 to 1,333 entries of growth in
-        ///     each; with an ordinary hook the voter-snapshot block drains 1,429
-        ///     (1,329) against 1,732, about 300 (400). `on_idle` starts at
+        ///     2,125 commits, about 1,509 to 1,807 entries of growth in each;
+        ///     with an ordinary hook the voter-snapshot block drains 1,429
+        ///     (1,329) against 2,209, about 780 (880). `on_idle` starts at
         ///     pallet `n % 32`, so in 4 of every 32 blocks miner-registry runs
         ///     first; a full participation-prune pass, about 126.5 ms, leaves an
-        ///     ordinary block draining 1,460 against 1,732, about 272 entries
-        ///     of growth (about 51 UNIT/MB in commit fees), and the worst block
-        ///     449 against about 1,651, about 1,200. That needs at least 1,000
+        ///     ordinary block draining 1,460 against 2,209, about 749 entries
+        ///     of growth (about 19 UNIT/MB in commit fees), and the worst block
+        ///     449 against about 2,125, about 1,676. That needs at least 1,000
         ///     participants in a qblock past retention, and about 80,000 to
         ///     recur every block.
         ///
