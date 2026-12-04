@@ -15839,7 +15839,7 @@ dependencies = [
 [[package]]
 name = "xqvm"
 version = "0.6.1"
-source = "git+https://gitlab.com/quip.network/xquad.git?rev=e77c6d0d13a38b64453d845b2d67a279afa4262c#e77c6d0d13a38b64453d845b2d67a279afa4262c"
+source = "git+https://gitlab.com/quip.network/xquad.git?rev=c610ade6f3ceead591965d486577e09a7b06ec64#c610ade6f3ceead591965d486577e09a7b06ec64"
 dependencies = [
  "crc32fast",
  "hashbrown 0.15.5",
