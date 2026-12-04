@@ -2602,10 +2602,41 @@ mod tests {
                 let batch_all = |calls: Vec<RuntimeCall>| -> RuntimeCall {
                     pallet_utility::Call::<Runtime>::batch_all { calls }.into()
                 };
-                // Ceiling from two batches of `small` and `large` commits.
+                // Ceiling from two batches of `small` and `large` commits; the
+                // marginal it fits is kept in `fitted` for the pins below.
+                let fitted = core::cell::Cell::new(0u64);
                 let ceiling = |small: u64, large: u64, w_small: u64, w_large: u64| {
                     let marginal = (w_large - w_small) / (large - small);
+                    fitted.set(marginal);
                     (normal - (w_small - small * marginal)) / marginal
+                };
+                // D10 (claude): the fits are pinned to the runtime's weights,
+                // within 0.1%, on the marginal `ceiling` itself fitted -- a
+                // fit that drifts low errs toward passing the bound test.
+                // Plain: a commit's call weight plus `batch_all`'s per-call
+                // slope. `as_derivative`: that plus `as_derivative`'s own
+                // weight and the read-write it adds.
+                let pin = |form: &str, expected: u64| {
+                    let marginal = fitted.get();
+                    assert!(
+                        marginal.abs_diff(expected).saturating_mul(1_000) <= expected,
+                        "the {form} form's fitted marginal is {marginal} ps, expected {expected} ps"
+                    );
+                };
+                let (plain_marginal, derivative_marginal) = {
+                    use pallet_utility::WeightInfo as _;
+                    type U = <Runtime as pallet_utility::Config>::WeightInfo;
+                    let plain = pallet_quantum_compute_mempool::weights::commit_answer_call_weight::<
+                        Runtime,
+                    >()
+                    .ref_time()
+                        + (U::batch_all(1).ref_time() - U::batch_all(0).ref_time());
+                    let derivative = U::as_derivative()
+                        .saturating_add(
+                            <Runtime as frame_system::Config>::DbWeight::get().reads_writes(1, 1),
+                        )
+                        .ref_time();
+                    (plain, plain + derivative)
                 };
                 let mut forms = Vec::new();
                 frame_system::BlockWeight::<Runtime>::kill();
@@ -2642,7 +2673,11 @@ mod tests {
                         false,
                         batch_all((64..N).map(|i| wrapped(form, i)).collect()),
                     );
-                    forms.push((name, ceiling(64, u64::from(N) - 64, small, large)));
+                    let fit = ceiling(64, u64::from(N) - 64, small, large);
+                    if form == 0 {
+                        pin(name, derivative_marginal);
+                    }
+                    forms.push((name, fit));
                 }
                 // Nested: one `as_derivative` over a `batch` of K commits.
                 let nested = |range: core::ops::Range<u16>| -> RuntimeCall {
@@ -2671,24 +2706,9 @@ mod tests {
                 frame_system::BlockWeight::<Runtime>::kill();
                 let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
                 let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
-                // D9 (claude): pin the fit. The plain form's marginal is a
-                // commit's call weight plus `batch_all`'s per-call slope, so a
-                // fit that drifts -- low errs toward passing the bound test --
-                // fails here (within 0.1%).
-                {
-                    use pallet_utility::WeightInfo as _;
-                    type U = <Runtime as pallet_utility::Config>::WeightInfo;
-                    let marginal = (large - small) / (543 - 32);
-                    let expected =
-                        pallet_quantum_compute_mempool::weights::commit_answer_call_weight::<Runtime>()
-                            .ref_time()
-                            + (U::batch_all(1).ref_time() - U::batch_all(0).ref_time());
-                    assert!(
-                        marginal.abs_diff(expected).saturating_mul(1_000) <= expected,
-                        "the plain form's fitted marginal is {marginal} ps, expected {expected} ps"
-                    );
-                }
-                forms.push(("plain", ceiling(32, 543, small, large)));
+                let plain = ceiling(32, 543, small, large);
+                pin("plain", plain_marginal);
+                forms.push(("plain", plain));
                 forms
             })
     }
@@ -2715,7 +2735,9 @@ mod tests {
     /// commits, 1,732 through `as_derivative`, 1,704 through multisig, 1,646
     /// through proxy, 2,168 nested and 2,191 plain, all under the bound of
     /// about 2,209, which this pins within about 5%. Lists every form over
-    /// it.
+    /// it. `commit_inflow_forms` also pins the plain and `as_derivative`
+    /// fits to the runtime's weights (D10), so a fit that drifts low can't
+    /// pass here unseen.
     #[test]
     fn every_commit_form_stays_under_the_inflow_bound() {
         let bound = commit_inflow_bound();
