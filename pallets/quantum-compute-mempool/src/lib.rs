@@ -2720,13 +2720,15 @@ pub mod pallet {
         ///   - **Exceptions.** A session rotation admits no commits and runs no
         ///     `on_idle`, so it adds no backlog. The era's two election-snapshot
         ///     blocks carry 84.3 ms and 134.2 ms of Mandatory weight outside
-        ///     `on_initialize`: with the worst hook they drain 588 and 390 (289
-        ///     at 1,024 nominators), and with an ordinary hook the
-        ///     voter-snapshot block drains 1,429 (1,328), a net +93 to +194.
-        ///     `on_idle` starts at pallet `n % 32`, so in 4 of every 32 blocks
-        ///     miner-registry runs first; a full participation-prune pass, about
-        ///     126.5 ms, leaves an ordinary block draining 1,460 (net +62) and
-        ///     the worst block 420. That needs at least 1,000 participants in a
+        ///     `on_initialize` (measured at bot `9e9633d`): with the worst hook
+        ///     they drain 616 and 418 (318 at 1,024 nominators) against about
+        ///     960, about 340 to 640 entries of growth in each; with an ordinary
+        ///     hook the voter-snapshot block drains 1,429 (1,329), above the
+        ///     inflow. `on_idle` starts at pallet `n % 32`, so in 4 of every 32
+        ///     blocks miner-registry runs first; a full participation-prune
+        ///     pass, about 126.5 ms, leaves an ordinary block draining 1,460,
+        ///     above the inflow, and the worst block 449 against about 960, a
+        ///     growth of about 511. That needs at least 1,000 participants in a
         ///     qblock past retention, and about 80,000 to recur every block.
         ///
         /// Returns the weight used, never more than `remaining`.

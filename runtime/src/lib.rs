@@ -2370,10 +2370,12 @@ mod tests {
     ///   after `PlanningSession`'s rotation. They carry Mandatory weight
     ///   outside `on_initialize` -- `PostInherents`
     ///   (`RestartZeroWeightSnapshot`), the election's `on_poll` and its
-    ///   data provider -- of 84.3 ms and 134.2 ms. claude's R8 figures, at
-    ///   the reference weights (bot `9e9633d`, with P1): test C there would
-    ///   drain 588 and 390 (289 at 1,024 nominators). The owner decides
-    ///   whether to price them.
+    ///   data provider -- of 84.3 ms and 134.2 ms (claude's R8 measurements
+    ///   at bot `9e9633d`, not re-measured since). With them, at bot
+    ///   `0cc95c2`, test C there would drain 616 and 418 (318 at 1,024
+    ///   nominators), against an inflow of about 960: about 340 to 640
+    ///   entries of growth in each of those two blocks an era. The owner
+    ///   decides whether to price them.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
@@ -2522,11 +2524,13 @@ mod tests {
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
     /// every 32 blocks miner-registry runs before the mempool; with a
-    /// retention backlog its pass takes about 126.5 ms, and an ordinary
-    /// block then drains 1,460 (net +62), the worst block 420. Revive's
+    /// retention backlog its pass takes about 126.5 ms (its
+    /// `prune_participation` of 1,000 entries, bot `0cc95c2`). An ordinary
+    /// block then drains 1,460, still above the inflow of about 1,006, and
+    /// the worst block 449 against about 960, a growth of about 511. Revive's
     /// deletion queue cannot be filled by an attacker since `d02e6a6`. The
-    /// voter-snapshot block with an ordinary hook drains 1,429 (net +93 to
-    /// +194).
+    /// voter-snapshot block with an ordinary hook drains 1,429 (1,329 at
+    /// 1,024 nominators), above the inflow.
     #[test]
     fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
         let headroom = worst_case_headroom();
