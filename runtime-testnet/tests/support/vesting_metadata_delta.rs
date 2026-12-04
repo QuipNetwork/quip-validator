@@ -608,9 +608,9 @@ const COMMITMENT_CLEANUP_QUEUE_DOCS: &[&str] = &[
 ];
 const MAX_COMMITMENT_CLEANUP_PER_BLOCK_DOCS: &[&str] = &[
     " The most leftover answer commitments `on_idle` deletes in one block",
-    " (W3-001 rework): 4,096 in the runtimes, above the about 1,732",
-    " commits a full Normal class admits (batched through `utility`; a",
-    " block's length admits more). It keeps the cleanup",
+    " (W3-001 rework): 4,096 in the runtimes, above the at most about",
+    " 2,209 commits a full Normal class admits (its maximum over a",
+    " commit's call weight; length admits more). It keeps the cleanup",
     " inside its benchmarked range and leaves spare weight for other",
     " pallets' `on_idle`. At least 1.",
 ];
