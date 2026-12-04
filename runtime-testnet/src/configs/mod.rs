@@ -1024,8 +1024,8 @@ parameter_types! {
     /// commitment has three later blocks to reveal in.
     pub const QuantumMinBlockWait: BlockNumber = 4;
     /// W3-001 rework: the most leftover answer commitments `on_idle` deletes
-    /// in one block, above the ~2,100 commits a block's length admits (about
-    /// 1,006 by weight, signature extensions included).
+    /// in one block, above the about 1,732 commits a full Normal class admits
+    /// by weight (batched through `utility`; a block's length admits more).
     pub const QuantumMaxCommitmentCleanupPerBlock: u32 = 4_096;
     pub const QuantumMinReward: Balance = UNIT;
     /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).

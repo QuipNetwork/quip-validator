@@ -425,8 +425,9 @@ pub mod pallet {
         type MinBlockWait: Get<BlockNumberFor<Self>>;
 
         /// The most leftover answer commitments `on_idle` deletes in one block
-        /// (W3-001 rework): 4,096 in the runtimes, above the ~2,100 commits a
-        /// block's length admits (about 1,006 by weight). It keeps the cleanup
+        /// (W3-001 rework): 4,096 in the runtimes, above the about 1,732
+        /// commits a full Normal class admits (batched through `utility`; a
+        /// block's length admits more). It keeps the cleanup
         /// inside its benchmarked range and leaves spare weight for other
         /// pallets' `on_idle`. At least 1.
         #[pallet::constant]
