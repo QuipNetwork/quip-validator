@@ -2457,6 +2457,198 @@ mod tests {
         );
     }
 
+    /// The most answer commitments a full Normal class admits, over every way
+    /// one signer can make them (architect, mythos finding 1): returns the
+    /// cheapest form's name and ceiling, measured by applying real signed
+    /// extrinsics through `Executive` and reading the class's consumed weight.
+    ///
+    /// A commitment is keyed (order, solver), so new entries need distinct
+    /// solvers; one signer reaches many through a call that dispatches an
+    /// inner call under another signed origin, inside one `batch_all` that
+    /// pays the extensions and base once. Every such call in the runtime:
+    /// - `utility.as_derivative`: 0.865 ms a commit at bot `0cc95c2`, the
+    ///   cheapest, so 1,732 a block;
+    /// - `multisig.as_multi_threshold_1`: 0.880 ms, 1,704;
+    /// - `proxy.proxy` (`ProxyType::Any`): 0.910 ms, 1,646;
+    /// - not origin-changing for a signer: `utility.batch`, `batch_all` and
+    ///   `force_batch` keep the signer's origin; `utility.dispatch_as` and
+    ///   validator-admission's `dispatch_as_root` need Root; Foundation
+    ///   proposals run under the collective's origin; revive has no
+    ///   runtime-call precompile (`Precompiles = ()`).
+    /// Each batch also pays 0.865 ms once. No other limit binds first:
+    /// `batched_calls_limit` is 10,922 calls, the Normal block length admits
+    /// about 79,782 inner commits of 46 B, and there is no per-order or
+    /// per-block commitment cap. Each derivative solver registers with the
+    /// existential deposit reserved (0.001 QUIP). Ref time only.
+    fn commit_inflow_ceiling() -> (&'static str, u64) {
+        use frame_support::{assert_ok, dispatch::DispatchClass, traits::Currency as _};
+        use pallet_quantum_compute_mempool::types::{
+            Formulation, JobMode, MinerType, ResultDelivery, RewardResolution,
+        };
+        use sp_runtime::traits::Hash as _;
+        const N: u16 = 576;
+        let sender = HybridPair::from_string("//Alice", None).unwrap();
+        let alice = account_id_from_public(&sender.public());
+        sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+            .execute_with(|| {
+                System::set_block_number(1);
+                let _ = Balances::deposit_creating(&alice, 1_000_000 * UNIT);
+                let name: frame_support::BoundedVec<u8, frame_support::traits::ConstU32<128>> =
+                    b"commit-inflow".to_vec().try_into().unwrap();
+                let spec_id = <Runtime as frame_system::Config>::Hashing::hash_of(&(
+                    name.clone(),
+                    Formulation::Ising,
+                    None::<Hash>,
+                    None::<Hash>,
+                ));
+                assert_ok!(QuantumComputeMempool::register_job_spec(
+                    RuntimeOrigin::root(),
+                    alice.clone(),
+                    name,
+                    Formulation::Ising,
+                    None,
+                    None,
+                ));
+                assert_ok!(QuantumComputeMempool::propose_job(
+                    RuntimeOrigin::signed(alice.clone()),
+                    spec_id,
+                    pallet_quantum_compute_mempool::types::IsingParams {
+                        nodes: vec![0, 1].try_into().unwrap(),
+                        edges: vec![(0, 1)].try_into().unwrap(),
+                        h_values: vec![0, 0].try_into().unwrap(),
+                        j_values: vec![-1_000].try_into().unwrap(),
+                        max_energy_milli: None,
+                        min_diversity_milli: None,
+                        min_solutions: None,
+                    },
+                    UNIT,
+                    JobMode::Open,
+                    RewardResolution::TopNEqual { n: 1 },
+                    4,
+                    4,
+                    ResultDelivery::OnChainOnly,
+                ));
+                let account = |tag: u8, i: u16| {
+                    let mut bytes = [tag; 32];
+                    bytes[..2].copy_from_slice(&i.to_le_bytes());
+                    AccountId::new(bytes)
+                };
+                let others: Vec<AccountId> = (0..N).map(|i| account(11, i)).collect();
+                let reals: Vec<AccountId> = (0..N).map(|i| account(9, i)).collect();
+                let solvers = (0..N)
+                    .map(|i| pallet_utility::derivative_account_id(alice.clone(), i))
+                    .chain(reals.iter().cloned())
+                    .chain(others.iter().map(|other| {
+                        let mut signatories = vec![alice.clone(), other.clone()];
+                        signatories.sort();
+                        pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 1)
+                    }));
+                for solver in solvers {
+                    let _ = Balances::deposit_creating(&solver, 100 * UNIT);
+                    assert_ok!(QuantumComputeMempool::register_solver(
+                        RuntimeOrigin::signed(solver),
+                        MinerType::Cpu,
+                    ));
+                }
+                for real in &reals {
+                    assert_ok!(Proxy::add_proxy(
+                        RuntimeOrigin::signed(real.clone()),
+                        alice.clone().into(),
+                        configs::ProxyType::Any,
+                        0,
+                    ));
+                }
+                let commit = |i: u16| -> RuntimeCall {
+                    pallet_quantum_compute_mempool::Call::commit_answer {
+                        order_id: 0,
+                        commitment: sp_core::H256::repeat_byte(i as u8),
+                    }
+                    .into()
+                };
+                let wrap = |form: usize, i: u16| -> RuntimeCall {
+                    match form {
+                        0 => pallet_utility::Call::<Runtime>::as_derivative {
+                            index: i,
+                            call: Box::new(commit(i)),
+                        }
+                        .into(),
+                        1 => pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
+                            other_signatories: vec![others[usize::from(i)].clone()],
+                            call: Box::new(commit(i)),
+                        }
+                        .into(),
+                        _ => pallet_proxy::Call::<Runtime>::proxy {
+                            real: reals[usize::from(i)].clone().into(),
+                            force_proxy_type: None,
+                            call: Box::new(commit(i)),
+                        }
+                        .into(),
+                    }
+                };
+                let normal = <Runtime as frame_system::Config>::BlockWeights::get()
+                    .get(DispatchClass::Normal)
+                    .max_total
+                    .expect("Normal has a maximum")
+                    .ref_time();
+                let consumed = || {
+                    frame_system::BlockWeight::<Runtime>::get()
+                        .get(DispatchClass::Normal)
+                        .ref_time()
+                };
+                let mut nonce = 0;
+                let mut apply = |form: usize, range: core::ops::Range<u16>| -> u64 {
+                    let call: RuntimeCall = pallet_utility::Call::<Runtime>::batch_all {
+                        calls: range.map(|i| wrap(form, i)).collect(),
+                    }
+                    .into();
+                    let xt = signed_test_extrinsic(&sender, alice.clone().into(), call, nonce);
+                    nonce += 1;
+                    let before = consumed();
+                    let applied = Executive::apply_extrinsic(xt);
+                    assert!(matches!(applied, Ok(Ok(()))), "form {form}: {applied:?}");
+                    consumed() - before
+                };
+                ["as_derivative", "as_multi_threshold_1", "proxy"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(form, name)| {
+                        frame_system::BlockWeight::<Runtime>::kill();
+                        let small = apply(form, 0..64);
+                        let large = apply(form, 64..N);
+                        let marginal = (large - small) / u64::from(N - 128);
+                        let fixed = small - 64 * marginal;
+                        (name, (normal - fixed) / marginal)
+                    })
+                    .max_by_key(|&(_, ceiling)| ceiling)
+                    .expect("three forms")
+            })
+    }
+
+    /// The commit inflow the cleanup's liveness figures use: the most a full
+    /// Normal class admits over every form (`commit_inflow_ceiling`), about
+    /// 1,732 at bot `0cc95c2`, through `batch_all` of `as_derivative`. The
+    /// band is about 5% either side; the old figures (1,522, then 1,006 for a
+    /// single signed commit) left out batching.
+    #[test]
+    fn batched_commits_admit_about_1732_a_block() {
+        use frame_support::dispatch::DispatchClass;
+        let (form, ceiling) = commit_inflow_ceiling();
+        assert_eq!(form, "as_derivative");
+        assert!(
+            (1_650..=1_820).contains(&ceiling),
+            "a full Normal class admits {ceiling} batched commits"
+        );
+        let normal = <Runtime as frame_system::Config>::BlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        assert!(
+            ceiling >= normal / commit_block_weight(),
+            "the max over forms"
+        );
+    }
+
     /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
     /// one pass's fixed cost, its extra read and one entry -- fits its half
     /// share of the non-Normal headroom of the worst block outside session
