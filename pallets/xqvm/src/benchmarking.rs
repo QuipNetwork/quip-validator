@@ -627,7 +627,7 @@ mod benchmarks {
         .is_ok());
     }
 
-    /// `GETLINE` on a model just under the VM memory cap (5 steps a link).
+    /// `GETLINE` on a model just under the VM memory cap (6 steps a link).
     #[benchmark]
     fn execute_model_getline_chain(c: Linear<0, 16_384>) {
         let (caller, hash) = setup_chain::<T>(ChainShape::ModelLine, c);
