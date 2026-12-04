@@ -322,65 +322,26 @@ pub fn chain_max_links(shape: ChainShape) -> u32 {
     }
 }
 
-/// The program bytes of `chain_max_links(shape)` links of `shape`'s chain
-/// under `max_memory` (architect R4 on the second bot run, W8p). The runtime
-/// charges every program byte through `WeightInfo::execute(s, o)`, which
-/// covers the load, decode and verify a chain bench's timed block also
-/// measures, so the guard credits a link its share of these bytes at
-/// `execute`'s per-byte slope instead of counting them against the lookup.
-///
-/// Computed from the encoded widths directly, with xqvm's own encoder: a
-/// link's bytes vary only with the width of the index it pushes (a write's
-/// scattered index, a column number), so the total over the bench's whole
-/// range of `c`, divided by `chain_max_links`, is the per-link mean the
-/// bench's fit over that range sees. It does not call the benchmark builder,
-/// which is benchmark-only; a benchmark-feature test holds the two equal.
-pub fn chain_link_bytes(shape: ChainShape, max_memory: u64) -> u64 {
-    use xqvm::{Instruction as I, InstructionBuilder, Register as R};
-    let n = chain_size(shape, max_memory);
-    let mut b = InstructionBuilder::new();
-    for link in 0..i64::from(chain_max_links(shape)) {
-        match shape {
-            ChainShape::ModelLine | ChainShape::IntegerSample => {
-                b.emit(I::GetLine { reg: R(0) });
-            }
-            ChainShape::ModelQuad => {
-                b.emit_push(n - 1).emit(I::GetQuad { reg: R(0) });
-            }
-            ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
-                b.emit_push(link % chain_columns(shape, max_memory))
-                    .emit(I::ColSum { reg: R(0) })
-                    .emit(I::Pop {});
-            }
-            ChainShape::Vector => {
-                b.emit(I::VecGet { reg: R(0) });
-            }
-            ChainShape::VectorWrite => {
-                b.emit_push(scatter_index(n, link))
-                    .emit_push(1)
-                    .emit(I::VecSet { reg: R(0) });
-            }
-            ChainShape::SampleWrite => {
-                b.emit_push(scatter_index(n, link))
-                    .emit_push(1)
-                    .emit(I::SetLine { reg: R(0) });
-            }
-            ChainShape::SampleAdd => {
-                b.emit_push(scatter_index(n, link))
-                    .emit_push(1)
-                    .emit(I::AddLine { reg: R(0) });
-            }
-            ChainShape::EnergyScattered | ChainShape::EnergySparse => {
-                b.emit(I::Energy {
-                    model: R(0),
-                    sample: R(2),
-                })
-                .emit(I::Pop {});
-            }
-        }
+/// The instructions in one link of `shape`'s chain (W8p, W8q). The runtime
+/// charges a program's load, decode and verify through `WeightInfo::execute
+/// (s, o)`, whose per-byte slope B is calibrated on 1-byte `NOP`s: there each
+/// byte is also a whole instruction to decode. A link is 1 to 3 instructions
+/// in 2 to 8 bytes, and a looped opcode pays its bytes once, so the guard
+/// credits a link only the sound lower bound of its load cost, `instructions
+/// * B`, not `bytes * B` (claude R8 on W8p).
+pub fn chain_link_instructions(shape: ChainShape) -> u64 {
+    match shape {
+        // `GETLINE` or `VECGET`.
+        ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 1,
+        // `PUSH j; GETQUAD`, or `ENERGY; POP`.
+        ChainShape::ModelQuad | ChainShape::EnergyScattered | ChainShape::EnergySparse => 2,
+        // `PUSH col; COLSUM; POP`, or `PUSH i; PUSH 1; VECSET/SETLINE/ADDLINE`.
+        ChainShape::ColumnScan
+        | ChainShape::ColumnScanWide
+        | ChainShape::VectorWrite
+        | ChainShape::SampleWrite
+        | ChainShape::SampleAdd => 3,
     }
-    let encoded = |b: InstructionBuilder| b.build().map(|p| p.encode().len()).unwrap_or(0);
-    (encoded(b).saturating_sub(encoded(InstructionBuilder::new()))) as u64
 }
 
 /// The most steps one W8 benchmark run takes at a 1 MiB VM memory cap, its

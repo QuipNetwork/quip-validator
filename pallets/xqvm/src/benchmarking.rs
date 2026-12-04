@@ -807,7 +807,8 @@ mod benchmarks {
 mod lookup_chain_programs {
     use super::*;
     use crate::lookup_chain::{
-        chain_link_bytes, chain_max_links, chain_steps_per_link, ALL_SHAPES, CHAIN_STEP_FLOOR,
+        chain_link_instructions, chain_max_links, chain_steps_per_link, ALL_SHAPES,
+        CHAIN_STEP_FLOOR,
     };
 
     fn steps(shape: ChainShape, max_memory: u64, links: u32) -> u64 {
@@ -910,18 +911,22 @@ mod lookup_chain_programs {
         });
     }
 
-    /// W8p: `chain_link_bytes`, which the runtime's guard credits at
-    /// `execute`'s per-byte slope, is the builder's real growth: the program
-    /// at `chain_max_links` links less the program at none.
+    /// W8q: `chain_link_instructions`, which the runtime's guard credits at
+    /// `execute`'s per-byte slope, is what the builder emits: decoding the
+    /// program at `chain_max_links` links and at none, the instruction counts
+    /// differ by `chain_max_links * chain_link_instructions`, for every shape.
     #[test]
-    fn chain_link_bytes_is_the_builders_growth() {
-        let max_memory = 1_048_576;
+    fn chain_link_instructions_is_the_builders_growth() {
+        let instructions = |shape: ChainShape, links: u32| -> u64 {
+            let bytes = build_chain_program(shape, 1_048_576, links);
+            let program = Program::decode(&bytes).expect("a well-formed container");
+            xqvm::InstructionStream::new(program.code()).count() as u64
+        };
         for shape in ALL_SHAPES {
-            let full = build_chain_program(shape, max_memory, chain_max_links(shape)).len();
-            let empty = build_chain_program(shape, max_memory, 0).len();
+            let links = chain_max_links(shape);
             assert_eq!(
-                chain_link_bytes(shape, max_memory),
-                (full - empty) as u64,
+                instructions(shape, links) - instructions(shape, 0),
+                u64::from(links) * chain_link_instructions(shape),
                 "{shape:?}"
             );
         }
