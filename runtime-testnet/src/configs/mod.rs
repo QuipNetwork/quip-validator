@@ -1946,13 +1946,12 @@ mod xqvm_weights {
     /// load at `execute`'s per-byte slope, one byte an instruction (W8q:
     /// `execute(s, o)` charges it, and B is calibrated on 1-byte `NOP`s), so
     /// the lookup is held to its own steps (claude R8). Scattered indexed writes and
-    /// `ENERGY`'s quadratic terms are held to their (provisional) charges the
+    /// `ENERGY`'s quadratic terms are held to their charges the
     /// same way: per write, and per quadratic term. `ENERGY`'s per-sample
     /// steps buy no work, so they are neither credited nor priced
     /// (`chain_unworked_steps`, W8j): its link is held to `measured - 2 *
-    /// execute_step <= q * MODEL_QUAD_TERM_STEPS * XqvmWeightPerStep`. The slopes come from the generated weights
-    /// (hand placeholders until the reference machine measures them); if one
-    /// exceeds the price, raise the opcode's step charge in xqvm or
+    /// execute_step <= q * MODEL_QUAD_TERM_STEPS * XqvmWeightPerStep`. The slopes come from the generated weights;
+    /// if one exceeds the price, raise the opcode's step charge in xqvm or
     /// `XqvmWeightPerStep` -- a decision for the architect.
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
