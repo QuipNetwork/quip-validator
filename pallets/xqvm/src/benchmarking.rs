@@ -807,7 +807,7 @@ mod benchmarks {
 mod lookup_chain_programs {
     use super::*;
     use crate::lookup_chain::{
-        chain_max_links, chain_steps_per_link, ALL_SHAPES, CHAIN_STEP_FLOOR,
+        chain_link_bytes, chain_max_links, chain_steps_per_link, ALL_SHAPES, CHAIN_STEP_FLOOR,
     };
 
     fn steps(shape: ChainShape, max_memory: u64, links: u32) -> u64 {
@@ -908,5 +908,22 @@ mod lookup_chain_programs {
                 build_chain_program(ChainShape::VectorWrite, max_memory, 3)
             );
         });
+    }
+
+    /// W8p: `chain_link_bytes`, which the runtime's guard credits at
+    /// `execute`'s per-byte slope, is the builder's real growth: the program
+    /// at `chain_max_links` links less the program at none.
+    #[test]
+    fn chain_link_bytes_is_the_builders_growth() {
+        let max_memory = 1_048_576;
+        for shape in ALL_SHAPES {
+            let full = build_chain_program(shape, max_memory, chain_max_links(shape)).len();
+            let empty = build_chain_program(shape, max_memory, 0).len();
+            assert_eq!(
+                chain_link_bytes(shape, max_memory),
+                (full - empty) as u64,
+                "{shape:?}"
+            );
+        }
     }
 }

@@ -322,6 +322,67 @@ pub fn chain_max_links(shape: ChainShape) -> u32 {
     }
 }
 
+/// The program bytes of `chain_max_links(shape)` links of `shape`'s chain
+/// under `max_memory` (architect R4 on the second bot run, W8p). The runtime
+/// charges every program byte through `WeightInfo::execute(s, o)`, which
+/// covers the load, decode and verify a chain bench's timed block also
+/// measures, so the guard credits a link its share of these bytes at
+/// `execute`'s per-byte slope instead of counting them against the lookup.
+///
+/// Computed from the encoded widths directly, with xqvm's own encoder: a
+/// link's bytes vary only with the width of the index it pushes (a write's
+/// scattered index, a column number), so the total over the bench's whole
+/// range of `c`, divided by `chain_max_links`, is the per-link mean the
+/// bench's fit over that range sees. It does not call the benchmark builder,
+/// which is benchmark-only; a benchmark-feature test holds the two equal.
+pub fn chain_link_bytes(shape: ChainShape, max_memory: u64) -> u64 {
+    use xqvm::{Instruction as I, InstructionBuilder, Register as R};
+    let n = chain_size(shape, max_memory);
+    let mut b = InstructionBuilder::new();
+    for link in 0..i64::from(chain_max_links(shape)) {
+        match shape {
+            ChainShape::ModelLine | ChainShape::IntegerSample => {
+                b.emit(I::GetLine { reg: R(0) });
+            }
+            ChainShape::ModelQuad => {
+                b.emit_push(n - 1).emit(I::GetQuad { reg: R(0) });
+            }
+            ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
+                b.emit_push(link % chain_columns(shape, max_memory))
+                    .emit(I::ColSum { reg: R(0) })
+                    .emit(I::Pop {});
+            }
+            ChainShape::Vector => {
+                b.emit(I::VecGet { reg: R(0) });
+            }
+            ChainShape::VectorWrite => {
+                b.emit_push(scatter_index(n, link))
+                    .emit_push(1)
+                    .emit(I::VecSet { reg: R(0) });
+            }
+            ChainShape::SampleWrite => {
+                b.emit_push(scatter_index(n, link))
+                    .emit_push(1)
+                    .emit(I::SetLine { reg: R(0) });
+            }
+            ChainShape::SampleAdd => {
+                b.emit_push(scatter_index(n, link))
+                    .emit_push(1)
+                    .emit(I::AddLine { reg: R(0) });
+            }
+            ChainShape::EnergyScattered | ChainShape::EnergySparse => {
+                b.emit(I::Energy {
+                    model: R(0),
+                    sample: R(2),
+                })
+                .emit(I::Pop {});
+            }
+        }
+    }
+    let encoded = |b: InstructionBuilder| b.build().map(|p| p.encode().len()).unwrap_or(0);
+    (encoded(b).saturating_sub(encoded(InstructionBuilder::new()))) as u64
+}
+
 /// The most steps one W8 benchmark run takes at a 1 MiB VM memory cap, its
 /// setup and all `chain_max_links` links included, rounded up (claude R8
 /// item 6 on W8n). Each bench runs inside one `execute` at

@@ -1868,8 +1868,9 @@ mod xqvm_weights {
     /// a dependent chain over a structure just under `MaxVmMemory`
     /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
     /// it charges are priced at. A link's other opcodes (`PUSH`, `POP`) are
-    /// taken out at the measured `execute_step` slope first, so the lookup is
-    /// held to its own steps (claude R8). Scattered indexed writes and
+    /// taken out at the measured `execute_step` slope first, and its program
+    /// bytes at `execute`'s per-byte slope (W8p: `execute(s, o)` charges
+    /// them), so the lookup is held to its own steps (claude R8). Scattered indexed writes and
     /// `ENERGY`'s quadratic terms are held to their (provisional) charges the
     /// same way: per write, and per quadratic term. `ENERGY`'s per-sample
     /// steps buy no work, so they are neither credited nor priced
@@ -1882,7 +1883,8 @@ mod xqvm_weights {
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
         use pallet_xqvm::{
             lookup_chain::{
-                chain_lookup_steps, chain_non_lookup_ops, ChainShape, ALL_SHAPES, CHAIN_STEP_FLOOR,
+                chain_link_bytes, chain_lookup_steps, chain_max_links, chain_non_lookup_ops,
+                ChainShape, ALL_SHAPES, CHAIN_STEP_FLOOR,
             },
             SubstrateWeight, WeightInfo,
         };
@@ -1890,6 +1892,8 @@ mod xqvm_weights {
         let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
         let per_step = XqvmWeightPerStep::get().ref_time();
         let step = slope(W::execute_step);
+        // `execute`'s weight per program byte (W8p).
+        let per_byte = W::execute(1, 0).saturating_sub(W::execute(0, 0)).ref_time();
         for shape in ALL_SHAPES {
             // An exhaustive match, so a shape added to `ALL_SHAPES` can't be
             // left out of the guard (claude R8 item 5 on W8n).
@@ -1911,7 +1915,16 @@ mod xqvm_weights {
             assert!(measured > 0, "{shape:?}: no measured slope");
             let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
             let steps = chain_lookup_steps(shape, MaxVmMemory::get());
-            let lookup = measured.saturating_sub(step.saturating_mul(others));
+            // W8p: a link's program bytes are charged through
+            // `execute(s, o)`, so credit them at its per-byte slope.
+            let bytes = chain_link_bytes(shape, MaxVmMemory::get());
+            let credit = bytes
+                .saturating_mul(per_byte)
+                .checked_div(u64::from(chain_max_links(shape)))
+                .unwrap_or(0);
+            let lookup = measured
+                .saturating_sub(step.saturating_mul(others))
+                .saturating_sub(credit);
             let priced = per_step.saturating_mul(steps);
             assert!(
                 lookup <= priced,
