@@ -530,7 +530,10 @@ mod tests {
                 .zip(terms.iter().skip(1))
                 .map(|(a, b)| b.0 - a.0)
                 .collect();
-            if let Some(t) = gaps.iter().position(|&gap| gap < ENERGY_SPARSE_GAP) {
+            // A literal 16 (128 B of 8 B values), not `ENERGY_SPARSE_GAP`:
+            // lowering the constant must fail this test too (claude R8 on
+            // W8l).
+            if let Some(t) = gaps.iter().position(|&gap| gap < 16) {
                 panic!("at {max_memory} B: gap {t} is {}, under 16", gaps[t]);
             }
             if let Some(t) = gaps.windows(2).position(|pair| pair[0] == pair[1]) {
