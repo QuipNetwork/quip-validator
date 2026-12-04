@@ -45,7 +45,7 @@
 //!    about 1,960, so sustained commit spam grows the backlog even there,
 //!    about 249 entries a block, about 57 UNIT/MB at the floor fee
 //!    multiplier. Solved orders make it worse: at the cap of eight a block the
-//!    drain is 949, about 1,176 a block. Filling the Operational class stops
+//!    drain is 949, about 1,081 a block. Filling the Operational class stops
 //!    the cleanup (QUI-2579): the backlog then grows by the whole inflow at
 //!    about 8.5 UNIT/MB. Sustained spam in the Normal class raises the weight
 //!    part of every fee (F1, up to 50x); Operational fill does not. The
@@ -2705,8 +2705,10 @@ pub mod pallet {
         ///   - **Solved orders** cost 125.4 entries each. Eight, the per-block
         ///     cap, give the worst block outside session rotations and the
         ///     era's two election-snapshot blocks: it drains 949 against the
-        ///     about 2,125 commits their calls leave room for, about 1,176
-        ///     entries a block, at about 11.5 UNIT/MB in commit fees alone.
+        ///     about 2,030 commits their charged calls leave room for (each
+        ///     at least a minimal `propose_job` and a winning `submit_solution`
+        ///     at its caps, 13.6 ms), about 1,081 entries a block, at about
+        ///     12 UNIT/MB in commit fees alone.
         ///     Each order costs a proposal and its escrow and a winning
         ///     solution (about 0.09 QUIP at the floor).
         ///   - **Operational fill** stops the cleanup (QUI-2579): the backlog
@@ -2736,14 +2738,14 @@ pub mod pallet {
         ///     blocks carry 84.3 ms and 134.2 ms of Mandatory weight outside
         ///     `on_initialize` (measured at bot `9e9633d`): with the worst hook
         ///     they drain 616 and 418 (318 at 1,024 nominators) against about
-        ///     2,125 commits, about 1,509 to 1,807 entries of growth in each;
+        ///     2,030 commits, about 1,414 to 1,712 entries of growth in each;
         ///     with an ordinary hook the voter-snapshot block drains 1,429
         ///     (1,329) against 2,209, about 780 (880). `on_idle` starts at
         ///     pallet `n % 32`, so in 4 of every 32 blocks miner-registry runs
         ///     first; a full participation-prune pass, about 126.5 ms, leaves an
         ///     ordinary block draining 1,460 against 2,209, about 749 entries
         ///     of growth (about 19 UNIT/MB in commit fees), and the worst block
-        ///     449 against about 2,125, about 1,676. That needs at least 1,000
+        ///     449 against about 2,030, about 1,581. That needs at least 1,000
         ///     participants in a qblock past retention, and about 80,000 to
         ///     recur every block.
         ///

@@ -2373,9 +2373,9 @@ mod tests {
     ///   data provider -- of 84.3 ms and 134.2 ms (claude's R8 measurements
     ///   at bot `9e9633d`, not re-measured since). With them, at bot
     ///   `0cc95c2`, test C there would drain 616 and 418 (318 at 1,024
-    ///   nominators), against an inflow of about 2,125 (the bound less the
-    ///   eight solved orders' calls): about 1,509 to 1,807 entries of growth
-    ///   in each of those two blocks an era. The owner decides whether to
+    ///   nominators), against an inflow of about 2,030 (the bound less the
+    ///   eight solved orders' charged calls): about 1,414 to 1,712 entries of
+    ///   growth in each of those two blocks an era. The owner decides whether to
     ///   price them.
     fn worst_case_headroom() -> u64 {
         use frame_support::dispatch::DispatchClass;
@@ -2773,9 +2773,12 @@ mod tests {
     /// an order is charged by the path it took, an unsolved one 14.6 entries
     /// of the cleanup's half-share drain (finalised and pruned), a solved one
     /// 125.4 (`on_initialize_weight`). Eight solved orders a block, the cap,
-    /// make this block: their calls leave room for about 2,125 commits
-    /// against its drain of 949, so the queue grows by about 1,176 entries a
-    /// block. Commit spam alone grows it too: an ordinary block drains about
+    /// make this block: each charges at least a minimal `propose_job` (1.5627
+    /// ms) and a winning `submit_solution` at its caps (13.6165 ms:
+    /// `WeightInfo::submit_solution(MaxNodes, MaxEdges, MaxSolutions)`, the
+    /// most of its five benches, plus any transform steps run; a reveal costs
+    /// more), so they leave room for about 2,030 commits against this block's
+    /// drain of 949, and the queue grows by about 1,081 entries a block. Commit spam alone grows it too: an ordinary block drains about
     /// 1,960 against the 2,209, about 249 a block, and unsolved orders don't
     /// change that much (about 260 to 346).
     ///
@@ -2785,7 +2788,7 @@ mod tests {
     /// `prune_participation` of 1,000 entries, bot `0cc95c2`). Against the
     /// inflow bound (`commit_inflow_bound`, about 2,209), an ordinary block
     /// then drains 1,460, so the queue grows by about 749 entries in each such
-    /// block, and the worst block 449 against about 2,125, about 1,676.
+    /// block, and the worst block 449 against about 2,030, about 1,581.
     /// Revive's deletion queue cannot be filled by an attacker since
     /// `d02e6a6`. The voter-snapshot block with an ordinary hook drains 1,429
     /// (1,329 at 1,024 nominators): the queue grows by about 780 (880).
