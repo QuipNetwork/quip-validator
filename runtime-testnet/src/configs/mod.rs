@@ -433,6 +433,15 @@ parameter_types! {
     /// 6.3 QUIP at 50, 0.13 at 1 (bot `0cc95c2`, `compute_fee`). Over an
     /// empty topology (n = e = 0) it pays about 0.30 QUIP at 50. The fee
     /// logic is unchanged.
+    ///
+    /// The crossover (mythos): the reference proof's fee is about 0.0019 QUIP
+    /// of length plus 0.1264 QUIP of weight times the multiplier, so it
+    /// passes the 1 QUIP reward at about 7.9x. Full Normal blocks raise the
+    /// multiplier by about 0.02% a block, so it gets there after about
+    /// 10,300 blocks (about 17 h at 6 s); 75%-full blocks take about 34 h.
+    /// A proof that loses (`InvalidNonce`, once another proof has won the
+    /// round) is rejected in dispatch, not in validation, so it still pays
+    /// the full fee.
     pub FeeMaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(50);
     /// The length fee (W3-005): a tenth of a `MICRO_UNIT` per encoded byte of
     /// an extrinsic, signature included (the owner's rate). Before it was one
