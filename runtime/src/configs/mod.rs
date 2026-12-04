@@ -1881,41 +1881,30 @@ mod xqvm_weights {
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
         use pallet_xqvm::{
-            lookup_chain::{chain_lookup_steps, chain_non_lookup_ops, ChainShape},
+            lookup_chain::{chain_lookup_steps, chain_non_lookup_ops, ChainShape, ALL_SHAPES},
             SubstrateWeight, WeightInfo,
         };
         type W = SubstrateWeight<Runtime>;
         let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
         let per_step = XqvmWeightPerStep::get().ref_time();
         let step = slope(W::execute_step);
-        for (shape, measured) in [
-            (ChainShape::ModelLine, slope(W::execute_model_getline_chain)),
-            (ChainShape::ModelQuad, slope(W::execute_model_getquad_chain)),
-            (ChainShape::ColumnScan, slope(W::execute_strided_colsum)),
-            (
-                ChainShape::ColumnScanWide,
-                slope(W::execute_strided_colsum_wide),
-            ),
-            (
-                ChainShape::IntegerSample,
-                slope(W::execute_sample_getline_chain),
-            ),
-            (ChainShape::Vector, slope(W::execute_vecget_chain)),
-            (ChainShape::VectorWrite, slope(W::execute_vecset_scattered)),
-            (
-                ChainShape::SampleWrite,
-                slope(W::execute_sample_setline_scattered),
-            ),
-            (
-                ChainShape::SampleAdd,
-                slope(W::execute_sample_addline_scattered),
-            ),
-            (
-                ChainShape::EnergyScattered,
-                slope(W::execute_energy_scattered),
-            ),
-            (ChainShape::EnergySparse, slope(W::execute_energy_sparse)),
-        ] {
+        for shape in ALL_SHAPES {
+            // An exhaustive match, so a shape added to `ALL_SHAPES` can't be
+            // left out of the guard (claude R8 item 5 on W8n).
+            let bench: fn(u32) -> Weight = match shape {
+                ChainShape::ModelLine => W::execute_model_getline_chain,
+                ChainShape::ModelQuad => W::execute_model_getquad_chain,
+                ChainShape::ColumnScan => W::execute_strided_colsum,
+                ChainShape::ColumnScanWide => W::execute_strided_colsum_wide,
+                ChainShape::IntegerSample => W::execute_sample_getline_chain,
+                ChainShape::Vector => W::execute_vecget_chain,
+                ChainShape::VectorWrite => W::execute_vecset_scattered,
+                ChainShape::SampleWrite => W::execute_sample_setline_scattered,
+                ChainShape::SampleAdd => W::execute_sample_addline_scattered,
+                ChainShape::EnergyScattered => W::execute_energy_scattered,
+                ChainShape::EnergySparse => W::execute_energy_sparse,
+            };
+            let measured = slope(bench);
             // A fit that failed and returned 0 must not pass as cheap (mythos).
             assert!(measured > 0, "{shape:?}: no measured slope");
             let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
