@@ -374,7 +374,7 @@ mod step_tests {
 
     /// `CHAIN_STEP_FLOOR` is a literal, so hold it above what the charges
     /// compute (architect on R8-6): every shape's charged steps a link at
-    /// 1 MiB times its largest `c`, the links alone. A charge raised later
+    /// 1 MiB times its largest `c`, plus 10% for the chain's setup (W8r). A charge raised later
     /// fails here in the default build; the benchmark-feature test
     /// `each_chain_at_its_largest_c_fits_the_step_floor` also counts each
     /// chain's setup.
@@ -388,9 +388,14 @@ mod step_tests {
             })
             .max_by_key(|&(_, steps)| steps)
             .expect("ALL_SHAPES is not empty");
+        // W8r (claude R8 on R8-6b): the links alone leave a blind band, a
+        // floor between them and the run with its setup. Setup is at most
+        // about 7.7% of a run (EnergyScattered: 305,738 of 3,974,730), so
+        // hold the links' steps plus 10% under the floor in this build too.
         assert!(
-            steps <= CHAIN_STEP_FLOOR,
-            "{shape:?}: {steps} charged steps at its largest c, over {CHAIN_STEP_FLOOR}"
+            steps.saturating_mul(11) / 10 <= CHAIN_STEP_FLOOR,
+            "{shape:?}: {steps} charged steps at its largest c, plus 10% for setup, over \
+             {CHAIN_STEP_FLOOR}"
         );
     }
 
