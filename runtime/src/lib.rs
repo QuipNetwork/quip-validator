@@ -2696,7 +2696,8 @@ mod tests {
     /// `cleanup_cost`), the worst `on_initialize` being eight solved orders
     /// finalised and eight pruned, over eight bucket visits each.
     ///
-    /// Why 850 (owner decision): a full Normal class admits up to about
+    /// Why 850 (owner decision, reconfirmed 2026-12-04 at the batched
+    /// ceiling): a full Normal class admits up to about
     /// 1,732 commits (`commit_inflow_ceiling`: one signed `utility.batch_all`
     /// of `as_derivative` commits, the cheapest form, measured at bot
     /// `0cc95c2`; 1,006 as single signed extrinsics), so a block that drains
