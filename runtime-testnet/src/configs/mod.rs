@@ -442,6 +442,8 @@ parameter_types! {
     /// A proof that loses (`InvalidNonce`, once another proof has won the
     /// round) is rejected in dispatch, not in validation, so it still pays
     /// the full fee.
+    /// Owner decision 2026-12-04: accepted proofs will be refunded
+    /// (QUI-2609, before mainnet).
     pub FeeMaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(50);
     /// The length fee (W3-005): a tenth of a `MICRO_UNIT` per encoded byte of
     /// an extrinsic, signature included (the owner's rate). Before it was one
