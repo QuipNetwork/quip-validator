@@ -2642,7 +2642,7 @@ mod tests {
                         false,
                         batch_all((64..N).map(|i| wrapped(form, i)).collect()),
                     );
-                    forms.push((name, ceiling(64, u64::from(N), small, large + small)));
+                    forms.push((name, ceiling(64, u64::from(N) - 64, small, large)));
                 }
                 // Nested: one `as_derivative` over a `batch` of K commits.
                 let nested = |range: core::ops::Range<u16>| -> RuntimeCall {
@@ -2666,12 +2666,12 @@ mod tests {
                 frame_system::BlockWeight::<Runtime>::kill();
                 let small = apply(false, nested(1_000..1_004));
                 let large = apply(false, nested(1_004..1_020));
-                forms.push(("nested", ceiling(4 * K, 20 * K, small, large + small)));
+                forms.push(("nested", ceiling(4 * K, 16 * K, small, large)));
                 // Plain: one solver over many open orders, no wrapper.
                 frame_system::BlockWeight::<Runtime>::kill();
                 let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
                 let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
-                forms.push(("plain", ceiling(32, 575, small, large + small)));
+                forms.push(("plain", ceiling(32, 543, small, large)));
                 forms
             })
     }
@@ -2695,8 +2695,8 @@ mod tests {
 
     /// The commit inflow bound holds every measured form (mythos finding A):
     /// at bot `0cc95c2` a full Normal class admits about 1,006 single signed
-    /// commits, 1,729 through `as_derivative`, 1,701 through multisig, 1,643
-    /// through proxy, 2,163 nested and 2,186 plain, all under the bound of
+    /// commits, 1,732 through `as_derivative`, 1,704 through multisig, 1,646
+    /// through proxy, 2,168 nested and 2,191 plain, all under the bound of
     /// about 2,209, which this pins within about 5%. Lists every form over
     /// it.
     #[test]

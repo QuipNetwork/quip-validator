@@ -41,7 +41,7 @@
 //!    At the reference-machine weights (bot `0cc95c2`) a full Normal class
 //!    admits at most about 2,209 commits, its maximum over a commit's call
 //!    weight: one signer gets near it by putting many commits in one
-//!    extrinsic, through `utility` (2,186 measured). An ordinary block drains
+//!    extrinsic, through `utility` (2,191 measured). An ordinary block drains
 //!    about 1,960, so sustained commit spam grows the backlog even there,
 //!    about 249 entries a block, about 57 UNIT/MB at the floor fee
 //!    multiplier. Solved orders make it worse: at the cap of eight a block the
@@ -2692,8 +2692,8 @@ pub mod pallet {
         ///   beat (the runtime's `commit_inflow_bound`). A commitment is keyed
         ///   (order, solver), so many entries need many open orders or many
         ///   solvers: one solver signing a `utility.batch_all` over open orders
-        ///   reaches 2,186, an `as_derivative` over a `batch` of 32 such commits
-        ///   2,163 (`commit_inflow_forms`). Drains below are of the half share,
+        ///   reaches 2,191, an `as_derivative` over a `batch` of 32 such commits
+        ///   2,168 (`commit_inflow_forms`). Drains below are of the half share,
         ///   with the Normal class full; fees at the floor multiplier.
         ///   - **Commit spam alone** grows the backlog, even in an ordinary
         ///     block: it drains about 1,960 against the 2,209, about 249 entries
