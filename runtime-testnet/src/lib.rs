@@ -2409,9 +2409,11 @@ mod tests {
     }
 
     /// The block weight of one signed `commit_answer`, as `CheckWeight`
-    /// counts it (B4a): the call's weight plus its transaction extensions'
-    /// (the hybrid signature checks) plus the Normal class's
-    /// `base_extrinsic`, read from a real signed extrinsic. Ref time only.
+    /// counts it (B4a): the call's weight, plus the declared weights of the
+    /// runtime's transaction extensions (0.488 ms at bot `0cc95c2`, none of
+    /// it refunded by `WeightReclaim`: applying the extrinsic consumes exactly
+    /// this), plus the Normal class's `base_extrinsic`, read from a real
+    /// signed extrinsic. Ref time only.
     fn commit_block_weight() -> u64 {
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
         sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
