@@ -39,21 +39,18 @@
 //!    leftover commitments, best-effort: with half of a block's spare weight
 //!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block.
 //!    At the reference-machine weights (bot `0cc95c2`) a full Normal class
-//!    admits up to about 1,732 commits: one signed `utility.batch_all` of
-//!    `as_derivative` commits pays its extensions and base once (1,006 as
-//!    single signed extrinsics). An ordinary block drains about 1,960, so
-//!    commit spam alone does not grow the backlog there. Since U1 unsolved
-//!    orders cannot force the worst `on_initialize` (14.6 entries each);
-//!    solved orders (125.4) can, each with its proposal, escrow and winning
-//!    solution: the backlog roughly holds at two a block and grows from
-//!    three, by about 700 entries a block at the cap of eight, priced at
-//!    about 19 UNIT/MB in commit fees alone at the floor fee multiplier.
-//!    Filling the Operational class stops the cleanup (QUI-2579): the
-//!    backlog then grows by the whole inflow, about 1,732 a block, at about
-//!    11 UNIT/MB. Sustained spam in the Normal class raises the weight part of
-//!    every fee (F1, up to 50x); Operational fill does not. The backlog
-//!    drains once the spam stops. The attacker's costs and the exceptions are
-//!    listed on `cleanup_commitments`.
+//!    admits at most about 2,209 commits, its maximum over a commit's call
+//!    weight: one signer gets near it by putting many commits in one
+//!    extrinsic, through `utility` (2,186 measured). An ordinary block drains
+//!    about 1,960, so sustained commit spam grows the backlog even there,
+//!    about 249 entries a block, about 57 UNIT/MB at the floor fee
+//!    multiplier. Solved orders make it worse: at the cap of eight a block the
+//!    drain is 949, about 1,176 a block. Filling the Operational class stops
+//!    the cleanup (QUI-2579): the backlog then grows by the whole inflow at
+//!    about 8.5 UNIT/MB. Sustained spam in the Normal class raises the weight
+//!    part of every fee (F1, up to 50x); Operational fill does not. The
+//!    backlog drains once the spam stops. The attacker's costs and the
+//!    exceptions are listed on `cleanup_commitments`.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
@@ -2690,48 +2687,50 @@ pub mod pallet {
         ///   (`MinBlockWait >= 1`, asserted in `integrity_test`) -- so every key
         ///   a pass meets is in the backend.
         /// - **Liveness: best-effort.** At the reference-machine weights (bot
-        ///   `0cc95c2`) a full Normal class admits up to about 1,732 commits:
-        ///   one signed `utility.batch_all` of `as_derivative` commits pays its
-        ///   extensions and base once, 0.865 ms a commit (the runtime's
-        ///   `commit_inflow_ceiling`, the cheapest of the origin-changing
-        ///   forms; 1,006 as single signed extrinsics). Each new entry needs a
-        ///   fresh (order, solver) pair, so a sustained attack registers about
-        ///   1,732 solver accounts, each reserving the existential deposit, and
-        ///   commits to a new order each block. Drains below are of the half
-        ///   share, with the Normal class full; fees at the floor multiplier.
-        ///   - **Commit spam alone** does not grow the backlog in a block with
-        ///     room for `on_idle`: an ordinary block drains about 1,960 against
-        ///     the 1,732.
-        ///   - **Unsolved orders** no longer force the worst `on_initialize`
-        ///     (U1): each costs 14.6 entries of the half-share drain, finalised
-        ///     and pruned, so eight a block still drain 1,844 against about
-        ///     1,710 and the queue shrinks at every count.
-        ///   - **Solved orders** cost 125.4 entries each. The backlog roughly
-        ///     holds at two a block (1,709 against about 1,712) and grows from
-        ///     three; eight, the per-block cap, give the worst block outside
-        ///     session rotations and the era's two election-snapshot blocks: it
-        ///     drains 949 against about 1,651, about 700 entries a block. Each
-        ///     order costs a proposal and its escrow and a winning solution
-        ///     (about 0.09 QUIP at the floor); counting commit fees alone, that
-        ///     growth costs about 19 UNIT/MB.
+        ///   `0cc95c2`) a full Normal class admits at most about 2,209 commits:
+        ///   its maximum over `commit_answer`'s call weight, which no form can
+        ///   beat (the runtime's `commit_inflow_bound`). A commitment is keyed
+        ///   (order, solver), so many entries need many open orders or many
+        ///   solvers: one solver signing a `utility.batch_all` over open orders
+        ///   reaches 2,186, an `as_derivative` over a `batch` of 32 such commits
+        ///   2,163 (`commit_inflow_forms`). Drains below are of the half share,
+        ///   with the Normal class full; fees at the floor multiplier.
+        ///   - **Commit spam alone** grows the backlog, even in an ordinary
+        ///     block: it drains about 1,960 against the 2,209, about 249 entries
+        ///     a block, at about 57 UNIT/MB (a commit costs about 0.00069 QUIP
+        ///     in a batch, for a 108 B entry).
+        ///   - **Unsolved orders** cost 14.6 entries of the half-share drain
+        ///     each (U1), so they add little: eight a block drain 1,844 against
+        ///     about 2,190, about 346 a block.
+        ///   - **Solved orders** cost 125.4 entries each. Eight, the per-block
+        ///     cap, give the worst block outside session rotations and the
+        ///     era's two election-snapshot blocks: it drains 949 against the
+        ///     about 2,125 commits their calls leave room for, about 1,176
+        ///     entries a block, at about 11.5 UNIT/MB in commit fees alone.
+        ///     Each order costs a proposal and its escrow and a winning
+        ///     solution (about 0.09 QUIP at the floor).
         ///   - **Operational fill** stops the cleanup (QUI-2579): the backlog
-        ///     then grows by the whole inflow, about 1,732 entries a block, at
-        ///     about 11 UNIT/MB (8.1 of it commit fees, 2.7 the 0.5 UNIT a block
+        ///     then grows by the whole inflow, about 2,209 entries a block, at
+        ///     about 8.5 UNIT/MB (6.4 of it commit fees, 2.1 the 0.5 UNIT a block
         ///     of filler).
-        ///   - **The attacker's sustained cost** at the ceiling: about 1.7 QUIP
-        ///     of solver reserves once (1,732 existential deposits, returned on
-        ///     deregistering); each block, the batch's fee, about 1.5 QUIP at
-        ///     the floor multiplier, and a new order's proposal fee (0.003
-        ///     QUIP) with its 1 QUIP escrow locked until the order closes
-        ///     (at least four blocks, so about 5 QUIP locked at a time). Full
+        ///   - **The standing set.** A commitment is queued for this cleanup
+        ///     only when its order closes, so commitments on open orders first
+        ///     sit in state: up to the deadline (at most 1,000 blocks) times the
+        ///     inflow, about 2.2 million entries (about 240 MB), priced by the
+        ///     same fee a block, and drained after the orders close.
+        ///   - **The attacker's sustained cost** at the bound: each block, the
+        ///     batch's fee, about 1.5 QUIP at the floor multiplier; K standing
+        ///     orders (at most 32 a proposer, any number of proposers), each
+        ///     with its 1 QUIP escrow locked for up to 1,000 blocks; and about
+        ///     2,209 / K new solver accounts a block, derivative or plain (plain
+        ///     keys are free), each reserving the existential deposit. Full
         ///     Normal blocks raise the multiplier about 0.02% a block (F1), so
         ///     the batch's fee climbs to about 75 QUIP a block at the 50x cap,
         ///     reached after about 33 h; Operational fill does not raise it.
         ///     The backlog drains once the spam stops, up to
         ///     `MaxCommitmentCleanupPerBlock` (4,096) a block.
-        ///   - **Normal load.** An ordinary block drains about 1,960, more than
-        ///     it admits. That is capacity under normal load, never protection
-        ///     against spam.
+        ///   - **Normal load.** An ordinary block drains about 1,960. That is
+        ///     capacity under normal load, never protection against spam.
         ///   - **Exceptions.** A session rotation admits no commits and runs no
         ///     `on_idle`, so it adds no backlog. The era's two election-snapshot
         ///     blocks carry 84.3 ms and 134.2 ms of Mandatory weight outside
