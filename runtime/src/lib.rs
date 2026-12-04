@@ -2406,6 +2406,53 @@ mod tests {
             .ref_time()
     }
 
+    /// The block weight of one signed `commit_answer`, as `CheckWeight`
+    /// counts it (B4a): the call's weight plus its transaction extensions'
+    /// (the hybrid signature checks) plus the Normal class's
+    /// `base_extrinsic`, read from a real signed extrinsic. Ref time only.
+    fn commit_block_weight() -> u64 {
+        use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+            .execute_with(|| {
+                let sender = HybridPair::from_string("//Alice", None).unwrap();
+                let who = account_id_from_public(&sender.public());
+                let commit: RuntimeCall = pallet_quantum_compute_mempool::Call::commit_answer {
+                    order_id: 0,
+                    commitment: Default::default(),
+                }
+                .into();
+                let info = signed_test_extrinsic(&sender, who.into(), commit, 0)
+                    .0
+                    .get_dispatch_info();
+                let base = <Runtime as frame_system::Config>::BlockWeights::get()
+                    .get(DispatchClass::Normal)
+                    .base_extrinsic;
+                info.total_weight().saturating_add(base).ref_time()
+            })
+    }
+
+    /// B4a: a full Normal class admits about 1,006 signed commits (bot
+    /// `0cc95c2`: Normal maximum 1.5 s over `commit_block_weight`'s 1.490 ms
+    /// -- call 0.679, extensions 0.488, base 0.324). Earlier figures (1,522
+    /// at `9e9633d`) left out the extension weight, which `CheckWeight`
+    /// counts, and overstated the inflow by about 50%. The band (950 to
+    /// 1,060) is about 5% either side: a regeneration that moves it further
+    /// should be read against the cleanup's liveness text.
+    #[test]
+    fn a_full_normal_class_admits_about_1006_commits() {
+        use frame_support::dispatch::DispatchClass;
+        let normal = <Runtime as frame_system::Config>::BlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        let commits = normal / commit_block_weight();
+        assert!(
+            (950..=1_060).contains(&commits),
+            "a full Normal class admits {commits} commits"
+        );
+    }
+
     /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
     /// one pass's fixed cost, its extra read and one entry -- fits its half
     /// share of the non-Normal headroom of the worst block outside session
