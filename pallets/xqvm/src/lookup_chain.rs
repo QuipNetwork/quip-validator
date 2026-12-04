@@ -348,9 +348,11 @@ pub fn chain_link_instructions(shape: ChainShape) -> u64 {
 /// setup and all `chain_max_links` links included, rounded up (claude R8
 /// item 6 on W8n). Each bench runs inside one `execute` at
 /// `T::MaxStepLimit`, so the runtime's `MaxStepLimit` must allow it. The
-/// largest is `EnergyScattered` at `c = 64`; a pallet test runs every chain
-/// at its largest `c` and holds this bound within 10% of the largest.
-pub const CHAIN_STEP_FLOOR: u64 = 4_200_000;
+/// largest is `EnergySparse` at `c = 64`, 3,641,941 steps at the xqvm 0.6.1
+/// charges (c610ade); a pallet test runs every chain at its largest `c` and
+/// holds this bound within 10% of the largest, and the default-build test
+/// holds it at least 10% above the largest links-only count (3,574,912).
+pub const CHAIN_STEP_FLOOR: u64 = 4_000_000;
 
 /// Every shape, in benchmark order.
 pub const ALL_SHAPES: [ChainShape; 11] = [
@@ -389,9 +391,14 @@ mod step_tests {
             .max_by_key(|&(_, steps)| steps)
             .expect("ALL_SHAPES is not empty");
         // W8r (claude R8 on R8-6b): the links alone leave a blind band, a
-        // floor between them and the run with its setup. Setup is at most
-        // about 7.7% of a run (EnergyScattered: 305,738 of 3,974,730), so
-        // hold the links' steps plus 10% under the floor in this build too.
+        // floor between them and the run with its setup, so hold the
+        // largest links-only count plus 10% under the floor in this build
+        // too. That covers the largest run's setup (EnergySparse: 67,029
+        // steps, 1.9% of its links). Other chains' setups are larger in
+        // proportion (IntegerSample's fill is 1.83M steps) but their whole
+        // runs are far below the floor; the benchmark-feature test
+        // `each_chain_at_its_largest_c_fits_the_step_floor` is the exact
+        // check.
         assert!(
             steps.saturating_mul(11) / 10 <= CHAIN_STEP_FLOOR,
             "{shape:?}: {steps} charged steps at its largest c, plus 10% for setup, over \
