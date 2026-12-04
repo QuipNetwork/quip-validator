@@ -2817,9 +2817,10 @@ mod tests {
     /// `WeightInfo::submit_solution(MaxNodes, MaxEdges, MaxSolutions)`, the
     /// most of its five benches, plus any transform steps run; a reveal costs
     /// more), so they leave room for about 2,030 commits against this block's
-    /// drain of 949, and the queue grows by about 1,081 entries a block. Commit spam alone grows it too: an ordinary block drains about
-    /// 1,960 against the 2,209, about 249 a block, and unsolved orders don't
-    /// change that much (about 260 to 346).
+    /// drain of 949, and the queue grows by about 1,081 entries a block.
+    /// Commit spam alone grows it too: an ordinary block drains about 1,960
+    /// against the 2,209, about 249 a block, and unsolved orders don't change
+    /// that much (about 260 to 346).
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
     /// every 32 blocks miner-registry runs before the mempool; with a
