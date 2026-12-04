@@ -421,9 +421,18 @@ parameter_types! {
     /// genesis (`NextFeeMultiplier` defaults to 1) is unchanged.
     pub FeeMinimumMultiplier: Multiplier = Multiplier::one();
     /// The cap, 50x (owner): bounds the eth gas price and the fee arithmetic.
-    /// At 50 a `set_code` council close (about 8.5 QUIP) still fits the
-    /// 10 QUIP float, and a quantum-pow proof (about 0.28 QUIP) stays under
-    /// the 1 QUIP block reward.
+    /// At 50 a `set_code` council close (about 8.6 QUIP) still fits the
+    /// 10 QUIP float (bot `0cc95c2`: `query_info` on a signed close whose
+    /// weight bound is `dispatch_as_root(set_code)`'s; 0.17 at 1).
+    ///
+    /// CAVEAT (owner decision pending): at 50 a quantum-pow proof's fee does
+    /// NOT stay under the 1 QUIP block reward at the reference topology. A
+    /// proof of 20 solutions (`QuantumMaxSolutions`) over the Advantage2
+    /// counts the solver-core fixtures use (4,577 nodes, 41,515 edges; about
+    /// 13 KB) weighs 125.8 ms by `submit_proof`'s formula and pays about
+    /// 6.3 QUIP at 50, 0.13 at 1 (bot `0cc95c2`, `compute_fee`). Over an
+    /// empty topology (n = e = 0) it pays about 0.30 QUIP at 50. The fee
+    /// logic is unchanged.
     pub FeeMaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(50);
     /// The length fee (W3-005): a tenth of a `MICRO_UNIT` per encoded byte of
     /// an extrinsic, signature included (the owner's rate). Before it was one
@@ -445,9 +454,11 @@ parameter_types! {
     ///   is about 0.0018 QUIP and each other extrinsic as above, and the code
     ///   then goes in as an unsigned `apply_authorized_upgrade`, which pays no
     ///   fee;
-    /// - a realistic quantum-pow proof (32 packed 5,000-spin solutions,
-    ///   ~22 KB) is about 0.008 QUIP, 0.8% of the default 1 QUIP block reward
-    ///   (miner proofs pay the normal fee);
+    /// - a quantum-pow proof of 20 solutions (`QuantumMaxSolutions`) over the
+    ///   Advantage2 counts (4,577 nodes, 41,515 edges, about 13 KB) is about
+    ///   0.13 QUIP, 12.8% of the default 1 QUIP block reward; over an empty
+    ///   topology about 0.0085 (bot `0cc95c2`, `compute_fee` on
+    ///   `submit_proof`'s weight; miner proofs pay the normal fee);
     /// - a maximum-size `propose_job` (~642 KB) is about 0.072 QUIP, 7.2% of
     ///   `QuantumMinReward`;
     /// - a one-solution `submit_solution` (5,000 spins, ~6.7 KB) pays about
