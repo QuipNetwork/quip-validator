@@ -381,9 +381,19 @@ mod tests {
     /// 6`). Every key in `0..m` is present (the fill writes them all;
     /// `ModelQuad`'s keys `(k, n - 1)` rank by `k`), so a leaf holds a run of
     /// at most 11 consecutive keys, and two keys 11 or more apart are never
-    /// in one leaf. Leaves are separate allocations, made in the fill's
-    /// scattered insertion order, so their addresses are unrelated to their
-    /// keys.
+    /// in one leaf.
+    ///
+    /// That is what keeps a read chain's lookups off shared cache lines, not
+    /// the fill order (claude R8 on W8h): the read chains fill in `m / 3 + 1`
+    /// order, three interleaved ascending streams, so their leaves are laid
+    /// out roughly in key order, three ways. A different leaf is still a
+    /// different line: a leaf node holds 11 keys and 11 values plus its
+    /// header, about 190 B for `ModelLine`'s keys and more for `ModelQuad`'s
+    /// pairs, so even adjacent leaves are three or more cache lines apart.
+    /// And the walk's visits are far apart in key: at least 87 keys within
+    /// 64 visits, several leaves and several KB, and at least 12 within the
+    /// whole visit window. (`ENERGY` inserts its terms scattered, since its
+    /// walk is in key order.)
     const KEY_DISTANCE: i64 = 11;
 
     /// How many visits apart two visits can be in flight together.
