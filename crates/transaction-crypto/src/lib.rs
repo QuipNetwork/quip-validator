@@ -158,11 +158,11 @@ impl HybridTxSignature {
     /// Signs the message with the given hybrid H4 pair and returns the full
     /// transaction signature envelope.
     ///
-    /// `message` is signed exactly as given. The H4 domain prefix is applied
-    /// intrinsically by the scheme (callers must not pre-apply it), and this
-    /// does not hash long messages — applying Substrate's `SignedPayload`
-    /// >256-byte `blake2_256` rule is the caller's responsibility.
-    /// Use `try_sign` for caller-controlled payloads that can exceed the H4 frame limit.
+    /// The scheme applies the H4 domain prefix to `message`. When signing a
+    /// Substrate `SignedPayload`, the caller must apply `blake2_256` first if
+    /// the SCALE-encoded payload exceeds 256 bytes.
+    ///
+    /// Use [`Self::try_sign`] for caller-controlled payloads that can exceed the H4 frame limit.
     #[cfg(feature = "std")]
     pub fn sign(pair: &HybridPair, message: &[u8]) -> Self {
         Self::try_sign(pair, message).expect("legacy signing requires a supported H4 frame length")
