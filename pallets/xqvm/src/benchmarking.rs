@@ -627,7 +627,7 @@ mod benchmarks {
         .is_ok());
     }
 
-    /// `GETLINE` on a model just under the VM memory cap (12 steps a link).
+    /// `GETLINE` on a model just under the VM memory cap (5 steps a link).
     #[benchmark]
     fn execute_model_getline_chain(c: Linear<0, 16_384>) {
         let (caller, hash) = setup_chain::<T>(ChainShape::ModelLine, c);
@@ -637,7 +637,7 @@ mod benchmarks {
         }
     }
 
-    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (21 steps a
+    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (6 steps a
     /// link).
     #[benchmark]
     fn execute_model_getquad_chain(c: Linear<0, 8_192>) {
@@ -672,7 +672,7 @@ mod benchmarks {
     }
 
     /// `PUSH i; PUSH 1; VECSET` at independent pseudo-random indices of the
-    /// largest `vec<int>` under the VM memory cap (6 steps a link).
+    /// largest `vec<int>` under the VM memory cap (5 steps a link).
     #[benchmark]
     fn execute_vecset_scattered(c: Linear<0, 4_096>) {
         let (caller, hash) = setup_chain::<T>(ChainShape::VectorWrite, c);
@@ -683,7 +683,7 @@ mod benchmarks {
     }
 
     /// `PUSH i; PUSH 1; SETLINE` at independent pseudo-random indices of the
-    /// largest integer sample under the VM memory cap (6 steps a link).
+    /// largest integer sample under the VM memory cap (5 steps a link).
     #[benchmark]
     fn execute_sample_setline_scattered(c: Linear<0, 4_096>) {
         let (caller, hash) = setup_chain::<T>(ChainShape::SampleWrite, c);
@@ -729,7 +729,7 @@ mod benchmarks {
         }
     }
 
-    /// `GETLINE` on the largest integer sample under the VM memory cap (9
+    /// `GETLINE` on the largest integer sample under the VM memory cap (2
     /// steps a link).
     #[benchmark]
     fn execute_sample_getline_chain(c: Linear<0, 16_384>) {
@@ -741,7 +741,7 @@ mod benchmarks {
     }
 
     /// `VECGET` on the largest `vec<int>` under the VM memory cap, at most
-    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (9 steps a link).
+    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (2 steps a link).
     #[benchmark]
     fn execute_vecget_chain(c: Linear<0, 16_384>) {
         let (caller, hash) = setup_chain::<T>(ChainShape::Vector, c);

@@ -53,8 +53,9 @@ parameter_types! {
     // The runtime's value: the weights are generated against 256, and the
     // execute benchmark's output-slot range (0..=256) must fit (W1-008 R4).
     pub const MaxOutputSlots: u32 = 256;
-    /// Room for the W8 lookup-chain benches at the calibrated lookup
-    /// charges (up to 16,384 links of 12 steps each, plus setup).
+    /// Room for the W8 lookup-chain benches at their largest `c` (up to
+    /// 16,384 links of a few steps each at the xqvm 0.6.1 charges, plus
+    /// setup).
     pub const MaxStepLimit: u64 = 1_000_000;
     pub const MaxVmMemory: u64 = 1_024;
     pub const TestWeightPerStep: Weight = Weight::from_parts(1_000, 0);
