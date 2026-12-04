@@ -272,8 +272,9 @@ use crate::lookup_chain::{
 /// n`), and each entry holds the index of the next one to read (`k + s mod
 /// n`, one cycle through every entry), so every lookup depends on the one
 /// before it. `s` is `scatter_step` (W8h): the walk jumps across the
-/// structure and no visit within 64 of another lands within two cache lines
-/// or one `BTreeMap` leaf of it, so no prefetch and no warm path. The write
+/// structure and no visit within 512 of another (about L1's reuse window;
+/// W8n) lands within two cache lines or one `BTreeMap` leaf of it, so no
+/// prefetch and no warm path. The write
 /// shapes and `ENERGY`'s `j`s visit `scatter_index` the same way. `links` is
 /// the measured component; the structure is the same at every point, so the
 /// slope is the cost of one link.
