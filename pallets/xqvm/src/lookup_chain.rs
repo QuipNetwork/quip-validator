@@ -350,6 +350,28 @@ mod step_tests {
     use super::*;
     use xqvm::metering::MODEL_QUAD_TERM_STEPS;
 
+    /// `CHAIN_STEP_FLOOR` is a literal, so hold it above what the charges
+    /// compute (architect on R8-6): every shape's charged steps a link at
+    /// 1 MiB times its largest `c`, the links alone. A charge raised later
+    /// fails here in the default build; the benchmark-feature test
+    /// `each_chain_at_its_largest_c_fits_the_step_floor` also counts each
+    /// chain's setup.
+    #[test]
+    fn the_step_floor_covers_every_chain_at_its_largest_c() {
+        let (shape, steps) = ALL_SHAPES
+            .iter()
+            .map(|&shape| {
+                let links = u64::from(chain_max_links(shape));
+                (shape, chain_steps_per_link(shape, 1_048_576) * links)
+            })
+            .max_by_key(|&(_, steps)| steps)
+            .expect("ALL_SHAPES is not empty");
+        assert!(
+            steps <= CHAIN_STEP_FLOOR,
+            "{shape:?}: {steps} charged steps at its largest c, over {CHAIN_STEP_FLOOR}"
+        );
+    }
+
     /// W8j: the unworked-steps split changes only the `ENERGY` shapes. Every
     /// other shape's lookup steps are its charged steps less its other
     /// opcodes, as before; an `ENERGY` link's are its quadratic terms alone,
