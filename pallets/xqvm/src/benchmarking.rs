@@ -637,7 +637,7 @@ mod benchmarks {
         }
     }
 
-    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (6 steps a
+    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (7 steps a
     /// link).
     #[benchmark]
     fn execute_model_getquad_chain(c: Linear<0, 8_192>) {
