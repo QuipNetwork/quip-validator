@@ -2435,13 +2435,14 @@ mod tests {
             })
     }
 
-    /// B4a: a full Normal class admits about 1,006 signed commits (bot
-    /// `0cc95c2`: Normal maximum 1.5 s over `commit_block_weight`'s 1.490 ms
-    /// -- call 0.679, extensions 0.488, base 0.324). Earlier figures (1,522
-    /// at `9e9633d`) left out the extension weight, which `CheckWeight`
-    /// counts, and overstated the inflow by about 50%. The band (950 to
-    /// 1,060) is about 5% either side: a regeneration that moves it further
-    /// should be read against the cleanup's liveness text.
+    /// B4a: a full Normal class admits about 1,006 commits sent as single
+    /// signed extrinsics (bot `0cc95c2`: Normal maximum 1.5 s over
+    /// `commit_block_weight`'s 1.490 ms -- call 0.679, extensions 0.488, base
+    /// 0.324). Earlier figures (1,522 at `9e9633d`) left out the extension
+    /// weight, which `CheckWeight` counts. This is not the cleanup's inflow:
+    /// batched through `utility` a block admits more
+    /// (`commit_inflow_ceiling`, about 1,732), and the liveness text uses
+    /// that. The band (950 to 1,060) is about 5% either side.
     #[test]
     fn a_full_normal_class_admits_about_1006_commits() {
         use frame_support::dispatch::DispatchClass;
