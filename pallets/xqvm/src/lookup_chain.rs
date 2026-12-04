@@ -309,6 +309,27 @@ pub fn chain_lookup_steps(shape: ChainShape, max_memory: u64) -> u64 {
         - chain_unworked_steps(shape, max_memory)
 }
 
+/// The largest `c` each shape's benchmark runs, its `Linear<0, _>` upper
+/// bound. A pallet test checks these against the benchmarks' metadata.
+pub fn chain_max_links(shape: ChainShape) -> u32 {
+    match shape {
+        ChainShape::ModelLine | ChainShape::IntegerSample | ChainShape::Vector => 16_384,
+        ChainShape::ModelQuad => 8_192,
+        ChainShape::ColumnScan => 128,
+        ChainShape::ColumnScanWide => 1_024,
+        ChainShape::VectorWrite | ChainShape::SampleWrite | ChainShape::SampleAdd => 4_096,
+        ChainShape::EnergyScattered | ChainShape::EnergySparse => 64,
+    }
+}
+
+/// The most steps one W8 benchmark run takes at a 1 MiB VM memory cap, its
+/// setup and all `chain_max_links` links included, rounded up (claude R8
+/// item 6 on W8n). Each bench runs inside one `execute` at
+/// `T::MaxStepLimit`, so the runtime's `MaxStepLimit` must allow it. The
+/// largest is `EnergyScattered` at `c = 64`; a pallet test runs every chain
+/// at its largest `c` and holds this bound within 10% of the largest.
+pub const CHAIN_STEP_FLOOR: u64 = 4_200_000;
+
 /// Every shape, in benchmark order.
 pub const ALL_SHAPES: [ChainShape; 11] = [
     ChainShape::ModelLine,

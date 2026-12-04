@@ -783,7 +783,9 @@ mod benchmarks {
 #[cfg(test)]
 mod lookup_chain_programs {
     use super::*;
-    use crate::lookup_chain::{chain_steps_per_link, ALL_SHAPES};
+    use crate::lookup_chain::{
+        chain_max_links, chain_steps_per_link, ALL_SHAPES, CHAIN_STEP_FLOOR,
+    };
 
     fn steps(shape: ChainShape, max_memory: u64, links: u32) -> u64 {
         let program = Program::decode(&build_chain_program(shape, max_memory, links))
@@ -810,5 +812,61 @@ mod lookup_chain_programs {
                 );
             }
         }
+    }
+
+    /// `chain_max_links` is each bench's real `c` range (claude R8 item 6 on
+    /// W8n), read from the benchmarks' own metadata.
+    #[test]
+    fn each_bench_runs_its_chain_to_chain_max_links() {
+        use frame_benchmarking::{BenchmarkParameter, Benchmarking};
+        let metadata = <Xqvm<crate::mock::Test> as Benchmarking>::benchmarks(true);
+        for shape in ALL_SHAPES {
+            let name = match shape {
+                ChainShape::ModelLine => "execute_model_getline_chain",
+                ChainShape::ModelQuad => "execute_model_getquad_chain",
+                ChainShape::ColumnScan => "execute_strided_colsum",
+                ChainShape::ColumnScanWide => "execute_strided_colsum_wide",
+                ChainShape::IntegerSample => "execute_sample_getline_chain",
+                ChainShape::Vector => "execute_vecget_chain",
+                ChainShape::VectorWrite => "execute_vecset_scattered",
+                ChainShape::SampleWrite => "execute_sample_setline_scattered",
+                ChainShape::SampleAdd => "execute_sample_addline_scattered",
+                ChainShape::EnergyScattered => "execute_energy_scattered",
+                ChainShape::EnergySparse => "execute_energy_sparse",
+            };
+            let bench = metadata
+                .iter()
+                .find(|bench| bench.name == name.as_bytes())
+                .unwrap_or_else(|| panic!("{name}: no such benchmark"));
+            assert_eq!(
+                bench.components,
+                vec![(BenchmarkParameter::c, 0, chain_max_links(shape))],
+                "{name}"
+            );
+        }
+    }
+
+    /// Every chain at its largest `c` and a 1 MiB cap, setup included, fits
+    /// `CHAIN_STEP_FLOOR`, and the floor is within 10% of the largest run.
+    #[test]
+    fn each_chain_at_its_largest_c_fits_the_step_floor() {
+        let mut largest = (0, ChainShape::ModelLine);
+        for shape in ALL_SHAPES {
+            let total = steps(shape, 1_048_576, chain_max_links(shape));
+            assert!(
+                total <= CHAIN_STEP_FLOOR,
+                "{shape:?} at c = {}: {total} steps, over {CHAIN_STEP_FLOOR}",
+                chain_max_links(shape)
+            );
+            if total > largest.0 {
+                largest = (total, shape);
+            }
+        }
+        assert!(
+            CHAIN_STEP_FLOOR <= largest.0 + largest.0 / 10,
+            "CHAIN_STEP_FLOOR {CHAIN_STEP_FLOOR} is loose: the largest run is {:?} at {}",
+            largest.1,
+            largest.0
+        );
     }
 }

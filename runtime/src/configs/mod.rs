@@ -1881,7 +1881,9 @@ mod xqvm_weights {
     #[test]
     fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
         use pallet_xqvm::{
-            lookup_chain::{chain_lookup_steps, chain_non_lookup_ops, ChainShape, ALL_SHAPES},
+            lookup_chain::{
+                chain_lookup_steps, chain_non_lookup_ops, ChainShape, ALL_SHAPES, CHAIN_STEP_FLOOR,
+            },
             SubstrateWeight, WeightInfo,
         };
         type W = SubstrateWeight<Runtime>;
@@ -1916,10 +1918,16 @@ mod xqvm_weights {
                 "{shape:?}: a link's lookup costs {lookup} ps, priced {priced} ps ({steps} steps)"
             );
         }
-        // The benchmarks run every chain's setup inside one `execute`.
+        // Each benchmark runs its chain's setup and every link inside one
+        // `execute` at `MaxStepLimit` (claude R8 item 6 on W8n).
+        assert_eq!(
+            MaxVmMemory::get(),
+            1_048_576,
+            "CHAIN_STEP_FLOOR is measured at 1 MiB"
+        );
         assert!(
-            MaxStepLimit::get() >= 2_000_000,
-            "MaxStepLimit {} cannot run the largest chain setup (about 1.62M steps)",
+            MaxStepLimit::get() >= CHAIN_STEP_FLOOR,
+            "MaxStepLimit {} cannot run the largest chain bench ({CHAIN_STEP_FLOOR} steps)",
             MaxStepLimit::get()
         );
     }
