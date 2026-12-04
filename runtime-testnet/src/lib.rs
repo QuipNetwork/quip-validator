@@ -2759,27 +2759,24 @@ mod tests {
     /// `cleanup_cost`), the worst `on_initialize` being eight solved orders
     /// finalised and eight pruned, over eight bucket visits each.
     ///
-    /// Why 850 (owner decision, reconfirmed 2026-12-04 at the batched
-    /// ceiling): a full Normal class admits up to about
-    /// 1,732 commits (`commit_inflow_ceiling`: one signed `utility.batch_all`
-    /// of `as_derivative` commits, the cheapest form, measured at bot
-    /// `0cc95c2`; 1,006 as single signed extrinsics), so a block that drains
-    /// only 850 lets commitment storage grow by up to about 1,732 - 850 = 882
-    /// entries. The backlog drains once the spam stops (owner decision,
+    /// Why 850 (owner decision, reconfirmed 2026-12-04): a full Normal class
+    /// admits at most about 2,209 commits (`commit_inflow_bound`: its maximum
+    /// over a commit's call weight, at bot `0cc95c2`; every form a signer can
+    /// use stays under it, `commit_inflow_forms`), so a block that drains
+    /// only 850 lets commitment storage grow by up to about 2,209 - 850 =
+    /// 1,359 entries. The backlog drains once the spam stops (owner decision,
     /// option (i)). The commit price cannot raise this figure: it sets what
     /// the spam costs, not what a block drains.
     ///
     /// Under sustained spam, assume this block, not an ordinary one. Since U1
     /// an order is charged by the path it took, an unsolved one 14.6 entries
     /// of the cleanup's half-share drain (finalised and pruned), a solved one
-    /// 125.4 (`on_initialize_weight`), so only solved orders, each with its
-    /// winning solution, proposal and escrow, push the drain down. Eight a
-    /// block, the cap, make this block: their extrinsics leave room for about
-    /// 1,651 batched commits against its drain of 949, so the queue grows by
-    /// about 700 entries a block. It roughly balances at two solved orders a
-    /// block (1,709 against 1,712) and grows from three. An ordinary block
-    /// drains about 1,960 against the 1,732, so batched commit spam alone does
-    /// not grow the queue there.
+    /// 125.4 (`on_initialize_weight`). Eight solved orders a block, the cap,
+    /// make this block: their calls leave room for about 2,125 commits
+    /// against its drain of 949, so the queue grows by about 1,176 entries a
+    /// block. Commit spam alone grows it too: an ordinary block drains about
+    /// 1,960 against the 2,209, about 249 a block, and unsolved orders don't
+    /// change that much (about 260 to 346).
     ///
     /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
     /// every 32 blocks miner-registry runs before the mempool; with a
