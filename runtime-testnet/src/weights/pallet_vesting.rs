@@ -45,13 +45,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `241 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 40_937_000 picoseconds.
-		Weight::from_parts(40_564_028, 0)
+		// Minimum execution time: 41_177_000 picoseconds.
+		Weight::from_parts(41_037_466, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 387
-			.saturating_add(Weight::from_parts(44_191, 0).saturating_mul(l.into()))
-			// Standard Error: 689
-			.saturating_add(Weight::from_parts(34_536, 0).saturating_mul(s.into()))
+			// Standard Error: 610
+			.saturating_add(Weight::from_parts(44_568, 0).saturating_mul(l.into()))
+			// Standard Error: 1_087
+			.saturating_add(Weight::from_parts(38_258, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
@@ -67,13 +67,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `241 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 43_132_000 picoseconds.
-		Weight::from_parts(43_229_693, 0)
+		// Minimum execution time: 43_822_000 picoseconds.
+		Weight::from_parts(43_688_142, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 397
-			.saturating_add(Weight::from_parts(36_163, 0).saturating_mul(l.into()))
-			// Standard Error: 707
-			.saturating_add(Weight::from_parts(22_501, 0).saturating_mul(s.into()))
+			// Standard Error: 483
+			.saturating_add(Weight::from_parts(35_959, 0).saturating_mul(l.into()))
+			// Standard Error: 860
+			.saturating_add(Weight::from_parts(24_183, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
@@ -91,13 +91,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `415 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 44_024_000 picoseconds.
-		Weight::from_parts(43_647_054, 0)
+		// Minimum execution time: 44_413_000 picoseconds.
+		Weight::from_parts(44_026_479, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 413
-			.saturating_add(Weight::from_parts(48_347, 0).saturating_mul(l.into()))
-			// Standard Error: 734
-			.saturating_add(Weight::from_parts(37_757, 0).saturating_mul(s.into()))
+			// Standard Error: 480
+			.saturating_add(Weight::from_parts(46_597, 0).saturating_mul(l.into()))
+			// Standard Error: 854
+			.saturating_add(Weight::from_parts(38_044, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}
@@ -115,13 +115,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `415 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 46_287_000 picoseconds.
-		Weight::from_parts(46_406_722, 0)
+		// Minimum execution time: 46_497_000 picoseconds.
+		Weight::from_parts(46_745_505, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 403
-			.saturating_add(Weight::from_parts(38_622, 0).saturating_mul(l.into()))
-			// Standard Error: 717
-			.saturating_add(Weight::from_parts(29_988, 0).saturating_mul(s.into()))
+			// Standard Error: 473
+			.saturating_add(Weight::from_parts(38_656, 0).saturating_mul(l.into()))
+			// Standard Error: 841
+			.saturating_add(Weight::from_parts(22_090, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}
@@ -139,13 +139,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `344 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 91_854_000 picoseconds.
-		Weight::from_parts(92_459_301, 0)
+		// Minimum execution time: 93_165_000 picoseconds.
+		Weight::from_parts(93_274_528, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 619
-			.saturating_add(Weight::from_parts(50_701, 0).saturating_mul(l.into()))
-			// Standard Error: 1_102
-			.saturating_add(Weight::from_parts(65_074, 0).saturating_mul(s.into()))
+			// Standard Error: 926
+			.saturating_add(Weight::from_parts(55_372, 0).saturating_mul(l.into()))
+			// Standard Error: 1_647
+			.saturating_add(Weight::from_parts(63_618, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}
@@ -163,13 +163,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `447 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `6196`
-		// Minimum execution time: 93_787_000 picoseconds.
-		Weight::from_parts(94_420_640, 0)
+		// Minimum execution time: 94_788_000 picoseconds.
+		Weight::from_parts(95_454_760, 0)
 			.saturating_add(Weight::from_parts(0, 6196))
-			// Standard Error: 776
-			.saturating_add(Weight::from_parts(49_251, 0).saturating_mul(l.into()))
-			// Standard Error: 1_381
-			.saturating_add(Weight::from_parts(63_690, 0).saturating_mul(s.into()))
+			// Standard Error: 736
+			.saturating_add(Weight::from_parts(46_392, 0).saturating_mul(l.into()))
+			// Standard Error: 1_310
+			.saturating_add(Weight::from_parts(59_584, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(5))
 			.saturating_add(T::DbWeight::get().writes(4))
 	}
@@ -185,13 +185,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `241 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 41_278_000 picoseconds.
-		Weight::from_parts(40_923_757, 0)
+		// Minimum execution time: 41_848_000 picoseconds.
+		Weight::from_parts(41_453_865, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 394
-			.saturating_add(Weight::from_parts(51_540, 0).saturating_mul(l.into()))
-			// Standard Error: 728
-			.saturating_add(Weight::from_parts(48_029, 0).saturating_mul(s.into()))
+			// Standard Error: 463
+			.saturating_add(Weight::from_parts(48_365, 0).saturating_mul(l.into()))
+			// Standard Error: 855
+			.saturating_add(Weight::from_parts(34_250, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
@@ -207,13 +207,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `241 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 44_394_000 picoseconds.
-		Weight::from_parts(43_862_566, 0)
+		// Minimum execution time: 44_724_000 picoseconds.
+		Weight::from_parts(44_470_574, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 480
-			.saturating_add(Weight::from_parts(52_498, 0).saturating_mul(l.into()))
-			// Standard Error: 886
-			.saturating_add(Weight::from_parts(45_992, 0).saturating_mul(s.into()))
+			// Standard Error: 454
+			.saturating_add(Weight::from_parts(48_326, 0).saturating_mul(l.into()))
+			// Standard Error: 839
+			.saturating_add(Weight::from_parts(39_363, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
@@ -231,13 +231,13 @@ impl<T: frame_system::Config> pallet_vesting::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `344 + l * (25 ±0) + s * (36 ±0)`
 		//  Estimated: `4764`
-		// Minimum execution time: 47_800_000 picoseconds.
-		Weight::from_parts(47_392_343, 0)
+		// Minimum execution time: 48_581_000 picoseconds.
+		Weight::from_parts(48_139_711, 0)
 			.saturating_add(Weight::from_parts(0, 4764))
-			// Standard Error: 409
-			.saturating_add(Weight::from_parts(50_174, 0).saturating_mul(l.into()))
-			// Standard Error: 756
-			.saturating_add(Weight::from_parts(38_538, 0).saturating_mul(s.into()))
+			// Standard Error: 475
+			.saturating_add(Weight::from_parts(50_302, 0).saturating_mul(l.into()))
+			// Standard Error: 877
+			.saturating_add(Weight::from_parts(32_559, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(3))
 	}

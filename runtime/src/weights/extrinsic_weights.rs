@@ -29,17 +29,17 @@ parameter_types! {
     /// Calculated by multiplying the *Average* with `1.0` and adding `0`.
     ///
     /// Stats nanoseconds:
-    ///   Min, Max: 318_548, 320_860
-    ///   Average:  319_088
-    ///   Median:   318_978
-    ///   Std-Dev:  427.87
+    ///   Min, Max: 323_051, 324_439
+    ///   Average:  323_607
+    ///   Median:   323_623
+    ///   Std-Dev:  242.58
     ///
     /// Percentiles nanoseconds:
-    ///   99th: 320_720
-    ///   95th: 320_285
-    ///   75th: 319_179
+    ///   99th: 324_122
+    ///   95th: 323_997
+    ///   75th: 323_749
     pub const ExtrinsicBaseWeight: Weight =
-        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(319_088), 0);
+        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(323_607), 0);
 }
 
 #[cfg(test)]

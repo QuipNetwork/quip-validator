@@ -87,10 +87,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `59`
 		//  Estimated: `69037`
-		// Minimum execution time: 67_808_000 picoseconds.
-		Weight::from_parts(121_594_728, 69037)
-			// Standard Error: 33
-			.saturating_add(Weight::from_parts(49_181, 0).saturating_mul(s.into()))
+		// Minimum execution time: 68_268_000 picoseconds.
+		Weight::from_parts(118_284_803, 69037)
+			// Standard Error: 35
+			.saturating_add(Weight::from_parts(49_125, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
@@ -102,12 +102,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `70 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 19_197_000 picoseconds.
-		Weight::from_parts(16_181_800, 69037)
-			// Standard Error: 4
-			.saturating_add(Weight::from_parts(9_416, 0).saturating_mul(s.into()))
-			// Standard Error: 1_030
-			.saturating_add(Weight::from_parts(13_363, 0).saturating_mul(o.into()))
+		// Minimum execution time: 19_477_000 picoseconds.
+		Weight::from_parts(15_921_429, 69037)
+			// Standard Error: 3
+			.saturating_add(Weight::from_parts(9_469, 0).saturating_mul(s.into()))
+			// Standard Error: 1_002
+			.saturating_add(Weight::from_parts(13_681, 0).saturating_mul(o.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::Programs` (r:1 w:0)
@@ -117,154 +117,154 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `130`
 		//  Estimated: `69037`
-		// Minimum execution time: 18_084_000 picoseconds.
-		Weight::from_parts(18_209_263, 69037)
-			// Standard Error: 0
-			.saturating_add(Weight::from_parts(14_691, 0).saturating_mul(t.into()))
+		// Minimum execution time: 18_064_000 picoseconds.
+		Weight::from_parts(18_163_203, 69037)
+			// Standard Error: 1
+			.saturating_add(Weight::from_parts(14_752, 0).saturating_mul(t.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_model_getline_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 8_263_771_000 picoseconds.
-		Weight::from_parts(8_292_485_865, 0)
-			// Standard Error: 190
-			.saturating_add(Weight::from_parts(268_830, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `118 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 8_361_146_000 picoseconds.
+		Weight::from_parts(8_415_818_267, 69037)
+			// Standard Error: 187
+			.saturating_add(Weight::from_parts(108_644, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 8192]`.
 	fn execute_model_getquad_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_727_515_000 picoseconds.
-		Weight::from_parts(6_770_803_879, 0)
-			// Standard Error: 423
-			.saturating_add(Weight::from_parts(482_567, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `123 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 7_136_705_000 picoseconds.
+		Weight::from_parts(7_223_812_639, 69037)
+			// Standard Error: 741
+			.saturating_add(Weight::from_parts(149_220, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 128]`.
 	fn execute_strided_colsum(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_591_677_000 picoseconds.
-		Weight::from_parts(6_638_534_422, 0)
-			// Standard Error: 30_504
-			.saturating_add(Weight::from_parts(128_707_869, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `117 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 6_723_690_000 picoseconds.
+		Weight::from_parts(6_806_847_021, 69037)
+			// Standard Error: 61_492
+			.saturating_add(Weight::from_parts(128_177_777, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 1024]`.
 	fn execute_strided_colsum_wide(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_326_806_000 picoseconds.
-		Weight::from_parts(6_392_649_837, 0)
-			// Standard Error: 2_170
-			.saturating_add(Weight::from_parts(10_963_565, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `111 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 6_388_101_000 picoseconds.
+		Weight::from_parts(6_447_530_228, 69037)
+			// Standard Error: 3_419
+			.saturating_add(Weight::from_parts(10_645_312, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_vecset_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 2_874_396_000 picoseconds.
-		Weight::from_parts(2_902_447_636, 0)
-			// Standard Error: 201
-			.saturating_add(Weight::from_parts(669_642, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `93 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 2_864_597_000 picoseconds.
+		Weight::from_parts(2_879_762_107, 69037)
+			// Standard Error: 93
+			.saturating_add(Weight::from_parts(95_737, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_sample_setline_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 72_618_000 picoseconds.
-		Weight::from_parts(77_016_313, 0)
-			// Standard Error: 84
-			.saturating_add(Weight::from_parts(680_523, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `89 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 71_946_000 picoseconds.
+		Weight::from_parts(73_027_498, 69037)
+			// Standard Error: 20
+			.saturating_add(Weight::from_parts(102_728, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_sample_addline_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 72_568_000 picoseconds.
-		Weight::from_parts(75_348_216, 0)
-			// Standard Error: 53
-			.saturating_add(Weight::from_parts(686_841, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `89 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 72_717_000 picoseconds.
+		Weight::from_parts(72_736_047, 69037)
+			// Standard Error: 22
+			.saturating_add(Weight::from_parts(109_236, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 64]`.
 	fn execute_energy_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 4_280_665_000 picoseconds.
-		Weight::from_parts(4_306_069_573, 0)
-			// Standard Error: 47_556
-			.saturating_add(Weight::from_parts(139_248_947, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `128 + c * (4 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 4_322_120_000 picoseconds.
+		Weight::from_parts(4_354_406_467, 69037)
+			// Standard Error: 34_237
+			.saturating_add(Weight::from_parts(138_811_173, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 64]`.
 	fn execute_energy_sparse(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 845_168_000 picoseconds.
-		Weight::from_parts(856_391_686, 0)
-			// Standard Error: 3_356
-			.saturating_add(Weight::from_parts(10_264_743, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `7636 + c * (4 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 221_426_000 picoseconds.
+		Weight::from_parts(225_164_495, 69037)
+			// Standard Error: 1_931
+			.saturating_add(Weight::from_parts(9_898_742, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_sample_getline_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 27_196_177_000 picoseconds.
-		Weight::from_parts(27_595_663_895, 0)
-			// Standard Error: 911
-			.saturating_add(Weight::from_parts(194_701, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `128 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 27_834_592_000 picoseconds.
+		Weight::from_parts(28_570_413_829, 69037)
+			// Standard Error: 1_233
+			.saturating_add(Weight::from_parts(31_318, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_vecget_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 7_452_421_000 picoseconds.
-		Weight::from_parts(7_468_118_820, 0)
-			// Standard Error: 56
-			.saturating_add(Weight::from_parts(200_944, 0).saturating_mul(c.into()))
-			.saturating_add(T::DbWeight::get().writes(1_u64))
+		//  Measured:  `109 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 7_433_486_000 picoseconds.
+		Weight::from_parts(7_479_508_507, 69037)
+			// Standard Error: 78
+			.saturating_add(Weight::from_parts(31_003, 0).saturating_mul(c.into()))
+			.saturating_add(T::DbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::ProgramOwner` (r:1 w:1)
 	/// Proof: `Xqvm::ProgramOwner` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
@@ -279,10 +279,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 62_799_000 picoseconds.
-		Weight::from_parts(63_549_234, 69037)
+		// Minimum execution time: 62_047_000 picoseconds.
+		Weight::from_parts(63_626_000, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(479, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(478, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
@@ -299,10 +299,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 62_799_000 picoseconds.
-		Weight::from_parts(63_724_678, 69037)
-			// Standard Error: 2
-			.saturating_add(Weight::from_parts(472, 0).saturating_mul(s.into()))
+		// Minimum execution time: 62_447_000 picoseconds.
+		Weight::from_parts(63_679_104, 69037)
+			// Standard Error: 1
+			.saturating_add(Weight::from_parts(473, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(4_u64))
 	}
@@ -324,10 +324,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `59`
 		//  Estimated: `69037`
-		// Minimum execution time: 67_808_000 picoseconds.
-		Weight::from_parts(121_594_728, 69037)
-			// Standard Error: 33
-			.saturating_add(Weight::from_parts(49_181, 0).saturating_mul(s.into()))
+		// Minimum execution time: 68_268_000 picoseconds.
+		Weight::from_parts(118_284_803, 69037)
+			// Standard Error: 35
+			.saturating_add(Weight::from_parts(49_125, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
 	}
@@ -339,12 +339,12 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `70 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 19_197_000 picoseconds.
-		Weight::from_parts(16_181_800, 69037)
-			// Standard Error: 4
-			.saturating_add(Weight::from_parts(9_416, 0).saturating_mul(s.into()))
-			// Standard Error: 1_030
-			.saturating_add(Weight::from_parts(13_363, 0).saturating_mul(o.into()))
+		// Minimum execution time: 19_477_000 picoseconds.
+		Weight::from_parts(15_921_429, 69037)
+			// Standard Error: 3
+			.saturating_add(Weight::from_parts(9_469, 0).saturating_mul(s.into()))
+			// Standard Error: 1_002
+			.saturating_add(Weight::from_parts(13_681, 0).saturating_mul(o.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::Programs` (r:1 w:0)
@@ -354,154 +354,154 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `130`
 		//  Estimated: `69037`
-		// Minimum execution time: 18_084_000 picoseconds.
-		Weight::from_parts(18_209_263, 69037)
-			// Standard Error: 0
-			.saturating_add(Weight::from_parts(14_691, 0).saturating_mul(t.into()))
+		// Minimum execution time: 18_064_000 picoseconds.
+		Weight::from_parts(18_163_203, 69037)
+			// Standard Error: 1
+			.saturating_add(Weight::from_parts(14_752, 0).saturating_mul(t.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_model_getline_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 8_263_771_000 picoseconds.
-		Weight::from_parts(8_292_485_865, 0)
-			// Standard Error: 190
-			.saturating_add(Weight::from_parts(268_830, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `118 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 8_361_146_000 picoseconds.
+		Weight::from_parts(8_415_818_267, 69037)
+			// Standard Error: 187
+			.saturating_add(Weight::from_parts(108_644, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 8192]`.
 	fn execute_model_getquad_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_727_515_000 picoseconds.
-		Weight::from_parts(6_770_803_879, 0)
-			// Standard Error: 423
-			.saturating_add(Weight::from_parts(482_567, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `123 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 7_136_705_000 picoseconds.
+		Weight::from_parts(7_223_812_639, 69037)
+			// Standard Error: 741
+			.saturating_add(Weight::from_parts(149_220, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 128]`.
 	fn execute_strided_colsum(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_591_677_000 picoseconds.
-		Weight::from_parts(6_638_534_422, 0)
-			// Standard Error: 30_504
-			.saturating_add(Weight::from_parts(128_707_869, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `117 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 6_723_690_000 picoseconds.
+		Weight::from_parts(6_806_847_021, 69037)
+			// Standard Error: 61_492
+			.saturating_add(Weight::from_parts(128_177_777, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 1024]`.
 	fn execute_strided_colsum_wide(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 6_326_806_000 picoseconds.
-		Weight::from_parts(6_392_649_837, 0)
-			// Standard Error: 2_170
-			.saturating_add(Weight::from_parts(10_963_565, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `111 + c * (5 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 6_388_101_000 picoseconds.
+		Weight::from_parts(6_447_530_228, 69037)
+			// Standard Error: 3_419
+			.saturating_add(Weight::from_parts(10_645_312, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_vecset_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 2_874_396_000 picoseconds.
-		Weight::from_parts(2_902_447_636, 0)
-			// Standard Error: 201
-			.saturating_add(Weight::from_parts(669_642, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `93 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 2_864_597_000 picoseconds.
+		Weight::from_parts(2_879_762_107, 69037)
+			// Standard Error: 93
+			.saturating_add(Weight::from_parts(95_737, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_sample_setline_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 72_618_000 picoseconds.
-		Weight::from_parts(77_016_313, 0)
-			// Standard Error: 84
-			.saturating_add(Weight::from_parts(680_523, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `89 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 71_946_000 picoseconds.
+		Weight::from_parts(73_027_498, 69037)
+			// Standard Error: 20
+			.saturating_add(Weight::from_parts(102_728, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 4096]`.
 	fn execute_sample_addline_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 72_568_000 picoseconds.
-		Weight::from_parts(75_348_216, 0)
-			// Standard Error: 53
-			.saturating_add(Weight::from_parts(686_841, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `89 + c * (7 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 72_717_000 picoseconds.
+		Weight::from_parts(72_736_047, 69037)
+			// Standard Error: 22
+			.saturating_add(Weight::from_parts(109_236, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 64]`.
 	fn execute_energy_scattered(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 4_280_665_000 picoseconds.
-		Weight::from_parts(4_306_069_573, 0)
-			// Standard Error: 47_556
-			.saturating_add(Weight::from_parts(139_248_947, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `128 + c * (4 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 4_322_120_000 picoseconds.
+		Weight::from_parts(4_354_406_467, 69037)
+			// Standard Error: 34_237
+			.saturating_add(Weight::from_parts(138_811_173, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 64]`.
 	fn execute_energy_sparse(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 845_168_000 picoseconds.
-		Weight::from_parts(856_391_686, 0)
-			// Standard Error: 3_356
-			.saturating_add(Weight::from_parts(10_264_743, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `7636 + c * (4 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 221_426_000 picoseconds.
+		Weight::from_parts(225_164_495, 69037)
+			// Standard Error: 1_931
+			.saturating_add(Weight::from_parts(9_898_742, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_sample_getline_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 27_196_177_000 picoseconds.
-		Weight::from_parts(27_595_663_895, 0)
-			// Standard Error: 911
-			.saturating_add(Weight::from_parts(194_701, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `128 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 27_834_592_000 picoseconds.
+		Weight::from_parts(28_570_413_829, 69037)
+			// Standard Error: 1_233
+			.saturating_add(Weight::from_parts(31_318, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
-	/// Storage: `Xqvm::Programs` (r:0 w:1)
+	/// Storage: `Xqvm::Programs` (r:1 w:0)
 	/// Proof: `Xqvm::Programs` (`max_values`: None, `max_size`: Some(65572), added: 68047, mode: `MaxEncodedLen`)
 	/// The range of component `c` is `[0, 16384]`.
 	fn execute_vecget_chain(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0`
-		//  Estimated: `0`
-		// Minimum execution time: 7_452_421_000 picoseconds.
-		Weight::from_parts(7_468_118_820, 0)
-			// Standard Error: 56
-			.saturating_add(Weight::from_parts(200_944, 0).saturating_mul(c.into()))
-			.saturating_add(RocksDbWeight::get().writes(1_u64))
+		//  Measured:  `109 + c * (2 ±0)`
+		//  Estimated: `69037`
+		// Minimum execution time: 7_433_486_000 picoseconds.
+		Weight::from_parts(7_479_508_507, 69037)
+			// Standard Error: 78
+			.saturating_add(Weight::from_parts(31_003, 0).saturating_mul(c.into()))
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
 	}
 	/// Storage: `Xqvm::ProgramOwner` (r:1 w:1)
 	/// Proof: `Xqvm::ProgramOwner` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
@@ -516,10 +516,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 62_799_000 picoseconds.
-		Weight::from_parts(63_549_234, 69037)
+		// Minimum execution time: 62_047_000 picoseconds.
+		Weight::from_parts(63_626_000, 69037)
 			// Standard Error: 1
-			.saturating_add(Weight::from_parts(479, 0).saturating_mul(s.into()))
+			.saturating_add(Weight::from_parts(478, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
 	}
@@ -536,10 +536,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `319 + s * (1 ±0)`
 		//  Estimated: `69037`
-		// Minimum execution time: 62_799_000 picoseconds.
-		Weight::from_parts(63_724_678, 69037)
-			// Standard Error: 2
-			.saturating_add(Weight::from_parts(472, 0).saturating_mul(s.into()))
+		// Minimum execution time: 62_447_000 picoseconds.
+		Weight::from_parts(63_679_104, 69037)
+			// Standard Error: 1
+			.saturating_add(Weight::from_parts(473, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(4_u64))
 	}

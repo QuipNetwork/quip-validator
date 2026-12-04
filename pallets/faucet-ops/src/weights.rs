@@ -72,8 +72,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `296`
 		//  Estimated: `1517`
-		// Minimum execution time: 46_488_000 picoseconds.
-		Weight::from_parts(47_730_000, 1517)
+		// Minimum execution time: 47_058_000 picoseconds.
+		Weight::from_parts(48_502_000, 1517)
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -83,8 +83,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_426_000 picoseconds.
-		Weight::from_parts(8_947_000, 0)
+		// Minimum execution time: 7_915_000 picoseconds.
+		Weight::from_parts(8_526_000, 0)
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
 	/// Storage: `FaucetOps::Authority` (r:1 w:0)
@@ -95,8 +95,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `218`
 		//  Estimated: `1517`
-		// Minimum execution time: 14_618_000 picoseconds.
-		Weight::from_parts(15_228_000, 1517)
+		// Minimum execution time: 14_027_000 picoseconds.
+		Weight::from_parts(14_728_000, 1517)
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -116,8 +116,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `296`
 		//  Estimated: `1517`
-		// Minimum execution time: 46_488_000 picoseconds.
-		Weight::from_parts(47_730_000, 1517)
+		// Minimum execution time: 47_058_000 picoseconds.
+		Weight::from_parts(48_502_000, 1517)
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -127,8 +127,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `0`
-		// Minimum execution time: 8_426_000 picoseconds.
-		Weight::from_parts(8_947_000, 0)
+		// Minimum execution time: 7_915_000 picoseconds.
+		Weight::from_parts(8_526_000, 0)
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
 	/// Storage: `FaucetOps::Authority` (r:1 w:0)
@@ -139,8 +139,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `218`
 		//  Estimated: `1517`
-		// Minimum execution time: 14_618_000 picoseconds.
-		Weight::from_parts(15_228_000, 1517)
+		// Minimum execution time: 14_027_000 picoseconds.
+		Weight::from_parts(14_728_000, 1517)
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
