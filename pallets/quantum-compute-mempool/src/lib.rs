@@ -38,20 +38,20 @@
 //! 4. **Cleanup in spare block time.** `on_idle` deletes queued orders'
 //!    leftover commitments, best-effort: with half of a block's spare weight
 //!    and at most `MaxCommitmentCleanupPerBlock` (4,096) entries per block.
-//!    At the reference-machine weights (bot `9e9633d`, with P1) a block admits
-//!    about 1,522 commits. Under sustained spam, assume the worst block:
-//!    eight minimal unsolved orders a block force the worst `on_initialize`
-//!    (four already push the drain below the inflow), and a block whose
-//!    Normal class is full then drains about 921, so the backlog grows by at
-//!    most about 601 entries a block. Its storage is fee-priced, at the floor
-//!    fee multiplier: roughly 21 UNIT/MB, or about 11 UNIT/MB (8.3 of it
-//!    commit fees) if the attacker also fills the Operational class, which
-//!    stops the cleanup (QUI-2579). Sustained spam in the Normal class raises
-//!    the weight part of every fee (F1, up to 50x); Operational fill does not.
-//!    The backlog drains once the spam stops. An ordinary block drains about
-//!    1,960: that is capacity under
-//!    normal load, not protection against spam. The exceptions are listed on
-//!    `cleanup_commitments`.
+//!    At the reference-machine weights (bot `0cc95c2`) a full Normal class
+//!    admits about 1,006 signed commits (signature extensions included), and
+//!    a block with room for `on_idle` drains more: about 1,960 in an ordinary
+//!    block. Since U1 unsolved orders cannot force the worst `on_initialize`
+//!    (14.6 entries each); only eight solved orders a block, the cap, do,
+//!    each with its proposal, escrow and winning solution, and that block
+//!    still drains 949 against about 960, a growth of about 11 entries a
+//!    block (about 1,400 UNIT/MB in commit fees alone, at the floor fee
+//!    multiplier). Filling the Operational class stops the cleanup
+//!    (QUI-2579): the backlog then grows by the whole inflow at about
+//!    20 UNIT/MB (15.4 of it commit fees). Sustained spam in the Normal class
+//!    raises the weight part of every fee (F1, up to 50x); Operational fill
+//!    does not. The backlog drains once the spam stops. The exceptions are
+//!    listed on `cleanup_commitments`.
 //!
 //! - **Timing.** Reveal at least one block after committing, and before the
 //!   order closes: an order closes `block_wait` blocks after its first
@@ -2687,24 +2687,31 @@ pub mod pallet {
         ///   (`MinBlockWait >= 1`, asserted in `integrity_test`) -- so every key
         ///   a pass meets is in the backend.
         /// - **Liveness: best-effort.** At the reference-machine weights (bot
-        ///   `9e9633d`, with P1) a block admits about 1,522 commits by weight.
-        ///   Drains below are of the half share, with the Normal class full.
-        ///   - **Under sustained spam, assume the worst block.** The worst
-        ///     `on_initialize` is cheap to force: each minimal unsolved order is
-        ///     charged at its measured maximum when it is finalised and again
-        ///     when it is pruned, 129.7 entries of the cleanup's half-share
-        ///     drain. Three orders a block leave a drain of 1,572 against an
-        ///     inflow of 1,517, so the queue still shrinks; four minimal orders
-        ///     a block already push the drain below the inflow (1,442 against
-        ///     1,515); eight sustain the worst, 921 outside session rotations
-        ///     and the era's two election-snapshot blocks. The backlog then
-        ///     grows by at most about 601 entries a block (eight orders a block
-        ///     in steady state drain 923 against an inflow of 1,507; the worst
-        ///     also needs a lagging cursor). Its storage is fee-priced, at
-        ///     the floor fee multiplier: roughly 21 UNIT/MB, or about 11
-        ///     UNIT/MB (8.3 of it commit fees) if the attacker also fills the
-        ///     Operational class, which stops the cleanup (QUI-2579).
-        ///     Sustained spam in the Normal class raises the weight part of
+        ///   `0cc95c2`) a full Normal class admits about 1,006 signed commits,
+        ///   each 1.49 ms by weight with its signature extensions (the runtime's
+        ///   `commit_block_weight`). Drains below are of the half share, with
+        ///   the Normal class full; fees at the floor multiplier.
+        ///   - **Commit spam alone** cannot grow the backlog in a block with
+        ///     room for `on_idle`: an ordinary block drains about 1,960. It
+        ///     costs about 0.0017 QUIP a commit, 1.7 QUIP a full block.
+        ///   - **Unsolved orders** no longer force the worst `on_initialize`
+        ///     (U1): each costs 14.6 entries of the half-share drain, finalised
+        ///     and pruned, so eight a block still drain 1,844 against about 994
+        ///     and the queue shrinks at every count.
+        ///   - **Solved orders** cost 125.4 entries each. Up to seven a block
+        ///     the queue still shrinks (1,078 against about 965). Eight, the
+        ///     per-block cap, give the worst block outside session rotations
+        ///     and the era's two election-snapshot blocks: it drains 949
+        ///     against about 960, a growth of about 11 entries a block. Each
+        ///     order costs a proposal and its escrow and a winning solution
+        ///     (about 0.09 QUIP at the floor); counting commit fees alone, that
+        ///     growth costs about 1,400 UNIT/MB.
+        ///   - **Operational fill** stops the cleanup (QUI-2579): the backlog
+        ///     then grows by the whole inflow, about 1,006 entries a block, at
+        ///     about 20 UNIT/MB (15.4 of it commit fees, 4.6 the 0.5 UNIT a
+        ///     block of filler). Material growth needs `on_idle` crowded out
+        ///     like this, or the exceptions below.
+        ///   - Sustained spam in the Normal class raises the weight part of
         ///     every fee (F1, up to 50x); Operational fill does not. The
         ///     backlog drains once the spam stops.
         ///   - **Normal load.** An ordinary block drains about 1,960, more than
