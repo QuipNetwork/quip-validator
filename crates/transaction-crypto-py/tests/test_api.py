@@ -41,18 +41,26 @@ def test_hybrid_signer_class() -> None:
     assert signer.sign(b"x") == quip_signer.sign_payload_from_seed(seed, b"x")
 
 
-def test_from_seed_requires_32_bytes() -> None:
+def test_from_seed_accepts_component_seeds() -> None:
+    seed = quip_signer.seed_from_mnemonic(TEST_PHRASE)
+    assert len(seed) == 64
+
+    signer = quip_signer.HybridSigner.from_seed(seed)
+    assert signer.public_key == quip_signer.HybridSigner.from_mnemonic(TEST_PHRASE).public_key
+
+
+def test_from_seed_requires_a_seed_length() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.HybridSigner.from_seed(bytes([1]) * 31)
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.public_from_seed(bytes([1]) * 31)
 
 
-@pytest.mark.parametrize("length", [0, 31, 33, 64])
+@pytest.mark.parametrize("length", [0, 31, 33, 63, 65])
 def test_from_seed_rejects_wrong_length(length: int) -> None:
-    # `from_seed` must validate the seed length before retaining it; any length
-    # other than 32 bytes (empty, short, long) raises rather than constructing a
-    # signer over a malformed seed.
+    # `from_seed` must validate the seed length before retaining it. Any length
+    # other than a 32-byte root or 64-byte component seeds raises rather than
+    # constructing a signer over a malformed seed.
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.HybridSigner.from_seed(bytes([1]) * length)
 

@@ -5,7 +5,7 @@
 //! signers.
 
 use quip_transaction_crypto_core::{
-    account_id_from_public_bytes, master_seed_from_secret_uri, public_key_from_seed,
+    account_id_from_public_bytes, public_key_from_seed, seed_from_secret_uri,
     sign_payload_from_seed as core_sign_payload_from_seed, HybridTxSignatureBytes, ACCOUNT_ID_LEN,
 };
 use wasm_bindgen::prelude::*;
@@ -46,10 +46,10 @@ fn account_id_from_public_impl(public_hex: &str) -> Result<String, String> {
 }
 
 fn seed_from_mnemonic_impl(secret_uri: &str) -> Result<String, String> {
-    let seed = master_seed_from_secret_uri(secret_uri)
+    let seed = seed_from_secret_uri(secret_uri)
         .map_err(|error| crypto_error("invalid mnemonic", error))?;
 
-    Ok(encode_hex(seed))
+    Ok(encode_hex(&seed[..]))
 }
 
 fn sign_payload_from_seed_impl(seed_hex: &str, payload_hex: &str) -> Result<String, String> {
@@ -83,7 +83,8 @@ fn verify_envelope_impl(
     )
 }
 
-/// Derive serialized H4 public key bytes from a 32-byte H4 seed.
+/// Derive serialized H4 public key bytes from a 32-byte root seed or 64-byte
+/// component seeds.
 #[wasm_bindgen(js_name = publicFromSeed)]
 pub fn public_from_seed(seed_hex: &str) -> Result<String, JsValue> {
     public_from_seed_impl(seed_hex).map_err(|error| JsValue::from_str(&error))
@@ -95,10 +96,11 @@ pub fn account_id_from_public(public_hex: &str) -> Result<String, JsValue> {
     account_id_from_public_impl(public_hex).map_err(|error| JsValue::from_str(&error))
 }
 
-/// Derive the 32-byte H4 master seed from a limited secret URI.
+/// Derive the 64-byte H4 component seeds from a limited secret URI.
 ///
-/// Accepts a `0x`-prefixed 64-digit hex seed, or an English BIP39 phrase
-/// optionally followed by `///<password>`. Derivation junctions (`//`, `/`) are
+/// Accepts a `0x`-prefixed 64-digit hex root seed, 128-digit hex component
+/// seeds, or an English BIP39 phrase optionally followed by `///<password>`.
+/// A phrase gives the same seeds as the node's `Pair::from_phrase`. Derivation junctions (`//`, `/`) are
 /// rejected. The returned seed hex can be passed to [`public_from_seed`] and
 /// [`sign_payload_from_seed`].
 #[wasm_bindgen(js_name = seedFromMnemonic)]
@@ -110,8 +112,8 @@ pub fn seed_from_mnemonic(secret_uri: &str) -> Result<String, JsValue> {
 /// `HybridTxSignature` envelope.
 ///
 /// The payload hex is signed **exactly as given**: no hashing, no length check.
-/// The H4 domain prefix (`0x01 || "hybrid-sr25519-falcon512-v1\0" || ...`) is
-/// applied intrinsically by the scheme, so callers must not pre-apply it.
+/// The H4 framing (suite label, public key and context) is applied
+/// intrinsically by the scheme, so callers must not pre-apply it.
 /// Substrate's `SignedPayload` rule — `blake2_256(payload)` when the encoded
 /// payload exceeds 256 bytes — is an extrinsic convention and the caller's
 /// responsibility; the higher-level `QuipSigner` (`signRaw`) applies it, so

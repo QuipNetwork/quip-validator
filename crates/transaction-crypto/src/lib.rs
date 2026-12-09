@@ -35,7 +35,9 @@
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
-use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};
+use quip_transaction_crypto_core::account_id_from_public_bytes;
+#[cfg(feature = "std")]
+use quip_transaction_crypto_core::HybridTxSignatureBytes;
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -215,8 +217,7 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        master_seed_from_mnemonic, master_seed_from_secret_uri, public_key_from_seed,
-        sign_payload_from_seed,
+        public_key_from_seed, seed_from_mnemonic, seed_from_secret_uri, sign_payload_from_seed,
     };
 
     const TEST_PHRASE: &str =
@@ -270,35 +271,36 @@ mod tests {
 
     #[test]
     fn mnemonic_seed_matches_substrate_from_phrase() {
-        let core_seed = master_seed_from_secret_uri(TEST_PHRASE).unwrap();
+        let core_seed = seed_from_secret_uri(TEST_PHRASE).unwrap();
         let (pair, substrate_seed) = HybridPair::from_phrase(TEST_PHRASE, None).unwrap();
 
-        // The browser-derived master seed must equal the node's master seed...
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        // The browser-derived component seeds must equal the node's seeds...
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
         // ...and therefore produce the same public key and account id.
-        let public = public_key_from_seed(&core_seed).unwrap();
+        let public = public_key_from_seed(&core_seed[..]).unwrap();
         assert_eq!(pair.public().encode(), public);
     }
 
     #[test]
     fn mnemonic_password_seed_matches_substrate() {
-        let core_seed = master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
+        let core_seed = seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
         let (_pair, substrate_seed) =
             HybridPair::from_phrase(TEST_PHRASE, Some("hunter2")).unwrap();
 
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
     }
 
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");
-        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let core_seed = seed_from_secret_uri(&uri).unwrap();
         let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
 
         assert_eq!(
             core_seed.to_vec(),
             substrate_seed
                 .expect("phrase without junctions yields a seed")
+                .as_ref()
                 .to_vec()
         );
     }
