@@ -2,7 +2,7 @@
 //! `name_seed=0x…` / `name_account=0x…` lines.
 //!
 //! The values come from the SDK fork's `Pair::from_string_with_seed("//Name")`
-//! (QUIP HD v1 on the development phrase), the same derivation the runtime's
+//! (hard junctions from the development phrase's root), the same derivation the runtime's
 //! dev presets use. `scripts/regenerate-quip-hd-fixtures.sh` reads them to
 //! refresh the JS signer seeds and the pinned Alice account.
 
@@ -20,7 +20,7 @@ fn main() {
         let seed = seed.expect("a hybrid pair returns its seed");
         let account = account_id_from_public(&pair.public());
         let key = name.to_lowercase();
-        println!("{key}_seed=0x{}", hex(&seed));
+        println!("{key}_seed=0x{}", hex(seed.as_ref()));
         println!(
             "{key}_account=0x{}",
             hex(<_ as AsRef<[u8]>>::as_ref(&account))
