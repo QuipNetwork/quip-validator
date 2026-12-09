@@ -2,8 +2,8 @@
 
 //! Registered transforms execute on chain before scoring and are part of
 //! consensus. Default specs without programs are inert. Validation programs
-//! are verified at registration only: winner summaries contain no spins, so
-//! reward validation executes nothing. Extending that payload and metering its
+//! are checked at registration only (they must exist and decode): winner
+//! summaries contain no spins, so reward validation executes nothing. Extending that payload and metering its
 //! validation requires a separate owner decision.
 //!
 //! Store the transform program first from a team-controlled account and
@@ -271,7 +271,8 @@ pub mod pallet {
         type VmWeightPerStep: Get<Weight>;
         /// Worst-case program lookup/decode and VM setup for a batch, including proof.
         type VmProgramLookupWeight: Get<Weight>;
-        /// Worst-case bounded program lookup, decode and static verification cost.
+        /// Worst-case cost of checking one registered program: a bounded
+        /// lookup and a decode (QUI-2516: no static verification).
         type VmProgramValidationWeight: Get<Weight>;
 
         type VM: xqvm::QuantumVm<Self::AccountId, BalanceOf<Self>, Self::Hash>;
@@ -566,7 +567,9 @@ pub mod pallet {
         VmProgramNotFound,
         /// A referenced program cannot be decoded.
         VmBadBytecode,
-        /// A referenced program fails static verification.
+        /// Retired (QUI-2516): registration no longer re-runs the checker; it
+        /// checks only that a referenced program exists and decodes. Kept so
+        /// no error index moves.
         VmVerificationFailed,
         /// The transform must return exactly one integer vector.
         VmOutputType,

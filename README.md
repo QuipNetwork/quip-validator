@@ -510,47 +510,45 @@ Operator validator slots are committed in
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
 
-### Temporary audit XQVM pin
+### XQVM pin
 
-This is a local integration draft, not an admission-restoration release.
-The upstream verifier revision still needs panel review. QUI-2353 must
-recalibrate verification weights on the reference machine before program
-admission can be restored. Exact-height verification removes repeated loop-body
-walks; register-heavy cyclic joins now drive the cost-calibration inputs.
-Release/runtime-version selection remains a separate step.
+The workspace depends on the published crates.io release `xqvm = "=0.6.0"`
+(QUI-2525). It replaces the temporary audit pin, xquad git commit
+`ade13e6e6876ee49e9a6159ef6493842c78bc22d`, whose fixes are all in the release.
+The published crate's `.cargo_vcs_info.json` names xquad tag `v0.6.0`, commit
+`34f2b6aa259dc874369f9a87fcee8bc588b1d4bc`, and its `src/` is identical to that
+tag's `xqvm/src`. Both execution pallets and both runtime test dependencies
+inherit the same workspace dependency. The lockfile and resolved graph must
+contain exactly one XQVM package, to prevent QUIP-19/O8 version drift.
 
-This branch pins xquad at commit
-`ade13e6e6876ee49e9a6159ef6493842c78bc22d` (draft xquad !246: the audit fixes,
-including the jump-span verifier phase of W1-011 and the clone-free `ENERGY`
-of W1-013). That commit declares `xqvm 0.6.0`. It replaces the earlier pin,
-`4a31c966fb46a4ae6588d5f39ca60b162059d004`, which declared `xqvm 0.5.0` but
-differed from the published crates.io `xqvm 0.5.0` at `a99f7d2e`; the registry
-release does not contain these audit fixes. Both execution
-pallets and both runtime test dependencies inherit the same workspace git
-dependency; no member may independently select the registry package with
-that version. The lockfile and resolved graph must contain exactly one XQVM
-package, from the pinned git source, to prevent QUIP-19/O8 version drift.
+0.6.0 renames the bytecode verifier to a checker (`xqvm::checker::check`,
+`CheckerError`). Since QUI-2516, `store_program` runs the structural gate
+(`pallet_xqvm::structural_gate`) instead of the full check: every instruction
+decodes, every jump names an existing `TARGET`, loop nesting balances, and no
+jump crosses a loop-body boundary (W1-011). Register, type and stack faults
+are the VM's at `execute`, where the caller pays. The release also adds a
+run-time fault, `NonBinaryModel`, for a constraint opcode applied to a model
+that is not declared binary; the pallet reports it as `VmNonBinaryModel`.
 
-This pin is temporary. Replace it only with a published release containing
-these fixes, after verifying its source identity. Releasing xquad is a
-separate operation.
+On main, program admission stays behind the runtime-121 pause (`e40cfba`);
+this branch predates it, and integration keeps it. The `store_program` weight
+still needs the reference-machine pass tracked by QUI-2353; dependency-only
+changes do not trigger the pallet source staleness warning.
 
 The dependency fixes QUIP-02/16/17 and O3/O7; its newer instruction and fault
-handling also closes the version drift behind QUIP-19/O8. Signed
-`store_program` regressions cover the all-register cycle, unreachable reads and
-transient stack peaks, including the 8192/8193 boundary. The two-second cycle
+handling also closes the version drift behind QUIP-19/O8. Signed regressions
+store the audit programs -- the all-register cycle, unreachable reads and
+transient stack peaks, including the 8192/8193 boundary -- and show that
+`execute` faults within its step budget with the caller paying; the W1-011
+jump across a loop boundary is still refused at store. The two-second
 watchdog catches nontermination; it is not a benchmark or a weight estimate.
-The verifier's maximum program-size/block-count paths need a reference-machine
-weight pass before release; dependency-only changes do not trigger the pallet
-source staleness warning.
 
 The on-chain xqvm conformance suite resolves the locked Cargo package graph.
-A draft git dependency fetches its exact commit; a registry release fetches
-its version tag and verifies it against the published crate's
-`.cargo_vcs_info.json`. A future published release containing the audit fixes
-therefore requires no stale hard-coded commit to be carried forward. The
-existing registry `0.5.0` is not a replacement for this pin. The `XQUAD_DIR`
-override must match the same resolved source identity.
+For the registry release it fetches tag `v0.6.0` and checks the checkout
+against the commit in the published crate's `.cargo_vcs_info.json`, so no
+hard-coded commit has to be carried forward across a version bump. A git
+dependency, if one is ever pinned again, fetches its exact commit. The
+`XQUAD_DIR` override must match the same resolved source identity.
 
 The on-chain replay uses the pinned `xqasm` library and `xqvm/tests/vectors`.
 It compares every output slot in the pallet event format (unset slots become

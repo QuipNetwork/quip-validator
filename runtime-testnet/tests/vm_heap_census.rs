@@ -29,7 +29,9 @@ use codec::{Decode, Encode};
 use frame_support::{dispatch::DispatchClass, traits::Get, BoundedVec};
 use quip_testnet_runtime::{
     native_tx_extension, Address, Block, Header, Nonce, Runtime, RuntimeCall, RuntimeGenesisConfig,
-    Signature, SignedPayload, TxExtension, UncheckedExtrinsic, SLOT_DURATION, UNIT, WASM_BINARY,
+    Signature, SignedPayload, TxExtension, UncheckedExtrinsic, ETH_TRANSACT_PAYLOAD_TOO_LARGE,
+    MAX_ETH_TRANSACT_PAYLOAD, REVIVE_BLOB_BYTES, REVIVE_CALLDATA_BYTES, SLOT_DURATION, UNIT,
+    WASM_BINARY,
 };
 use quip_transaction_crypto::{account_id_from_public, HybridPair, HybridTxSignature};
 use sc_executor::WasmExecutor;
@@ -235,7 +237,20 @@ const VM_STACK_LIMIT: usize = 8192;
 /// - `NOP`-padded to exactly `MaxProgramSize`, so the stored bytes and the
 ///   decoded program are maximal.
 fn prog_fixed_worst() -> Vec<u8> {
-    fixed_worst_program(0, Pile::None)
+    fixed_worst_program(0, Pile::None, false)
+}
+
+/// Holder (i), R9 §A (QUI-2516): `prog_fixed_worst_jumps` with every holder
+/// class at its maximum at once -- all 256 registers, all 256 OUTPUT clones,
+/// `MaxLoopDepth` open loops and the value stack at `VM_STACK_LIMIT` -- and
+/// then one more `PUSH`, which faults `StackOverflow`. Under the full checker
+/// this was refused (`StackOverflowRisk`); the structural gate stores it. A
+/// fault must not raise the run's high-water mark: census i compares it with
+/// the completed run.
+fn prog_fault_at_peak() -> Vec<u8> {
+    let max_blocks = <quip_testnet_runtime::configs::MaxProgramBlocks as Get<u32>>::get() as usize;
+    let max_depth = <quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get() as usize;
+    fixed_worst_program(max_blocks - 1 - 2 * max_depth, Pile::None, true)
 }
 
 /// xqvm's loop-stack limit (`Vm::LOOP_LIMIT`). Up to xqvm 0.5.0 a back-edge
@@ -266,7 +281,7 @@ enum Pile {
 const PILE_BLOCKS: usize = 4;
 
 /// `prog_fixed_worst` plus a chain of `TARGET; JUMP next` pairs that uses every
-/// basic block `MaxProgramBlocks` leaves over, so decode's `verifier::scan`
+/// basic block `MaxProgramBlocks` leaves over, so decode's `checker::scan`
 /// builds its largest `targets` (the kept jump table) and `jump_refs`
 /// alongside everything else. A `JUMP` followed by a `TARGET` is ONE leader
 /// in both the pallet's `ControlFlowShape` and the verifier's dataflow, so an
@@ -276,7 +291,7 @@ fn prog_fixed_worst_jumps() -> Vec<u8> {
     let max_depth = <quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get() as usize;
     // The entry block, plus one block per RANGE and per NEXT of the loops,
     // plus one per jump of the chain.
-    fixed_worst_program(max_blocks - 1 - 2 * max_depth, Pile::None)
+    fixed_worst_program(max_blocks - 1 - 2 * max_depth, Pile::None, false)
 }
 
 /// `prog_fixed_worst_jumps`, plus a loop-frame pile-up to `VM_LOOP_LIMIT`
@@ -284,10 +299,10 @@ fn prog_fixed_worst_jumps() -> Vec<u8> {
 fn prog_fixed_worst_pile(pile: Pile) -> Vec<u8> {
     let max_blocks = <quip_testnet_runtime::configs::MaxProgramBlocks as Get<u32>>::get() as usize;
     let max_depth = <quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get() as usize;
-    fixed_worst_program(max_blocks - 1 - 2 * max_depth - PILE_BLOCKS, pile)
+    fixed_worst_program(max_blocks - 1 - 2 * max_depth - PILE_BLOCKS, pile, false)
 }
 
-fn fixed_worst_program(jumps: usize, pile: Pile) -> Vec<u8> {
+fn fixed_worst_program(jumps: usize, pile: Pile, fault_at_peak: bool) -> Vec<u8> {
     let max_size = <quip_testnet_runtime::configs::MaxProgramSize as Get<u32>>::get() as usize;
     let max_depth = <quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get();
     let build = |pad: usize| {
@@ -303,10 +318,20 @@ fn fixed_worst_program(jumps: usize, pile: Pile) -> Vec<u8> {
         for i in 0..=255u8 {
             b.emit_push(i64::from(i)).emit(I::Input { reg: R(i) });
         }
+        if fault_at_peak {
+            // The OUTPUT clones first, so every holder is live at the fault.
+            for i in 0..=255u8 {
+                b.emit_push(i64::from(i)).emit(I::Output { reg: R(i) });
+            }
+        }
         for _ in 0..max_depth {
             b.emit_push(0).emit_push(1).emit(I::Range {});
         }
         for _ in 0..VM_STACK_LIMIT {
+            b.emit_push(1);
+        }
+        if fault_at_peak {
+            // The 8,193rd value: StackOverflow, with everything still held.
             b.emit_push(1);
         }
         b.emit(I::Sclr {});
@@ -341,8 +366,10 @@ fn fixed_worst_program(jumps: usize, pile: Pile) -> Vec<u8> {
             b.emit_push(254).emit(I::Input { reg: R(254) });
             b.emit_push(255).emit(I::Input { reg: R(255) });
         }
-        for i in 0..=255u8 {
-            b.emit_push(i64::from(i)).emit(I::Output { reg: R(i) });
+        if !fault_at_peak {
+            for i in 0..=255u8 {
+                b.emit_push(i64::from(i)).emit(I::Output { reg: R(i) });
+            }
         }
         for _ in 0..pad {
             b.emit(I::Nop {});
@@ -449,32 +476,599 @@ fn prog_holders_models() -> Vec<u8> {
     encode(b)
 }
 
+/// Holder (ii), R9 §A (QUI-2516): the value stack filled to
+/// `VM_STACK_LIMIT` by a 3-byte loop body (`PUSH1 1; NEXT`) instead of
+/// 8,192 `PUSH` instructions. The full checker refused a loop that grows the
+/// stack (`LoopStackImbalance`); the structural gate stores it, so a program
+/// of a few dozen bytes now reaches the stack's whole doubling history.
+fn prog_stack_loop() -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0)
+        .emit_push(VM_STACK_LIMIT as i64)
+        .emit(I::Range {});
+    b.emit_push(1);
+    b.emit(I::Next {});
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// Holder (iii), R9 §A (QUI-2516): a type-confused `EQUALITY` or `ATLEASTW`.
+/// calldata `[e]`: r1 an `e`-element vec, used as both indices and
+/// coefficients; r3 an integer where the model belongs. Both opcodes clone
+/// the two vecs before anything else, so each run makes two uncharged
+/// `e`-element copies and then faults: `RegisterType` at the model register,
+/// or, for larger `e`, `MemoryLimitExceeded` at the expansion charge that
+/// precedes it (`typeconf_run` derives which, natively). The full checker
+/// refused it (`RegisterTypeMismatch`); the structural gate stores it.
+fn prog_typeconf(atleastw: bool) -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0).emit(I::Input { reg: R(0) });
+    b.emit(I::VecI { reg: R(1) });
+    b.emit_push(0).emit(I::Load { reg: R(0) }).emit(I::Range {});
+    b.emit_push(0).emit(I::VecPush { reg: R(1) });
+    b.emit(I::Next {});
+    b.emit_push(7).emit(I::Stow { reg: R(3) });
+    // EQUALITY pops penalty then target; ATLEASTW penalty then k, and k must
+    // be positive to get past its first check.
+    b.emit_push(i64::from(atleastw)).emit_push(1);
+    if atleastw {
+        b.emit(I::AtLeastW {
+            model: R(3),
+            indices: R(1),
+            coeffs: R(1),
+        });
+    } else {
+        b.emit(I::Equality {
+            model: R(3),
+            indices: R(1),
+            coeffs: R(1),
+        });
+    }
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// xqvm 0.6.0's charge rates the holder bounds use. They are private in
+/// `vm.rs` (`VARIABLE_BYTES` at :351, `VEC_ELEMENT_BYTES` at :358), so they
+/// are restated here and pinned natively by `holder_charge_rates_are_xqvm_s`.
+/// An integer register, a sample element and a model variable each charge
+/// `VARIABLE_BYTES`; an element appended to a `vec<int>` charges
+/// `VEC_ELEMENT_BYTES`, twice its buffer size.
+const VARIABLE_BYTES: u64 = 8;
+const VEC_ELEMENT_BYTES: u64 = 16;
+
+/// How a native run ended, for comparing two runs of the same program.
+#[derive(Debug)]
+struct NativeRun {
+    result: Result<(), xqvm::Error>,
+    used: u64,
+    steps: u64,
+}
+
+impl NativeRun {
+    /// The same run: it ended the same way at the same pc, after the same
+    /// steps, holding the same charge. A `MemoryLimitExceeded` is compared
+    /// without its `limit`, the one field that names the cap.
+    fn same_as(&self, other: &Self) -> bool {
+        fn key(r: &Result<(), xqvm::Error>) -> String {
+            match r {
+                Err(xqvm::Error::MemoryLimitExceeded {
+                    pos,
+                    requested,
+                    used,
+                    ..
+                }) => format!("MemoryLimitExceeded {pos} {requested} {used}"),
+                other => format!("{other:?}"),
+            }
+        }
+        key(&self.result) == key(&other.result)
+            && self.used == other.used
+            && self.steps == other.steps
+    }
+}
+
+/// Run `bytes` natively at memory cap `cap`, with an `execute` call's step
+/// limit, output slots and calldata.
+fn native_run(
+    bytes: &[u8],
+    calldata: &[i64],
+    step_limit: u64,
+    outputs: u32,
+    cap: u64,
+) -> NativeRun {
+    let program = xqvm::Program::decode(bytes).expect("decodes");
+    let mut vm = xqvm::Vm::new();
+    vm.set_step_limit(step_limit);
+    vm.set_memory_limit(cap);
+    vm.set_output_slots(outputs as usize);
+    vm.set_calldata(calldata.iter().map(|&v| xqvm::RegVal::Int(v)).collect());
+    let result = vm.run(&program);
+    NativeRun {
+        result,
+        used: vm.memory_used(),
+        steps: vm.steps(),
+    }
+}
+
+/// A step limit for a run that took `steps` natively: the same run on chain,
+/// with a quarter's margin, never above `MaxStepLimit`.
+fn step_budget(steps: u64) -> u64 {
+    (steps * 5 / 4 + 100).min(max_steps())
+}
+
+/// The code offset of the first `EQUALITY`/`ATLEASTW` in `bytes`: the
+/// instruction that clones its two vec operands before any charge.
+fn clone_op_pos(bytes: &[u8]) -> usize {
+    let program = xqvm::Program::decode(bytes).expect("decodes");
+    xqvm::InstructionStream::new(program.code())
+        .map(|item| item.expect("decodes"))
+        .find(|(_, _, instr)| matches!(instr, I::Equality { .. } | I::AtLeastW { .. }))
+        .map(|(pos, _, _)| pos)
+        .expect("the program has a clone opcode")
+}
+
+/// A clone holder's fault, NON-MASKING (claude's R8 on A6c/A6d): only a fault
+/// that follows the two vec clones counts -- `RegisterType` on `model`, which
+/// only the clone opcode reads as a model, or `MemoryLimitExceeded` at the
+/// clone opcode's own pc (its growth or expansion charge). An earlier fault,
+/// such as `MemoryLimitExceeded` at the `VECPUSH` that builds the vec, never
+/// made the clones and panics here instead of passing as the designed code.
+fn post_clone_code(r: &Result<(), xqvm::Error>, model: u8, op_pos: usize, what: &str) -> u8 {
+    match r {
+        Err(xqvm::Error::RegisterType { reg, .. }) if *reg == model => REGISTER_TYPE_FAULT,
+        Err(xqvm::Error::MemoryLimitExceeded { pos, .. }) if *pos == op_pos => VEC_EQUALITY_FAULT,
+        other => panic!("{what}: {other:?} is not a fault after the clones at pc {op_pos}"),
+    }
+}
+
+/// `bytes` with its code cut at `pos` and a `HALT` there: the run up to an
+/// instruction, without it. (Loops left open are fine: `HALT` ends the run.)
+fn truncate_at(bytes: &[u8], pos: usize) -> Vec<u8> {
+    let program = xqvm::Program::decode(bytes).expect("decodes");
+    let mut code = program.code()[..pos].to_vec();
+    code.push(0xFF); // HALT
+    xqvm::Program::new(code).encode()
+}
+
+/// Whether `r` is a fault after the clones at `op_pos` (see
+/// [`post_clone_code`]), without panicking.
+fn is_post_clone(r: &Result<(), xqvm::Error>, model: u8, op_pos: usize) -> bool {
+    matches!(r, Err(xqvm::Error::RegisterType { reg, .. }) if *reg == model)
+        || matches!(r, Err(xqvm::Error::MemoryLimitExceeded { pos, .. }) if *pos == op_pos)
+}
+
+/// The rates above, measured: an `INPUT` of an integer charges
+/// `VARIABLE_BYTES`, each `VECPUSH` `VEC_ELEMENT_BYTES`, and a `BSMX` of `n`
+/// elements `n * VARIABLE_BYTES`. If xqvm changes a rate, every holder bound
+/// built on it is wrong, and this fails first.
+#[test]
+fn holder_charge_rates_are_xqvm_s() {
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0).emit(I::Input { reg: R(0) });
+    b.emit(I::Halt {});
+    let input = native_run(&encode(b), &[5], max_steps(), 0, max_vm_memory());
+    assert_eq!((input.result.is_ok(), input.used), (true, VARIABLE_BYTES));
+    let vec = native_run(&prog_vec(), &[5, 0], max_steps(), 0, max_vm_memory());
+    assert_eq!(
+        (vec.result.is_ok(), vec.used),
+        (true, 2 * VARIABLE_BYTES + 5 * VEC_ELEMENT_BYTES)
+    );
+    let mut b = InstructionBuilder::new();
+    b.emit_push(5).emit(I::Bsmx { reg: R(1) });
+    b.emit(I::Halt {});
+    let sample = native_run(&encode(b), &[], max_steps(), 0, max_vm_memory());
+    assert_eq!(
+        (sample.result.is_ok(), sample.used),
+        (true, 5 * VARIABLE_BYTES)
+    );
+}
+
+/// A6 follow-up, shape 1: `ATLEASTW`'s success path with slack variables.
+/// calldata `[e]`: r1 is `e` zeros (indices into a size-1 binary model) and r2
+/// is `e` ones (weights), with k = 1, so the excess `e - 1` adds
+/// bit_length(e - 1) slacks. Besides the two up-front vec clones, the success
+/// path collects the indices (`Vec<usize>`) and clones the weights again
+/// (`all_coeffs`), then pushes the slacks onto both, and each first push on an
+/// exact-capacity vec reallocates it at double size. All of that is
+/// uncharged; the quadratic expansion charge bounds `e` to a few hundred.
+fn prog_atleastw_slack() -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0).emit(I::Input { reg: R(0) });
+    b.emit(I::VecI { reg: R(1) });
+    b.emit(I::VecI { reg: R(2) });
+    b.emit_push(0).emit(I::Load { reg: R(0) }).emit(I::Range {});
+    b.emit_push(0).emit(I::VecPush { reg: R(1) });
+    b.emit_push(1).emit(I::VecPush { reg: R(2) });
+    b.emit(I::Next {});
+    b.emit_push(1).emit(I::Bqmx { reg: R(3) });
+    // k = 1, then penalty = 1
+    b.emit_push(1).emit_push(1);
+    b.emit(I::AtLeastW {
+        model: R(3),
+        indices: R(1),
+        coeffs: R(2),
+    });
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// A6 follow-up, shape 2: holder iii inside a sample-holder run. calldata
+/// `[e]`: r4..r254 each an `e`-element sample and 256 OUTPUT clones of r4,
+/// as in `holders_samples`, then r255 an `e`-element vec and the
+/// type-confused `EQUALITY`/`ATLEASTW` over it, so its two clones are made
+/// while every holder's chunk is live.
+fn prog_holders_typeconf(atleastw: bool) -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    holders_head(&mut b);
+    for i in 4..=254u8 {
+        b.emit(I::Load { reg: R(3) }).emit(I::Bsmx { reg: R(i) });
+    }
+    for s in 0..256u16 {
+        b.emit_push(i64::from(s)).emit(I::Output { reg: R(4) });
+    }
+    b.emit(I::VecI { reg: R(255) });
+    b.emit_push(0).emit(I::Load { reg: R(3) }).emit(I::Range {});
+    b.emit_push(0).emit(I::VecPush { reg: R(255) });
+    b.emit(I::Next {});
+    b.emit_push(7).emit(I::Stow { reg: R(2) });
+    b.emit_push(i64::from(atleastw)).emit_push(1);
+    if atleastw {
+        b.emit(I::AtLeastW {
+            model: R(2),
+            indices: R(255),
+            coeffs: R(255),
+        });
+    } else {
+        b.emit(I::Equality {
+            model: R(2),
+            indices: R(255),
+            coeffs: R(255),
+        });
+    }
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// Mixed-family holder `mix_clone` (claude's R8 on A6c/A6d, shape 1 of its
+/// (d)). calldata `[n, k, e]`: r4..r(3+k) each an `n`-element sample, then r1
+/// an `e`-element vec and the type-confused `EQUALITY r3(int), r1, r1`, so one
+/// run holds the samples, the vec and its two clones in the same order -- one
+/// block more per order than the single-family runs.
+fn prog_mix_clone() -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    let done = b.label();
+    b.emit_push(0).emit(I::Input { reg: R(0) });
+    b.emit_push(1).emit(I::Input { reg: R(2) });
+    b.emit_push(2).emit(I::Input { reg: R(255) });
+    for k in 1..=251u8 {
+        b.emit(I::Load { reg: R(2) })
+            .emit_push(i64::from(k))
+            .emit(I::Lt {})
+            .emit_jump_if(done);
+        b.emit(I::Load { reg: R(0) })
+            .emit(I::Bsmx { reg: R(3 + k) });
+    }
+    b.place(done).expect("label");
+    b.emit(I::VecI { reg: R(1) });
+    b.emit_push(0)
+        .emit(I::Load { reg: R(255) })
+        .emit(I::Range {});
+    b.emit_push(0).emit(I::VecPush { reg: R(1) });
+    b.emit(I::Next {});
+    b.emit_push(7).emit(I::Stow { reg: R(3) });
+    b.emit_push(0).emit_push(1);
+    b.emit(I::Equality {
+        model: R(3),
+        indices: R(1),
+        coeffs: R(1),
+    });
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// Mixed-family holder `models_mix` (claude's R8 on A6c/A6d, shape 2 of its
+/// (d)). calldata `[n]`: `holders_models`' 252 size-2 models and 256 OUTPUT
+/// clones (1,016 BTreeMap nodes in the 256-B order), then r1 a size-`n` model
+/// with `n` linear coefficients written in `linear_anchored`'s order, spending
+/// the rest of the cap in the same run. Succeeds.
+fn prog_models_mix() -> Vec<u8> {
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0).emit(I::Input { reg: R(0) });
+    for i in 4..=255u8 {
+        b.emit_push(2).emit(I::Bqmx { reg: R(i) });
+        b.emit_push(0).emit_push(1).emit(I::SetLine { reg: R(i) });
+        b.emit_push(0)
+            .emit_push(1)
+            .emit_push(1)
+            .emit(I::SetQuad { reg: R(i) });
+    }
+    for s in 0..256u16 {
+        let r = 4 + u8::try_from(s % 252).expect("fits");
+        b.emit_push(i64::from(s)).emit(I::Output { reg: R(r) });
+    }
+    b.emit(I::Load { reg: R(0) }).emit(I::Bqmx { reg: R(1) });
+    b.emit_push(0).emit_push(5).emit(I::Range {});
+    b.emit(I::Lidx { reg: R(2) })
+        .emit(I::Load { reg: R(2) })
+        .emit_push(1)
+        .emit(I::SetLine { reg: R(1) });
+    b.emit(I::Next {});
+    b.emit_push(0)
+        .emit(I::Load { reg: R(0) })
+        .emit_push(5)
+        .emit(I::Sub {})
+        .emit(I::Range {});
+    b.emit(I::Lidx { reg: R(2) })
+        .emit(I::Load { reg: R(0) })
+        .emit(I::Dec {})
+        .emit(I::Load { reg: R(2) })
+        .emit(I::Sub {})
+        .emit_push(1)
+        .emit(I::SetLine { reg: R(1) });
+    b.emit(I::Next {});
+    b.emit(I::Halt {});
+    encode(b)
+}
+
+/// Mixed-family holder `holders_iter` (claude's follow-up R8 on A6c/A6d).
+/// calldata `[e]`: r1 an `e`-element vec; r0 and r4..r255 `e`-element samples
+/// (253); 256 OUTPUT clones of r4; then `MaxLoopDepth` nested `ITER r1` over
+/// [0, e), each copying `e` elements into its frame; then, innermost, the
+/// type-confused `EQUALITY r2(int), r1, r1` and its two clones. Every holder
+/// slot a run has -- registers, OUTPUT slots, loop frames -- in one order.
+fn prog_holders_iter() -> Vec<u8> {
+    let depth = <quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get();
+    let mut b = InstructionBuilder::new();
+    b.emit_push(0).emit(I::Input { reg: R(3) });
+    b.emit(I::VecI { reg: R(1) });
+    b.emit_push(0).emit(I::Load { reg: R(3) }).emit(I::Range {});
+    b.emit_push(0).emit(I::VecPush { reg: R(1) });
+    b.emit(I::Next {});
+    b.emit(I::Load { reg: R(3) }).emit(I::Bsmx { reg: R(0) });
+    for i in 4..=255u8 {
+        b.emit(I::Load { reg: R(3) }).emit(I::Bsmx { reg: R(i) });
+    }
+    for s in 0..256u16 {
+        b.emit_push(i64::from(s)).emit(I::Output { reg: R(4) });
+    }
+    b.emit_push(7).emit(I::Stow { reg: R(2) });
+    for _ in 0..depth {
+        b.emit_push(0)
+            .emit(I::Load { reg: R(3) })
+            .emit(I::Iter { reg: R(1) });
+    }
+    b.emit_push(0).emit_push(1);
+    b.emit(I::Equality {
+        model: R(2),
+        indices: R(1),
+        coeffs: R(1),
+    });
+    for _ in 0..depth {
+        b.emit(I::Next {});
+    }
+    b.emit(I::Halt {});
+    encode(b)
+}
+
 /// Charges a holder program makes: 252 registers and 256 OUTPUT clones of
 /// `per` bytes each, plus a margin for the INPUT register.
 fn holders_charge(per: u64) -> u64 {
     (252 + 256) * per + 64
 }
 
-/// The holder runs at emulated cap `l`, each run with 256 output slots:
+/// The holder runs at emulated cap `l`, each with its designed outcome. Every
+/// run is bounded by its real charge (the rates above) and built through
+/// [`Chain::legal_call`], which checks natively that a chain whose real cap is
+/// `l` makes the same run; the emulating chain's 1 MiB cap would otherwise
+/// admit runs no chain at `l` can make (claude's R8 on A6c/A6d: the 20.88·L'
+/// that holder iii measured at 256 KiB was such an artifact).
 /// - `holders_samples` in every order its 508 holders fit, with
-///   e = chunk/16 + 1;
-/// - `holders_models` in the 256-B order.
-fn holder_sweep(chain: &Chain, l: u64, ms: u64) -> Vec<RuntimeCall> {
+///   e = chunk/16 + 1, 256 output slots; succeeds;
+/// - `holders_models` in the 256-B order, 256 output slots; succeeds;
+/// - `stack_loop` once (holder ii); succeeds;
+/// - `typeconf_equality` and `typeconf_atleastw` (holder iii) in every order
+///   an e = chunk/16 + 1 vec fits at 16 B an element, faulting after their
+///   clones ([`post_clone_code`]);
+/// - `holders_typeconf_equality` and `holders_typeconf_atleastw` in every
+///   order the sample holders and the vec fit: holder iii's clones made while
+///   every holder is live (A6 shape 2); faulting after the clones;
+/// - `atleastw_slack` in every order until the run stops succeeding at a real
+///   cap of `l`, so it reaches the success path's uncharged temporaries
+///   (A6 shape 1, kimi's R8 on A6c/A6d); succeeds;
+/// - `mix_clone` in every order c <= l/2: samples, a vec and its two clones in
+///   one run (claude's R8 on A6c/A6d); faulting after the clones;
+/// - `models_mix` once: the model holders and an anchored model spending the
+///   rest of `l` in one run (claude's R8 on A6c/A6d); succeeds;
+/// - `holders_iter` in every order its holders fit: every holder slot a run
+///   has (253 samples, 256 OUTPUT clones, `MaxLoopDepth` ITER frames) plus a
+///   vec and its two clones in one order (claude's follow-up R8); faulting
+///   after the clones.
+///
+/// Clone holders go through [`Chain::legal_clone_call`] instead, which
+/// compares the run up to the clone opcode across caps.
+fn holder_sweep(chain: &Chain, l: u64, ms: u64) -> Vec<(String, RuntimeCall, Option<u8>)> {
     let mut out = Vec::new();
+    let ok = |out: &mut Vec<(String, RuntimeCall, Option<u8>)>,
+              name: String,
+              (call, r): (RuntimeCall, Result<(), xqvm::Error>)| {
+        assert!(r.is_ok(), "{name}: designed to succeed, got {r:?}");
+        out.push((name, call, None));
+    };
     // Every order the 508 holders fit: e = chunk/16 + 1 elements, just over
     // half the chunk, charged 8 B each (a sample and its OUTPUT clone).
     let mut chunk = 8u64;
     loop {
         let e = chunk / 16 + 1;
-        if holders_charge(8 * e) > l {
+        if holders_charge(VARIABLE_BYTES * e) > l {
             break;
         }
-        let steps = (600 * e + 20_000).saturating_mul(5) / 4;
-        out.push(chain.execute_with_outputs("holders_samples", &[e as i64], steps.min(ms), 256));
+        let steps = ((600 * e + 20_000).saturating_mul(5) / 4).min(ms);
+        ok(
+            &mut out,
+            format!("holders_samples e={e}"),
+            chain.legal_call("holders_samples", &[e as i64], steps, 256, l),
+        );
         chunk <<= 1;
     }
     if holders_charge(96) <= l {
-        out.push(chain.execute_with_outputs("holders_models", &[], 20_000, 256));
+        ok(
+            &mut out,
+            "holders_models".into(),
+            chain.legal_call("holders_models", &[], 20_000, 256, l),
+        );
+    }
+    ok(
+        &mut out,
+        "stack_loop".into(),
+        chain.legal_call("stack_loop", &[], (8 * VM_STACK_LIMIT as u64).min(ms), 0, l),
+    );
+    // Holder iii, each order a vec of e = chunk/16 + 1 elements lands in: the
+    // INPUT and STOW integers plus the vec at 16 B an element must fit; its
+    // two clones are uncharged.
+    let mut chunk = 16u64;
+    loop {
+        let e = chunk / 16 + 1;
+        if VEC_ELEMENT_BYTES * e + 2 * VARIABLE_BYTES > l {
+            break;
+        }
+        for (name, atleastw) in [("typeconf_equality", false), ("typeconf_atleastw", true)] {
+            let probe = native_run(
+                &prog_typeconf(atleastw),
+                &[e as i64],
+                ms,
+                0,
+                max_vm_memory(),
+            );
+            let steps = step_budget(probe.steps).min(ms);
+            let (call, code) = chain.legal_clone_call(name, &[e as i64], steps, 0, l, 3);
+            out.push((format!("{name} e={e}"), call, Some(code)));
+        }
+        chunk <<= 1;
+    }
+    // A6 shape 2: holder iii while the sample holders are live, in every order
+    // they and the vec fit: INPUT and STOW integers, 251 samples and 256
+    // OUTPUT clones of e elements, and the vec.
+    let mut chunk = 8u64;
+    loop {
+        let e = chunk / 16 + 1;
+        if (251 + 256) * VARIABLE_BYTES * e + VEC_ELEMENT_BYTES * e + 2 * VARIABLE_BYTES > l {
+            break;
+        }
+        for (name, atleastw) in [
+            ("holders_typeconf_equality", false),
+            ("holders_typeconf_atleastw", true),
+        ] {
+            let bytes = prog_holders_typeconf(atleastw);
+            let probe = native_run(&bytes, &[e as i64], ms, 256, max_vm_memory());
+            let steps = step_budget(probe.steps).min(ms);
+            let (call, code) = chain.legal_clone_call(name, &[e as i64], steps, 256, l, 2);
+            out.push((format!("{name} e={e}"), call, Some(code)));
+        }
+        chunk <<= 1;
+    }
+    // A6 shape 1: ATLEASTW's success path, in every order its vecs reach
+    // while the run still succeeds at a real cap of `l` (the quadratic
+    // expansion charge ends it at a few hundred elements).
+    let mut slack_runs = 0usize;
+    let mut chunk = 16u64;
+    loop {
+        let e = chunk / 16 + 1;
+        let probe = native_run(&prog_atleastw_slack(), &[e as i64], ms, 0, l);
+        if probe.result.is_err() {
+            println!(
+                "atleastw_slack at l={l}: e={e} no longer succeeds ({:?}); sweep ends",
+                probe.result
+            );
+            break;
+        }
+        // The run took the slack path (claude's R8 on A6c..A6f): weights of
+        // one and k = 1 leave an excess of e - 1, so bit_length(e - 1) slack
+        // variables, and `memory_used` must be exactly the INPUT integer, the
+        // two vecs, the size-1 model's variable, the slack variables and the
+        // expansion charge over N = e + slacks terms (24·N² + 8·N).
+        let slacks = u64::from(u64::BITS - (e - 1).leading_zeros());
+        let n_terms = e + slacks;
+        let expected_used = VARIABLE_BYTES
+            + 2 * VEC_ELEMENT_BYTES * e
+            + VARIABLE_BYTES
+            + VARIABLE_BYTES * slacks
+            + 24 * n_terms * n_terms
+            + 8 * n_terms;
+        assert!(
+            slacks >= 1 && probe.used == expected_used,
+            "atleastw_slack e={e}: {slacks} slacks, memory_used {} (expected {expected_used})",
+            probe.used
+        );
+        let steps = step_budget(probe.steps).min(ms);
+        let (call, r) = chain.legal_call("atleastw_slack", &[e as i64], steps, 0, l);
+        assert!(
+            r.is_ok(),
+            "atleastw_slack e={e}: designed to succeed, got {r:?}"
+        );
+        out.push((format!("atleastw_slack e={e}"), call, None));
+        slack_runs += 1;
+        chunk <<= 1;
+    }
+    assert!(
+        slack_runs >= 4,
+        "atleastw_slack at l={l}: only {slack_runs} orders reach the success path (want >= 4)"
+    );
+    // mix_clone, each order c <= l/2: k samples of n = c/16 + 1 elements and a
+    // vec of e = c/16 + 1, after the three INPUT and one STOW integers.
+    let mut chunk = 32u64;
+    loop {
+        let n = chunk / 16 + 1;
+        let e = chunk / 16 + 1;
+        let fixed = 4 * VARIABLE_BYTES + VEC_ELEMENT_BYTES * e;
+        if fixed > l {
+            break;
+        }
+        let k = ((l - fixed) / (VARIABLE_BYTES * n)).min(251);
+        let calldata = [n as i64, k as i64, e as i64];
+        let probe = native_run(&prog_mix_clone(), &calldata, ms, 0, max_vm_memory());
+        let steps = step_budget(probe.steps).min(ms);
+        let (call, code) = chain.legal_clone_call("mix_clone", &calldata, steps, 0, l, 3);
+        out.push((
+            format!("mix_clone c={chunk} n={n} k={k} e={e}"),
+            call,
+            Some(code),
+        ));
+        chunk <<= 1;
+    }
+    // holders_iter, each order: the INPUT and STOW integers, the vec at 16 B
+    // an element, 253 samples, 256 OUTPUT clones and `MaxLoopDepth` ITER
+    // frames of e elements at 8 B each.
+    let depth = u64::from(<quip_testnet_runtime::configs::MaxLoopDepth as Get<u32>>::get());
+    let mut chunk = 16u64;
+    loop {
+        let e = chunk / 16 + 1;
+        let charge =
+            2 * VARIABLE_BYTES + VEC_ELEMENT_BYTES * e + (253 + 256 + depth) * VARIABLE_BYTES * e;
+        if charge > l {
+            break;
+        }
+        let probe = native_run(&prog_holders_iter(), &[e as i64], ms, 256, max_vm_memory());
+        let steps = step_budget(probe.steps).min(ms);
+        let (call, code) = chain.legal_clone_call("holders_iter", &[e as i64], steps, 256, l, 2);
+        out.push((format!("holders_iter c={chunk} e={e}"), call, Some(code)));
+        chunk <<= 1;
+    }
+    // models_mix once: the 508 model holders (96 B each), the INPUT integer
+    // and an anchored model of n variables at 40 B each (a variable and a
+    // linear entry), within `l`.
+    let holders = 508 * 96 + VARIABLE_BYTES;
+    if holders + 256 < l {
+        let n = (l - holders - 256) / 40;
+        let probe = native_run(&prog_models_mix(), &[n as i64], ms, 256, l);
+        let steps = step_budget(probe.steps).min(ms);
+        let (call, r) = chain.legal_call("models_mix", &[n as i64], steps, 256, l);
+        assert!(
+            r.is_ok(),
+            "models_mix n={n}: designed to succeed, got {r:?}"
+        );
+        out.push((format!("models_mix n={n}"), call, None));
+    } else {
+        panic!("models_mix: its 508 holders ({holders} B) do not fit under l = {l} B");
     }
     out
 }
@@ -500,7 +1094,12 @@ fn outcome(r: &ApplyExtrinsicResult) -> String {
 /// size mismatch; a `vec` run faults in EQUALITY over the built vectors.
 const XQVM_PALLET_INDEX: u8 = 8;
 const SAMPLES_ENERGY_FAULT: u8 = 30;
+/// (`VmMemoryLimitExceeded`; also holder iii's fault at larger vecs.)
 const VEC_EQUALITY_FAULT: u8 = 19;
+/// Holder (iii)'s designed fault: the model register holds an integer.
+const REGISTER_TYPE_FAULT: u8 = 21;
+/// Holder (i)'s designed fault: the 8,193rd value.
+const STACK_OVERFLOW_FAULT: u8 = 16;
 
 /// `r` is the designed outcome: success (`None`) or exactly the xqvm module
 /// error `Some(code)`. Any other result -- an early fault that never built
@@ -552,6 +1151,14 @@ fn designed_fault_codes_are_the_pallet_errors() {
         pallet_xqvm::Error::<Runtime>::VmMemoryLimitExceeded.encode(),
         [VEC_EQUALITY_FAULT]
     );
+    assert_eq!(
+        pallet_xqvm::Error::<Runtime>::VmRegisterType.encode(),
+        [REGISTER_TYPE_FAULT]
+    );
+    assert_eq!(
+        pallet_xqvm::Error::<Runtime>::VmStackOverflow.encode(),
+        [STACK_OVERFLOW_FAULT]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +1173,7 @@ struct Chain {
     genesis: Storage,
     genesis_hash: H256,
     attacker: HybridPair,
-    programs: Vec<(&'static str, H256)>,
+    programs: Vec<(&'static str, H256, Vec<u8>)>,
 }
 
 impl Chain {
@@ -595,12 +1202,22 @@ impl Chain {
             ("fixed_worst_jumps", prog_fixed_worst_jumps()),
             ("holders_samples", prog_holders_samples()),
             ("holders_models", prog_holders_models()),
+            ("fault_at_peak", prog_fault_at_peak()),
+            ("stack_loop", prog_stack_loop()),
+            ("typeconf_equality", prog_typeconf(false)),
+            ("typeconf_atleastw", prog_typeconf(true)),
+            ("atleastw_slack", prog_atleastw_slack()),
+            ("holders_typeconf_equality", prog_holders_typeconf(false)),
+            ("holders_typeconf_atleastw", prog_holders_typeconf(true)),
+            ("mix_clone", prog_mix_clone()),
+            ("models_mix", prog_models_mix()),
+            ("holders_iter", prog_holders_iter()),
         ] {
             let program = xqvm::Program::decode(&bytes).expect("decodes");
             assert_eq!(program.encode(), bytes, "{name}: canonical");
-            let verdict = xqvm::verifier::verify(&program);
+            let verdict = pallet_xqvm::structural_gate(&program);
             println!(
-                "program {name}: {} bytes, verifier {}",
+                "program {name}: {} bytes, structural gate {}",
                 bytes.len(),
                 if verdict.is_ok() {
                     "accepts"
@@ -611,7 +1228,7 @@ impl Chain {
             let hash = BlakeTwo256::hash(&bytes);
             let key = pallet_xqvm::Programs::<Runtime>::hashed_key_for(hash);
             genesis.top.insert(key, bytes.encode());
-            programs.push((name, hash));
+            programs.push((name, hash, bytes));
         }
         let genesis_hash = TestExternalities::new(genesis.clone())
             .execute_with(|| frame_system::BlockHash::<Runtime>::get(0));
@@ -627,9 +1244,140 @@ impl Chain {
     fn program(&self, name: &str) -> H256 {
         self.programs
             .iter()
-            .find(|(n, _)| *n == name)
+            .find(|(n, _, _)| *n == name)
             .expect("known")
             .1
+    }
+
+    /// The `execute` call for a run sized for an emulated cap `l`, after
+    /// checking natively that a chain whose REAL cap is `l` makes the same run
+    /// (claude's R8 on A6c/A6d). The emulating chain's cap is the compiled
+    /// `MaxVmMemory`, so a run that fits only under it -- one that would fault
+    /// earlier at a real cap of `l` -- would put into the block what no chain
+    /// at `l` can, and Σ at `l` would count it. Both native runs use the call's
+    /// step limit, output slots and calldata; they must be the same run
+    /// ([`NativeRun::same_as`]) holding at most `l`. Returns the call and the
+    /// native result, for the caller's designed-outcome check.
+    fn legal_call(
+        &self,
+        name: &str,
+        calldata: &[i64],
+        step_limit: u64,
+        output_slots: u32,
+        l: u64,
+    ) -> (RuntimeCall, Result<(), xqvm::Error>) {
+        let bytes = &self
+            .programs
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .expect("known")
+            .2;
+        let chain_cap = native_run(bytes, calldata, step_limit, output_slots, max_vm_memory());
+        let real_cap = native_run(bytes, calldata, step_limit, output_slots, l);
+        assert!(
+            chain_cap.used <= l && chain_cap.same_as(&real_cap),
+            "{name} {calldata:?} is not a run a chain at a real cap of {l} B makes: \
+             at the chain cap {chain_cap:?}, at {l} B {real_cap:?}"
+        );
+        (
+            self.execute_with_outputs(name, calldata, step_limit, output_slots),
+            chain_cap.result,
+        )
+    }
+
+    /// [`Chain::legal_call`] for a clone holder: a run whose last instruction
+    /// is the type-confused `EQUALITY`/`ATLEASTW` on `model`, made to fault
+    /// after its two clones. The whole run cannot be compared across caps --
+    /// the opcode's growth and expansion charges come after the clones and
+    /// allocate nothing, but one that fails at a real cap of `l` can pass at
+    /// the emulating 1 MiB cap and fault on the step charge or the model type
+    /// instead -- so the check is split at the opcode:
+    /// - the run up to it ([`truncate_at`]) is the same run at both caps,
+    ///   holding at most `l`, so the heap the clones are made into is one a
+    ///   chain at `l` reaches;
+    /// - the whole run faults after the clones at both caps
+    ///   ([`post_clone_code`], non-masking).
+    ///
+    /// Returns the call and its designed fault code at the chain cap.
+    fn legal_clone_call(
+        &self,
+        name: &str,
+        calldata: &[i64],
+        step_limit: u64,
+        output_slots: u32,
+        l: u64,
+        model: u8,
+    ) -> (RuntimeCall, u8) {
+        let bytes = &self
+            .programs
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .expect("known")
+            .2;
+        let op = clone_op_pos(bytes);
+        let prefix = truncate_at(bytes, op);
+        let pre_chain = native_run(&prefix, calldata, step_limit, output_slots, max_vm_memory());
+        let pre_real = native_run(&prefix, calldata, step_limit, output_slots, l);
+        assert!(
+            pre_chain.result.is_ok() && pre_chain.used <= l && pre_chain.same_as(&pre_real),
+            "{name} {calldata:?}: the run up to the clones at pc {op} is not one a chain at a \
+             real cap of {l} B makes: at the chain cap {pre_chain:?}, at {l} B {pre_real:?}"
+        );
+        let real = native_run(bytes, calldata, step_limit, output_slots, l);
+        assert!(
+            is_post_clone(&real.result, model, op),
+            "{name} {calldata:?} at a real cap of {l} B: {:?} is not a fault after the clones \
+             at pc {op}",
+            real.result
+        );
+        let full = native_run(bytes, calldata, step_limit, output_slots, max_vm_memory());
+        let code = post_clone_code(&full.result, model, op, &format!("{name} {calldata:?}"));
+        (
+            self.execute_with_outputs(name, calldata, step_limit, output_slots),
+            code,
+        )
+    }
+
+    /// `call` with its program swapped for `halt`, keeping its calldata,
+    /// output slots and step limit, so the extrinsic encodes to the same
+    /// length. Calls other than `execute` are kept as they are.
+    fn as_halt(&self, call: &RuntimeCall) -> RuntimeCall {
+        match call {
+            RuntimeCall::Xqvm(pallet_xqvm::Call::execute {
+                calldata,
+                output_slots,
+                step_limit,
+                ..
+            }) => pallet_xqvm::Call::<Runtime>::execute {
+                program_hash: self.program("halt"),
+                calldata: calldata.clone(),
+                output_slots: *output_slots,
+                step_limit: *step_limit,
+            }
+            .into(),
+            other => other.clone(),
+        }
+    }
+
+    /// The same-count control for a block of `calls`: the same extrinsics,
+    /// each `execute` turned into a `halt` run ([`Chain::as_halt`]). Returns
+    /// its importer high-water net of the empty block (`empty_import`): the
+    /// block-level share -- decoding, per-extrinsic overhead and what the block
+    /// allocates when it finalizes, including the allocator doubling the 85th
+    /// extrinsic crosses at 256 KiB -- that a Σ measured against an empty
+    /// block also contains.
+    fn control_import(&self, calls: &[RuntimeCall], empty_import: u32) -> u32 {
+        let control: Vec<RuntimeCall> = calls.iter().map(|c| self.as_halt(c)).collect();
+        let supplied = control.len();
+        let (block, applied) = self.author_fast(control);
+        assert_eq!(
+            applied.len(),
+            supplied,
+            "the builder includes every control run"
+        );
+        let (imported, heap) = self.import(&block);
+        assert!(imported.is_ok(), "the control block imports");
+        heap.saturating_sub(empty_import)
     }
 
     fn state(&self) -> TestExternalities {
@@ -1213,34 +1961,21 @@ fn order_sweep(chain: &Chain, l: u64, ms: u64) -> Vec<(String, RuntimeCall, u64)
         let charged = 8 * n * count;
         assert!(charged <= l);
         let steps_needed = ((n + 8) * (count + 2) + 4 * 256 + 1_000).min(ms);
-        out.push((
-            format!("samples/o{order}"),
-            chain.execute("samples", &[n as i64, count as i64, 1], steps_needed),
-            charged,
-        ));
+        let (call, _) =
+            chain.legal_call("samples", &[n as i64, count as i64, 1], steps_needed, 0, l);
+        out.push((format!("samples/o{order}"), call, charged));
         chunk <<= 1;
         order += 1;
     }
-    out.push((
-        "linear".into(),
-        chain.execute("linear", &[(l / 40) as i64], ms),
-        40 * (l / 40),
-    ));
-    out.push((
-        "linear_anchored".into(),
-        chain.execute("linear_anchored", &[(l / 40) as i64], ms),
-        40 * (l / 40),
-    ));
-    out.push((
-        "quad".into(),
-        chain.execute("quad", &[(l / 56) as i64], ms),
-        56 * (l / 56),
-    ));
-    out.push((
-        "vec+equality".into(),
-        chain.execute("vec", &[(l / 32 + 1) as i64, 1], ms),
-        16 * (l / 32 + 1),
-    ));
+    for (name, per) in [("linear", 40), ("linear_anchored", 40), ("quad", 56)] {
+        let (call, _) = chain.legal_call(name, &[(l / per) as i64], ms, 0, l);
+        out.push((name.into(), call, per * (l / per)));
+    }
+    // Non-masking: its designed `MemoryLimitExceeded` must come from the
+    // EQUALITY after the clones, not from the VECPUSH that builds the vec.
+    let (call, r) = chain.legal_call("vec", &[(l / 32 + 1) as i64, 1], ms, 0, l);
+    post_clone_code(&r, 3, clone_op_pos(&prog_vec()), "vec+equality");
+    out.push(("vec+equality".into(), call, 16 * (l / 32 + 1)));
     out
 }
 
@@ -1296,25 +2031,15 @@ fn c_block_order_sweep_at_emulated_caps() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Decode-peak of an adversarial block, measured on a hand-built header.
+// 4. Block residency: valid blocks, imported through finalize (A6h).
 //
-// This block is assembled directly (header with zero state/extrinsics roots),
-// so it is NOT a valid, importable block: `Core_execute_block` rejects it at
-// `final_checks`. That is deliberate and does not weaken the measurement --
-// the SCALE decode of the `LazyBlock` argument (header + every
-// `OpaqueExtrinsic` body) happens before any check runs, so the importer
-// allocates the full decode footprint regardless. The high-water therefore
-// bounds what even an invalid block an attacker gossips makes an importer
-// allocate before it rejects it. It is the block-residency term of the heap
-// budget; it is not a claim that this block imports.
+// Until A6h this section measured hand-built or nonce-repeating blocks that
+// the importer rejects at apply or at `final_checks`. Those never finalize,
+// and missed what `finalize` allocates (the `ExtrinsicData` re-read and the
+// extrinsics-root encoding), several MiB at a full block. Census d now
+// measures blocks the builder admitted, imported through finalize, and keeps
+// a copy of each trapped at the last apply (no finalize) only as a control.
 // ---------------------------------------------------------------------------
-
-/// Round up to the freeing-bump chunk a Vec<u8> of `len` bytes occupies:
-/// next_power_of_two(max(len, 8)) + 8-byte header, clamped at 32 MiB order.
-fn chunk_bytes(len: usize) -> u64 {
-    let n = (len.max(8) as u64).next_power_of_two().min(32 * MIB);
-    n + 8
-}
 
 /// The body length the importer actually holds per extrinsic: `OpaqueExtrinsic`
 /// stores the extrinsic body WITHOUT the outer SCALE compact length prefix
@@ -1328,101 +2053,626 @@ fn opaque_body_len(xt: &UncheckedExtrinsic) -> usize {
         .len()
 }
 
+/// The largest `payload` for which `make(payload)` alone is admitted by the
+/// builder, by bisection over single-extrinsic blocks; `lo` must be admitted
+/// and `hi` refused, so `payload + 1` is refused (QUI-2548: the per-class
+/// `BlockLength` counts the header and digest too, so this is the measured
+/// limit rather than one derived from the constant).
+fn largest_admitted_alone(
+    chain: &Chain,
+    make: &dyn Fn(usize) -> RuntimeCall,
+    mut lo: usize,
+    mut hi: usize,
+) -> usize {
+    let admitted = |p: usize| chain.author_fast(vec![make(p)]).0.extrinsics.len() == 2;
+    assert!(admitted(lo), "bisection: {lo} is admitted");
+    assert!(!admitted(hi), "bisection: {hi} is refused");
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if admitted(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// One item of a block built by [`author_items`]: a call the attacker signs
+/// at its live nonce, or a ready extrinsic (an unsigned `eth_transact`).
+enum Item {
+    Signed(RuntimeCall),
+    Raw(UncheckedExtrinsic),
+}
+
+/// Author a block mixing signed calls and ready extrinsics, as the builder
+/// does: an extrinsic that fails to apply is skipped (claude_reviewer's
+/// `author_items`, A10 R8). Returns the block and each item's apply result.
+fn author_items(chain: &Chain, items: Vec<Item>) -> (Block, Vec<ApplyExtrinsicResult>) {
+    let who = account_id_from_public(&chain.attacker.public());
+    let mut sign_state = chain.state();
+    let mut state = chain.state();
+    chain.call(
+        &mut state,
+        "Core_initialize_block",
+        &chain.header(1).encode(),
+    );
+    let mut xts = vec![Chain::timestamp(1)];
+    let (ts, _) = chain.apply_in_transaction(&mut state, &xts[0], false);
+    assert_eq!(ts, Ok(Ok(())), "timestamp");
+    let mut results = Vec::new();
+    let mut skipped = 0usize;
+    for item in items {
+        let xt = match item {
+            Item::Signed(call) => {
+                let nonce =
+                    state.execute_with(|| frame_system::Pallet::<Runtime>::account_nonce(&who));
+                chain.sign_in(&mut sign_state, call, nonce)
+            }
+            Item::Raw(xt) => xt,
+        };
+        let (r, _) = chain.apply_in_transaction(&mut state, &xt, false);
+        let failed = r.is_err();
+        results.push(r);
+        if failed {
+            skipped += 1;
+            if skipped > MAX_SKIPPED_TRANSACTIONS {
+                break;
+            }
+        } else {
+            xts.push(xt);
+        }
+    }
+    drop(sign_state);
+    let (out, _) = chain.measured(&mut state, "BlockBuilder_finalize_block", &[]);
+    let header = Header::decode(&mut &out.expect("finalize")[..]).expect("header");
+    (
+        Block {
+            header,
+            extrinsics: xts,
+        },
+        results,
+    )
+}
+
+/// An unsigned `eth_transact` carrying `payload`.
+fn eth_bare(payload: Vec<u8>) -> UncheckedExtrinsic {
+    generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+        pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
+    )
+    .into()
+}
+
+/// The signed RLP payload of a legacy transaction from `eth` on `chain`.
+fn eth_payload(
+    chain: &Chain,
+    eth: &pallet_revive::evm::Account,
+    to: Option<sp_core::H160>,
+    input: Vec<u8>,
+    gas: sp_core::U256,
+) -> Vec<u8> {
+    use pallet_revive::evm::{Bytes, TransactionLegacyUnsigned, TransactionUnsigned};
+    let (chain_id, base_fee) = chain.state().execute_with(|| {
+        (
+            <<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get(),
+            pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+        )
+    });
+    let tx = TransactionLegacyUnsigned {
+        chain_id: Some(sp_core::U256::from(chain_id)),
+        gas,
+        gas_price: base_fee,
+        input: Bytes(input),
+        nonce: sp_core::U256::zero(),
+        to,
+        value: sp_core::U256::zero(),
+        ..Default::default()
+    };
+    eth.sign_transaction(TransactionUnsigned::TransactionLegacyUnsigned(tx))
+        .signed_payload()
+}
+
+/// The signed RLP payload of an EIP-1559 transaction from `eth` on `chain`,
+/// carrying `access_list` (part of the signed RLP).
+fn eth_payload_1559(
+    chain: &Chain,
+    eth: &pallet_revive::evm::Account,
+    to: Option<sp_core::H160>,
+    input: Vec<u8>,
+    access_list: pallet_revive::evm::AccessList,
+    gas: sp_core::U256,
+) -> Vec<u8> {
+    use pallet_revive::evm::{Bytes, Transaction1559Unsigned, TransactionUnsigned};
+    let (chain_id, base_fee) = chain.state().execute_with(|| {
+        (
+            <<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get(),
+            pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+        )
+    });
+    let tx = Transaction1559Unsigned {
+        chain_id: sp_core::U256::from(chain_id),
+        gas,
+        gas_price: base_fee,
+        max_fee_per_gas: base_fee,
+        max_priority_fee_per_gas: sp_core::U256::zero(),
+        input: Bytes(input),
+        nonce: sp_core::U256::zero(),
+        to,
+        value: sp_core::U256::zero(),
+        access_list,
+        ..Default::default()
+    };
+    eth.sign_transaction(TransactionUnsigned::Transaction1559Unsigned(tx))
+        .signed_payload()
+}
+
+/// `addresses` entries of `keys` storage keys each.
+fn eth_access_list(addresses: u8, keys: u8) -> pallet_revive::evm::AccessList {
+    (0..addresses)
+        .map(|a| pallet_revive::evm::AccessListEntry {
+            address: sp_core::H160::repeat_byte(a.wrapping_add(1)),
+            storage_keys: (0..keys)
+                .map(|k| H256::repeat_byte(k.wrapping_add(1)))
+                .collect(),
+        })
+        .collect()
+}
+
+/// A call to an account with no code whose payload is exactly `len` bytes.
+fn eth_call_payload_of_len(
+    chain: &Chain,
+    eth: &pallet_revive::evm::Account,
+    len: usize,
+    gas: sp_core::U256,
+) -> Vec<u8> {
+    let to = Some(sp_core::H160::repeat_byte(0x11));
+    let mut input = len - 512;
+    for _ in 0..8 {
+        let p = eth_payload(chain, eth, to, vec![0x5a; input], gas);
+        if p.len() == len {
+            return p;
+        }
+        input = input + len - p.len();
+    }
+    panic!("no input gives a {len}-B payload");
+}
+
+/// The input of the largest instantiate revive accepts at dispatch: a PVM blob
+/// header naming exactly `REVIVE_BLOB_BYTES`, then `REVIVE_CALLDATA_BYTES` of
+/// constructor data.
+fn largest_pvm_instantiate_input() -> Vec<u8> {
+    let blob = REVIVE_BLOB_BYTES as usize;
+    let mut input = vec![0u8; blob + REVIVE_CALLDATA_BYTES as usize];
+    input[..4].copy_from_slice(b"PVM\0");
+    input[5..13].copy_from_slice(&(blob as u64).to_le_bytes());
+    input
+}
+
+/// A10b (QUI-2548 follow-up): an `eth_transact` over
+/// `MAX_ETH_TRANSACT_PAYLOAD` is invalid in every block. The builder's apply
+/// refuses it with `Custom(ETH_TRANSACT_PAYLOAD_TOO_LARGE)` -- the same
+/// `Checkable::check` an importer's `apply_extrinsic` runs -- so it is never
+/// included, and a block carrying it anyway does not import, while the same
+/// block without it does. (The executor reports a Wasm trap without the
+/// runtime's panic message, so the import failure itself is not attributed
+/// by its text.) The payload is not even RLP: the cap is checked before any
+/// decode.
+#[test]
+fn a_block_with_an_oversize_eth_transact_fails_import() {
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    let chain = Chain::new();
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let oversize = eth_bare(vec![0xffu8; cap + 1]);
+    let (block, results) = author_items(&chain, vec![Item::Raw(oversize.clone())]);
+    assert_eq!(
+        block.extrinsics.len(),
+        1,
+        "the builder includes only the timestamp"
+    );
+    assert_eq!(
+        results[0],
+        Err(InvalidTransaction::Custom(ETH_TRANSACT_PAYLOAD_TOO_LARGE).into())
+    );
+    let (without, _) = chain.import(&block);
+    assert!(without.is_ok(), "the block without it imports: {without:?}");
+    let mut carrying = block.clone();
+    carrying.extrinsics.push(oversize);
+    let (imported, _) = chain.import(&carrying);
+    assert!(imported.is_err(), "a block carrying it must not import");
+}
+
+fn set_code_call(p: usize) -> RuntimeCall {
+    frame_system::Call::<Runtime>::set_code { code: vec![0u8; p] }.into()
+}
+
+/// Block residency, measured THROUGH FINALIZE (A6h; claude_reviewer's R8 on
+/// A6c..A6f): what a VALID block -- signed with increasing nonces, admitted by
+/// the builder, imported without a trap -- makes the importer hold. The term
+/// is `VM_BLOCK_RESIDENCY`, and this test asserts the worst shape plus 1 MiB
+/// of margin fits under it.
+///
+/// Why valid blocks: until A6h this test built blocks that repeat a nonce and
+/// trap at apply, so they never finalize. `frame_system::finalize` re-reads
+/// every `ExtrinsicData` entry and `extrinsics_data_root` encodes them as one
+/// `Vec<Vec<u8>>` through a buffer that grows by doubling, so a block that
+/// finalizes holds several MiB more. **A trapping block must never be this
+/// term's worst case;** each shape below keeps a trapped copy (its last two
+/// extrinsics swapped, so the last one's nonce fails at apply) -- trapped at
+/// the last apply (no finalize) -- only as a control, and prints the
+/// difference as the finalize share.
+///
+/// Shapes, all bounded by the builder (length and weight):
+/// - fillers whose opaque body sits at each rounding boundary, from the
+///   minimal remark (the smallest body, the most extrinsics) to bodies just
+///   over each power of two (the worst decode rounding);
+/// - one large remark from just over 2 MiB up to the largest the builder
+///   admits (Normal, 3.5 MiB `BlockLength`), plus fillers at the worst
+///   rounding (the largest decoded call is live while the rest of the block
+///   is resident);
+/// - the Operational class (QUI-2548): one signed `set_code` -- included even
+///   though it fails at dispatch (`BadOrigin`) -- swept across the same 2 MiB
+///   cliffs up to the largest the builder admits (3.75 MiB `BlockLength`),
+///   plus Normal fillers while they still fit.
+///
+/// A block with VM runs is census k's combined block; its high-water is the
+/// real-block check of the whole budget.
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn d_encoded_block_residency_and_largest_extrinsic() {
     use core::mem::size_of;
     let chain = Chain::new();
     println!("size_of::<RuntimeCall>() = {} B", size_of::<RuntimeCall>());
-
-    let max_len = 5usize * 1024 * 1024; // 5 MiB all-class block length bound.
+    let (empty, _) = chain.author(vec![]);
+    let (_, empty_import) = chain.import(&empty);
+    // Oversupply: more than any class admits (Mandatory, inherents only, is the
+    // largest at 5 MiB; Normal 3.5 MiB, Operational 3.75 MiB).
+    let max_len = 5usize * 1024 * 1024;
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: vec![0u8; p],
         }
         .into()
     };
-    // Calibrate payload so the resident OPAQUE BODY is 2^11 + 1 = 2049 B, i.e.
-    // just over a power of two -> each body rounds up to a 4096+8 chunk, the
-    // worst case for decode rounding. (Correction 1: a body of exactly 2048
-    // rounds with zero waste.)
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
-    let filler_payload = (2049usize).saturating_sub(body0);
-    let filler_body = opaque_body_len(&chain.sign(remark(filler_payload), 1));
-    let per_wire = chain.sign(remark(filler_payload), 1).encode().len();
-    println!(
-        "empty-remark body {body0} B; padded to body {filler_body} B (wire {per_wire} B); each opaque chunk {} B",
-        chunk_bytes(filler_body)
-    );
-    let count = max_len / per_wire;
+    let payload_for = |body: usize| body.saturating_sub(body0);
+    println!("empty-remark opaque body {body0} B");
 
-    // Case (a): a block of padded fillers at the worst-rounding body. Decode
-    // residency does not need distinct signatures -- `Core_execute_block`
-    // decodes the whole `Vec<OpaqueExtrinsic>` argument before apply -- so
-    // replicate one signed filler and read the peak; apply then traps on the
-    // repeated nonce, after the decode peak is realised.
-    let one = chain.sign(remark(filler_payload), 1);
-    let mut xts = vec![Chain::timestamp(1)];
-    xts.extend(std::iter::repeat(one).take(count));
-    let block_a = Block {
-        header: chain.header(1),
-        extrinsics: xts,
-    };
-    let (empty, _) = chain.author(vec![]);
-    let (_, empty_import) = chain.import(&empty);
-    let (_, heap_a) = chain.import(&block_a);
-    let model_a = chunk_bytes(block_a.encode().len())
-        + block_a
-            .extrinsics
+    // One shape: author it through the builder, check the head (`head` calls
+    // that must all be included, in order) made it, import it valid, then the
+    // trapped control. Returns the valid import's net high-water.
+    let mut worst = (0u32, String::new());
+    // `head_fails_at_dispatch`: the first call is a signed `set_code`,
+    // included but failing at dispatch (`BadOrigin`), which is the point.
+    let mut measure = |label: String,
+                       calls: Vec<RuntimeCall>,
+                       head: usize,
+                       head_fails_at_dispatch: bool| {
+        let supplied = calls.len();
+        let (block, applied) = chain.author_fast(calls.clone());
+        let included: Vec<RuntimeCall> = block.extrinsics[1..]
             .iter()
-            .map(|xt| chunk_bytes(opaque_body_len(xt)))
-            .sum::<u64>();
+            .map(|xt| xt.0.function.clone())
+            .collect();
+        assert!(
+            included.len() >= head && included[..head] == calls[..head],
+            "{label}: the leading {head} call(s) must be included"
+        );
+        assert!(
+            applied.iter().enumerate().all(|(i, r)| match r {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => head_fails_at_dispatch && i == 0,
+                Err(_) => false,
+            }),
+            "{label}: every included extrinsic applies"
+        );
+        let (ok, heap) = chain.import(&block);
+        assert!(ok.is_ok(), "{label}: the valid block imports: {ok:?}");
+        let net = heap.saturating_sub(empty_import);
+        // The trapped control needs a filler to swap; a block holding only the
+        // big extrinsic has none.
+        let control = if block.extrinsics.len() >= 3 {
+            let mut trapped = block.clone();
+            let n = trapped.extrinsics.len();
+            trapped.extrinsics.swap(n - 2, n - 1);
+            let (tok, theap) = chain.import(&trapped);
+            assert!(tok.is_err(), "{label}: the control traps at apply");
+            format!(
+                "trapped at the last apply (no finalize) {:.3} MiB | finalize share {:.3} MiB",
+                mib(theap.saturating_sub(empty_import)),
+                mib(heap.saturating_sub(theap)),
+            )
+        } else {
+            "no filler to trap (control n/a)".to_string()
+        };
+        println!(
+            "(d) {label}: supplied {supplied}, included {}, encoded {:.3} MiB | VALID net {:.3} MiB \
+             | {control}",
+            applied.len(),
+            block.encode().len() as f64 / MIB as f64,
+            mib(net),
+        );
+        if net > worst.0 {
+            worst = (net, label);
+        }
+    };
+
+    // Fillers at each rounding boundary: the minimal remark, then bodies of
+    // exactly a power of two and just over it.
+    let mut bodies = vec![body0, 2048, 2049];
+    let mut p2 = 4096usize;
+    while p2 <= MIB as usize {
+        bodies.push(p2 + 1);
+        p2 <<= 2;
+    }
+    for body in bodies {
+        let wire = chain.sign(remark(payload_for(body)), 1).encode().len();
+        let count = max_len / wire + 16;
+        measure(
+            format!("fillers body {body} B"),
+            (0..count).map(|_| remark(payload_for(body))).collect(),
+            1,
+            false,
+        );
+    }
+    // One large remark plus fillers at the worst rounding. The builder admits
+    // a remark up to the Normal class's share of the block length; the
+    // largest admitted is measured, and a larger one must be refused.
+    let filler = payload_for(2049);
+    let filler_wire = chain.sign(remark(filler), 1).encode().len();
+    let mut largest_admitted = 0usize;
+    let largest_remark = largest_admitted_alone(
+        &chain,
+        &remark,
+        MIB as usize,
+        quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as usize,
+    );
     println!(
-        "(a) {count} fillers: encoded block {:.3} MiB; importer peak {:.3} MiB (net {:.3}); analytic {:.3} MiB [input chunk + Σ body chunks]",
-        block_a.encode().len() as f64 / MIB as f64,
-        mib(heap_a),
-        mib(heap_a.saturating_sub(empty_import)),
-        model_a as f64 / MIB as f64,
+        "(d) largest admitted Normal remark: payload {largest_remark} B, body {} B \
+         (Normal BlockLength {} B)",
+        body0 + largest_remark,
+        quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH
+    );
+    // Remark payloads across the two cliffs at the 2 MiB order (the opaque
+    // body is the payload plus `body0`): just below 2 MiB; just over it, where
+    // the first payload copies reach the 4 MiB order; 2 MiB + 768 B, where
+    // the rest do (the measured worst, a plateau to about 2 MiB + 1.2 KiB);
+    // then larger remarks, with fewer fillers, up to the largest admitted.
+    for big_body in [
+        body0 + 2 * MIB as usize - 1,
+        body0 + 2 * MIB as usize + 1,
+        body0 + 2 * MIB as usize + 512,
+        body0 + 2 * MIB as usize + 768,
+        body0 + 2 * MIB as usize + 1024,
+        2 * MIB as usize + 64 * KIB as usize + 1,
+        3 * MIB as usize,
+        3 * MIB as usize + 448 * KIB as usize,
+        body0 + largest_remark,
+    ] {
+        let big = remark(payload_for(big_body));
+        let (probe, _) = chain.author_fast(vec![big.clone()]);
+        if probe.extrinsics.len() < 2 {
+            println!("(d) a {big_body} B remark is not admitted by the builder");
+            continue;
+        }
+        largest_admitted = largest_admitted.max(big_body);
+        let mut calls = vec![big];
+        calls.extend((0..max_len / filler_wire + 16).map(|_| remark(filler)));
+        measure(
+            format!("remark {big_body} B + 2049-B fillers"),
+            calls,
+            1,
+            false,
+        );
+    }
+    assert!(
+        largest_admitted >= 2 * MIB as usize,
+        "a >2 MiB remark must be measured"
+    );
+    assert_eq!(
+        largest_admitted,
+        body0 + largest_remark,
+        "the largest admitted Normal remark is measured"
     );
 
-    // Case (b): one large remark (body just over 2 MiB) applied with a FRESH
-    // nonce, plus padded fillers to the length cap. The big call is applied
-    // first, so its decoded Vec is live while every opaque body is resident:
-    // the largest decoded extrinsic is ADDITIVE to the block residency.
-    let big_payload = (2 * MIB as usize + 1).saturating_sub(body0);
-    let big = chain.sign(remark(big_payload), 0); // fresh nonce 0, applies
-    let big_body = opaque_body_len(&big);
-    let big_wire = big.encode().len();
-    let rest = (max_len - big_wire) / per_wire;
-    let filler1 = chain.sign(remark(filler_payload), 1); // applies once, then dups
-    let mut xts_b = vec![Chain::timestamp(1), big];
-    xts_b.extend(std::iter::repeat(filler1).take(rest));
-    let block_b = Block {
-        header: chain.header(1),
-        extrinsics: xts_b,
-    };
-    let (_, heap_b) = chain.import(&block_b);
-    let model_b = chunk_bytes(block_b.encode().len())
-        + block_b
-            .extrinsics
-            .iter()
-            .map(|xt| chunk_bytes(opaque_body_len(xt)))
-            .sum::<u64>()
-        + chunk_bytes(big_body); // + the large call's decoded Vec during its dispatch
-    println!(
-        "(b) big body {:.3} MiB + {rest} fillers: encoded block {:.3} MiB; importer peak {:.3} MiB (net {:.3}); analytic {:.3} MiB [input + Σ bodies + largest decoded call]",
-        big_body as f64 / MIB as f64,
-        block_b.encode().len() as f64 / MIB as f64,
-        mib(heap_b),
-        mib(heap_b.saturating_sub(empty_import)),
-        model_b as f64 / MIB as f64,
+    // Operational (QUI-2548): a signed `set_code`, included though it fails at
+    // dispatch, across the same cliffs and up to the largest admitted; Normal
+    // fillers follow while the block is under the Normal limit.
+    let sc_body0 = opaque_body_len(&chain.sign(set_code_call(0), 0));
+    let largest_sc = largest_admitted_alone(
+        &chain,
+        &set_code_call,
+        MIB as usize,
+        quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize,
     );
-    let residency = heap_a.max(heap_b).saturating_sub(empty_import);
     println!(
-        "RESIDENCY BOUND = max(measured, analytic) = {:.3} MiB (measured net {:.3}, analytic {:.3})",
-        (model_a.max(model_b) as f64 / MIB as f64).max(mib(residency) as f64),
-        mib(residency),
-        model_a.max(model_b) as f64 / MIB as f64,
+        "(d) largest admitted signed set_code: payload {largest_sc} B, body {} B \
+         (Operational BlockLength {} B)",
+        sc_body0 + largest_sc,
+        quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH
+    );
+    let mut sc_measured = 0usize;
+    for sc_body in [
+        sc_body0 + 2 * MIB as usize - 1,
+        sc_body0 + 2 * MIB as usize + 1,
+        sc_body0 + 2 * MIB as usize + 512,
+        sc_body0 + 2 * MIB as usize + 768,
+        sc_body0 + 2 * MIB as usize + 1024,
+        2 * MIB as usize + 64 * KIB as usize + 1,
+        3 * MIB as usize,
+        3 * MIB as usize + 448 * KIB as usize,
+        3 * MIB as usize + 640 * KIB as usize,
+        sc_body0 + largest_sc,
+    ] {
+        let p = sc_body - sc_body0;
+        assert!(
+            p <= largest_sc,
+            "{sc_body} B is within the Operational limit"
+        );
+        let mut calls = vec![set_code_call(p)];
+        calls.extend((0..max_len / filler_wire + 16).map(|_| remark(filler)));
+        measure(
+            format!("signed set_code {sc_body} B (Operational) + 2049-B fillers"),
+            calls,
+            1,
+            true,
+        );
+        sc_measured = sc_measured.max(sc_body);
+    }
+    assert_eq!(
+        sc_measured,
+        sc_body0 + largest_sc,
+        "the largest admitted signed set_code is measured"
+    );
+
+    // A10b: the `eth_transact` family, up to `MAX_ETH_TRANSACT_PAYLOAD`, valid
+    // through finalize, each with the same fillers as a remark of the same
+    // opaque body (measured above through `measure`, the control). Calls go
+    // to an account with no code (the input is not read, so it dispatches).
+    // The largest instantiates -- legacy, and EIP-1559 with an access list
+    // filling the rest of the cap (A10c) -- are reverted under A9 (refused by
+    // origin; `with_ethereum_context` returns `Ok` with a revert), not deployed,
+    // and included. The remark family must stay the worst.
+    let eth = pallet_revive::evm::Account::default();
+    let fund: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
+        dest: Address::Id(eth.substrate_account()),
+        value: 10_000 * UNIT,
+    }
+    .into();
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let admitted = |payload: Vec<u8>| {
+        let (_, results) = author_items(
+            &chain,
+            vec![Item::Signed(fund.clone()), Item::Raw(eth_bare(payload))],
+        );
+        matches!(results.get(1), Some(Ok(_)))
+    };
+    let gas = [
+        100_000_000u64,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+    ]
+    .into_iter()
+    .map(sp_core::U256::from)
+    .find(|&gas| admitted(eth_call_payload_of_len(&chain, &eth, cap, gas)))
+    .expect("some gas limit admits a payload at the cap");
+    let mut shapes: Vec<(String, Vec<u8>)> =
+        [256 * KIB as usize, 512 * KIB as usize, MIB as usize, cap]
+            .into_iter()
+            .map(|len| {
+                (
+                    format!("call payload {len} B"),
+                    eth_call_payload_of_len(&chain, &eth, len, gas),
+                )
+            })
+            .collect();
+    let instantiate = eth_payload(&chain, &eth, None, largest_pvm_instantiate_input(), gas);
+    assert!(
+        instantiate.len() <= cap,
+        "the largest instantiate fits the cap"
+    );
+    shapes.push((
+        format!(
+            "largest PVM instantiate (legacy; reverted under A9, not deployed), payload {} B",
+            instantiate.len()
+        ),
+        instantiate,
+    ));
+    // The largest instantiate with the largest access list that still fits.
+    let typed = (1..=255u8)
+        .rev()
+        .map(|keys| {
+            eth_payload_1559(
+                &chain,
+                &eth,
+                None,
+                largest_pvm_instantiate_input(),
+                eth_access_list(40, keys),
+                gas,
+            )
+        })
+        .find(|payload| payload.len() <= cap)
+        .expect("some access list fits");
+    shapes.push((
+        format!(
+            "largest PVM instantiate (EIP-1559, access list to the cap; reverted under A9, not \
+             deployed), payload {} B",
+            typed.len()
+        ),
+        typed,
+    ));
+    let mut eth_worst = (0u32, String::new());
+    for (label, payload) in shapes {
+        let xt = eth_bare(payload);
+        let body = opaque_body_len(&xt);
+        let mut items = vec![Item::Signed(fund.clone()), Item::Raw(xt.clone())];
+        items.extend((0..max_len / filler_wire + 16).map(|_| Item::Signed(remark(filler))));
+        let (block, results) = author_items(&chain, items);
+        assert!(
+            matches!(results.get(1), Some(Ok(_)))
+                && block.extrinsics.get(2).map(Encode::encode) == Some(xt.encode()),
+            "(d) eth_transact {label}: included"
+        );
+        let (ok, heap) = chain.import(&block);
+        assert!(
+            ok.is_ok(),
+            "(d) eth_transact {label}: the valid block imports: {ok:?}"
+        );
+        let net = heap.saturating_sub(empty_import);
+        println!(
+            "(d) eth_transact {label}: body {body} B, dispatch {:?}, included {}, encoded {:.3} MiB \
+             | VALID net {:.3} MiB",
+            results[1],
+            block.extrinsics.len() - 1,
+            block.encode().len() as f64 / MIB as f64,
+            mib(net),
+        );
+        if net > eth_worst.0 {
+            eth_worst = (net, label.clone());
+        }
+        let mut control = vec![remark(body.saturating_sub(body0))];
+        control.extend((0..max_len / filler_wire + 16).map(|_| remark(filler)));
+        measure(
+            format!("remark {body} B (control for eth_transact {label}) + 2049-B fillers"),
+            control,
+            1,
+            false,
+        );
+    }
+
+    let (worst_net, worst_label) = worst;
+    println!(
+        "(d) eth_transact worst {:.3} MiB ({}); remark family worst {:.3} MiB",
+        mib(eth_worst.0),
+        eth_worst.1,
+        mib(worst_net)
+    );
+    assert!(
+        eth_worst.0 < worst_net,
+        "an eth_transact shape ({}) holds {:.3} MiB, not below the remark family's {:.3} MiB",
+        eth_worst.1,
+        mib(eth_worst.0),
+        mib(worst_net)
+    );
+    assert!(
+        mib(eth_worst.0) <= 62.0,
+        "an eth_transact shape holds {:.3} MiB, above 62 MiB -- report before committing",
+        mib(eth_worst.0)
+    );
+    let pinned = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY;
+    println!(
+        "RESIDENCY (valid blocks, through finalize): worst {:.3} MiB ({worst_label}); \
+         largest admitted remark {largest_admitted} B, signed set_code {sc_measured} B; \
+         pinned VM_BLOCK_RESIDENCY {:.1} MiB",
+        mib(worst_net),
+        pinned as f64 / MIB as f64,
+    );
+    assert!(
+        u64::from(worst_net) + MIB <= pinned,
+        "the worst valid block, {:.3} MiB ({worst_label}), plus 1 MiB of margin exceeds \
+         VM_BLOCK_RESIDENCY ({:.1} MiB) -- re-pin it",
+        mib(worst_net),
+        pinned as f64 / MIB as f64,
     );
 }
 
@@ -1459,7 +2709,7 @@ fn xquad_conformance_fixture() -> std::path::PathBuf {
     std::path::Path::new(manifest)
         .parent()
         .expect("xqvm crate dir")
-        .join("tests/fixtures/kimi-spine-control.bin")
+        .join("tests/fixtures/work-guard-spine.bin")
 }
 
 #[test]
@@ -1470,16 +2720,19 @@ fn e_largest_legitimate_run() {
 
     // --- Synthetic model-building run ---
     // This is a generated workload, not a conformance vector. The checked-in
-    // `kimi-spine-control.bin` is a raw control-flow STRESS stream (no XQBC
-    // header; wrapping it fails verification with StackDepthMismatch), not a
-    // runnable program -- decoding it as XQBC panics on BadMagic. So the
+    // `work-guard-spine.bin` (xqvm 0.6.0's name for the former
+    // `kimi-spine-control.bin`, same sha256 3ffb4e71...) is a raw control-flow
+    // STRESS stream (no XQBC header; wrapped, both the full checker and the
+    // structural gate refuse it with JumpAcrossLoopBoundary), not a runnable
+    // program -- decoding it as XQBC panics on BadMagic. So the
     // synthetic run is the seeded `linear` program, which builds an
     // n-variable model and sets n linear coefficients: it verifies, is
     // canonical, and runs to completion on chain.
     let synthetic = prog_linear();
     assert!(
-        xqvm::verifier::verify(&xqvm::Program::decode(&synthetic).expect("linear decodes")).is_ok(),
-        "the synthetic program must verify"
+        pallet_xqvm::structural_gate(&xqvm::Program::decode(&synthetic).expect("linear decodes"))
+            .is_ok(),
+        "the synthetic program must pass the structural gate"
     );
     let n: i64 = 4096;
     let (_, applied) = chain.author(vec![chain.execute("linear", &[n], ms)]);
@@ -1495,9 +2748,9 @@ fn e_largest_legitimate_run() {
         mib(applied[0].1),
     );
 
-    // Fixture guard: the checked-in kimi-spine-control.bin must be present (fail
+    // Fixture guard: the checked-in work-guard-spine.bin must be present (fail
     // loud if missing) and is the control-flow stress vector it claims to be --
-    // raw code the verifier rejects when wrapped, never a runnable program.
+    // raw code the structural gate refuses when wrapped, never a runnable program.
     let fixture = xquad_conformance_fixture();
     let fixture_bytes = std::fs::read(&fixture)
         .unwrap_or_else(|e| panic!("conformance fixture {} unreadable: {e}", fixture.display()));
@@ -1505,10 +2758,13 @@ fn e_largest_legitimate_run() {
         !fixture_bytes.is_empty(),
         "conformance fixture must be non-empty"
     );
-    assert!(
-        xqvm::verifier::verify(&xqvm::Program::new(fixture_bytes)).is_err(),
-        "kimi-spine-control.bin is a control-flow stress stream: wrapping it must be \
-         rejected by the verifier, not run as a program"
+    assert_eq!(
+        pallet_xqvm::structural_gate(&xqvm::Program::new(fixture_bytes))
+            .err()
+            .map(|e| e.variant_name()),
+        Some("JumpAcrossLoopBoundary"),
+        "work-guard-spine.bin is a control-flow stress stream: wrapping it must be \
+         refused by the structural gate, not run as a program"
     );
 
     // --- Largest legitimate mempool transform, through the REAL transform path ---
@@ -1636,8 +2892,8 @@ fn i_worst_case_fixed_run() {
         );
         assert_eq!(program.encode(), bytes, "{name}: canonical");
         assert!(
-            xqvm::verifier::verify(&program).is_ok(),
-            "{name}: the verifier admits it"
+            pallet_xqvm::structural_gate(&program).is_ok(),
+            "{name}: the structural gate admits it"
         );
         let shape = pallet_xqvm::ControlFlowShape::of(program.code());
         assert!(
@@ -1713,6 +2969,46 @@ fn i_worst_case_fixed_run() {
             mib(net),
         );
     }
+    // Holders (i) and (ii), R9 §A (QUI-2516): programs the full checker refused
+    // and the structural gate stores. (i) holds every class at its maximum at
+    // once and then faults StackOverflow; (ii) fills the stack from a 3-byte
+    // loop body. Both count toward the fixed-run worst case, and (i) is
+    // printed against the completed `fixed_worst_jumps` run: a fault must not
+    // raise the high-water mark.
+    let completed = worst;
+    for (name, bytes, calldata, outputs, expect) in [
+        (
+            "fault_at_peak",
+            prog_fault_at_peak(),
+            calldata.clone(),
+            MaxOutputSlots::get(),
+            Some(STACK_OVERFLOW_FAULT),
+        ),
+        ("stack_loop", prog_stack_loop(), Vec::new(), 0, None),
+    ] {
+        let program = xqvm::Program::decode(&bytes).expect("decodes");
+        assert_eq!(program.encode(), bytes, "{name}: canonical");
+        assert!(
+            pallet_xqvm::structural_gate(&program).is_ok(),
+            "{name}: the structural gate admits it"
+        );
+        let (block, applied) = chain.author(vec![
+            chain.execute_with_outputs(name, &calldata, ms, outputs)
+        ]);
+        assert_designed_outcome(&applied[0].0, expect, &format!("census i {name}"));
+        let (imported, import) = chain.import(&block);
+        assert!(imported.is_ok(), "{name}: block must import: {imported:?}");
+        let net = import.saturating_sub(empty_import);
+        worst = worst.max(net);
+        println!(
+            "fixed_run {name}: {} B program, outcome {}: author {:.3} MiB, import net \
+             {:.3} MiB ({net} B; the completed fixed runs' worst is {completed} B)",
+            bytes.len(),
+            outcome(&applied[0].0),
+            mib(applied[0].1),
+            mib(net),
+        );
+    }
     // The loop-frame pile-ups that set the worst case under xqvm 0.5.0 are no
     // longer storable: 0.6.0's jump-span phase rejects their back-edge
     // (W1-011), so a program stored under 0.6.0 holds at most MaxLoopDepth
@@ -1727,7 +3023,7 @@ fn i_worst_case_fixed_run() {
     ] {
         let program = xqvm::Program::decode(&bytes).expect("decodes");
         assert_eq!(
-            xqvm::verifier::verify(&program)
+            pallet_xqvm::structural_gate(&program)
                 .err()
                 .map(|e| e.variant_name()),
             Some("JumpAcrossLoopBoundary"),
@@ -1757,7 +3053,8 @@ fn i_worst_case_fixed_run() {
 
 /// Σ_orders evidence (W1-002 R8 items 10, 15, 19 and the xqvm 0.6.0 repin):
 /// census g's combined block, with the register, OUTPUT and stack holder runs
-/// added to the mixed sweep, both swept to every reachable order
+/// and the `EQUALITY`/`ATLEASTW` vec-clone runs (holder iii, QUI-2546) added to
+/// the mixed sweep, both swept to every reachable order
 /// (next_pow2(L)). (Under xqvm 0.5.0 it also carried one `ITER` loop-frame
 /// pile-up per order; 0.6.0 makes those unstorable.) At the shipped cap (1 MiB,
 /// a power of two) and, for comparison, at an emulated 768 KiB: a
@@ -1768,6 +3065,12 @@ fn i_worst_case_fixed_run() {
 /// it, which is why the budget test requires power-of-two caps -- and that
 /// every block imports and leaves at least a quarter of the heap free, after
 /// printing every number.
+///
+/// **This test defines the pin**: Σ vs the empty block at the shipped cap must
+/// not exceed `VM_SIGMA_ORDERS_PER_L` (STOP). It also prints the block's
+/// same-count control ([`Chain::control_import`], the block-level share) and Σ
+/// net of it (the VM's share, a lower bound), and STOPs if that net exceeds
+/// the pin at either cap.
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn k_combined_block_with_holders_at_cap() {
@@ -1784,13 +3087,23 @@ fn k_combined_block_with_holders_at_cap() {
         .into()
     };
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
-    let big = remark((2 * MIB as usize + 1).saturating_sub(body0));
+    // The big remark on census d's worst plateau: a payload of 2 MiB + 1 KiB,
+    // past both cliffs where its copies reach the 4 MiB allocator order.
+    let big = remark(2 * MIB as usize + 1024);
     let fillers: Vec<RuntimeCall> = (0..1200)
         .map(|_| remark(2049usize.saturating_sub(body0)))
         .collect();
     // The shipped cap, and 768 KiB (not a power of two, emulated under the
     // compiled cap) for comparison only. Σ is asserted after both are
     // measured, so one run reports every number.
+    // QUI-2548: the largest signed `set_code` admitted alone (Operational,
+    // 3.75 MiB `BlockLength`), the start of the VM-then-set_code search below.
+    let largest_sc_alone = largest_admitted_alone(
+        &chain,
+        &set_code_call,
+        MIB as usize,
+        quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize,
+    );
     let mut sigma = Vec::new();
     let mut low_free = Vec::new();
     for l in [SHIPPED_CAP, 3 * MIB / 4] {
@@ -1810,8 +3123,10 @@ fn k_combined_block_with_holders_at_cap() {
         // (W1-011) a stored program cannot build one.
         let holders = holder_sweep(&chain, l, ms);
         let n_holders = holders.len();
-        vm_calls.extend(holders);
-        expected.extend((0..n_holders).map(|i| (format!("holder run {i}"), None)));
+        for (name, call, expect) in holders {
+            vm_calls.push(call);
+            expected.push((name, expect));
+        }
         let stack_calldata: Vec<i64> = (0..256).collect();
         // Its exact step count, natively, with a margin: a max-step limit
         // would crowd the other runs out of the block by weight.
@@ -1839,6 +3154,7 @@ fn k_combined_block_with_holders_at_cap() {
             256,
         ));
         expected.push(("stack run (fixed_worst_jumps)".into(), None));
+        let control = chain.control_import(&vm_calls, empty_import);
         let (vm_block, vm_applied) = chain.author_fast(vm_calls.clone());
         assert_eq!(vm_applied.len(), vm_calls.len(), "every VM run is included");
         for (r, (name, expect)) in vm_applied.iter().zip(&expected) {
@@ -1852,10 +3168,18 @@ fn k_combined_block_with_holders_at_cap() {
         );
         let vm_net = vm_heap.saturating_sub(empty_import);
         let ratio = f64::from(vm_net) / l as f64;
+        let ctl = f64::from(control) / l as f64;
+        let net_ctl = f64::from(vm_net.saturating_sub(control)) / l as f64;
         println!(
-            "Σ+holders@L={}KiB: {n_sweep} sweep + {n_holders} holder + 1 stack runs, importer net {:.3} MiB = {ratio:.4}·L (pinned {k}), import ok",
+            "Σ+holders@L={}KiB: {n_sweep} sweep + {n_holders} holder + 1 stack runs, importer net {:.3} MiB = {ratio:.4}·L vs empty; same-count control {ctl:.4}·L; net vs control {net_ctl:.4}·L (pinned {k}), import ok",
             l / KIB,
             mib(vm_net),
+        );
+        assert!(
+            net_ctl <= k,
+            "Σ at L={} KiB net of a same-count control (a lower bound) is {net_ctl:.4}·L, over the \
+             pinned {k} -- STOP and report",
+            l / KIB
         );
         sigma.push((l, ratio));
         for (order, calls) in [
@@ -1873,7 +3197,44 @@ fn k_combined_block_with_holders_at_cap() {
             }),
         ] {
             let supplied = calls.len();
-            let (block, applied) = chain.author_fast(calls);
+            let (block, applied) = chain.author_fast(calls.clone());
+            // Full inclusion of what is measured (kimi's R8 on A6c..A6f, with
+            // claude_reviewer's correction). The fillers are oversupplied on
+            // purpose, so `applied.len() == supplied` is false by design. What
+            // must hold: the big remark and every VM run -- the first
+            // `1 + vm_calls.len()` calls in both orders -- are in the block,
+            // in order (the builder includes in supplied order and only skips
+            // rejects), and the fillers reach the block limit. Otherwise a
+            // weight change could shrink the measured block and still pass.
+            let head = 1 + vm_calls.len();
+            let included: Vec<RuntimeCall> = block.extrinsics[1..]
+                .iter()
+                .map(|xt| xt.0.function.clone())
+                .collect();
+            assert!(
+                included.len() > head && included[..head] == calls[..head],
+                "[{order}] L={} KiB: the big remark and every VM run are included",
+                l / KIB
+            );
+            assert!(
+                applied.len() < supplied,
+                "[{order}] L={} KiB: the fillers reach the block limit",
+                l / KIB
+            );
+            // Each VM run's designed outcome in this block, as in the VM-only
+            // block. Extrinsic 0 is the timestamp inherent; `applied[i]` is
+            // extrinsic i + 1.
+            let vm_results = match order {
+                "remark-first" => &applied[1..head],
+                _ => &applied[..head - 1],
+            };
+            for (r, (name, expect)) in vm_results.iter().zip(&expected) {
+                assert_designed_outcome(
+                    r,
+                    *expect,
+                    &format!("census k [{order}] {name} at L={} KiB", l / KIB),
+                );
+            }
             let (imported, heap) = chain.import(&block);
             println!(
                 "COMBINED+HOLDERS@L={}KiB [{order}]: supplied {supplied}, included {}, encoded {:.2} MiB; \
@@ -1894,6 +3255,72 @@ fn k_combined_block_with_holders_at_cap() {
             if mib(heap) > 128.0 * 0.75 {
                 low_free.push((l, order, mib(heap)));
             }
+        }
+        // claude_reviewer's `z_vm_then_setcode` at the new caps (QUI-2548):
+        // every VM run, then the largest signed `set_code` that still fits the
+        // Operational limit (included though it fails at dispatch). At the old
+        // 5 MiB length a 4,196,352-B `set_code` here (the 8 MiB allocator order)
+        // made the block unimportable. The payload is found from the VM
+        // block's encoded length and checked both ways: it is included and
+        // one byte more is not.
+        let vm_len: usize = vm_block.extrinsics[1..]
+            .iter()
+            .map(|xt| xt.encode().len())
+            .sum();
+        let with_sc = |p: usize| {
+            let mut v = vm_calls.clone();
+            v.push(set_code_call(p));
+            chain.author_fast(v)
+        };
+        let sc_included = |block: &Block| {
+            block.extrinsics.len() == vm_calls.len() + 2
+                && matches!(
+                    block.extrinsics.last().map(|xt| &xt.0.function),
+                    Some(RuntimeCall::System(frame_system::Call::set_code { .. }))
+                )
+        };
+        let mut p = largest_sc_alone.saturating_sub(vm_len);
+        let (block, applied) = loop {
+            let (block, applied) = with_sc(p);
+            if sc_included(&block) {
+                break (block, applied);
+            }
+            p -= 1;
+        };
+        assert!(
+            !sc_included(&with_sc(p + 1).0),
+            "L={} KiB: a set_code one byte larger is refused",
+            l / KIB
+        );
+        for (r, (name, expect)) in applied[..vm_calls.len()].iter().zip(&expected) {
+            assert_designed_outcome(
+                r,
+                *expect,
+                &format!("census k [vm-then-set_code] {name} at L={} KiB", l / KIB),
+            );
+        }
+        let (imported, heap) = chain.import(&block);
+        println!(
+            "COMBINED+HOLDERS@L={}KiB [vm-then-set_code]: {} VM runs + a signed set_code of {p} B \
+             (largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
+             encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB \
+             free; import {}",
+            l / KIB,
+            vm_calls.len(),
+            applied.last(),
+            block.encode().len() as f64 / MIB as f64,
+            mib(heap),
+            mib(heap.saturating_sub(empty_import)),
+            (128.0 - mib(heap)) / 128.0 * 100.0,
+            if imported.is_ok() { "IMPORTED" } else { "TRAP" }
+        );
+        assert!(
+            imported.is_ok(),
+            "[vm-then-set_code] L={} KiB block must import: {imported:?}",
+            l / KIB
+        );
+        if mib(heap) > 128.0 * 0.75 {
+            low_free.push((l, "vm-then-set_code", mib(heap)));
         }
     }
     let ratio_of = |cap: u64| {
@@ -1942,14 +3369,15 @@ fn prog_verify_worst(len: usize, blocks: usize, nesting: usize) -> Vec<u8> {
     bytes
 }
 
-/// Non-VM term check (W1-002 R8 item 15): `store_program` decodes AND
-/// verifies, and the verifier's memory grows with basic blocks (the
-/// `MaxProgramBlocks` docs estimate ~17 MiB in Wasm at 2,048). The budget's
-/// non-VM term is sized on `submit_proof` (3.27 MiB, census f). Measures
-/// author and importer heap of one `store_program` at `MaxProgramSize` and
-/// `MaxProgramBlocks`, for the benchmark's nested shape and census i's
-/// programs. Verification runs before the duplicate check, so a program
-/// already seeded at genesis still spends the full verify.
+/// Non-VM term check (W1-002 R8 item 15): `store_program` decodes the program
+/// and runs the structural gate over it (block and depth count, loop nesting,
+/// jump span). Under xqvm's full checker this peaked at 3.76 MiB, because the
+/// checker's CFG grows with basic blocks; the gate measures 1.36 MiB. The
+/// budget's non-VM term is sized on `submit_proof` (3.27 MiB, census f).
+/// Measures author and importer heap of one `store_program` at
+/// `MaxProgramSize` and `MaxProgramBlocks`, for the benchmark's nested shape
+/// and census i's programs. The gate runs before the duplicate check, so a
+/// program already seeded at genesis still spends the full check.
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn l_store_program_verify_peak() {
@@ -1994,11 +3422,33 @@ fn l_store_program_verify_peak() {
 }
 
 /// Σ_orders at emulated caps (W1-002 R8 items 10, 19 and the xqvm 0.6.0
-/// repin): census c's mixed order sweep plus the register and OUTPUT holder
-/// runs, at L' = 256 KiB, 512 KiB and 1 MiB, each within the pinned Σ multiple
-/// (`VM_SIGMA_ORDERS_PER_L`). Up to xqvm 0.5.0 this test measured `ITER`
-/// loop-frame pile-ups (28.65·L' at 256 KiB); 0.6.0's jump-span phase
-/// (W1-011) rejects them at `store_program`, which census i asserts.
+/// repin), a SCALE CHECK: census c's mixed order sweep plus every holder run
+/// ([`holder_sweep`]), at L' = 256 KiB, 512 KiB and 1 MiB. Census k at the
+/// shipped cap is what defines the pin.
+///
+/// Three figures per cap (claude's and the architect's R8 on A6c/A6d):
+/// - Σ vs the empty block. At a small L' this includes allocations that do
+///   not scale with L' -- the fixed run and block-level overhead -- divided
+///   by L'. Its step of about 0.56 MiB (about 2·L') at 256 KiB is a
+///   block-level allocation made when the block finalizes (at 256 KiB the 85th
+///   extrinsic crosses an allocator doubling; the same block trapped at apply
+///   does not show it), not VM growth.
+///   So over the pin it is REPORTED for investigation, not a STOP.
+/// - The same-count control ([`Chain::control_import`]): the block-level share.
+/// - Σ net of that control: the VM's share, a LOWER bound (the VM runs reuse
+///   chunks the control's runs freed). Over the pin it is conclusive: STOP.
+///
+/// Two kinds of STOP, and both are needed: the legality checks
+/// ([`Chain::legal_call`], [`Chain::legal_clone_call`]) are the STOP for a
+/// run's SHAPE -- a run no chain at a real cap of L' makes panics there,
+/// before it is measured -- and the Σ gates above are the STOP for SIZE. The
+/// Σ gates alone do not stop an illegal run: one that adds about 2·L' only
+/// reaches the vs-empty figure, which at most reports; at 512 KiB it passed
+/// outright.
+///
+/// Up to xqvm 0.5.0 this test measured `ITER` loop-frame pile-ups (28.65·L'
+/// at 256 KiB); 0.6.0's jump-span phase (W1-011) rejects them at
+/// `store_program`, which census i asserts.
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn j_sigma_at_emulated_caps() {
@@ -2008,6 +3458,7 @@ fn j_sigma_at_emulated_caps() {
     let (_, empty_import) = chain.import(&empty);
     let k = quip_testnet_runtime::configs::VM_SIGMA_ORDERS_PER_L as f64;
     let mut worst = 0f64;
+    let mut worst_net = 0f64;
     for lp in [256 * KIB, 512 * KIB, MIB] {
         let sweep = order_sweep(&chain, lp, ms);
         // Each run's label and designed outcome, as in census k: a run that
@@ -2020,9 +3471,12 @@ fn j_sigma_at_emulated_caps() {
         let mut calls: Vec<RuntimeCall> = sweep.into_iter().map(|(_, c, _)| c).collect();
         let holders = holder_sweep(&chain, lp, ms);
         let n_holders = holders.len();
-        calls.extend(holders);
-        expected.extend((0..n_holders).map(|i| (format!("holder run {i}"), None)));
+        for (name, call, expect) in holders {
+            calls.push(call);
+            expected.push((name, expect));
+        }
         let supplied = calls.len();
+        let control = chain.control_import(&calls, empty_import);
         let (block, applied) = chain.author(calls);
         assert_eq!(
             applied.len(),
@@ -2044,17 +3498,29 @@ fn j_sigma_at_emulated_caps() {
         );
         let net = heap.saturating_sub(empty_import);
         let ratio = f64::from(net) / lp as f64;
+        let ctl = f64::from(control) / lp as f64;
+        let vm = f64::from(heap.saturating_sub(empty_import).saturating_sub(control)) / lp as f64;
         println!(
             "sweep + {n_holders} holder runs at L'={} KiB: {supplied} xts, \
-             import net {:.3} MiB = {ratio:.2} x L' (pinned Σ multiple {k})",
+             import net {:.3} MiB = {ratio:.2} x L' vs empty; same-count control \
+             {ctl:.2} x L'; net vs control {vm:.2} x L' (pinned Σ multiple {k})",
             lp / KIB,
             mib(net),
         );
+        if ratio > k {
+            println!(
+                "REPORT AND INVESTIGATE: Σ vs empty at L'={} KiB is {ratio:.2} x L' > {k}",
+                lp / KIB
+            );
+        }
         worst = worst.max(ratio);
+        worst_net = worst_net.max(vm);
     }
+    println!("census j worst: {worst:.2} x L' vs empty, {worst_net:.2} x L' net vs control");
     assert!(
-        worst <= k,
-        "the Σ_orders term is exceeded ({worst:.2} x L' > {k}) -- STOP and report"
+        worst_net <= k,
+        "the VM's Σ, net of a same-count control (a lower bound), exceeds the pin \
+         ({worst_net:.2} x L' > {k}) -- STOP and report"
     );
 }
 
@@ -2167,10 +3633,11 @@ fn f_non_vm_baseline_submit_proof() {
 // Combined end-to-end regression (owner/architect required). ONE importer
 // block at the shipped 1 MiB cap carrying, together: the mixed-family order
 // sweep (samples across orders + SETLINE/SETQUAD BTreeMap-node runs +
-// vec+EQUALITY), the ~2 MiB signed remark applied under a fresh nonce, and
+// vec+EQUALITY), the ~2 MiB signed remark (payload 2 MiB + 1 KiB, past the
+// 2 MiB payload cliff) applied under a fresh nonce, and
 // 2,049-byte-body fillers as far as weight/length allow. Asserts the block
 // imports and prints the measured high-water against the pinned budget sum
-// (`vm_importer_budget()`, 70 MiB at the shipped 1 MiB cap).
+// (`vm_importer_budget()`).
 // Also measures the mixed-family Σ at the shipped L directly (not extrapolated).
 // ---------------------------------------------------------------------------
 
@@ -2225,8 +3692,11 @@ fn g_combined_block_imports_at_cap() {
     // no future nonce behind) and finalizes to a true header, so whatever it
     // admits is by definition an authorable block that a correct importer
     // must accept. Contents: the full
-    // shipped-cap mixed-family sweep (all runs), the ~2 MiB-body signed remark
-    // (2^21+1 body, fresh nonce) and 2,049-B-body fillers up to the length cap.
+    // shipped-cap mixed-family sweep (all runs), the ~2 MiB signed remark (fresh
+    // nonce) and 2,049-B-body fillers up to the length cap. The remark's
+    // payload is 2 MiB + 1 KiB, on census d's worst plateau, past both cliffs
+    // where its copies reach the 4 MiB allocator order (A6h); until A8 it was
+    // a 2^21+1 opaque body, whose payload sat about 1.7 KB under the cliff.
     // Authored in both orders so neither the remark nor the sweep is privileged.
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
@@ -2235,7 +3705,7 @@ fn g_combined_block_imports_at_cap() {
         .into()
     };
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
-    let big_payload = (2 * MIB as usize + 1).saturating_sub(body0);
+    let big_payload = 2 * MIB as usize + 1024;
     let filler_payload = (2049usize).saturating_sub(body0);
     // More fillers than any block can hold, so the author fills the block
     // until the builder refuses (weight or length) and stops after its skip

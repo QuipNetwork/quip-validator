@@ -56,6 +56,10 @@ use super::{
 use crate::weights::{BlockExecutionWeight, ExtrinsicBaseWeight};
 
 const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
+/// Block length limits per dispatch class (QUI-2548); see `RuntimeBlockLength`.
+pub const NORMAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 512 * 1024;
+pub const OPERATIONAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 768 * 1024;
+pub const MANDATORY_BLOCK_LENGTH: u32 = 5 * 1024 * 1024;
 const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
 
 parameter_types! {
@@ -82,14 +86,31 @@ parameter_types! {
             .avg_block_initialization(AVERAGE_ON_INITIALIZE_RATIO)
             .build_or_panic()
     };
-    // Replacement for the now-deprecated `BlockLength::max_with_normal_ratio` —
-    // reconstruct the same shape via the builder: max = 5 MiB for all dispatch
-    // classes, but the Normal class is scaled down by `NORMAL_DISPATCH_RATIO`.
+    /// Block length per dispatch class (QUI-2548, owner decision of
+    /// 2026-11-25, `dec_20261125_205850_2d4af7ff`): Normal 3.5 MiB,
+    /// Operational 3.75 MiB, Mandatory 5 MiB. `CheckWeight` admits an
+    /// extrinsic only while the block's total encoded length stays within its
+    /// class's limit, so no signed extrinsic -- Normal, or an Operational one
+    /// such as `set_code` or a council `propose` that is included even when
+    /// its dispatch fails -- carries a payload in the 8 MiB allocator order
+    /// (over 4 MiB), which an importer could not hold next to the VM budget
+    /// (see [`VM_BLOCK_RESIDENCY`]). Operational keeps 0.25 MiB above Normal in
+    /// reserve; Mandatory (inherents only) keeps the previous 5 MiB. A runtime
+    /// upgrade fits with 2.3 MB to spare: it is a 2/3 Foundation motion, and
+    /// the extrinsic carrying the code is a member's Operational
+    /// `Foundation::propose` of `dispatch_as_root(set_code)` (1,589,929 B with
+    /// the 1,588,212-B Wasm when measured).
     pub RuntimeBlockLength: BlockLength = BlockLength::builder()
-        .max_length(5 * 1024 * 1024)
+        .max_length(MANDATORY_BLOCK_LENGTH)
         .modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |len| {
-            *len = NORMAL_DISPATCH_RATIO * (5u32 * 1024 * 1024);
+            *len = NORMAL_BLOCK_LENGTH;
         })
+        .modify_max_length_for_class(
+            frame_support::dispatch::DispatchClass::Operational,
+            |len| {
+                *len = OPERATIONAL_BLOCK_LENGTH;
+            },
+        )
         .build();
     pub const SS58Prefix: u8 = 42;
 }
@@ -385,6 +406,72 @@ parameter_types! {
 
 impl pallet_evm_chain_id::Config for Runtime {}
 
+parameter_types! {
+    /// The account that owns pallet-revive code and deposits deployed through
+    /// Root (QUI-2549), e.g. a council motion via `dispatch_as_root`.
+    ///
+    /// It is the low 20 bytes of `keccak256("quip/revive-root-deployer")`,
+    /// padded with `0xEE`. The `0xEE` padding makes it an "eth-derived"
+    /// account, which pallet-revive treats as mapped
+    /// (`AccountId32Mapper::is_mapped`): a keyless account could not sign
+    /// `map_account`, and revive refuses an unmapped deployer
+    /// (`AccountUnmapped`).
+    ///
+    /// Keyless: this chain's account ids are `Blake2b-256(domain || hybrid
+    /// public key)`, so reaching this id from a key is a 256-bit preimage
+    /// (matching the `0xEE` suffix alone is about 2^96 work); reaching it as
+    /// an Ethereum address, or through `map_account`, is a 160-bit preimage.
+    /// Controlling it would grant spending its balance and `remove_code` of
+    /// code it owns, not deploy rights: those come from Root.
+    ///
+    /// **Governance must fund it before a Root deploy**; unfunded, the deploy
+    /// fails on its storage deposit.
+    pub ReviveRootDeployer: AccountId = {
+        let hash = sp_core::hashing::keccak_256(b"quip/revive-root-deployer");
+        let mut bytes = [0xEE_u8; 32];
+        bytes[..20].copy_from_slice(&hash[12..]);
+        AccountId::new(bytes)
+    };
+}
+
+/// Who may upload or instantiate pallet-revive code (QUI-2549, owner decision
+/// `dec_20261125_185005_b31add86`): Root, owning deposits as
+/// [`ReviveRootDeployer`], or a Foundation member's own signed extrinsic, owning
+/// them itself. Every deploy path reaches this check -- `upload_code`,
+/// `instantiate`, `instantiate_with_code`, `eth_instantiate_with_code` (the
+/// `eth_transact` create path, whose origin becomes the signer),
+/// `eth_substrate_call` and `dispatch_as_fallback_account` (both dispatch their
+/// inner call signed), and the dry-run APIs. Deploy rights are inherited by
+/// anything that can dispatch as a member: a member's `Any`-type proxy, or a
+/// multisig account made a member.
+///
+/// Every contract the Foundation deploys is callable by anyone, and the
+/// budget has no revive term. A contract that forwards caller-supplied data or
+/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
+/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
+/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
+/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
+/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
+/// deployment needs its worst-case memory reviewed against the budget, and a
+/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
+/// deployed.
+///
+/// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
+/// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
+/// only by benchmark-stage (non-shipping) jobs: `benchmark-weights`, the
+/// quantum-pow sweeps and `check-benchmark-preflight.sh`. The shipped Wasm
+/// and the release image build without it, a normal-build test pins the
+/// restriction, and the runtime refuses to compile with both
+/// `runtime-benchmarks` and `on-chain-release-build`.
+#[cfg(not(feature = "runtime-benchmarks"))]
+pub type ReviveDeployOrigin = frame_support::traits::EitherOf<
+    frame_system::EnsureRootWithSuccess<AccountId, ReviveRootDeployer>,
+    frame_system::EnsureSignedBy<crate::FoundationMembership, AccountId>,
+>;
+/// Benchmark builds only: see the non-benchmark definition.
+#[cfg(feature = "runtime-benchmarks")]
+pub type ReviveDeployOrigin = frame_system::EnsureSigned<AccountId>;
+
 impl pallet_revive::Config for Runtime {
     type Time = Timestamp;
     type Balance = Balance;
@@ -403,8 +490,11 @@ impl pallet_revive::Config for Runtime {
     type CodeHashLockupDepositPercent = ReviveCodeHashLockupDepositPercent;
     type AddressMapper = pallet_revive::AccountId32Mapper<Runtime>;
     type AllowEVMBytecode = ConstBool<true>;
-    type UploadOrigin = frame_system::EnsureSigned<AccountId>;
-    type InstantiateOrigin = frame_system::EnsureSigned<AccountId>;
+    // QUI-2549: deployment is restricted to Root and Foundation members; see
+    // `ReviveDeployOrigin` for every path it covers and the one it cannot
+    // (a contract instantiating another contract).
+    type UploadOrigin = ReviveDeployOrigin;
+    type InstantiateOrigin = ReviveDeployOrigin;
     type RuntimeMemory = ConstU32<{ 128 * 1024 * 1024 }>;
     type PVFMemory = ConstU32<{ 512 * 1024 * 1024 }>;
     type ChainId = pallet_evm_chain_id::ChainId<Runtime>;
@@ -456,7 +546,7 @@ parameter_types! {
     /// after every jump, `RANGE`, `ITER` and `NEXT`.
     ///
     /// This bounds the verifier's memory, which the byte limit does not.
-    /// Measured natively, decode plus verify of a pure `TARGET` sled peaks
+    /// Measured natively, decode plus xqvm's full checker on a pure `TARGET` sled peaks
     /// at ~3 KiB per block: 14 MiB at 4,096 blocks and 200 MiB at the
     /// 65,520 blocks a `MaxProgramSize` program can hold. The reference
     /// machine's benchmark run exhausted the 128 MiB runtime heap at about
@@ -465,16 +555,22 @@ parameter_types! {
     /// error anyone can report or pay for.
     ///
     /// 2,048 blocks is ~7 MiB native, ~17 MiB in Wasm by that 2.4x estimate.
-    /// Measured on chain against the pinned verifier, a `store_program` of a
-    /// `MaxProgramSize` program at 2,048 blocks peaks at 3.76 MiB of importer
-    /// heap for each of the three shapes measured, all at `MaxProgramBlocks`
-    /// (census `l_store_program_verify_peak`), inside
-    /// the budget's 4 MiB non-VM term; the extrapolation overstates it. (The
+    /// `store_program` no longer builds that graph: it runs the structural gate
+    /// (`pallet_xqvm::structural_gate`, decode plus the loop-nesting and
+    /// jump-span passes). Measured on chain, a `store_program` of a
+    /// `MaxProgramSize` program at 2,048 blocks peaks at 1.36 MiB of importer
+    /// heap (1.340 MiB for the nested and flat shapes, 1.355 MiB for the jump
+    /// chain; census `l_store_program_verify_peak`), inside the budget's 4 MiB
+    /// non-VM term. Under the full checker it was 3.76 MiB for all three. (The
     /// old "one-eighth of the heap" matched the VM's old 16 MiB cap;
     /// `MaxVmMemory` is now 1 MiB.) It is also far past any real program -- the 196 xquad conformance vectors
     /// at the pinned revision have at most 8 basic blocks (median 1) -- so
     /// the ceiling binds abuse, not use. The bound is priced separately: `store_program` pre-charges
-    /// verification at this many blocks and refunds to the actual count.
+    /// its per-block component -- the structural gate's jump-span searches, one
+    /// per jump, and jumps are bounded by blocks -- at this many blocks and
+    /// reports the weight at the actual count. The reference measurement
+    /// finds no per-block cost beyond the per-byte one, so nothing is refunded
+    /// today.
     pub const MaxProgramBlocks: u32 = 2_048;
     /// Maximum static loop nesting in a stored program.
     ///
@@ -542,10 +638,19 @@ parameter_types! {
     /// small buffers alive -- the 252 free registers and up to 256 `OUTPUT`
     /// clones in every order they fit, including size-2 models whose two
     /// `BTreeMap` leaves take two 256-B chunks for 96 B of charge -- and the
-    /// value and loop stacks at their limits raise it to **19.30·L** (census
-    /// `k`, 19.3038; census `j`'s L' sweep 18.39 / 18.33 / 19.30 at 256 KiB /
-    /// 512 KiB / 1 MiB). That is pinned at **20·L** ([`VM_SIGMA_ORDERS_PER_L`])
-    /// in the budget test below, 0.70·L above the measurement.
+    /// value and loop stacks at their limits raise it to 19.30·L (census `j`'s
+    /// L' sweep 18.39 / 18.33 / 19.30 at 256 KiB / 512 KiB / 1 MiB). Two
+    /// uncharged copies raise it further: `EQUALITY` and `ATLEASTW` clone their
+    /// index and coefficient vecs before any charge or type check (QUI-2546).
+    /// With those clones in every order, a successful `ATLEASTW` with slack
+    /// variables (whose success path makes further uncharged temporaries), and
+    /// single runs that fill one order with several holder families at once
+    /// (samples, OUTPUT clones, `MaxLoopDepth` ITER frames, a vec and its two
+    /// clones), census `k` measures **20.99·L** at the shipped cap. Programs
+    /// the full checker accepts reach the clones too, so this is not a cost of
+    /// the structural gate. The pin is **24·L** ([`VM_SIGMA_ORDERS_PER_L`]),
+    /// with stated headroom; its docs give the measurement, the analytic
+    /// ceiling and the assumptions behind both.
     ///
     /// Two xqvm 0.6.0 changes brought it down from 28.64·L under 0.5.0:
     /// - the jump-span phase (W1-011) rejects at `store_program` a jump that
@@ -561,7 +666,7 @@ parameter_types! {
     /// still requires one: at any other cap the charged sample itself -- just
     /// over half a next_pow2(L) chunk, still <= L -- lands in the order above
     /// L's. Without the ENERGY clone that excess is now small (census `k`:
-    /// 19.3303·L at an emulated 768 KiB against 19.3038 at 1 MiB; 30.24·L
+    /// 21.57·L at an emulated 768 KiB against 20.99 at 1 MiB; 30.24·L
     /// under 0.5.0), but the guard stays until Σ is re-derived for a specific
     /// non-power-of-two cap.
     ///
@@ -589,16 +694,16 @@ parameter_types! {
     /// importer heap a block can be made to hold is:
     ///
     /// ```text
-    ///   Σ_orders(k·L)   order sweep + register/output holders  19.30·L max measured, 20·L pinned
+    ///   Σ_orders(k·L)   order sweep + holders + vec clones     20.99·L measured (k), 24·L pinned
     /// + fixed_run       worst case, L-independent (below)       0.45 MiB
-    /// + block_residency encoded block + largest signed xt       44.0 MiB
-    /// + non_vm_baseline maximal store_program verify            3.8 MiB
+    /// + block_residency valid block through finalize (census d)  62.97 MiB
+    /// + non_vm_baseline maximal submit_proof decode             3.27 MiB
     /// ```
     ///
     /// `fixed_run` is the measured worst case of every per-run allocation the
     /// VM memory meter does not charge (census test `i_worst_case_fixed_run`):
     /// a `MaxProgramSize` (64 KiB) program, loaded and decoded, that the
-    /// `store_program` checks admit; the value stack pushed to its 8,192-entry
+    /// structural gate admits; the value stack pushed to its 8,192-entry
     /// limit; all 256 registers and output slots; `MaxLoopDepth` (32) nested
     /// loops; and a `TARGET`/`JUMP` chain filling the blocks `MaxProgramBlocks`
     /// allows, so decode's jump table and its scan temporaries are at their
@@ -612,57 +717,98 @@ parameter_types! {
     ///
     /// Importer heap net of an empty block, the larger of the two census
     /// programs: 0.453 MiB (474,784 B with the jump chain; 471,944 B without);
-    /// the HALT-only baseline 0.025 MiB.
+    /// the HALT-only baseline 0.025 MiB. Census `i` also runs two programs the
+    /// structural gate admits and the full checker refused: every holder at its
+    /// maximum and then the 8,193rd push (`VmStackOverflow`), 474,784 B, the
+    /// same as the completed run, so a fault does not raise the high-water
+    /// mark; and the stack filled from a 3-byte loop body, 149,464 B.
     ///
-    /// At `L = 1 MiB`, on the measured terms: 19.30 + 0.45 + 44.0 + 3.76 ≈
-    /// 67.5 MiB (47.3 % free). The budget test sums the PINNED terms, and that
-    /// sum is the gate: 20 × 1 + 1 (fixed-run allowance) + 45 + 4 =
-    /// **70 MiB < 128 MiB**, 45.3 % free, above the 25 % floor. 16 MiB (the
+    /// At `L = 1 MiB`, on the measured terms: 20.99 + 0.45 + 62.97 + 3.27 ≈
+    /// 87.7 MiB (31.5 % free). The budget test sums the PINNED terms, and that
+    /// sum is the gate: 24 × 1 + 1 (fixed-run allowance) + 64 + 4 =
+    /// **93 MiB**, 27.3 % free; with the 25 % floor (32 MiB),
+    /// **125 MiB ≤ 128 MiB**, a margin of 3 MiB. For census `k`'s combined
+    /// block, the summed measured terms (84.4) exceed its real high-water
+    /// (75.0), because Σ vs empty and census d both contain the block-level
+    /// share; this is a property of that block, not a bound.
+    ///
+    /// **What the pinned sum bounds.** QUI-2548 is closed by `BlockLength`
+    /// (Normal 3.5 MiB, Operational 3.75 MiB): no admitted extrinsic carries a
+    /// payload past the 4 MiB allocator order, and census d measures the
+    /// Operational class (a signed `set_code`, included though it fails at
+    /// dispatch) up to its limit. An unsigned `eth_transact`, whose decode and
+    /// signer recovery hold further copies of its payload, is capped at
+    /// [`crate::MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it (pool
+    /// validation, block building and import; A10b, A10c), and census d
+    /// measures it up to the cap, under the remark family's 61.97 MiB. The other extrinsic classes are small or already
+    /// in a measured family: Mandatory is the timestamp inherent only;
+    /// unsigned election pages are bounded by `MinerMaxLength` (128 KiB);
+    /// equivocation reports carry fixed-size proofs; signed Normal calls with
+    /// a free-length argument (`set_keys`'s proof, signed election pages) are
+    /// the remark family. So the pinned sum is an upper bound on the importer
+    /// heap for those classes -- VM runs (Σ and the fixed run), the largest
+    /// non-VM dispatch, and the residency of every block the builder admits,
+    /// Normal, Operational and `eth_transact` -- under the structural-gate
+    /// precondition below. It has no revive term: pallet-revive contract
+    /// execution is closed by origin instead (QUI-2549, see
+    /// [`VM_BLOCK_RESIDENCY`]).
+    ///
+    /// 16 MiB (the
     /// original value) put the budget past 128 MiB: five `execute` calls built
     /// a block only its author could import.
     ///
     /// | cap   | Σ measured | Σ pin | pinned sum | free   | 25 % floor | worst real block    |
     /// |-------|------------|-------|------------|--------|------------|---------------------|
-    /// | 1 MiB | 19.30·L    | 20    | 70 MiB     | 45.3 % | passes     | 61.725 MiB, 51.8 %  |
-    /// | 2 MiB | 19.31·L    | 20    | 90 MiB     | 29.7 % | passes     | 76.936 MiB, 39.9 %  |
-    /// | 4 MiB | -          | 20    | 130 MiB    | -      | fails      | -                   |
+    /// | 1 MiB | 20.99·L    | 24    | 93 MiB     | 27.3 % | passes     | 75.012 MiB, 41.4 %  |
+    /// | 2 MiB | 19.31·L *  | 24    | 117 MiB    | 8.6 %  | fails      | 76.936 MiB, 39.9 % †|
+    /// | 4 MiB | -          | 24    | 165 MiB    | -      | fails      | -                   |
     ///
     /// (Under xqvm 0.6.0. The 2 MiB row was MEASURED on a throwaway build with
     /// both caps at 2 MiB, census `k` and `j` at that cap, not extrapolated,
     /// and census `k` re-measured there with the `linear_anchored` run:
     /// Σ 19.3093·L, the budget test passing with Σ 20, and the combined block
-    /// importing at 76.936 MiB high-water. It is kept as evidence for any later
-    /// raise; a different cap needs Σ re-measured there before it is pinned.)
+    /// importing at 76.936 MiB high-water. * That was before the
+    /// `EQUALITY`/`ATLEASTW` clone holders, which 2 MiB was not re-measured
+    /// with. At the Σ pin of 24 and the block-residency term of 64 MiB its
+    /// pinned sum fails the floor (117 + 32 = 149 MiB > 128). † Its real block
+    /// carried a remark below the 2 MiB payload cliff (see
+    /// [`VM_BLOCK_RESIDENCY`]), so it understates. It is kept as evidence for any later raise; a different
+    /// cap needs Σ re-measured there before it is pinned.)
     ///
-    /// PRECONDITION (claude_reviewer's repin R8). The xqvm 0.6.0 terms here --
-    /// the fixed run, Σ and the "at most `MaxLoopDepth` frames" claims -- hold
-    /// only on a chain whose every `Programs` entry passes the xqvm 0.6.0
-    /// verifier: a fresh genesis, or an upgrade after which no stored program
-    /// fails it. The jump-span check runs at `store_program` (and at spec
-    /// registration, below); `execute` and the mempool transform decode and run
-    /// what is stored without re-verifying. pallet-xqvm's test
-    /// `execute_does_not_re_verify_a_stored_program` pins this for `execute`
-    /// only. The mempool registers a spec through `insert_job_spec` →
-    /// `validate_programs`, which re-runs the current verifier, so the
-    /// transform's exposure is a spec registered before an upgrade. A program
-    /// stored before 0.6.0 still piles up loop frames under this runtime:
-    /// 933,504 B of fixed run and about 26.7·L of Σ (measured at 1 MiB with the
-    /// 0.5.0 pile-up runs under this runtime; 28.64·L under 0.5.0), past both
-    /// pins. If such a chain is ever upgraded in place, re-verify or remove the
-    /// stored programs first.
+    /// PRECONDITION (claude_reviewer's repin R8; !132 release blocker 5). The
+    /// terms here -- the fixed run, Σ and the "at most `MaxLoopDepth` frames"
+    /// claims -- hold only on a chain whose every `Programs` entry passes the
+    /// structural gate (`pallet_xqvm::structural_gate`: xqvm 0.6.0's
+    /// loop-nesting and jump-span phases). A fresh genesis satisfies it. The
+    /// gate runs only at `store_program`; `execute` and the mempool transform
+    /// decode and run what is stored without re-checking (pallet-xqvm's test
+    /// `execute_does_not_re_verify_a_stored_program` pins this for `execute`),
+    /// and the mempool's spec registration (`insert_job_spec` →
+    /// `validate_programs`) checks only that each program exists and decodes.
+    /// A program stored before 0.6.0 can still pile up loop frames under this
+    /// runtime: 933,504 B of fixed run and about 26.7·L of Σ (measured at 1 MiB
+    /// with the 0.5.0 pile-up runs under this runtime; 28.64·L under 0.5.0),
+    /// past both pins. If such a chain is ever upgraded in place, run the
+    /// structural gate over the stored programs and remove every one it refuses
+    /// first.
     ///
     /// Why 1 MiB (owner decisions of 2026-11-22). Under xqvm 0.5.0 the cap went
     /// 2 MiB → 1.5 MiB when `ITER` pile-ups raised Σ from 20·L to 29·L, then
     /// 1.5 MiB → 1 MiB when 1.5 MiB, not a power of two, reached the next
     /// allocator order (29.52·L, 30.24·L with every holder class). xqvm 0.6.0
     /// (W1-011, W1-013) removes both effects for programs that pass its
-    /// verifier (the precondition above), and on the table above 2 MiB
-    /// would pass the floor again. The owner kept 1 MiB in favour of margin
-    /// (decision of 2026-11-22, dec_20261122_225113_7840c1d4). The summed upper bound is the gate; a real block is
-    /// only a second check. At 1 MiB that check reads: census `k`, the mixed
-    /// sweep plus the holder runs plus the ~2 MiB remark and fillers,
-    /// 61.725 MiB high-water (51.8 % free); census `g`, without the holders,
-    /// 60.97 MiB.
+    /// structural gate (the precondition above), and at the Σ pin of 20 that
+    /// then applied, 2 MiB would have passed the floor again; at today's pin
+    /// of 24 it does not (table above). The owner kept 1 MiB in favour of margin
+    /// (decision of 2026-11-22, dec_20261122_225113_7840c1d4). The summed
+    /// upper bound is the gate; a real block is only a second check. At 1 MiB
+    /// that check reads: census `k`, the mixed sweep plus the holder runs plus
+    /// the ~2 MiB remark and fillers, 75.012 MiB high-water (41.4 % free) with
+    /// the worst remark on census d's plateau (61.012 MiB, 52.3 % free, with
+    /// the old remark just below the 2 MiB payload cliff); the same VM runs
+    /// plus the largest signed `set_code` that still fits the Operational
+    /// limit (3,718,826 B), 73.746 MiB (42.4 % free); census `g`, without the
+    /// holders and with that old remark, 60.97 MiB.
     ///
     /// Headroom for legitimate work, as measured rather than assumed. No
     /// legitimate on-chain `execute` workload exists today: the live testnet's
@@ -695,8 +841,8 @@ parameter_types! {
     /// bounds allocation only incidentally (a sample costs one step and eight
     /// bytes per element), so it alone would permit an allocation well past the
     /// heap. The pinned budget test below restates each measured term; its Σ term
-    /// is the measured maximum at the shipped power-of-two cap, with every
-    /// holder class, 19.30·L, pinned at 20·L.
+    /// is pinned at 24·L, above census `k`'s 20.99·L at the shipped cap with
+    /// every holder class (see [`VM_SIGMA_ORDERS_PER_L`] for the headroom).
     pub const MaxVmMemory: u64 = 1_048_576;
 
     /// Maximum bytes a single compute-mempool transform run may allocate inside
@@ -874,8 +1020,15 @@ parameter_types! {
         )
         .saturating_mul(u64::from(QuantumMaxSolutions::get()));
     // Registration checks up to two programs; the call charges each bound.
+    // Since QUI-2516 a check is a `Programs` lookup and a decode, nothing
+    // more (`validate_programs`): no static verification, and no store,
+    // hold or event. Priced as pallet-xqvm's `execute` at `MaxProgramSize`
+    // with no output slots -- one `Programs` read and a decode of a maximal
+    // program in its worst per-byte shape, plus a one-step VM run this check
+    // does not make -- a conservative bound. It was `store_program`'s weight,
+    // which also priced the verifier and the storage writes.
     pub QuantumProgramValidationWeight: Weight =
-        pallet_xqvm::SubstrateWeight::<Runtime>::store_program(MaxProgramSize::get(), MaxProgramBlocks::get());
+        pallet_xqvm::SubstrateWeight::<Runtime>::execute(MaxProgramSize::get(), 0);
 }
 
 // QUIP-26: rank-weighted TopN has the smallest tail share. Keep the
@@ -984,8 +1137,8 @@ impl pallet_miner_registry::Config for Runtime {
 /// 1 MiB: covers the measured worst run (474,784 B) plus the mempool's
 /// retained transform (164,520 B). It was 1.25 MiB under xqvm 0.5.0, whose
 /// `ITER` loop-frame pile-up measured 933,504 B; 0.6.0 (W1-011) makes that
-/// unstorable. Holds only while every stored program passes the 0.6.0
-/// verifier: see the precondition in [`MaxVmMemory`]'s docs. No runtime
+/// unstorable. Holds only while every stored program passes the structural
+/// gate: see the precondition in [`MaxVmMemory`]'s docs. No runtime
 /// parameter derives from it.
 #[doc(hidden)]
 pub const VM_FIXED_RUN_ALLOWANCE: u64 = 1_048_576;
@@ -995,9 +1148,13 @@ pub const VM_FIXED_RUN_ALLOWANCE: u64 = 1_048_576;
 /// under xqvm 0.6.0), importer heap net of an empty block. The census
 /// asserts it measures no more than this, and the budget test builds on it.
 ///
+/// Census `i` also measures two programs the structural gate admits and the
+/// full checker refused: every holder at its maximum then a `VmStackOverflow`
+/// (474,784 B, the same), and a stack-filling loop (149,464 B).
+///
 /// Like the allowance, it holds only while every stored program passes the
-/// xqvm 0.6.0 verifier (the precondition in [`MaxVmMemory`]'s docs; `execute`
-/// does not re-verify).
+/// structural gate (the precondition in [`MaxVmMemory`]'s docs; `execute`
+/// does not re-check).
 ///
 /// Raise only with a measured census `i` run; a raise above
 /// `VM_FIXED_RUN_ALLOWANCE - vm_transform_retained_heap()` requires
@@ -1009,31 +1166,195 @@ pub const VM_FIXED_RUN_MEASURED: u64 = 474_784;
 /// cap L, under xqvm 0.6.0. The mixed-family order sweep alone measured
 /// 17.32·L at the shipped 1 MiB (census `c_block_order_sweep_at_emulated_caps`,
 /// with the worst-order `linear_anchored` model); with the register, `OUTPUT`
-/// and stack holders, 19.30·L (census `k`, 19.3038; census
-/// `j_sigma_at_emulated_caps` 19.30 at 1 MiB). Pinned at 20, the ceiling of
-/// the measurement, 0.70·L above it. Under xqvm 0.5.0 the `ITER` loop-frame
-/// pile-ups and the `ENERGY` clone made it 28.64·L, pinned at 29; W1-011 and
-/// W1-013 remove both. Derived for a power-of-two cap, and for a chain whose
-/// every stored program passes the 0.6.0 verifier (the precondition in
-/// [`MaxVmMemory`]'s docs: `execute` and the mempool transform do not
-/// re-verify, so a program stored under 0.5.0 still piles up, about 26.7·L of Σ
-/// measured at 1 MiB with the 0.5.0 pile-up runs under this runtime; 28.64·L
-/// under 0.5.0).
+/// and stack holders, 19.30·L.
+///
+/// **The pin, 24, is empirical with stated headroom, not a tight measured
+/// ceiling.**
+///
+/// Measured (census, `--release`, both runtimes), with every holder class:
+/// register and OUTPUT holders, the stacks, the `EQUALITY`/`ATLEASTW` vec
+/// clones in every order, `ATLEASTW`'s success path with slacks, and single
+/// runs that fill one order with several families at once (`mix_clone`,
+/// `models_mix`, `holders_iter`: samples, OUTPUT clones, `MaxLoopDepth` ITER
+/// frames, a vec and its two clones). Every run is checked natively to be one
+/// a chain at that real cap makes.
+/// - **Census `k`, at the shipped 1 MiB cap, defines the pin: 20.99·L** vs
+///   the empty block (20.9910). Its real combined block, with the worst remark
+///   on census d's plateau, peaks at 75.012 MiB, 41.4 % of the heap free.
+/// - The analytic per-order ceiling (claude_reviewer's R8 on A6c..A6f) is
+///   **20.54·L at 1 MiB** (20.82 / 20.65·L' at 256 / 512 KiB), an upper
+///   bound on the VM's per-order share: it sums, per allocator order, the
+///   most chunks one legal run can hold there (the freeing-bump allocator
+///   never splits, coalesces or moves chunks between orders, so each order
+///   keeps the high-water mark of any run). With the fixed run's share
+///   (0.45 MiB, ≈ 0.45·L) that is ≈ 20.99·L. Census `k` brackets the VM's
+///   share rather than isolating it: 20.99 vs the empty block also counts
+///   block-level allocations, and 19.22 net of the same-count control is a
+///   lower bound. The measurement is consistent with the ceiling; how close
+///   the two figures are is not evidence that either is tight.
+/// - Census `j` is a scale check at emulated caps: 23.59 / 20.53 / 20.99·L'
+///   at 256 KiB / 512 KiB / 1 MiB vs the empty block. At a small L' that
+///   includes allocations that do not scale with L' -- the fixed run and
+///   block-level overhead -- divided by L'. The step of about 0.56 MiB
+///   (about 2·L') at 256 KiB, which any added extrinsic causes, a `halt` run
+///   included, is a block-level allocation made when the block finalizes (at
+///   256 KiB the 85th extrinsic crosses an allocator doubling; the same block
+///   trapped at apply does not show it), not VM growth. Net of a same-count
+///   `halt` control block,
+///   a lower bound on the VM's share, `j` measures 16.99 / 17.16 / 19.26.
+/// - **Gates.** STOP if census `k` at the shipped cap exceeds the pin vs the
+///   empty block, or if any census `j`/`k` figure net of the same-count
+///   control exceeds it (a lower bound, so conclusive). Census `j` vs the
+///   empty block over the pin is reported and investigated, not a STOP.
+///   **Never raise the pin to fit a measurement.**
+/// - The ~3·L between the measured 20.99 and the pin is headroom for holder
+///   shapes nobody has tried: each new shape so far raised the measurement.
+///
+/// The ceiling's assumptions; each is a RE-MEASURE TRIGGER:
+/// 1. every xqvm buffer is at most twice its charge, except `BTreeMap` leaves;
+/// 2. uncharged temporaries: at most two are live per run in any allocator
+///    order above 4 KiB -- the `EQUALITY`/`ATLEAST`/`ATLEASTW` pre-charge
+///    clones (QUI-2546). A successful `ATLEAST`/`ATLEASTW` with slack
+///    variables holds up to five at once (the two clones, the `usize`
+///    indices, the coefficient copy and a reallocation transient), but only
+///    after its expansion charge, 24·N² + 8·N bytes for N = n + slacks, has
+///    passed. So N ≤ √(L/24) (209 at 1 MiB), every such buffer is at most
+///    16·N + 8 bytes, and for L ≤ 1 MiB they land in orders ≤ 4 KiB. The
+///    ceiling counts them as three extra chunks in every such order:
+///    +0.024·L at 1 MiB, +0.048·L' at 256 KiB. Charging or borrowing these
+///    temporaries tightens this; changing the expansion charge re-derives it;
+/// 3. a run's holder slots are 256 registers, 256 OUTPUT slots and
+///    `MaxLoopDepth` (32) ITER frames, so raising `MaxOutputSlots` or
+///    `MaxLoopDepth` requires a re-measure;
+/// 4. no on-chain input can carry a model (the `LVAL` exclusion; the calldata
+///    tripwire test below);
+/// 5. the cap is a power of two (asserted below);
+/// 6. the importer's allocator is the freeing-bump one this model describes
+///    (power-of-two orders, an 8-byte header, no splitting or coalescing); a
+///    polkadot-sdk repin that changes the executor's allocator, or a
+///    runtime-side allocator, invalidates the per-order sum and re-runs the
+///    census.
+///
+/// Any new xqvm opcode or allocation path -- any xqvm repin -- re-runs the
+/// census.
+///
+/// The main uncharged source is `EQUALITY`/`ATLEAST`/`ATLEASTW`'s pre-charge
+/// clones and success-path temporaries (QUI-2546; reachable by programs the
+/// full checker accepts too). Once xqvm charges or borrows them, re-measure
+/// and tighten the pin. The pinned budget at 24 is 93 MiB, 125 MiB with
+/// `MIN_FREE`; the largest pin the 128 MiB heap allows with `MIN_FREE` is 27
+/// (27 + 1 + 64 + 4 + 32), set by the block-residency term.
+///
+/// History: 20 until census covered the clones in every order, then 21, then
+/// 24 with the mixed-family holders and the headroom above (A6). Under xqvm
+/// 0.5.0 the `ITER` loop-frame pile-ups and the `ENERGY` clone made it
+/// 28.64·L, pinned at 29; W1-011 and W1-013 remove
+/// both. Derived for a power-of-two cap, and for a chain whose every stored
+/// program passes the structural gate (the precondition in [`MaxVmMemory`]'s
+/// docs: `execute` and the mempool transform do not re-check, so a program
+/// stored under 0.5.0 still piles up, about 26.7·L of Σ measured at 1 MiB with
+/// the 0.5.0 pile-up runs under this runtime; 28.64·L under 0.5.0).
 #[doc(hidden)]
-pub const VM_SIGMA_ORDERS_PER_L: u64 = 20;
+pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 
-/// Worst-case block residency in the importer heap: the encoded block plus the
-/// largest signed extrinsic and its verification copies, measured 44.0 MiB
-/// (census `d_encoded_block_residency_and_largest_extrinsic`), pinned at 45.
+/// Worst-case block residency in the importer heap: what a VALID block -- one
+/// the builder admits, imported through finalize -- makes the importer hold,
+/// measured **61.971 MiB** at the QUI-2548 block lengths (census
+/// `d_encoded_block_residency_and_largest_extrinsic`, A10; 62.973 MiB under
+/// the previous 5 MiB length, A6h), pinned at **64** (at least 1 MiB above).
+///
+/// Three components, from census d's shapes:
+/// - **Decode and apply of a large extrinsic.** The worst block is one remark
+///   with a payload just over 2 MiB plus fillers. The call is decoded twice --
+///   by `LazyExtrinsic::decode`, then again by `do_apply_extrinsic`'s
+///   re-decode -- and each decode grows two buffers in codec's
+///   `decode_vec_with_len` (claude_reviewer's allocation trace,
+///   `alloc-trace-cliff.log`): one ends at exactly the payload length, the
+///   other doubles from 524,480 B. Step 1: a payload over 2 MiB puts the
+///   exactly sized buffers in the 4 MiB order. Step 2: the doubling buffer's
+///   rung 4 × 524,480 B = 2 MiB + 768 lands in the 8 MiB order; above 4 MiB +
+///   1.5 KiB its next rung lands in the 16 MiB order. The opaque body and the
+///   re-encoded extrinsic already sit in the 4 MiB order. Measured (A10): a
+///   payload of 2 MiB − 1 holds 47.98 MiB; 2 MiB + 1 holds 53.98 (+6.0);
+///   2 MiB + 768 holds 61.97 (+8.0), a plateau to about 2 MiB + 1.2 KiB, then
+///   falling slowly as fewer fillers fit (55.96 MiB at the largest remark the
+///   builder admits). The same block trapped at the last apply (no finalize)
+///   holds 58.97 MiB of the 61.97.
+/// - **The finalize re-read of `ExtrinsicData`.** `frame_system::finalize`
+///   reads every extrinsic's stored bytes back to compute the extrinsics root.
+/// - **The extrinsics-root encoding.** `ordered_root` `encode()`s those bytes
+///   as one `Vec<Vec<u8>>`, through a buffer that starts from codec's
+///   `[T]::size_hint` and grows by doubling; the freed rungs stay in their
+///   orders. With the re-read, finalize adds 3.0 MiB to the worst block and up
+///   to 23.0 MiB to a block of small fillers (27.3–35.0 MiB valid; 7.7–23.0
+///   MiB trapped at the last apply).
+///
+/// Method: census d measures valid blocks only. A block that traps at apply or
+/// at `final_checks` never finalizes and must never be this term's worst
+/// case; census d keeps a copy of each shape trapped at the last apply (no
+/// finalize) as a control. (Until A6h this term was 45 MiB, from a trapped block whose
+/// remark payload sat about 1.7 KB under the 2 MiB cliff.) A cap below 2 MiB
+/// on one extrinsic's payload would remove both steps; that is an owner
+/// decision, and a runtime upgrade carries the Wasm (1,587,318 B today).
+///
+/// **Oversized Operational calls are closed by `BlockLength` (QUI-2548, owner
+/// decision of 2026-11-25).** A signed Operational call -- `set_code`, or a
+/// `Foundation::propose` wrapping any call -- that fails at dispatch is still
+/// included and finalizes. Its payload is now bounded by the Operational limit
+/// (3.75 MiB of block, header included), in the same 4 MiB allocator order as
+/// the Normal class's largest remark, and census d measures the class: a
+/// signed `set_code` swept across the 2 MiB cliffs holds exactly what a remark
+/// of the same body holds, and the largest admitted (body 3,931,989 B) holds
+/// 55.957 MiB. Census k's block of 119 VM runs plus the largest `set_code`
+/// that still fits (3,718,826 B) imports at 73.746 MiB (42.4 % free). Under
+/// the previous 5 MiB length that shape, with a 4,196,352-B `set_code` (the
+/// 8 MiB order), was admitted by the builder and its import failed with
+/// "Allocator ran out of space".
+///
+/// **`eth_transact` is capped before the runtime decodes it (A10b, A10c).** An
+/// unsigned `eth_transact` holds more than a remark of the same body: the
+/// RLP-decoded input, the signer recovery's re-encode, `into_call`'s copy and
+/// the stored encoded transaction. Uncapped, a valid block with one 2 MiB +
+/// 768 B `eth_transact` and fillers held 65.975 MiB (claude_reviewer's A10 R8),
+/// above this term. The runtime now refuses a payload over
+/// [`crate::MAX_ETH_TRANSACT_PAYLOAD`] (1,245,184 B) before decoding it, and
+/// census d measures the family up to the cap with the same fillers: calls of
+/// 256 KiB to the cap hold 36.75–49.25 MiB (1.0–4.0 MiB above a remark of the
+/// same body); the largest PVM instantiate (reverted under A9, not deployed)
+/// holds 49.50 MiB as a legacy transaction and 49.33 MiB as an EIP-1559 one
+/// whose access list fills the rest of the cap.
+///
+/// **pallet-revive contract execution is closed by origin (QUI-2549):** only
+/// Root and Foundation members may upload or instantiate code
+/// ([`ReviveDeployOrigin`]), and a fresh genesis holds no contracts. The
+/// budget has no revive term; the closure rests on measurement: under the
+/// previous 5 MiB length, a block carrying a revive contract's recursion and a
+/// signed `set_code` of 4 MiB or more was admitted by the builder and its
+/// import failed with "Allocator ran out of space" (`eth_transact` is
+/// unmeasured). **Opening deployment requires
+/// a measured revive term plus limits.**
+///
+/// Every contract the Foundation deploys is callable by anyone, and the
+/// budget has no revive term. A contract that forwards caller-supplied data or
+/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
+/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
+/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
+/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
+/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
+/// deployment needs its worst-case memory reviewed against the budget, and a
+/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
+/// deployed.
 #[doc(hidden)]
-pub const VM_BLOCK_RESIDENCY: u64 = 45 * 1024 * 1024;
+pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 
 /// Maximal non-VM dispatch, pinned at 4 MiB. The two largest measured: a
 /// `submit_proof` decoding the full topology meta plus the packed proof,
-/// 3.27 MiB (census `f_non_vm_baseline_submit_proof`); and a `store_program`
-/// decoding and verifying a `MaxProgramSize` program at `MaxProgramBlocks`,
-/// 3.76 MiB (census `l_store_program_verify_peak`, the same for the nested,
-/// flat and jump-chain shapes).
+/// 3.27 MiB (census `f_non_vm_baseline_submit_proof`), now the larger; and a
+/// `store_program` decoding a `MaxProgramSize` program at `MaxProgramBlocks`
+/// and running the structural gate over it, 1.36 MiB (census
+/// `l_store_program_verify_peak`: 1.340 MiB for the nested and flat shapes,
+/// 1.355 MiB for the jump chain). Under the full checker that `store_program`
+/// was 3.76 MiB.
 #[doc(hidden)]
 pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 
@@ -1185,6 +1506,11 @@ mod xqvm_weights {
     /// restated here as the contract the constants must satisfy, and raising a
     /// cap past it fails this test rather than silently permitting an
     /// unimportable block.
+    ///
+    /// The budget covers the Operational class at its `BlockLength` limit
+    /// (QUI-2548, closed by `BlockLength` and measured by census d and k) and
+    /// has no revive term: pallet-revive contract execution is closed by origin
+    /// instead (QUI-2549). See `VM_BLOCK_RESIDENCY`.
     #[test]
     fn vm_memory_budget_stays_under_the_runtime_heap() {
         /// `sc_executor::DEFAULT_HEAP_ALLOC_PAGES`, in bytes: 2048 64 KiB
@@ -1193,12 +1519,15 @@ mod xqvm_weights {
         const RUNTIME_HEAP_BYTES: u64 = 2048 * 64 * 1024; // 128 MiB
 
         // Whole-block VM growth across allocator orders, measured as a ratio of
-        // the per-run cap L, under xqvm 0.6.0: the mixed-family order sweep
-        // and the register, OUTPUT and stack holders reached 19.30 x L at the
-        // shipped 1 MiB (census k; the sweep alone 17.32), pinned at 20 -- for
-        // power-of-two caps, asserted below. Rounding and the uncharged
-        // EQUALITY clones are folded in; LVAL is excluded by the calldata
-        // invariant (see `on_chain_calldata_cannot_carry_a_model`).
+        // the per-run cap L, under xqvm 0.6.0: the mixed-family order sweep,
+        // the register, OUTPUT and stack holders, the EQUALITY/ATLEASTW clone
+        // and success-path holders and the mixed-family holders reached
+        // 20.99 x L at the shipped 1 MiB (census k, which defines the pin; the
+        // sweep alone 17.32), pinned at 24 with stated headroom (see
+        // VM_SIGMA_ORDERS_PER_L) -- for power-of-two caps, asserted below.
+        // Rounding and the uncharged EQUALITY/ATLEASTW clones (QUI-2546) are
+        // folded in; LVAL is excluded by the calldata invariant (see
+        // `on_chain_calldata_cannot_carry_a_model`).
         const SIGMA_ORDERS_PER_L: u64 = VM_SIGMA_ORDERS_PER_L;
         // L-independent fixed per-run overhead: every allocation the VM memory
         // meter does not charge, at its worst case -- a maximal program loaded
@@ -1223,16 +1552,16 @@ mod xqvm_weights {
              {FIXED_RUN_MEASURED} B (worst case) exceeds the {FIXED_RUN} B fixed-run term; give the \
              retained Vec its own budget line",
         );
-        // Worst-case decoded block the importer holds in the same heap: the
-        // encoded block plus the largest single signed extrinsic and its
-        // verification copies -- measured 44.0 MiB (test
-        // `d_encoded_block_residency_and_largest_extrinsic`, case (b)).
+        // Worst-case block the importer holds in the same heap: a valid block
+        // imported through finalize, its largest extrinsic's payload just over
+        // 2 MiB -- measured 62.973 MiB (census
+        // `d_encoded_block_residency_and_largest_extrinsic`, A6h).
         const BLOCK_RESIDENCY: u64 = VM_BLOCK_RESIDENCY;
-        // Maximal non-VM dispatch: `store_program` verifying a 64 KiB,
-        // 2,048-block program, measured 3.76 MiB (census
-        // `l_store_program_verify_peak`); a `submit_proof` decoding the full
+        // Maximal non-VM dispatch: a `submit_proof` decoding the full
         // topology meta plus the packed proof, 3.27 MiB (census
-        // `f_non_vm_baseline_submit_proof`).
+        // `f_non_vm_baseline_submit_proof`); `store_program` running the
+        // structural gate over a 64 KiB, 2,048-block program, 1.36 MiB (census
+        // `l_store_program_verify_peak`; 3.76 MiB under the full checker).
         const NON_VM_BASELINE: u64 = VM_NON_VM_BASELINE;
         // Keep at least a quarter of the heap free (owner/architect gate).
         const MIN_FREE: u64 = RUNTIME_HEAP_BYTES / 4; // 32 MiB
@@ -1253,7 +1582,7 @@ mod xqvm_weights {
         // next_pow2(L) chunk, still <= L -- lands in the order above L's.
         // Under xqvm 0.5.0 its uncharged ENERGY clone doubled it there
         // (30.24·L at an emulated 768 KiB); 0.6.0 (W1-013) removes the clone,
-        // and the excess is now small (19.3303·L against 19.3038 at 1 MiB),
+        // and the excess is now small (20.17·L against 19.44 at 1 MiB),
         // but the guard stays until Σ is re-derived for such a cap. The guard itself rests on an
         // assumption about xqvm: every buffer it allocates is no larger than
         // its own charge, or than a charged source it copies, and is aligned
@@ -1272,6 +1601,16 @@ mod xqvm_weights {
             );
         }
 
+        // The pinned sum at the shipped caps, spelled out so a change to any
+        // term shows here: 24 x 1 MiB + 1 MiB + 64 MiB + 4 MiB = 93 MiB, and
+        // with MIN_FREE 125 MiB of the 128 MiB heap (a margin of 3 MiB).
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            budget,
+            93 * MIB,
+            "pinned importer budget at the shipped caps"
+        );
+        assert_eq!(budget.saturating_add(MIN_FREE), 125 * MIB);
         assert!(
             budget.saturating_add(MIN_FREE) <= RUNTIME_HEAP_BYTES,
             "importer budget {budget} bytes + {MIN_FREE} min-free exceeds the \
