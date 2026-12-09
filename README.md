@@ -588,8 +588,10 @@ is not detected by generated-weight staleness checks.
 SDK revision `8fcc7e2d686806c0f104e768dd5c17f743704754` consumes the actively
 filling randomness segment at epoch rotation, including an exactly full
 256-output segment. Every segment is removed after consumption, so partial
-outputs cannot carry over. All SDK requirements use this revision and the
-committed lockfile contains one SDK source.
+outputs cannot carry over. The pinned revision is now
+`744f1864921d26d5cf1feb90ea6387b7a38843e3`, which adds the revive dry-run
+bounds (QUI-2541) on top of it. All SDK requirements use the pinned revision
+and the committed lockfile contains one SDK source.
 
 The fork includes separate test-harness and equivocation-fixture repairs. Five
 regressions fail on the original `d511a17` production code and pass with F1:

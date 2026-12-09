@@ -134,6 +134,7 @@ pub mod pallet {
     use frame_support::{
         pallet_prelude::*,
         traits::{ReservableCurrency, StorageVersion},
+        BoundedBTreeSet,
     };
     use frame_system::pallet_prelude::*;
     use quantum_validation::{
@@ -216,8 +217,17 @@ pub mod pallet {
 
         /// Pays from a prefunded subnet pot; never mints outside the controller.
         type RewardPayment: MiningReward<Self::AccountId, BalanceOf<Self>>;
+        /// Proofs accepted per block before only a strictly better proof is
+        /// accepted (W3-009, option (i)): past it, a proof replaces the block's
+        /// best or is refused with `ProofNotBetterThanBest`.
         #[pallet::constant]
         type MaxProofsPerBlock: Get<u32>;
+        /// Bound on the miners with an accepted proof in one block
+        /// (`BlockSubmitters`, W3-009): at least the most `submit_proof` calls
+        /// a Normal block's weight admits, so it never binds before the block
+        /// does. Must be at least `MaxProofsPerBlock`.
+        #[pallet::constant]
+        type MaxProofSubmittersPerBlock: Get<u32>;
 
         /// Per-mille `c` value for the easiest (least-negative) end of the
         /// energy curve. The difficulty curve is calibrated against the
@@ -284,6 +294,16 @@ pub mod pallet {
     #[pallet::storage]
     pub type BlockBestProof<T: Config> = StorageValue<_, ProofRecordOf<T>>;
 
+    /// The miners that submitted an accepted proof in this block (W3-009):
+    /// one `submit_proof` per miner per block, so one miner cannot take every
+    /// slot. Each accepted proof -- below `MaxProofsPerBlock`, or past it as a
+    /// strictly better replacement -- adds its miner. Cleared in
+    /// `on_initialize`; bounded by `MaxProofSubmittersPerBlock`
+    /// (`ProofLimitReached` when full).
+    #[pallet::storage]
+    pub type BlockSubmitters<T: Config> =
+        StorageValue<_, BoundedBTreeSet<T::AccountId, T::MaxProofSubmittersPerBlock>, ValueQuery>;
+
     #[pallet::storage]
     /// Block number of the last finalized winning proof.
     ///
@@ -305,6 +325,9 @@ pub mod pallet {
     #[pallet::storage]
     pub type LastProofBlockHash<T: Config> = StorageValue<_, H256, ValueQuery>;
 
+    /// Proofs accepted in this block, replacements past `MaxProofsPerBlock`
+    /// included (W3-009): at or above `MaxProofsPerBlock`, a proof must beat
+    /// the block's best. Cleared in `on_initialize`.
     #[pallet::storage]
     pub type BlockProofCount<T: Config> = StorageValue<_, u32, ValueQuery>;
 
@@ -416,6 +439,9 @@ pub mod pallet {
         InvalidCurve,
         GraphTooSmall,
         InvalidTopology,
+        /// This block's `BlockSubmitters` is full (`MaxProofSubmittersPerBlock`
+        /// miners with an accepted proof). Past `MaxProofsPerBlock` a better
+        /// proof is still accepted until then (W3-009).
         ProofLimitReached,
         InvalidNonce,
         NoSolutionsSubmitted,
@@ -458,12 +484,20 @@ pub mod pallet {
         /// A positive diversity floor requires at least two selected
         /// solutions; diversity is defined as zero for fewer than two.
         InvalidDiversityConfig,
+        /// This miner already had a proof accepted in this block: one
+        /// `submit_proof` per miner per block (W3-009).
+        ProofAlreadySubmittedThisBlock,
+        /// The block already accepted `MaxProofsPerBlock` proofs, and this one
+        /// is valid but its energy is not strictly below the block's best
+        /// (W3-009). The validation it caused is charged in full.
+        ProofNotBetterThanBest,
     }
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(n: BlockNumberFor<T>) -> Weight {
             BlockProofCount::<T>::put(0);
+            BlockSubmitters::<T>::kill();
 
             // Capture `block_hash(LastProofBlock)` permanently as soon as it
             // becomes available. The only place this hash is freshly known
@@ -485,7 +519,13 @@ pub mod pallet {
                 LastProofBlockHash::<T>::put(H256::from(Self::hash_to_bytes_32(parent)));
             }
 
-            <T as Config>::WeightInfo::register_miner().saturating_add(T::RewardPayment::weight())
+            <T as Config>::WeightInfo::register_miner()
+                .saturating_add(T::RewardPayment::weight())
+                // `BlockSubmitters` cleared above (W3-009).
+                .saturating_add(T::DbWeight::get().writes(1))
+                // `on_finalize` reads the winner's `Miners` entry before paying
+                // (decision 13, W3-009).
+                .saturating_add(T::DbWeight::get().reads(1))
         }
 
         fn integrity_test() {
@@ -498,6 +538,10 @@ pub mod pallet {
             assert!(
                 min as u64 > crate::difficulty::FAST_PROOF_BLOCKS,
                 "MinTargetProofBlocks must exceed FAST_PROOF_BLOCKS"
+            );
+            assert!(
+                T::MaxProofSubmittersPerBlock::get() >= T::MaxProofsPerBlock::get(),
+                "MaxProofSubmittersPerBlock must be at least MaxProofsPerBlock"
             );
             assert!(
                 min <= default && default <= max,
@@ -515,7 +559,14 @@ pub mod pallet {
                 return;
             };
 
-            let reward = T::RewardPayment::pay(&record.miner, Self::block_reward());
+            // Decision 13 (W3-009): a miner that deregistered after its proof
+            // was accepted is not paid. The block reward stays in the Ising
+            // pot; the round still closes below, with a reward of zero.
+            let reward = if Miners::<T>::contains_key(&record.miner) {
+                T::RewardPayment::pay(&record.miner, Self::block_reward())
+            } else {
+                Zero::zero()
+            };
 
             if let Some(mut miner) = Miners::<T>::get(&record.miner) {
                 miner.proofs_won = miner.proofs_won.saturating_add(1);
@@ -942,8 +993,19 @@ pub mod pallet {
                 Miners::<T>::contains_key(&who),
                 Error::<T>::MinerNotRegistered
             );
+            // One proof per miner per block (W3-009): otherwise one miner can
+            // fill every slot with proofs under different salts. The cap is
+            // not checked here: past `MaxProofsPerBlock` a proof is validated
+            // in full and accepted only if it beats the block's best, so
+            // filling the cap with weak proofs cannot lock a better one out.
+            // Only a full submitter set refuses up front.
+            let submitters = BlockSubmitters::<T>::get();
             ensure!(
-                BlockProofCount::<T>::get() < T::MaxProofsPerBlock::get(),
+                !submitters.contains(&who),
+                Error::<T>::ProofAlreadySubmittedThisBlock
+            );
+            ensure!(
+                (submitters.len() as u32) < T::MaxProofSubmittersPerBlock::get(),
                 Error::<T>::ProofLimitReached
             );
             ensure!(
@@ -1039,6 +1101,12 @@ pub mod pallet {
                 Some(existing) => record.energy_milli < existing.energy_milli,
                 None => true,
             };
+            // At the cap a proof is accepted only as a strictly better best
+            // (W3-009); the refusal keeps the full declared weight.
+            ensure!(
+                should_replace || BlockProofCount::<T>::get() < T::MaxProofsPerBlock::get(),
+                Error::<T>::ProofNotBetterThanBest
+            );
             if should_replace {
                 BlockBestProof::<T>::put(record);
             }
@@ -1046,6 +1114,14 @@ pub mod pallet {
             BlockProofCount::<T>::mutate(|count| {
                 *count = count.saturating_add(1);
             });
+            // Cannot be full: the set's size was checked before validation,
+            // and this miner is not in it.
+            BlockSubmitters::<T>::try_mutate(|submitters| {
+                submitters
+                    .try_insert(who.clone())
+                    .map(|_| ())
+                    .map_err(|_| Error::<T>::ProofLimitReached)
+            })?;
 
             Self::deposit_event(Event::ProofAccepted {
                 miner: who,

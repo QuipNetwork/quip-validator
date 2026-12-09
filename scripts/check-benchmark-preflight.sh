@@ -136,9 +136,13 @@ check_quantum_compute_mempool_wrapper() {
     'with_propose_job_proof_floor(<()asBenchmarkWeightInfo>::propose_job(' \
     'with_propose_job_proof_floor(<benchmark_weights::SubstrateWeight<T>asBenchmarkWeightInfo>::propose_job_with_payee_requirement(' \
     'with_propose_job_proof_floor(<()asBenchmarkWeightInfo>::propose_job_with_payee_requirement(' \
-    'pubconstSUBMIT_SOLUTION_PROOF_FLOOR:u64=1024*1024;' \
+    'pubconstSUBMIT_SOLUTION_PROOF_FLOOR:u64=1024*1024+256*1024;' \
     'weight.max(Weight::from_parts(0,SUBMIT_SOLUTION_PROOF_FLOOR))' \
-    'with_submit_solution_proof_floor(W::submit_solution(n,e,s).max(W::submit_solution_with_payee(n,e,s)).max(W::submit_solution_replacement(n,e,s)).max(W::submit_solution_clear_payee(n,e,s)))' \
+    'with_submit_solution_proof_floor(W::submit_solution(n,e,s).max(W::submit_solution_with_payee(n,e,s)).max(W::submit_solution_replacement(n,e,s)).max(W::submit_solution_clear_payee(n,e,s)).max(W::submit_solution_displacement(n,e,s)))' \
+    'pubconstREVEAL_SOLUTION_PROOF_FLOOR:u64=1024*1024+256*1024;' \
+    'with_reveal_solution_proof_floor(W::reveal_solution(n,e,s).max(W::reveal_solution_displacement(n,e,s)))' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<()>(n,e,s)}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution_with_payee(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<()>(n,e,s)}' \
@@ -186,8 +190,43 @@ check_wrapper_guard() {
     fi
   done
 
-  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'WeightInfo::prune_closed_orders(pruned).max(weights::closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
+  # E1c: `on_initialize` charges the one composition in the weights module,
+  # and that composition's prune term keeps the componentwise floor.
+  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'weights::on_initialize_weight::<T>(finalised.solved,finalised.unsolved,buckets_visited,pruned.solved,pruned.unsolved,prune_buckets)'* ]]; then
+    echo "ERROR: on_initialize no longer charges weights::on_initialize_weight" >&2
+    return 1
+  fi
+  # E1e: anchor on the generic's `<`, so a same-prefix sibling such as
+  # `on_initialize_weight_floor` defined first is not extracted instead.
+  # U1: `on_initialize_weight` delegates to `on_initialize_weight_with` with
+  # the configured `WeightInfo`; the composition lives there.
+  local on_initialize_weight
+  on_initialize_weight="$(awk '/^pub fn on_initialize_weight</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
+  if [[ "$on_initialize_weight" != *'{on_initialize_weight_with::<T,<Tascrate::Config>::WeightInfo>(finalised,finalised_unsolved,buckets_visited,pruned,pruned_unsolved,prune_buckets)}' ]]; then
+    echo "ERROR: on_initialize_weight no longer delegates to on_initialize_weight_with" >&2
+    return 1
+  fi
+  local composition
+  composition="$(awk '/^pub fn on_initialize_weight_with</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
+  # U1: each pass's fixed cost is the larger of the two benches' intercepts,
+  # then each path's slope.
+  if [[ "$composition" != *'{W::finalise_expired_orders(0).max(W::finalise_unsolved_orders(0)).saturating_add(per_order(W::finalise_expired_orders,finalised))'* ]]; then
+    echo "ERROR: on_initialize_weight lost the finalise intercept max or the solved slope" >&2
+    return 1
+  fi
+  if [[ "$composition" != *'.saturating_add(per_order(W::finalise_unsolved_orders,finalised_unsolved))'* ]]; then
+    echo "ERROR: on_initialize_weight no longer charges unsolved finalised orders" >&2
+    return 1
+  fi
+  # P1: the prune-bucket visits are added to the measured side, inside the max.
+  if [[ "$composition" != *'W::prune_closed_orders(0).max(W::prune_unsolved_orders(0)).saturating_add(per_order(W::prune_closed_orders,pruned)).saturating_add(per_order(W::prune_unsolved_orders,pruned_unsolved)).saturating_add(T::DbWeight::get().reads(prune_buckets)).saturating_add(Weight::from_parts(0,5_000u64.saturating_mul(prune_buckets))).max(closed_order_pruning_weight::<T>(pruned,prune_buckets))'* ]]; then
     echo "ERROR: closed-order hook lost its componentwise pruning floor" >&2
+    return 1
+  fi
+  local per_order
+  per_order="$(awk '/^fn per_order\(/ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
+  if [[ "$per_order" != 'fnper_order(f:fn(u32)->Weight,k:u32)->Weight{f(k).saturating_sub(f(0))}' ]]; then
+    echo "ERROR: per_order is no longer a measured slope" >&2
     return 1
   fi
 

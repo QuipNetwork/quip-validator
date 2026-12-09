@@ -156,6 +156,16 @@ fn assert_council_disjoint(
     }
 }
 
+/// The non-production presets: dev, local, local3, rehearsal, and the
+/// historical live-testnet policy preset. They set no emission `start_at` and
+/// self-anchor at their first accrual, so a backdated block 1 on them still
+/// backfills the emission pots from that instant (staking is capped per era
+/// by W2a, `FixedStakingPayout::payable_millis`). Only the launchable presets,
+/// `quip-mainnet` and `quip-testnet-relaunch`, anchor emission at genesis.
+/// Their guard checks that `start_at` is set, not that it is sane: a
+/// `start_at` well before the real launch mints the whole gap at the first
+/// accrual. The provisioning rule (SLASHING_RUNBOOK.md, before exporting
+/// either new network) is that it is the intended launch instant.
 fn testnet_genesis(
     initial_authorities: Vec<(AccountId, BabeId, GrandpaId)>,
     endowed_accounts: Vec<AccountId>,
@@ -1113,6 +1123,11 @@ mod tests {
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state::<crate::RuntimeGenesisConfig>(bytes)
                 .expect("genesis preset builds storage without panic");
+            // F1: genesis starts congestion pricing at its floor, today's fee.
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1392,6 +1407,10 @@ mod tests {
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id
@@ -2065,6 +2084,34 @@ mod tests {
             assert!(testnet_relaunch_genesis(Some(council.clone()), launch_at)
                 .unwrap_err()
                 .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
+        }
+    }
+
+    /// W2c (W3-002): emission is anchored at genesis on the launchable
+    /// presets once provisioned, through their builders (their exports refuse
+    /// while unprovisioned), and on no other preset.
+    #[test]
+    fn only_the_launchable_presets_anchor_emission_at_genesis() {
+        let council = [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ];
+        let mainnet = mainnet_genesis(ready_mainnet_fixture()).unwrap();
+        let relaunch = testnet_relaunch_genesis(Some(council), Some(FIXTURE_LAUNCH_AT)).unwrap();
+        for patch in [&mainnet, &relaunch] {
+            assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
+        }
+        assert!(quip_mainnet_config_genesis().is_err());
+        assert!(quip_testnet_relaunch_config_genesis().is_err());
+        for patch in [
+            development_config_genesis(),
+            local_config_genesis(),
+            local_three_validator_config_genesis(),
+            rehearsal_config_genesis(),
+            quip_testnet_config_genesis(),
+        ] {
+            assert!(patch["emissionController"]["startAt"].is_null());
         }
     }
 

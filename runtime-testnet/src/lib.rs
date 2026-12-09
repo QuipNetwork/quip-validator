@@ -579,6 +579,7 @@ mod tests {
     /// `cargo test` embeds the uncompressed debug Wasm instead (~8.9 MB, over
     /// every block length), so build the Wasm in release as CI's `cargo-test`
     /// does: `WASM_BUILD_TYPE=release cargo test`.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     fn shipped_wasm() -> &'static [u8] {
         ensure_shipped(WASM_BINARY.expect("tests build the Wasm runtime"))
     }
@@ -598,6 +599,61 @@ mod tests {
     #[should_panic(expected = "run with WASM_BUILD_TYPE=release")]
     fn an_uncompressed_wasm_is_refused_with_its_cause() {
         ensure_shipped(b"\0asm\x01\0\0\0");
+    }
+
+    /// W3-003: fee estimation and pool validation of a deeply nested
+    /// `dispatch_as_root` must return promptly. Each level reads its inner
+    /// call's dispatch info; read twice per level, 60 levels cost 2^60
+    /// evaluations of the leaf's weight, and `query_info` and
+    /// `validate_transaction` never return. Both run before dispatch, so the
+    /// Foundation-origin check and the root-call depth limit do not help.
+    #[test]
+    fn deeply_nested_dispatch_as_root_is_estimated_and_validated_promptly() {
+        use sp_runtime::transaction_validity::TransactionSource;
+        use std::{
+            sync::mpsc::{self, RecvTimeoutError},
+            time::Duration,
+        };
+        let (sender_tx, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                System::set_block_number(1);
+                let sender = HybridPair::from_string("//Alice", None).unwrap();
+                let account_id = account_id_from_public(&sender.public());
+                let nested = (0..60).fold(
+                    RuntimeCall::System(SystemCall::remark { remark: vec![] }),
+                    |call, _| {
+                        pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+                            call: Box::new(call),
+                        }
+                        .into()
+                    },
+                );
+                let xt = signed_test_extrinsic(&sender, account_id.into(), nested, 0);
+                let len = xt.encode().len() as u32;
+                let _ = TransactionPayment::query_info(xt.clone(), len);
+                let _ = Executive::validate_transaction(
+                    TransactionSource::External,
+                    xt,
+                    System::block_hash(0),
+                );
+            });
+            sender_tx.send(()).unwrap();
+        });
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => worker.join().expect("the worker finished"),
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "query_info / validate_transaction of a 60-deep dispatch_as_root did not \
+                 return within 10 s"
+            ),
+            Err(RecvTimeoutError::Disconnected) => match worker.join() {
+                Err(payload) => std::panic::resume_unwind(payload),
+                Ok(()) => panic!("the worker dropped its sender without finishing"),
+            },
+        }
     }
 
     #[test]
@@ -633,6 +689,7 @@ mod tests {
     mod block_length {
         use super::*;
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use sp_runtime::traits::Hash as _;
         use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity};
 
@@ -773,6 +830,8 @@ mod tests {
         /// carries the code is a member's `Foundation::propose` of
         /// `dispatch_as_root(set_code)` with this runtime's real Wasm: it is
         /// Operational and admitted at validation.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn the_foundation_upgrade_proposal_fits_the_operational_block_length() {
             let wasm = shipped_wasm();
@@ -832,9 +891,291 @@ mod tests {
         }
     }
 
+    /// W3-009 (B6): the submitter-set bound never binds before the block's
+    /// weight does -- the bound times the cheapest accepted `submit_proof`
+    /// (`MinNodes` nodes, one edge, one solution) covers the Normal class.
+    #[test]
+    fn the_proof_submitter_bound_covers_a_normal_block_of_the_cheapest_proofs() {
+        use pallet_quantum_pow::WeightInfo as _;
+        let cheapest = <Runtime as pallet_quantum_pow::Config>::WeightInfo::submit_proof(
+            configs::QuantumPowMinNodes::get(),
+            1,
+            1,
+        );
+        let normal = configs::RuntimeBlockWeights::get()
+            .get(frame_support::dispatch::DispatchClass::Normal)
+            .max_total
+            .expect("a Normal limit");
+        let bound = u64::from(configs::QuantumPowMaxProofSubmittersPerBlock::get());
+        assert!(
+            bound * cheapest.ref_time() >= normal.ref_time(),
+            "{bound} x {} < {}",
+            cheapest.ref_time(),
+            normal.ref_time()
+        );
+        assert!(bound >= u64::from(configs::QuantumPowMaxProofsPerBlock::get()));
+    }
+
+    // W3-005 (B2, B2d): the length fee is a tenth of a `MICRO_UNIT` per encoded byte.
+    mod byte_fee {
+        use super::*;
+        use frame_support::dispatch::GetDispatchInfo;
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        use frame_support::traits::Currency as _;
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        use sp_runtime::traits::{Dispatchable as _, Hash as _};
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        use sp_runtime::transaction_validity::{
+            InvalidTransaction, TransactionSource, TransactionValidity,
+        };
+
+        fn ext() -> sp_io::TestExternalities {
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| System::set_block_number(1));
+            ext
+        }
+
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        fn validate(xt: UncheckedExtrinsic) -> TransactionValidity {
+            Executive::validate_transaction(TransactionSource::External, xt, System::block_hash(0))
+        }
+
+        fn len_fee(xt: &UncheckedExtrinsic) -> Balance {
+            let len = xt.encode().len() as u32;
+            TransactionPayment::compute_fee_details(len, &xt.0.get_dispatch_info(), 0)
+                .inclusion_fee
+                .expect("signed")
+                .len_fee
+        }
+
+        /// The rate is pinned once, as the guard against a return to one planck
+        /// per byte; everything else follows `TransactionByteFee`, so a rate
+        /// change edits only the constant and the pin. Two signed remarks
+        /// whose payloads differ by N bytes have encoded lengths that differ by
+        /// N, and length fees that differ by exactly N x the rate; each length
+        /// fee is its whole length (signature included) x the rate. The same
+        /// call charged at two lengths differs in total fee by exactly N x the
+        /// rate (a remark's weight also grows with its payload, so two
+        /// different remarks' totals do not).
+        #[test]
+        fn the_length_fee_is_a_tenth_of_a_micro_unit_per_byte() {
+            assert_eq!(configs::TransactionByteFee::get(), MICRO_UNIT / 10);
+            let rate = configs::TransactionByteFee::get();
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            ext().execute_with(|| {
+                const N: usize = 777;
+                let remark = |bytes: usize| {
+                    signed_test_extrinsic(
+                        &sender,
+                        who.clone().into(),
+                        SystemCall::remark {
+                            remark: vec![7; bytes],
+                        }
+                        .into(),
+                        0,
+                    )
+                };
+                let (short, long) = (remark(1_000), remark(1_000 + N));
+                let (short_len, long_len) = (short.encode().len(), long.encode().len());
+                assert_eq!(long_len - short_len, N);
+                assert_eq!(len_fee(&short), short_len as Balance * rate);
+                assert_eq!(len_fee(&long), long_len as Balance * rate);
+                assert_eq!(len_fee(&long) - len_fee(&short), N as Balance * rate);
+                let info = short.0.get_dispatch_info();
+                let at = |len: usize| TransactionPayment::compute_fee(len as u32, &info, 0);
+                assert_eq!(at(short_len + N) - at(short_len), N as Balance * rate);
+            });
+        }
+
+        /// Six Foundation members, `who` first, set the way governance sets
+        /// them (membership reset, propagated to the collective).
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        fn seat_foundation(who: &AccountId) {
+            let mut members: Vec<AccountId> = (1u8..=5).map(|i| AccountId::new([i; 32])).collect();
+            members.push(who.clone());
+            members.sort();
+            assert_ok!(FoundationMembership::reset_members(
+                RuntimeOrigin::root(),
+                members
+            ));
+            assert!(
+                pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get()
+                    .contains(who)
+            );
+        }
+
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        fn upgrade_motion(inner: RuntimeCall) -> (RuntimeCall, RuntimeCall) {
+            let proposal: RuntimeCall =
+                pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+                    call: Box::new(inner),
+                }
+                .into();
+            let propose =
+                pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+                    threshold: 4,
+                    proposal: Box::new(proposal.clone()),
+                    length_bound: proposal.encoded_size() as u32,
+                }
+                .into();
+            (proposal, propose)
+        }
+
+        /// The Foundation's runtime upgrade is a 2/3 motion (`FoundationOrigin`
+        /// is a collective origin: a member's own signed `dispatch_as_root` is
+        /// `BadOrigin`). The member proposing `dispatch_as_root(set_code)` with
+        /// this runtime's real Wasm carries the code and pays for its length
+        /// (about 0.16 QUIP at a tenth of a micro-QUIP per byte). The fee is withdrawn
+        /// keeping the account alive (`Preservation::Preserve`), so the
+        /// proposer needs fee + ED: with one planck less validation refuses
+        /// it (`Payment`); with fee + ED it validates and applies, and the
+        /// motion is recorded -- the dispatch itself succeeds.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        #[test]
+        fn the_foundation_upgrade_proposal_is_payable_from_a_funded_account() {
+            let wasm = shipped_wasm();
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            let rate = configs::TransactionByteFee::get();
+            for short in [true, false] {
+                ext().execute_with(|| {
+                    seat_foundation(&who);
+                    let (proposal, propose) = upgrade_motion(
+                        SystemCall::set_code {
+                            code: wasm.to_vec(),
+                        }
+                        .into(),
+                    );
+                    let xt = signed_test_extrinsic(&sender, who.clone().into(), propose, 0);
+                    let len = xt.encode().len() as Balance;
+                    let fee = TransactionPayment::query_info(xt.clone(), len as u32).partial_fee;
+                    assert_eq!(len_fee(&xt), len * rate);
+                    assert!(fee > len * rate, "fee {fee}");
+                    let funds = fee + EXISTENTIAL_DEPOSIT - Balance::from(short);
+                    Balances::make_free_balance_be(&who, funds);
+                    if short {
+                        assert_eq!(validate(xt), Err(InvalidTransaction::Payment.into()));
+                        return;
+                    }
+                    assert!(validate(xt.clone()).is_ok(), "{:?}", validate(xt));
+                    System::reset_events();
+                    assert_ok!(Executive::apply_extrinsic(xt).unwrap());
+                    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                    assert!(
+                        pallet_collective::Proposals::<Runtime, pallet_collective::Instance1>::get(
+                        )
+                        .contains(&hash)
+                    );
+                    assert!(System::events().iter().any(|record| matches!(
+                        record.event,
+                        RuntimeEvent::Foundation(pallet_collective::Event::Proposed {
+                            proposal_hash, ..
+                        }) if proposal_hash == hash
+                    )));
+                    assert!(!System::events().iter().any(|record| matches!(
+                        record.event,
+                        RuntimeEvent::System(frame_system::Event::ExtrinsicFailed { .. })
+                    )));
+                    let paid = funds - Balances::free_balance(&who);
+                    assert!(paid > len * rate && paid <= fee, "paid {paid}");
+                    assert!(Balances::free_balance(&who) >= EXISTENTIAL_DEPOSIT);
+                });
+            }
+        }
+
+        /// The cheap upgrade route: a 2/3 motion `dispatch_as_root(
+        /// authorize_upgrade(hash))` (small extrinsics) authorizes the code,
+        /// and the code itself then goes in as an unsigned
+        /// `apply_authorized_upgrade`, which validates and pays no fee.
+        // The runtime-benchmarks Wasm exceeds the Operational length; this tests the shipped blob.
+        #[cfg(not(feature = "runtime-benchmarks"))]
+        #[test]
+        fn an_authorized_upgrade_is_applied_unsigned_and_fee_free() {
+            let wasm = shipped_wasm();
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            ext().execute_with(|| {
+                seat_foundation(&who);
+                let code_hash = <Runtime as frame_system::Config>::Hashing::hash(wasm);
+                let (proposal, propose) =
+                    upgrade_motion(SystemCall::authorize_upgrade { code_hash }.into());
+                assert_ok!(propose.dispatch(RuntimeOrigin::signed(who.clone())));
+                let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                // Four ayes of six (the proposer's own aye is not implied).
+                for voter in [who.clone()]
+                    .into_iter()
+                    .chain((1u8..=3).map(|i| AccountId::new([i; 32])))
+                {
+                    assert_ok!(Foundation::vote(
+                        RuntimeOrigin::signed(voter),
+                        hash,
+                        0,
+                        true
+                    ));
+                }
+                System::reset_events();
+                assert_ok!(Foundation::close(
+                    RuntimeOrigin::signed(who.clone()),
+                    hash,
+                    0,
+                    proposal.get_dispatch_info().call_weight,
+                    proposal.encoded_size() as u32
+                ));
+                assert!(System::events().iter().any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::Foundation(pallet_collective::Event::Executed {
+                        result: Ok(()),
+                        ..
+                    })
+                )));
+                assert!(System::events().iter().any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::System(frame_system::Event::UpgradeAuthorized {
+                        code_hash: authorized, ..
+                    }) if authorized == code_hash
+                )));
+                let bare = |code: Vec<u8>| -> UncheckedExtrinsic {
+                    generic::UncheckedExtrinsic::new_bare(
+                        SystemCall::apply_authorized_upgrade { code }.into(),
+                    )
+                    .into()
+                };
+                // Only the authorized code validates: one byte more is
+                // `Invalid(Call)` (System's `ValidateUnsigned` checks the hash).
+                let mut altered = wasm.to_vec();
+                altered.push(0);
+                assert_eq!(
+                    validate(bare(altered)),
+                    Err(InvalidTransaction::Call.into())
+                );
+                let apply = bare(wasm.to_vec());
+                assert!(validate(apply.clone()).is_ok(), "{:?}", validate(apply));
+                // Fee-free because it is unsigned: no bare extrinsic is charged,
+                // so this zero holds for any bare extrinsic and is not a check of
+                // `Pays::No`. `apply_authorized_upgrade` sets `Pays::No` only after
+                // dispatch (on success, or on a version rejection), and this
+                // test does not apply it (see below).
+                let len = apply.encode().len() as u32;
+                assert_eq!(TransactionPayment::query_info(apply, len).partial_fee, 0);
+                // Not applied: these test externalities lack
+                // `ReadRuntimeVersionExt`. With it, applying this Wasm returns
+                // `Ok(Ok(()))` but emits `RejectedInvalidAuthorizedUpgrade {
+                // SpecVersionNeedsToIncrease }` -- it carries the running
+                // spec_version -- and changes no code. A future apply leg must
+                // assert `CodeUpdated` and no `RejectedInvalidAuthorizedUpgrade`,
+                // with a spec-bumped blob or `authorize_upgrade_without_checks`.
+            });
+        }
+    }
+
     // A10b (QUI-2548 follow-up): the `eth_transact` payload cap.
     mod eth_transact_cap {
         use super::*;
+        #[cfg(not(feature = "runtime-benchmarks"))]
         use frame_support::assert_err_ignore_postinfo;
         use pallet_revive::evm::{
             Account as EthAccount, Bytes, TransactionLegacyUnsigned, TransactionUnsigned,
@@ -1048,6 +1389,8 @@ mod tests {
         /// `REVIVE_BLOB_BYTES` is `BlobTooLarge` and one at it is not, and call
         /// data one byte over `REVIVE_CALLDATA_BYTES` is `CallDataTooLarge`
         /// and at it is not.
+        // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+        #[cfg(not(feature = "runtime-benchmarks"))]
         #[test]
         fn revive_limits_restated_here_match_dispatch() {
             use pallet_revive::Error;
@@ -1107,10 +1450,9 @@ mod tests {
     // QUI-2549: pallet-revive deployment is restricted to Root and Foundation
     // members (`configs::ReviveDeployOrigin`). These run in the normal build,
     // which pins the restriction against the `runtime-benchmarks` carve-out.
-    use frame_support::{
-        assert_ok, dispatch::DispatchResultWithPostInfo, traits::UnfilteredDispatchable,
-        weights::Weight,
-    };
+    #[cfg(not(feature = "runtime-benchmarks"))]
+    use frame_support::dispatch::DispatchResultWithPostInfo;
+    use frame_support::{assert_ok, traits::UnfilteredDispatchable, weights::Weight};
 
     /// claude_reviewer's EVM initcode wrapper (`z_revive_evm3`): copy the
     /// runtime code that follows a 12-byte prefix, and return it.
@@ -1126,6 +1468,7 @@ mod tests {
     /// claude_reviewer's recursion contract (`z_revive_evm3`, "mem 1 MiB +
     /// self-recursion"): touch memory at 1 MiB, then call itself with all
     /// remaining gas. The shape whose import the VM budget does not cover.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     fn recursion_contract() -> Vec<u8> {
         let mut runtime = vec![0x60_u8, 0x01, 0x62, 0x0F, 0xFF, 0xFF, 0x53];
         runtime.extend_from_slice(&[
@@ -1179,6 +1522,8 @@ mod tests {
     /// contract among them), `instantiate` of an existing hash, the Ethereum
     /// create path (`eth_instantiate_with_code`, what `eth_transact` with no
     /// `to` becomes) and `eth_substrate_call` wrapping a deploy.
+    // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn revive_deployment_is_refused_to_non_members_on_every_path() {
         use frame_support::{assert_err_ignore_postinfo, assert_noop};
@@ -1263,6 +1608,97 @@ mod tests {
         });
     }
 
+    /// Make `who` the one Foundation member, funded and mapped.
+    fn foundation_member(who: &AccountId) {
+        funded(who);
+        pallet_membership::Members::<Runtime, pallet_membership::Instance1>::put(
+            frame_support::BoundedVec::try_from(vec![who.clone()]).unwrap(),
+        );
+        assert_ok!(Revive::map_account(RuntimeOrigin::signed(who.clone())));
+    }
+
+    /// EVM code that never returns: `JUMPDEST PUSH0 JUMP`.
+    const LOOPING_EVM: [u8; 3] = [0x5b, 0x5f, 0x56];
+
+    /// W4 (QUI-2541): the `ReviveApi` dry runs every RPC node serves clamp a
+    /// caller's weight limit to one block. A Foundation member may deploy, so
+    /// the dry run uploads the looping constructor itself: with twice the
+    /// block, then `Weight::MAX`, it runs out of gas within the block.
+    #[test]
+    fn a_revive_dry_run_is_clamped_to_one_block() {
+        use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
+        revive_ext().execute_with(|| {
+            let member = signer("//Bob");
+            foundation_member(&member);
+            let max_block = configs::RuntimeBlockWeights::get().max_block;
+            // Twice the block first: unclamped it overruns the block and fails
+            // here, where `Weight::MAX` would not return.
+            for limit in [max_block.saturating_mul(2), Weight::MAX] {
+                let result = <Runtime>::instantiate(
+                    member.clone(),
+                    0,
+                    Some(limit),
+                    None,
+                    pallet_revive::Code::Upload(LOOPING_EVM.to_vec()),
+                    vec![],
+                    None,
+                );
+                assert_eq!(
+                    result.result.map(|_| ()),
+                    Err(pallet_revive::Error::<Runtime>::OutOfGas.into())
+                );
+                let consumed = result.weight_consumed;
+                assert!(consumed.all_lte(max_block), "{consumed:?} > {max_block:?}");
+            }
+        });
+    }
+
+    /// W4 (QUI-2541): the eth dry run refuses, before dispatching, a pallet
+    /// call through `RUNTIME_PALLETS_ADDR` heavier than an Ethereum extrinsic
+    /// may be.
+    #[test]
+    fn an_eth_dry_run_refuses_an_over_weight_pallet_call() {
+        use codec::Encode;
+        use pallet_revive::AddressMapper as _;
+        revive_ext().execute_with(|| {
+            let member = signer("//Bob");
+            foundation_member(&member);
+            assert_ok!(instantiate_call(evm_initcode(&LOOPING_EVM), 1)
+                .dispatch_bypass_filter(RuntimeOrigin::signed(member.clone())));
+            let contract = System::events()
+                .into_iter()
+                .find_map(|record| match record.event {
+                    RuntimeEvent::Revive(pallet_revive::Event::Instantiated {
+                        contract, ..
+                    }) => Some(contract),
+                    _ => None,
+                })
+                .expect("the looping contract is deployed");
+            let limit = Revive::evm_max_extrinsic_weight().saturating_mul(2);
+            let call = RuntimeCall::Revive(pallet_revive::Call::call {
+                dest: contract,
+                value: 0,
+                weight_limit: limit,
+                storage_deposit_limit: 1_000 * UNIT,
+                data: vec![],
+            });
+            let tx = pallet_revive::evm::GenericTransaction {
+                from: Some(<Runtime as pallet_revive::Config>::AddressMapper::to_address(&member)),
+                to: Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+                input: call.encode().into(),
+                ..Default::default()
+            };
+            let result = Revive::dry_run_eth_transact(tx, Default::default());
+            match result {
+                Err(pallet_revive::EthTransactError::Message(message)) => assert!(
+                    message.starts_with("pallet-call weight") && message.contains("exceeds"),
+                    "{message}"
+                ),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        });
+    }
+
     /// A Foundation member deploys from its own signed extrinsic and owns the
     /// contract.
     #[test]
@@ -1283,6 +1719,8 @@ mod tests {
     /// Root -- a council motion through `dispatch_as_root` -- deploys as the
     /// keyless `ReviveRootDeployer`: refused cleanly while it is unfunded (the
     /// storage deposit cannot be held), and accepted once governance funds it.
+    // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn revive_root_deploys_as_the_funded_root_deployer() {
         revive_ext().execute_with(|| {
@@ -1425,26 +1863,30 @@ mod tests {
                     min_diversity_milli: None,
                     min_solutions: None,
                 },
-                reward, JobMode::Open, RewardResolution::SingleBest, 2, 1,
+                // W3-001 C3: deadline and block_wait at MinBlockWait (4);
+                // proposed and solved at block 1, it closes at block 5.
+                reward, JobMode::Open, RewardResolution::SingleBest, 4, 4,
                 ResultDelivery::OnChainOnly,
             ));
             assert_ok!(QuantumComputeMempool::submit_solution(
                 RuntimeOrigin::signed(winner.clone()), 0,
                 vec![vec![1, 1].try_into().unwrap()].try_into().unwrap(),
             ));
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             assert!(!Solvers::<Runtime>::contains_key(&caller));
             let call = pallet_quantum_compute_mempool::Call::claim_reward { order_id: 0 }.into();
             let xt = signed_test_extrinsic(&signer, Address::Id(caller.clone()), call, 0);
-            let expected_fee = TransactionPayment::query_info(xt.clone(), xt.encode().len() as u32)
-                .partial_fee;
+            let expected_fee = settled_claim_fee(&xt);
             assert!(expected_fee > 0);
             assert_ok!(Executive::apply_extrinsic(xt).unwrap());
+            // W3-006: the order's storage deposit stays reserved until prune.
+            let deposit = pallet_quantum_compute_mempool::OrderDeposit::<Runtime>::get(0).unwrap_or(0);
+            assert!(deposit > 0);
             assert_eq!(Balances::free_balance(&caller), initial - expected_fee);
             assert_eq!(Balances::free_balance(&winner), initial - EXISTENTIAL_DEPOSIT + reward);
-            assert_eq!(Balances::free_balance(&proposer), initial - reward);
-            assert_eq!(Balances::reserved_balance(&proposer), 0);
+            assert_eq!(Balances::free_balance(&proposer), initial - reward - deposit);
+            assert_eq!(Balances::reserved_balance(&proposer), deposit);
             assert!(!Solvers::<Runtime>::contains_key(&caller));
             assert_eq!(Solvers::<Runtime>::get(&winner).unwrap().rewards_earned, reward);
             assert_eq!(JobOrders::<Runtime>::get(0).unwrap().status,
@@ -1456,6 +1898,14 @@ mod tests {
                 }) if who == &caller && *actual_fee == expected_fee && *tip == 0
             )));
         });
+    }
+
+    /// The fee a successful `claim_reward` pays: the pre-dispatch
+    /// `query_info` estimate. Since the W3-001 rework the call refunds no
+    /// weight (finalisation only queues commitments for cleanup), so the
+    /// estimate is exact.
+    fn settled_claim_fee(xt: &UncheckedExtrinsic) -> Balance {
+        TransactionPayment::query_info(xt.clone(), xt.encode().len() as u32).partial_fee
     }
 
     fn prepare_two_winner_settlement(
@@ -1509,8 +1959,10 @@ mod tests {
                 miner_types: None
             },
             RewardResolution::TopNEqual { n: 2 },
-            2,
-            1,
+            // W3-001 C3: deadline and block_wait at MinBlockWait (4);
+            // proposed and solved at block 1, it closes at block 5.
+            4,
+            4,
             ResultDelivery::CallbackWithPoll {
                 endpoint: b"https://solver.example/poll".to_vec().try_into().unwrap()
             },
@@ -1556,8 +2008,8 @@ mod tests {
             // covers the UNIT/2 lock; the second (UNIT) then crosses it.
             let escrow = QuantumComputeMempool::escrow_account(0);
             Balances::set_lock(*b"settle!!", &escrow, UNIT / 2, WithdrawReasons::TRANSFER);
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             System::reset_events();
             let order_before = JobOrders::<Runtime>::get(0).unwrap().encode();
             let spec_before = JobSpecs::<Runtime>::get(spec_id).unwrap();
@@ -1575,7 +2027,9 @@ mod tests {
             let error: sp_runtime::DispatchError = sp_runtime::TokenError::Frozen.into();
             assert_eq!(Executive::apply_extrinsic(xt).unwrap(), Err(error));
 
-            assert_eq!(Balances::free_balance(&proposer), initial - reward);
+            // W3-006: the order's storage deposit is reserved, not free.
+            let deposit = pallet_quantum_compute_mempool::OrderDeposit::<Runtime>::get(0).unwrap_or(0);
+            assert_eq!(Balances::free_balance(&proposer), initial - reward - deposit);
             assert_eq!(Balances::free_balance(&escrow), reward);
             for (winner, solver_before) in winners.iter().zip(&solvers_before) {
                 assert_eq!(Balances::free_balance(winner), initial - EXISTENTIAL_DEPOSIT);
@@ -1605,13 +2059,13 @@ mod tests {
             Balances::remove_lock(*b"settle!!", &escrow);
             System::reset_events();
             let retry = signed_test_extrinsic(&signer, Address::Id(caller.clone()), call.clone(), 1);
-            let retry_fee = TransactionPayment::query_info(retry.clone(), retry.encode().len() as u32).partial_fee;
+            let retry_fee = settled_claim_fee(&retry);
             assert_ok!(Executive::apply_extrinsic(retry).unwrap());
             assert_eq!(System::account_nonce(&caller), 2);
             assert_eq!(Balances::free_balance(&caller), initial - failed_fee - retry_fee);
             assert_eq!(Balances::free_balance(&escrow), 0);
             assert!(!System::account_exists(&escrow));
-            assert_eq!(Balances::free_balance(&proposer), initial - reward);
+            assert_eq!(Balances::free_balance(&proposer), initial - reward - deposit);
             for (winner, payout) in winners.iter().zip([UNIT + 1, UNIT]) {
                 assert_eq!(Balances::free_balance(winner), initial - EXISTENTIAL_DEPOSIT + payout);
                 assert_eq!(Solvers::<Runtime>::get(winner).unwrap().rewards_earned, payout);
@@ -1664,10 +2118,18 @@ mod tests {
             let escrow = QuantumComputeMempool::escrow_account(0);
             assert_eq!(Balances::free_balance(&escrow), reward);
             // The proposer empties its account after posting and is reaped.
+            // W3-006: a reserved order deposit keeps the proposer alive, so the
+            // test first takes it (slash) to reach the reaped state.
+            let deposit =
+                pallet_quantum_compute_mempool::OrderDeposit::<Runtime>::get(0).unwrap_or(0);
+            let _ =
+                <Balances as frame_support::traits::ReservableCurrency<AccountId>>::slash_reserved(
+                    &proposer, deposit,
+                );
             <Balances as Currency<AccountId>>::make_free_balance_be(&proposer, 0);
             assert!(!System::account_exists(&proposer));
-            System::set_block_number(2);
-            QuantumComputeMempool::on_initialize(2);
+            System::set_block_number(5);
+            QuantumComputeMempool::on_initialize(5);
             System::reset_events();
             let issuance_before = Balances::total_issuance();
             // Direct dispatch isolates settlement from signed-extrinsic fees.
@@ -1706,14 +2168,28 @@ mod tests {
             claim_reward_proof_envelope, CLAIM_REWARD_PROOF_FLOOR,
         };
         <QuantumComputeMempool as Hooks<BlockNumber>>::integrity_test();
-        assert_eq!(claim_reward_proof_envelope::<Runtime>(), 1_008_157);
+        // W3-001. B5b's ordering key (`effective_at` and `seq`, 8 B) is type
+        // growth only: +256 B to claim (32 ranking entries x 8) and +296 B to a
+        // submission (the ranking, 256; `OrderAnswers`, counted twice, x 16 for
+        // account -> `AnswerOwner`, 32; `JobSolution`, 8). B5b3 adds the
+        // `NextSubmissionSeq` counter's key to the submission: max_size 28 +
+        // `TRIE_OVERHEAD_PER_KEY` (10 x 15 x 33 = 4,950) = 4,978 B. W3-001
+        // cap displacement (B8) adds one removed solver and the answer-index
+        // scan to the submission:
+        //   808,954
+        //   + the displaced `OrderSolutions` (100,206 + 4,950)       105,156
+        //   + the displaced `OrderPayees` (101 + 4,950)                5,051
+        //   + 31 more `OrderAnswers` ((120 + 4,950) x 31)            157,170
+        //   = 1,076,331, over 1 MiB, under the 1.25 MiB submission floor.
+        // The others stay under their 1 MiB floors.
+        assert_eq!(claim_reward_proof_envelope::<Runtime>(), 1_008_413);
         assert_eq!(
             pallet_quantum_compute_mempool::weights::reclaim_order_proof_envelope::<Runtime>(),
             671_247
         );
         let submission =
             pallet_quantum_compute_mempool::weights::submit_solution_proof_envelope::<Runtime>();
-        assert_eq!(submission, 803_680);
+        assert_eq!(submission, 1_076_331);
         let proposal =
             pallet_quantum_compute_mempool::weights::propose_job_proof_envelope::<Runtime>();
         assert_eq!(proposal, 691_400);
@@ -1725,6 +2201,744 @@ mod tests {
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
         let normal = limits.get(frame_support::dispatch::DispatchClass::Normal);
         assert!(info.call_weight.all_lte(normal.max_extrinsic.unwrap()));
+    }
+
+    /// The `on_idle` commitment cleanup's room in a block (W3-001 rework,
+    /// L6): `(max_block - init, the non-Normal headroom)`, where `init` is
+    /// the average initialisation allowance and the headroom also leaves out
+    /// the Normal class's maximum. Ref time only: block proof size is
+    /// unbounded on this chain (`max_block`'s proof is `u64::MAX`).
+    fn cleanup_room() -> (u64, u64) {
+        use frame_support::dispatch::DispatchClass;
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let max_block = limits.max_block.ref_time();
+        let init = (configs::AVERAGE_ON_INITIALIZE_RATIO * limits.max_block).ref_time();
+        let normal = limits
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        (max_block - init, max_block - normal - init)
+    }
+
+    /// The mempool's worst `on_initialize` (E1), from the runtime's own
+    /// `WeightInfo`, through the composition `on_initialize` itself charges
+    /// (`weights::on_initialize_weight`, E1c): k =
+    /// `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
+    /// expiry-bucket visits, each queuing its commitments, plus
+    /// `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over 8 prune-bucket
+    /// visits. Since U1 each order is charged by its path, solved or
+    /// unsolved, so the worst is the largest over every split of the 8 and
+    /// the 8. Every term is non-decreasing in its inputs and each visit loop
+    /// stops at 8, so this is the maximum. Ref time only.
+    fn worst_mempool_on_initialize() -> u64 {
+        use pallet_quantum_compute_mempool::{
+            types::{
+                MAX_FINALISED_ORDERS_PER_BLOCK as FINALISED, MAX_PRUNED_ORDERS_PER_BLOCK as PRUNED,
+            },
+            weights::on_initialize_weight,
+        };
+        (0..=FINALISED)
+            .flat_map(|solved| (0..=PRUNED).map(move |pruned| (solved, pruned)))
+            .map(|(solved, pruned)| {
+                on_initialize_weight::<Runtime>(
+                    solved,
+                    FINALISED - solved,
+                    u64::from(FINALISED),
+                    pruned,
+                    PRUNED - pruned,
+                    u64::from(PRUNED),
+                )
+                .ref_time()
+            })
+            .max()
+            .expect("at least one split")
+    }
+
+    /// Production-like state for probing a block's hooks (E1d): the local
+    /// preset (`validator_onboarding::tests::ext`, built the way
+    /// `build_state` builds it), so emission is enabled with the two routes
+    /// every preset carries. The dev and local presets leave `StartAt`
+    /// unset, so the chain sets it at the first block whose hooks read a
+    /// nonzero time, block 2 (`Now` lags one block); emission-controller's
+    /// hook runs there (the export-blocked presets set it to the launch
+    /// instant and walk the same two routes from block 2). Returned at
+    /// block 3 with a later time: from here on the chain walks both routes
+    /// every block.
+    fn production_like_ext() -> sp_io::TestExternalities {
+        use frame_support::traits::OnInitialize;
+        let mut ext = configs::validator_onboarding::tests::ext();
+        ext.execute_with(|| {
+            System::set_block_number(2);
+            pallet_timestamp::Now::<Runtime>::put(MILLI_SECS_PER_BLOCK);
+            <EmissionController as OnInitialize<BlockNumber>>::on_initialize(2);
+            assert!(pallet_emission_controller::StartAt::<Runtime>::get().is_some());
+            System::set_block_number(3);
+            pallet_timestamp::Now::<Runtime>::put(2 * MILLI_SECS_PER_BLOCK);
+        });
+        ext
+    }
+
+    /// Every other pallet's `on_initialize` (E1b, E1d):
+    /// `AllPalletsWithSystem`'s on `production_like_ext` at block 3, less
+    /// the mempool's own call on the same state, each on a fresh copy of
+    /// it. The mempool's share is priced at its worst by
+    /// `worst_mempool_on_initialize` instead. Emission-controller's share is
+    /// pinned to what the chain charges: `accrue` over the presets' two
+    /// routes plus the clock read (EC1, EC1b). Ref time only.
+    fn other_pallets_on_initialize() -> u64 {
+        use frame_support::traits::OnInitialize;
+        use pallet_emission_controller::weights::WeightInfo as _;
+        fn at_block_3(on_initialize: impl FnOnce() -> Weight) -> Weight {
+            production_like_ext().execute_with(on_initialize)
+        }
+        let all =
+            at_block_3(|| <AllPalletsWithSystem as OnInitialize<BlockNumber>>::on_initialize(3));
+        let mempool =
+            at_block_3(|| <QuantumComputeMempool as OnInitialize<BlockNumber>>::on_initialize(3));
+        let emission =
+            at_block_3(|| <EmissionController as OnInitialize<BlockNumber>>::on_initialize(3));
+        assert_eq!(
+            emission,
+            <Runtime as pallet_emission_controller::Config>::WeightInfo::accrue(2)
+                .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(1)),
+            "emission walks the presets' two routes"
+        );
+        let others = all
+            .ref_time()
+            .checked_sub(mempool.ref_time())
+            .expect("the mempool is one of all the pallets");
+        assert!(others >= emission.ref_time(), "the others include emission");
+        others
+    }
+
+    /// An ordinary block's Mandatory weight between the inherents and the
+    /// Normal extrinsics (E1d): `PostInherents` and every pallet's
+    /// `on_poll`, on `production_like_ext` at block 3, with the election
+    /// `Off`. Measured as the executive charges it: what the hooks register,
+    /// plus what `on_poll` consumes from its meter. Ref time only.
+    fn ordinary_post_inherents_and_on_poll() -> u64 {
+        use frame_support::traits::{OnPoll, PostInherents};
+        use pallet_election_provider_multi_block::{CurrentPhase, Phase};
+        let max_block = <Runtime as frame_system::Config>::BlockWeights::get().max_block;
+        production_like_ext().execute_with(|| {
+            assert_eq!(CurrentPhase::<Runtime>::get(), Phase::Off);
+            let registered = || {
+                frame_system::BlockWeight::<Runtime>::get()
+                    .total()
+                    .ref_time()
+            };
+            let before = registered();
+            <Runtime as frame_system::Config>::PostInherents::post_inherents();
+            let mut meter = frame_support::weights::WeightMeter::with_limit(max_block);
+            <AllPalletsWithSystem as OnPoll<BlockNumber>>::on_poll(3, &mut meter);
+            let charged = (registered() - before) + meter.consumed().ref_time();
+            assert!(charged > 0, "an ordinary block polls the election");
+            charged
+        })
+    }
+
+    /// The timestamp inherent every block carries (E1b): `Timestamp::set`'s
+    /// weight plus the Mandatory class's base extrinsic weight. Ref time
+    /// only.
+    fn timestamp_inherent() -> u64 {
+        use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let set =
+            RuntimeCall::Timestamp(pallet_timestamp::Call::set { now: 0 }).get_dispatch_info();
+        assert_eq!(set.class, DispatchClass::Mandatory);
+        set.call_weight
+            .saturating_add(limits.get(DispatchClass::Mandatory).base_extrinsic)
+            .ref_time()
+    }
+
+    /// The non-Normal headroom of the worst block outside session rotations
+    /// and the era's two election-snapshot blocks (E1, E1b, E1d):
+    /// `max_block` less the Normal maximum, the mempool's worst
+    /// `on_initialize`, every other pallet's `on_initialize`, the timestamp
+    /// inherent, an ordinary block's `PostInherents` and `on_poll`, and the
+    /// base block weight -- what `on_idle` is left with when the Normal
+    /// class is full. Not the 10% average initialisation allowance, which
+    /// the worst case exceeds.
+    ///
+    /// Not modelled:
+    /// - Session rotations. Session's `on_initialize` returns `max_block`
+    ///   when it rotates, so the block admits no Normal commits and skips
+    ///   `on_poll` and `on_idle`: it adds no backlog. It is left out
+    ///   because this model cannot represent it, not because it is worse.
+    /// - The era's two election-snapshot blocks, the two ordinary blocks
+    ///   after `PlanningSession`'s rotation. They carry Mandatory weight
+    ///   outside `on_initialize` -- `PostInherents`
+    ///   (`RestartZeroWeightSnapshot`), the election's `on_poll` and its
+    ///   data provider -- of 84.3 ms and 134.2 ms (claude's R8 measurements
+    ///   at bot `9e9633d`, not re-measured since). With them, at bot
+    ///   `0cc95c2`, test C there would drain 616 and 418 (318 at 1,024
+    ///   nominators), against an inflow of about 2,030 (the bound less the
+    ///   eight solved orders' charged calls): about 1,414 to 1,712 entries of
+    ///   growth in each of those two blocks an era. The owner decides whether to
+    ///   price them.
+    fn worst_case_headroom() -> u64 {
+        use frame_support::dispatch::DispatchClass;
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let normal = limits
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        limits
+            .max_block
+            .ref_time()
+            .saturating_sub(normal)
+            .saturating_sub(worst_mempool_on_initialize())
+            .saturating_sub(other_pallets_on_initialize())
+            .saturating_sub(timestamp_inherent())
+            .saturating_sub(ordinary_post_inherents_and_on_poll())
+            .saturating_sub(limits.base_block.ref_time())
+    }
+
+    /// `on_idle` cleanup's cost of draining `n` entries of one queued order
+    /// (W3-001 rework): the counter read plus one pass and the pass's read
+    /// past its limit.
+    fn cleanup_cost(n: u32) -> u64 {
+        use pallet_quantum_compute_mempool::weights::WeightInfo as _;
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        db.reads(2)
+            .saturating_add(
+                <Runtime as pallet_quantum_compute_mempool::Config>::WeightInfo::cleanup_commitments(n),
+            )
+            .ref_time()
+    }
+
+    /// The block weight of one signed `commit_answer`, as `CheckWeight`
+    /// counts it (B4a): the call's weight, plus the declared weights of the
+    /// runtime's transaction extensions (0.488 ms at bot `0cc95c2`, none of
+    /// it refunded by `WeightReclaim`: applying the extrinsic consumes exactly
+    /// this), plus the Normal class's `base_extrinsic`, read from a real
+    /// signed extrinsic. Ref time only.
+    fn commit_block_weight() -> u64 {
+        use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+            .execute_with(|| {
+                let sender = HybridPair::from_string("//Alice", None).unwrap();
+                let who = account_id_from_public(&sender.public());
+                let commit: RuntimeCall = pallet_quantum_compute_mempool::Call::commit_answer {
+                    order_id: 0,
+                    commitment: Default::default(),
+                }
+                .into();
+                let info = signed_test_extrinsic(&sender, who.into(), commit, 0)
+                    .0
+                    .get_dispatch_info();
+                let base = <Runtime as frame_system::Config>::BlockWeights::get()
+                    .get(DispatchClass::Normal)
+                    .base_extrinsic;
+                info.total_weight().saturating_add(base).ref_time()
+            })
+    }
+
+    /// B4a: a full Normal class admits about 1,006 commits sent as single
+    /// signed extrinsics (bot `0cc95c2`: Normal maximum 1.5 s over
+    /// `commit_block_weight`'s 1.490 ms -- call 0.679, extensions 0.488, base
+    /// 0.324). Earlier figures (1,522 at `9e9633d`) left out the extension
+    /// weight, which `CheckWeight` counts. This is not the cleanup's inflow:
+    /// other forms admit more (`commit_inflow_forms`), and the liveness text
+    /// uses `commit_inflow_bound`, about 2,209. The band (950 to 1,060) is
+    /// about 5% either side.
+    #[test]
+    fn a_full_normal_class_admits_about_1006_commits() {
+        use frame_support::dispatch::DispatchClass;
+        let normal = <Runtime as frame_system::Config>::BlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time();
+        let commits = normal / commit_block_weight();
+        assert!(
+            (950..=1_060).contains(&commits),
+            "a full Normal class admits {commits} commits"
+        );
+    }
+
+    /// The block weight a commit costs in each way a signer can make many
+    /// (mythos findings 1 and A), measured by applying real signed extrinsics
+    /// through `Executive` and reading the Normal class's consumed weight:
+    /// each form's ceiling, the Normal maximum less its fixed cost over its
+    /// marginal cost a commit, fitted from two batch sizes. A commitment is
+    /// keyed (order, solver), so many entries need many solvers or many open
+    /// orders. The forms: a single signed commit; one `utility.batch_all` of
+    /// `as_derivative` (0.181097 ms a call: 6.097 us plus two reads and a
+    /// read-write at RocksDb weights -- utility's weights are the SDK's
+    /// defaults, not ours), of `multisig.as_multi_threshold_1` or of
+    /// `proxy.proxy` commits, one each per solver; `as_derivative` of a
+    /// `batch` of commits to 32 open orders (nested: the origin change paid
+    /// once per 32 commits); and one registered solver signing `batch_all`
+    /// over many open orders (plain: no wrapper at all). No form can beat
+    /// `commit_inflow_bound`, which charges a commit its call weight alone.
+    /// Ref time only.
+    fn commit_inflow_forms() -> Vec<(&'static str, u64)> {
+        use frame_support::{assert_ok, dispatch::DispatchClass, traits::Currency as _};
+        use pallet_quantum_compute_mempool::types::{
+            Formulation, JobMode, MinerType, ResultDelivery, RewardResolution,
+        };
+        use sp_runtime::traits::Hash as _;
+        const N: u16 = 576;
+        const K: u64 = 32;
+        let sender = HybridPair::from_string("//Alice", None).unwrap();
+        let alice = account_id_from_public(&sender.public());
+        let plain = HybridPair::from_string("//Bob", None).unwrap();
+        let bob = account_id_from_public(&plain.public());
+        sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+            .execute_with(|| {
+                System::set_block_number(1);
+                let account = |tag: u8, i: u16| {
+                    let mut bytes = [tag; 32];
+                    bytes[..2].copy_from_slice(&i.to_le_bytes());
+                    AccountId::new(bytes)
+                };
+                let name: frame_support::BoundedVec<u8, frame_support::traits::ConstU32<128>> =
+                    b"commit-inflow".to_vec().try_into().unwrap();
+                let spec_id = <Runtime as frame_system::Config>::Hashing::hash_of(&(
+                    name.clone(),
+                    Formulation::Ising,
+                    None::<Hash>,
+                    None::<Hash>,
+                ));
+                assert_ok!(QuantumComputeMempool::register_job_spec(
+                    RuntimeOrigin::root(),
+                    alice.clone(),
+                    name,
+                    Formulation::Ising,
+                    None,
+                    None,
+                ));
+                // 576 open orders, 32 a proposer, each open for 1,000 blocks.
+                for proposer in (0..18).map(|j| account(13, j)) {
+                    let _ = Balances::deposit_creating(&proposer, 100 * UNIT);
+                    for _ in 0..32 {
+                        assert_ok!(QuantumComputeMempool::propose_job(
+                            RuntimeOrigin::signed(proposer.clone()),
+                            spec_id,
+                            pallet_quantum_compute_mempool::types::IsingParams {
+                                nodes: vec![0, 1].try_into().unwrap(),
+                                edges: vec![(0, 1)].try_into().unwrap(),
+                                h_values: vec![0, 0].try_into().unwrap(),
+                                j_values: vec![-1_000].try_into().unwrap(),
+                                max_energy_milli: None,
+                                min_diversity_milli: None,
+                                min_solutions: None,
+                            },
+                            UNIT,
+                            JobMode::Open,
+                            RewardResolution::TopNEqual { n: 1 },
+                            1_000,
+                            100,
+                            ResultDelivery::OnChainOnly,
+                        ));
+                    }
+                }
+                let others: Vec<AccountId> = (0..N).map(|i| account(11, i)).collect();
+                let reals: Vec<AccountId> = (0..N).map(|i| account(9, i)).collect();
+                let solvers = (0..N)
+                    .chain(1_000..1_020)
+                    .map(|i| pallet_utility::derivative_account_id(alice.clone(), i))
+                    .chain(reals.iter().cloned())
+                    .chain(others.iter().map(|other| {
+                        let mut signatories = vec![alice.clone(), other.clone()];
+                        signatories.sort();
+                        pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 1)
+                    }))
+                    .chain([alice.clone(), bob.clone()]);
+                for solver in solvers {
+                    let _ = Balances::deposit_creating(&solver, 1_000 * UNIT);
+                    assert_ok!(QuantumComputeMempool::register_solver(
+                        RuntimeOrigin::signed(solver),
+                        MinerType::Cpu,
+                    ));
+                }
+                for real in &reals {
+                    assert_ok!(Proxy::add_proxy(
+                        RuntimeOrigin::signed(real.clone()),
+                        alice.clone().into(),
+                        configs::ProxyType::Any,
+                        0,
+                    ));
+                }
+                let commit = |order_id: u64, salt: u16| -> RuntimeCall {
+                    pallet_quantum_compute_mempool::Call::commit_answer {
+                        order_id,
+                        commitment: sp_core::H256::repeat_byte(salt as u8),
+                    }
+                    .into()
+                };
+                let normal = <Runtime as frame_system::Config>::BlockWeights::get()
+                    .get(DispatchClass::Normal)
+                    .max_total
+                    .expect("Normal has a maximum")
+                    .ref_time();
+                let consumed = || {
+                    frame_system::BlockWeight::<Runtime>::get()
+                        .get(DispatchClass::Normal)
+                        .ref_time()
+                };
+                let mut nonces = (0, 0);
+                let mut apply = |by_bob: bool, call: RuntimeCall| -> u64 {
+                    let (pair, who, nonce) = if by_bob {
+                        nonces.1 += 1;
+                        (&plain, bob.clone(), nonces.1 - 1)
+                    } else {
+                        nonces.0 += 1;
+                        (&sender, alice.clone(), nonces.0 - 1)
+                    };
+                    let before = consumed();
+                    let applied = Executive::apply_extrinsic(signed_test_extrinsic(
+                        pair,
+                        who.into(),
+                        call,
+                        nonce,
+                    ));
+                    assert!(matches!(applied, Ok(Ok(()))), "{applied:?}");
+                    consumed() - before
+                };
+                let batch_all = |calls: Vec<RuntimeCall>| -> RuntimeCall {
+                    pallet_utility::Call::<Runtime>::batch_all { calls }.into()
+                };
+                // Ceiling from two batches of `small` and `large` commits; the
+                // marginal it fits is kept in `fitted` for the pins below.
+                let fitted = core::cell::Cell::new(0u64);
+                let ceiling = |small: u64, large: u64, w_small: u64, w_large: u64| {
+                    let marginal = (w_large - w_small) / (large - small);
+                    fitted.set(marginal);
+                    (normal - (w_small - small * marginal)) / marginal
+                };
+                // D10 (claude): the fits are pinned to the runtime's weights,
+                // within 0.1%, on the marginal `ceiling` itself fitted -- a
+                // fit that drifts low errs toward passing the bound test.
+                // Plain: a commit's call weight plus `batch_all`'s per-call
+                // slope. `as_derivative`: that plus `as_derivative`'s own
+                // weight and the read-write it adds.
+                let pin = |form: &str, expected: u64| {
+                    let marginal = fitted.get();
+                    assert!(
+                        marginal.abs_diff(expected).saturating_mul(1_000) <= expected,
+                        "the {form} form's fitted marginal is {marginal} ps, expected {expected} ps"
+                    );
+                };
+                let (plain_marginal, derivative_marginal) = {
+                    use pallet_utility::WeightInfo as _;
+                    type U = <Runtime as pallet_utility::Config>::WeightInfo;
+                    let plain = pallet_quantum_compute_mempool::weights::commit_answer_call_weight::<
+                        Runtime,
+                    >()
+                    .ref_time()
+                        + (U::batch_all(1).ref_time() - U::batch_all(0).ref_time());
+                    let derivative = U::as_derivative()
+                        .saturating_add(
+                            <Runtime as frame_system::Config>::DbWeight::get().reads_writes(1, 1),
+                        )
+                        .ref_time();
+                    (plain, plain + derivative)
+                };
+                let mut forms = Vec::new();
+                frame_system::BlockWeight::<Runtime>::kill();
+                forms.push(("single", normal / apply(true, commit(0, 0))));
+                let wrapped = |form: usize, i: u16| -> RuntimeCall {
+                    let call = Box::new(commit(0, i));
+                    match form {
+                        0 => {
+                            pallet_utility::Call::<Runtime>::as_derivative { index: i, call }.into()
+                        }
+                        1 => pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
+                            other_signatories: vec![others[usize::from(i)].clone()],
+                            call,
+                        }
+                        .into(),
+                        _ => pallet_proxy::Call::<Runtime>::proxy {
+                            real: reals[usize::from(i)].clone().into(),
+                            force_proxy_type: None,
+                            call,
+                        }
+                        .into(),
+                    }
+                };
+                for (form, name) in ["as_derivative", "as_multi_threshold_1", "proxy"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    frame_system::BlockWeight::<Runtime>::kill();
+                    let small = apply(
+                        false,
+                        batch_all((0..64).map(|i| wrapped(form, i)).collect()),
+                    );
+                    let large = apply(
+                        false,
+                        batch_all((64..N).map(|i| wrapped(form, i)).collect()),
+                    );
+                    let fit = ceiling(64, u64::from(N) - 64, small, large);
+                    if form == 0 {
+                        pin(name, derivative_marginal);
+                    }
+                    forms.push((name, fit));
+                }
+                // Nested: one `as_derivative` over a `batch` of K commits.
+                let nested = |range: core::ops::Range<u16>| -> RuntimeCall {
+                    batch_all(
+                        range
+                            .map(|i| {
+                                pallet_utility::Call::<Runtime>::as_derivative {
+                                    index: i,
+                                    call: Box::new(
+                                        pallet_utility::Call::<Runtime>::batch {
+                                            calls: (0..K).map(|o| commit(o, i)).collect(),
+                                        }
+                                        .into(),
+                                    ),
+                                }
+                                .into()
+                            })
+                            .collect(),
+                    )
+                };
+                frame_system::BlockWeight::<Runtime>::kill();
+                let small = apply(false, nested(1_000..1_004));
+                let large = apply(false, nested(1_004..1_020));
+                forms.push(("nested", ceiling(4 * K, 16 * K, small, large)));
+                // Plain: one solver over many open orders, no wrapper.
+                frame_system::BlockWeight::<Runtime>::kill();
+                let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
+                let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
+                let plain = ceiling(32, 543, small, large);
+                pin("plain", plain_marginal);
+                forms.push(("plain", plain));
+                forms
+            })
+    }
+
+    /// The most commits a full Normal class can admit, whatever the form
+    /// (mythos finding A, claude): the Normal maximum over
+    /// `commit_answer_call_weight`, the commit's declared charged weight, with
+    /// no extension, base or container weight -- each of those only lowers
+    /// the count, so no form can beat it, and no form needs listing. About
+    /// 2,209 at bot `0cc95c2`. The cleanup's liveness figures use it.
+    fn commit_inflow_bound() -> u64 {
+        use frame_support::dispatch::DispatchClass;
+        <Runtime as frame_system::Config>::BlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+            .ref_time()
+            / pallet_quantum_compute_mempool::weights::commit_answer_call_weight::<Runtime>()
+                .ref_time()
+    }
+
+    /// The commit inflow bound holds every measured form (mythos finding A):
+    /// at bot `0cc95c2` a full Normal class admits about 1,006 single signed
+    /// commits, 1,732 through `as_derivative`, 1,704 through multisig, 1,646
+    /// through proxy, 2,168 nested and 2,191 plain, all under the bound of
+    /// about 2,209, which this pins within about 5%. Lists every form over
+    /// it. `commit_inflow_forms` also pins the plain and `as_derivative`
+    /// fits to the runtime's weights (D10), so a fit that drifts low can't
+    /// pass here unseen.
+    #[test]
+    fn every_commit_form_stays_under_the_inflow_bound() {
+        let bound = commit_inflow_bound();
+        assert!(
+            (2_100..=2_320).contains(&bound),
+            "the commit inflow bound is {bound}"
+        );
+        let over: Vec<String> = commit_inflow_forms()
+            .into_iter()
+            .filter(|&(_, ceiling)| ceiling > bound)
+            .map(|(form, ceiling)| format!("{form}: {ceiling} commits a block, over {bound}"))
+            .collect();
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    /// L6, test A: the cleanup hook's minimum reserve -- the counter read,
+    /// one pass's fixed cost, its extra read and one entry -- fits its half
+    /// share of the non-Normal headroom of the worst block outside session
+    /// rotations and the era's two election-snapshot blocks (E1b, E1d:
+    /// `worst_case_headroom`), so even such a block makes progress.
+    #[test]
+    fn commitment_cleanup_reserve_fits_the_worst_block_outside_rotations_and_snapshots() {
+        let headroom = worst_case_headroom();
+        assert!(
+            cleanup_cost(1) <= headroom / 2,
+            "{} > {}",
+            cleanup_cost(1),
+            headroom / 2
+        );
+    }
+
+    /// L6, test B: a full `MaxCommitmentCleanupPerBlock` pass, with its
+    /// reserve, fits an empty block (`max_block` less the initialisation
+    /// allowance): the cap bounds one pass to the block, not just the
+    /// benchmark range.
+    #[test]
+    fn a_full_commitment_cleanup_pass_fits_an_empty_block() {
+        let (empty, _) = cleanup_room();
+        let cap =
+            <Runtime as pallet_quantum_compute_mempool::Config>::MaxCommitmentCleanupPerBlock::get(
+            );
+        assert_eq!(cap, 4_096);
+        assert!(
+            cleanup_cost(cap) <= empty,
+            "{} > {empty}",
+            cleanup_cost(cap)
+        );
+    }
+
+    /// L6, test C -- a REGRESSION GUARD FOR B8b's measured weights: in the
+    /// worst block outside session rotations and the era's two
+    /// election-snapshot blocks (E1d) -- the Normal class full, the
+    /// mempool's worst `on_initialize`, every other pallet's
+    /// `on_initialize`, the timestamp inherent and an ordinary block's
+    /// `PostInherents` and `on_poll`, on production-like state (E1b, E1d:
+    /// `worst_case_headroom`) -- the cleanup's half share of what is left
+    /// still drains at least 850 entries. It drains 949 at the
+    /// reference-machine weights (bot `0cc95c2`: `worst_case_headroom`,
+    /// `cleanup_cost`), the worst `on_initialize` being eight solved orders
+    /// finalised and eight pruned, over eight bucket visits each.
+    ///
+    /// Why 850 (owner decision, reconfirmed 2026-12-04): a full Normal class
+    /// admits at most about 2,209 commits (`commit_inflow_bound`: its maximum
+    /// over a commit's call weight, at bot `0cc95c2`; every form a signer can
+    /// use stays under it, `commit_inflow_forms`), so a block that drains
+    /// only 850 lets commitment storage grow by up to about 2,209 - 850 =
+    /// 1,359 entries. The backlog drains once the spam stops (owner decision,
+    /// option (i)). The commit price cannot raise this figure: it sets what
+    /// the spam costs, not what a block drains.
+    ///
+    /// Under sustained spam, assume this block, not an ordinary one. Since U1
+    /// an order is charged by the path it took, an unsolved one 14.6 entries
+    /// of the cleanup's half-share drain (finalised and pruned), a solved one
+    /// 125.4 (`on_initialize_weight`). Eight solved orders a block, the cap,
+    /// make this block: each charges at least a minimal `propose_job` (1.5627
+    /// ms) and a winning `submit_solution` at its caps (13.6165 ms:
+    /// `WeightInfo::submit_solution(MaxNodes, MaxEdges, MaxSolutions)`, the
+    /// most of its five benches, plus any transform steps run; a reveal costs
+    /// more), so they leave room for about 2,030 commits against this block's
+    /// drain of 949, and the queue grows by about 1,081 entries a block.
+    /// Commit spam alone grows it too: an ordinary block drains about 1,960
+    /// against the 2,209, about 249 a block, and unsolved orders don't change
+    /// that much (about 260 to 346).
+    ///
+    /// Not priced here: `on_idle` starts at pallet `n % 32`, so in 4 of
+    /// every 32 blocks miner-registry runs before the mempool; with a
+    /// retention backlog its pass takes about 126.5 ms (its
+    /// `prune_participation` of 1,000 entries, bot `0cc95c2`). Against the
+    /// inflow bound (`commit_inflow_bound`, about 2,209), an ordinary block
+    /// then drains 1,460, so the queue grows by about 749 entries in each such
+    /// block, and the worst block 449 against about 2,030, about 1,581.
+    /// Revive's deletion queue cannot be filled by an attacker since
+    /// `d02e6a6`. The voter-snapshot block with an ordinary hook drains 1,429
+    /// (1,329 at 1,024 nominators): the queue grows by about 780 (880).
+    #[test]
+    fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
+        let headroom = worst_case_headroom();
+        let fixed = cleanup_cost(0);
+        let per_entry = cleanup_cost(1) - fixed;
+        let cap =
+            <Runtime as pallet_quantum_compute_mempool::Config>::MaxCommitmentCleanupPerBlock::get(
+            );
+        let drained = ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
+        assert!(
+            drained >= 850,
+            "drained {drained} in the worst block outside rotations and snapshots < 850"
+        );
+    }
+
+    #[test]
+    fn reveal_proof_envelope_is_pinned_under_its_floor() {
+        use frame_support::{dispatch::GetDispatchInfo, traits::Hooks};
+        use pallet_quantum_compute_mempool::weights::{
+            reveal_solution_proof_envelope, REVEAL_SOLUTION_PROOF_FLOOR,
+            SUBMIT_SOLUTION_PROOF_FLOOR,
+        };
+        <QuantumComputeMempool as Hooks<BlockNumber>>::integrity_test();
+        // W3-001 B5d4/B8. Every touched key at `max_size` +
+        // `TRIE_OVERHEAD_PER_KEY` (4,950 B):
+        //   the submission envelope, which counts one removed solver
+        //   (displaced, or evicted by a reveal) and the answer-index scan
+        //                                                          1,076,331
+        //   + `AnswerCommitments` (108 + 4,950)                        5,058
+        //   = 1,081,389 under the 1.25 MiB reveal floor. The W3-001 rework
+        //   dropped the commitment deposit (16 B off the entry, and no
+        //   `System::Account` for an unreserve) and the per-order cap (no
+        //   `CommitmentCount`).
+        let envelope = reveal_solution_proof_envelope::<Runtime>();
+        assert_eq!(envelope, 1_081_389);
+        assert!(envelope <= REVEAL_SOLUTION_PROOF_FLOOR);
+        assert_eq!(SUBMIT_SOLUTION_PROOF_FLOOR, REVEAL_SOLUTION_PROOF_FLOOR);
+        let call: RuntimeCall = pallet_quantum_compute_mempool::Call::reveal_solution {
+            order_id: 0,
+            solutions: Default::default(),
+            payee: None,
+            salt: [0; 32],
+        }
+        .into();
+        let info = call.get_dispatch_info();
+        assert!(info.call_weight.proof_size() >= REVEAL_SOLUTION_PROOF_FLOOR);
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let normal = limits.get(frame_support::dispatch::DispatchClass::Normal);
+        assert!(info.call_weight.all_lte(normal.max_extrinsic.unwrap()));
+    }
+
+    /// W3-001 B5d4: known-answer vectors for `answer_commitment`, so an
+    /// off-chain miner can check its tag, field order and payee encoding. The
+    /// hex values were computed independently (Python `hashlib.blake2b`,
+    /// digest size 32) from the bytes spelled out below.
+    #[test]
+    fn answer_commitment_known_answer_vectors() {
+        use codec::Encode;
+        use frame_support::BoundedVec;
+        use pallet_quantum_compute_mempool::types::WinnerPayee;
+        let solver = AccountId::new([0x11; 32]);
+        let salt = [0x33u8; 32];
+        let solutions = BoundedVec::truncate_from(vec![
+            BoundedVec::truncate_from(vec![1i8, -1, 1, -1]),
+            BoundedVec::truncate_from(vec![-1i8, -1, 1, 1]),
+        ]);
+        // SCALE: compact(2) rows, each compact(4) spins as i8.
+        assert_eq!(
+            solutions.encode(),
+            [0x08, 0x10, 0x01, 0xff, 0x01, 0xff, 0x10, 0xff, 0xff, 0x01, 0x01]
+        );
+        assert_eq!(
+            hex::encode(sp_core::hashing::blake2_256(&solutions.encode())),
+            "93565f7117e49bc0cf1d84cc15e16f68d5e87cb30951b49adb0236fd35727218"
+        );
+        let payee = WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(0x22),
+        };
+        // The preimage: the 21 tag bytes (no length prefix), `order_id` as
+        // u64 LE, the 32-byte account, the solutions hash, the payee as an
+        // `Option` (0x00, or 0x01 then variant 0x00, `chain_id` u64 LE and the
+        // 20 address bytes), then the 32 salt bytes: 126 or 155 bytes.
+        for (payee, preimage_len, expected) in [
+            (
+                None,
+                126,
+                "64d23969b80227766ee9ccb0c1b34d652aceafcfe3894ec6ebdb4baf34fa8d60",
+            ),
+            (
+                Some(payee),
+                155,
+                "f45d03413da58b61fd62d6f0167f498bd333b8c2d2dabac8aaface2c0683f5b4",
+            ),
+        ] {
+            let mut preimage = b"quip-answer-commit-v1".to_vec();
+            preimage.extend_from_slice(&7u64.to_le_bytes());
+            preimage.extend_from_slice(solver.as_ref());
+            preimage.extend_from_slice(&sp_core::hashing::blake2_256(&solutions.encode()));
+            preimage.extend_from_slice(&payee.encode());
+            preimage.extend_from_slice(&salt);
+            assert_eq!(preimage.len(), preimage_len);
+            let commitment =
+                QuantumComputeMempool::answer_commitment(7, &solver, &solutions, &payee, &salt);
+            assert_eq!(commitment.0, sp_core::hashing::blake2_256(&preimage));
+            assert_eq!(hex::encode(commitment.0), expected);
+        }
     }
 
     #[test]
@@ -1808,8 +3022,14 @@ mod tests {
                     assert_ok!(result);
                     assert_eq!(NextOrderId::<Runtime>::get(), 1);
                     // W1-006: the reward is in the order's escrow account; the
-                    // caller's reserve is only its solver deposit.
-                    assert_eq!(Balances::reserved_balance(&caller), EXISTENTIAL_DEPOSIT);
+                    // caller's reserve is its solver deposit plus the order's
+                    // storage deposit (W3-006).
+                    assert_eq!(
+                        Balances::reserved_balance(&caller),
+                        EXISTENTIAL_DEPOSIT
+                            + pallet_quantum_compute_mempool::OrderDeposit::<Runtime>::get(0)
+                                .unwrap_or(0)
+                    );
                     assert_eq!(
                         Balances::free_balance(QuantumComputeMempool::escrow_account(0)),
                         UNIT
@@ -1865,8 +3085,9 @@ mod tests {
                     UNIT,
                     JobMode::Open,
                     RewardResolution::SingleBest,
-                    1,
-                    1,
+                    10,
+                    // W3-001 C3: block_wait at MinBlockWait (4).
+                    4,
                     ResultDelivery::OnChainOnly,
                 )
             };
@@ -1877,17 +3098,19 @@ mod tests {
                 propose(),
                 pallet_quantum_compute_mempool::Error::<Runtime>::OrderLimitReached
             );
-            for block in 2..=6 {
+            // Outstanding (open) orders hold their slots until they close.
+            for block in 2..=10 {
                 System::set_block_number(block);
                 QuantumComputeMempool::on_initialize(block);
             }
             assert_eq!(ProposerOrders::<Runtime>::get(&proposer).len(), 32);
-            assert_ok!(QuantumComputeMempool::reclaim_order(
-                RuntimeOrigin::signed(proposer.clone()),
-                0
-            ));
+            // W3-006: unsolved, so each closes at expiry (block 11), at most 8
+            // finalisations per block, and frees exactly its own slot.
+            System::set_block_number(11);
+            QuantumComputeMempool::on_initialize(11);
+            assert_eq!(ProposerOrders::<Runtime>::get(&proposer).len(), 24);
             assert_ok!(propose());
-            assert_eq!(ProposerOrders::<Runtime>::get(&proposer).len(), 32);
+            assert_eq!(ProposerOrders::<Runtime>::get(&proposer).len(), 25);
         });
     }
 

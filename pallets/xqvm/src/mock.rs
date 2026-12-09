@@ -53,7 +53,10 @@ parameter_types! {
     // The runtime's value: the weights are generated against 256, and the
     // execute benchmark's output-slot range (0..=256) must fit (W1-008 R4).
     pub const MaxOutputSlots: u32 = 256;
-    pub const MaxStepLimit: u64 = 100_000;
+    /// Room for the W8 lookup-chain benches at their largest `c` (up to
+    /// 16,384 links of a few steps each at the xqvm 0.6.1 charges, plus
+    /// setup).
+    pub const MaxStepLimit: u64 = 1_000_000;
     pub const MaxVmMemory: u64 = 1_024;
     pub const TestWeightPerStep: Weight = Weight::from_parts(1_000, 0);
     pub const ExistentialDeposit: u64 = 1;
@@ -107,6 +110,39 @@ impl crate::WeightInfo for TestXqvmWeights {
     }
     fn evict_program(s: u32) -> Weight {
         <() as crate::WeightInfo>::evict_program(s)
+    }
+    fn execute_model_getline_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_model_getline_chain(c)
+    }
+    fn execute_model_getquad_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_model_getquad_chain(c)
+    }
+    fn execute_strided_colsum(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_strided_colsum(c)
+    }
+    fn execute_strided_colsum_wide(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_strided_colsum_wide(c)
+    }
+    fn execute_sample_getline_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_getline_chain(c)
+    }
+    fn execute_vecget_chain(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_vecget_chain(c)
+    }
+    fn execute_vecset_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_vecset_scattered(c)
+    }
+    fn execute_sample_setline_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_setline_scattered(c)
+    }
+    fn execute_sample_addline_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_sample_addline_scattered(c)
+    }
+    fn execute_energy_scattered(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_energy_scattered(c)
+    }
+    fn execute_energy_sparse(c: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_energy_sparse(c)
     }
 }
 

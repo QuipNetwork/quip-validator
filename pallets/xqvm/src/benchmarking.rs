@@ -260,6 +260,233 @@ fn build_counted_loop_program(iterations: u32) -> Vec<u8> {
     bytes
 }
 
+use crate::lookup_chain::{
+    chain_columns, chain_size, coprime_step, energy_insert_step, energy_shape, energy_sparse_terms,
+    scatter_index, scatter_step, ChainShape,
+};
+
+/// A W8 lookup-chain program (QUI-2543): build `shape`'s structure, just
+/// under the VM's memory cap, then walk `links` links of it, fully unrolled.
+///
+/// The structure is filled in a pseudo-random insertion order (`j * a mod
+/// n`), and each entry holds the index of the next one to read (`k + s mod
+/// n`, one cycle through every entry), so every lookup depends on the one
+/// before it. `s` is `scatter_step` (W8h): the walk jumps across the
+/// structure and no visit within 512 of another (about L1's reuse window;
+/// W8n) lands within two cache lines or one `BTreeMap` leaf of it, so no
+/// prefetch and no warm path. The write
+/// shapes and `ENERGY`'s `j`s visit `scatter_index` the same way. `links` is
+/// the measured component; the structure is the same at every point, so the
+/// slope is the cost of running one link: its dispatch, its program bytes'
+/// load and decode, and its lookup. Building and storing the program is
+/// setup, outside the timed block (`setup_chain`, W8o).
+pub(crate) fn build_chain_program(shape: ChainShape, max_memory: u64, links: u32) -> Vec<u8> {
+    use xqvm::{Instruction as I, Register as R};
+    let n = chain_size(shape, max_memory);
+    let mut b = InstructionBuilder::new();
+    let (s0, s1) = (R(0), R(1));
+    // The fill loop: for j in 0..count, push `k = j * a mod m` (and for the
+    // pointer shapes `next = k + s mod m`) and store it. Its order only
+    // decides where the structure's nodes are allocated; the read chains'
+    // visits scatter in key space (`scatter_step`), and keys far apart sit in
+    // different nodes, so the visits scatter in address too, whatever this
+    // order. `ENERGY`, which walks in key order, inserts its terms scattered
+    // instead (`energy_insert_step`).
+    let fill = |b: &mut InstructionBuilder,
+                count: i64,
+                m: i64,
+                store: &dyn Fn(&mut InstructionBuilder)| {
+        let a = coprime_step(m, m / 3 + 1);
+        b.emit_push(0).emit_push(count).emit(I::Range {});
+        b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
+        b.emit_push(a)
+            .emit(I::Mul {})
+            .emit_push(m)
+            .emit(I::Modulo {});
+        store(b);
+        b.emit(I::Next {});
+    };
+    let next = |b: &mut InstructionBuilder, m: i64| {
+        let step = scatter_step(m);
+        b.emit(I::Copy {})
+            .emit_push(step)
+            .emit(I::Add {})
+            .emit_push(m)
+            .emit(I::Modulo {});
+    };
+    match shape {
+        ChainShape::ModelLine => {
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            fill(&mut b, n, n, &|b| {
+                next(b, n);
+                b.emit(I::SetLine { reg: s0 });
+            });
+            b.emit_push(0);
+            for _ in 0..links {
+                b.emit(I::GetLine { reg: s0 });
+            }
+        }
+        ChainShape::ModelQuad => {
+            // Pairs `(k, n - 1)` for `k < n - 1`, each holding the next `k`.
+            let m = n - 1;
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            fill(&mut b, m, m, &|b| {
+                next(b, m);
+                b.emit_push(m).emit(I::Swap {});
+                b.emit(I::SetQuad { reg: s0 });
+            });
+            b.emit_push(0);
+            for _ in 0..links {
+                b.emit_push(m).emit(I::GetQuad { reg: s0 });
+            }
+        }
+        ChainShape::ColumnScan | ChainShape::ColumnScanWide => {
+            let columns = chain_columns(shape, max_memory);
+            let rows = n / columns;
+            let cells = rows * columns;
+            b.emit_push(cells).emit(I::Bqmx { reg: s0 });
+            // Every cell populated (value 1), so every lookup of a scan hits.
+            fill(&mut b, cells, cells, &|b| {
+                b.emit_push(1).emit(I::SetLine { reg: s0 });
+            });
+            b.emit_push(rows)
+                .emit_push(columns)
+                .emit(I::Resize { reg: s0 });
+            for link in 0..links {
+                b.emit_push(i64::from(link) % columns);
+                b.emit(I::ColSum { reg: s0 }).emit(I::Pop {});
+            }
+        }
+        ChainShape::IntegerSample => {
+            // Domain {0, ..., n - 1}: every index is a value it may hold.
+            b.emit_push(n).emit_push(n).emit(I::Xsmx { reg: s0 });
+            fill(&mut b, n, n, &|b| {
+                next(b, n);
+                b.emit(I::SetLine { reg: s0 });
+            });
+            b.emit_push(0);
+            for _ in 0..links {
+                b.emit(I::GetLine { reg: s0 });
+            }
+        }
+        ChainShape::Vector => {
+            // `vec[j] = j + s mod n`, appended in index order.
+            let step = scatter_step(n);
+            b.emit(I::VecI { reg: s0 });
+            b.emit_push(0).emit_push(n).emit(I::Range {});
+            b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
+            b.emit_push(step)
+                .emit(I::Add {})
+                .emit_push(n)
+                .emit(I::Modulo {});
+            b.emit(I::VecPush { reg: s0 });
+            b.emit(I::Next {});
+            b.emit_push(0);
+            for _ in 0..links {
+                b.emit(I::VecGet { reg: s0 });
+            }
+        }
+        ChainShape::VectorWrite => {
+            // A zeroed vec, then writes at independent pseudo-random indices.
+            b.emit(I::VecI { reg: s0 });
+            b.emit_push(0).emit_push(n).emit(I::Range {});
+            b.emit_push(0).emit(I::VecPush { reg: s0 });
+            b.emit(I::Next {});
+            for link in 0..i64::from(links) {
+                b.emit_push(scatter_index(n, link)).emit_push(1);
+                b.emit(I::VecSet { reg: s0 });
+            }
+        }
+        ChainShape::SampleWrite | ChainShape::SampleAdd => {
+            // An integer sample whose domain fits any number of `+1`s the
+            // chain can make at one index.
+            b.emit_push(n).emit_push(1 << 20).emit(I::Xsmx { reg: s0 });
+            for link in 0..i64::from(links) {
+                b.emit_push(scatter_index(n, link)).emit_push(1);
+                b.emit(match shape {
+                    ChainShape::SampleWrite => I::SetLine { reg: s0 },
+                    _ => I::AddLine { reg: s0 },
+                });
+            }
+        }
+        ChainShape::EnergyScattered => {
+            // Terms `(t, q + scatter_index(n - q, t))`: `i` ascends, `j`
+            // scatters.
+            // Inserted in scattered order: the `k`-th is term `t = k * st mod
+            // q` (`energy_insert_step`).
+            let (n, q) = energy_shape(max_memory);
+            let a = scatter_step(n - q);
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            b.emit_push(0).emit_push(q).emit(I::Range {});
+            b.emit(I::LVal { reg: s1 }).emit(I::Load { reg: s1 });
+            b.emit_push(energy_insert_step(q))
+                .emit(I::Mul {})
+                .emit_push(q)
+                .emit(I::Modulo {});
+            // t t -> t j
+            b.emit(I::Copy {})
+                .emit_push(a)
+                .emit(I::Mul {})
+                .emit_push(n - q)
+                .emit(I::Modulo {})
+                .emit_push(q)
+                .emit(I::Add {});
+            b.emit_push(1).emit(I::SetQuad { reg: s0 });
+            b.emit(I::Next {});
+            b.emit_push(n).emit(I::Bsmx { reg: R(2) });
+            for _ in 0..links {
+                b.emit(I::Energy {
+                    model: s0,
+                    sample: R(2),
+                });
+                b.emit(I::Pop {});
+            }
+        }
+        ChainShape::EnergySparse => {
+            // Terms `(i_t, j_t)` from `energy_sparse_terms`: the `i`s at
+            // irregular gaps of 16 to 63 values, the `j`s scattered over the
+            // upper half. Inserted in `energy_insert_step` order, unrolled:
+            // `i_t` is a prefix sum the VM could not form out of order.
+            let terms = energy_sparse_terms(max_memory);
+            let q = terms.len() as i64;
+            let step = energy_insert_step(q);
+            b.emit_push(n).emit(I::Bqmx { reg: s0 });
+            for k in 0..q {
+                let (i, j) = terms[(k * step % q) as usize];
+                b.emit_push(i).emit_push(j).emit_push(1);
+                b.emit(I::SetQuad { reg: s0 });
+            }
+            b.emit_push(n).emit(I::Bsmx { reg: R(2) });
+            for _ in 0..links {
+                b.emit(I::Energy {
+                    model: s0,
+                    sample: R(2),
+                });
+                b.emit(I::Pop {});
+            }
+        }
+    }
+    b.emit_halt();
+    b.build().expect("a lookup-chain program is valid").encode()
+}
+
+/// Store `shape`'s chain program of `c` links, built under the VM memory
+/// cap, and return the caller and the program's hash (W8o). The chain
+/// benches call this before their timed block: the build, the hash and the
+/// insert are setup no on-chain program pays, and building a write shape's
+/// links costs more per link than running them (architect R4 on the second
+/// bot run).
+pub(crate) fn setup_chain<T: Config>(shape: ChainShape, c: u32) -> (T::AccountId, T::Hash) {
+    let caller: T::AccountId = whitelisted_caller();
+    let bytecode = build_chain_program(shape, T::MaxVmMemory::get(), c);
+    let hash = T::Hashing::hash(&bytecode);
+    let bounded: BoundedVec<u8, T::MaxProgramSize> = bytecode
+        .try_into()
+        .expect("chain program fits MaxProgramSize");
+    crate::Programs::<T>::insert(hash, bounded);
+    (caller, hash)
+}
+
 #[benchmarks]
 mod benchmarks {
     use super::*;
@@ -383,6 +610,147 @@ mod benchmarks {
         execute(RawOrigin::Signed(caller), hash, calldata, 0u32, step_limit);
     }
 
+    /// W8 (QUI-2543): the timed part of a lookup-chain bench, dispatching
+    /// `execute` on a chain program `setup_chain` stored. The runtime checks
+    /// each slope, less the link's other opcodes and its program bytes
+    /// (charged through `execute(s, o)`), against the steps a link charges at
+    /// `XqvmWeightPerStep`.
+    fn run_chain<T: Config>(caller: T::AccountId, hash: T::Hash) {
+        let calldata: BoundedVec<i64, T::MaxCallDataLen> = BoundedVec::default();
+        assert!(Pallet::<T>::execute(
+            RawOrigin::Signed(caller).into(),
+            hash,
+            calldata,
+            0,
+            T::MaxStepLimit::get(),
+        )
+        .is_ok());
+    }
+
+    /// `GETLINE` on a model just under the VM memory cap (6 steps a link).
+    #[benchmark]
+    fn execute_model_getline_chain(c: Linear<0, 16_384>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::ModelLine, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `PUSH j; GETQUAD` on a model just under the VM memory cap (7 steps a
+    /// link).
+    #[benchmark]
+    fn execute_model_getquad_chain(c: Linear<0, 8_192>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::ModelQuad, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `PUSH col; COLSUM; POP` over the largest grid under the VM memory cap,
+    /// 11 columns, so each scan walks every row at a stride of 11 keys.
+    #[benchmark]
+    fn execute_strided_colsum(c: Linear<0, 128>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::ColumnScan, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `PUSH col; COLSUM; POP` over the largest grid under the VM memory cap,
+    /// 144 columns (claude R8 on W8): each scan walks every row at a stride
+    /// of 144 keys, so every cell sits under a different internal node.
+    #[benchmark]
+    fn execute_strided_colsum_wide(c: Linear<0, 1_024>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::ColumnScanWide, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `PUSH i; PUSH 1; VECSET` at independent pseudo-random indices of the
+    /// largest `vec<int>` under the VM memory cap (5 steps a link).
+    #[benchmark]
+    fn execute_vecset_scattered(c: Linear<0, 4_096>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::VectorWrite, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `PUSH i; PUSH 1; SETLINE` at independent pseudo-random indices of the
+    /// largest integer sample under the VM memory cap (5 steps a link).
+    #[benchmark]
+    fn execute_sample_setline_scattered(c: Linear<0, 4_096>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::SampleWrite, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// As `execute_sample_setline_scattered`, with `ADDLINE`.
+    #[benchmark]
+    fn execute_sample_addline_scattered(c: Linear<0, 4_096>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::SampleAdd, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `ENERGY; POP` over a model of only quadratic terms whose `j`s scatter
+    /// across a sample, the two splitting the VM memory cap (28,664 variables
+    /// and 9,554 terms at 1 MiB): `c` evaluations.
+    #[benchmark]
+    fn execute_energy_scattered(c: Linear<0, 64>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::EnergyScattered, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `ENERGY; POP` over a model of only quadratic terms whose `i`s are 16 to
+    /// 63 variables (128 to 504 B of sample) apart at irregular gaps and
+    /// whose `j`s scatter over as many variables above them, so both reads of
+    /// a term miss and no stride prefetch helps (kimi R8, W8l): 55,158
+    /// variables and 698 terms at 1 MiB, `c` evaluations.
+    #[benchmark]
+    fn execute_energy_sparse(c: Linear<0, 64>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::EnergySparse, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `GETLINE` on the largest integer sample under the VM memory cap (2
+    /// steps a link).
+    #[benchmark]
+    fn execute_sample_getline_chain(c: Linear<0, 16_384>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::IntegerSample, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
+    /// `VECGET` on the largest `vec<int>` under the VM memory cap, at most
+    /// 65,536 elements: 16 B a `VECPUSH` fits 57,328 at 1 MiB (2 steps a link).
+    #[benchmark]
+    fn execute_vecget_chain(c: Linear<0, 16_384>) {
+        let (caller, hash) = setup_chain::<T>(ChainShape::Vector, c);
+        #[block]
+        {
+            run_chain::<T>(caller, hash);
+        }
+    }
+
     /// Cost of `remove_program` as a function of stored program length.
     ///
     /// The program is stored through the extrinsic rather than inserted
@@ -430,4 +798,137 @@ mod benchmarks {
     }
 
     impl_benchmark_test_suite!(Xqvm, crate::mock::new_test_ext(), crate::mock::Test);
+}
+
+/// The W8 chain programs run as built, at the runtime's 1 MiB memory cap as
+/// well as the mock's, and each link charges the steps the runtime's guard
+/// divides by.
+#[cfg(test)]
+mod lookup_chain_programs {
+    use super::*;
+    use crate::lookup_chain::{
+        chain_link_instructions, chain_max_links, chain_steps_per_link, ALL_SHAPES,
+        CHAIN_STEP_FLOOR,
+    };
+
+    fn steps(shape: ChainShape, max_memory: u64, links: u32) -> u64 {
+        let program = Program::decode(&build_chain_program(shape, max_memory, links))
+            .expect("a well-formed container");
+        let mut vm = xqvm::Vm::new();
+        vm.set_memory_limit(max_memory)
+            .set_step_limit(u64::MAX >> 1);
+        if let Err(error) = vm.run(&program) {
+            panic!("{shape:?} at {max_memory} B with {links} links: {error:?}");
+        }
+        vm.steps()
+    }
+
+    #[test]
+    fn each_chain_runs_under_the_cap_and_charges_its_steps_per_link() {
+        for max_memory in [1_024, 1_048_576] {
+            for shape in ALL_SHAPES {
+                let base = steps(shape, max_memory, 0);
+                let per_link = (steps(shape, max_memory, 64) - base) / 64;
+                assert_eq!(
+                    per_link,
+                    chain_steps_per_link(shape, max_memory),
+                    "{shape:?} at {max_memory} B"
+                );
+            }
+        }
+    }
+
+    /// `chain_max_links` is each bench's real `c` range (claude R8 item 6 on
+    /// W8n), read from the benchmarks' own metadata.
+    #[test]
+    fn each_bench_runs_its_chain_to_chain_max_links() {
+        use frame_benchmarking::{BenchmarkParameter, Benchmarking};
+        let metadata = <Xqvm<crate::mock::Test> as Benchmarking>::benchmarks(true);
+        for shape in ALL_SHAPES {
+            let name = match shape {
+                ChainShape::ModelLine => "execute_model_getline_chain",
+                ChainShape::ModelQuad => "execute_model_getquad_chain",
+                ChainShape::ColumnScan => "execute_strided_colsum",
+                ChainShape::ColumnScanWide => "execute_strided_colsum_wide",
+                ChainShape::IntegerSample => "execute_sample_getline_chain",
+                ChainShape::Vector => "execute_vecget_chain",
+                ChainShape::VectorWrite => "execute_vecset_scattered",
+                ChainShape::SampleWrite => "execute_sample_setline_scattered",
+                ChainShape::SampleAdd => "execute_sample_addline_scattered",
+                ChainShape::EnergyScattered => "execute_energy_scattered",
+                ChainShape::EnergySparse => "execute_energy_sparse",
+            };
+            let bench = metadata
+                .iter()
+                .find(|bench| bench.name == name.as_bytes())
+                .unwrap_or_else(|| panic!("{name}: no such benchmark"));
+            assert_eq!(
+                bench.components,
+                vec![(BenchmarkParameter::c, 0, chain_max_links(shape))],
+                "{name}"
+            );
+        }
+    }
+
+    /// Every chain at its largest `c` and a 1 MiB cap, setup included, fits
+    /// `CHAIN_STEP_FLOOR`, and the floor is within 10% of the largest run.
+    #[test]
+    fn each_chain_at_its_largest_c_fits_the_step_floor() {
+        let mut largest = (0, ChainShape::ModelLine);
+        for shape in ALL_SHAPES {
+            let total = steps(shape, 1_048_576, chain_max_links(shape));
+            assert!(
+                total <= CHAIN_STEP_FLOOR,
+                "{shape:?} at c = {}: {total} steps, over {CHAIN_STEP_FLOOR}",
+                chain_max_links(shape)
+            );
+            if total > largest.0 {
+                largest = (total, shape);
+            }
+        }
+        assert!(
+            CHAIN_STEP_FLOOR <= largest.0 + largest.0 / 10,
+            "CHAIN_STEP_FLOOR {CHAIN_STEP_FLOOR} is loose: the largest run is {:?} at {}",
+            largest.1,
+            largest.0
+        );
+    }
+
+    /// W8o: moving the build out of the timed block didn't change what runs.
+    /// The program `setup_chain` stores for `VectorWrite` at `c = 3` is the
+    /// builder's program, byte for byte.
+    #[test]
+    fn setup_chain_stores_the_built_program() {
+        use crate::mock::{new_test_ext, Test};
+        new_test_ext().execute_with(|| {
+            let (_, hash) = setup_chain::<Test>(ChainShape::VectorWrite, 3);
+            let stored = crate::Programs::<Test>::get(hash).expect("stored");
+            let max_memory = <Test as crate::Config>::MaxVmMemory::get();
+            assert_eq!(
+                stored.into_inner(),
+                build_chain_program(ChainShape::VectorWrite, max_memory, 3)
+            );
+        });
+    }
+
+    /// W8q: `chain_link_instructions`, which the runtime's guard credits at
+    /// `execute`'s per-byte slope, is what the builder emits: decoding the
+    /// program at `chain_max_links` links and at none, the instruction counts
+    /// differ by `chain_max_links * chain_link_instructions`, for every shape.
+    #[test]
+    fn chain_link_instructions_is_the_builders_growth() {
+        let instructions = |shape: ChainShape, links: u32| -> u64 {
+            let bytes = build_chain_program(shape, 1_048_576, links);
+            let program = Program::decode(&bytes).expect("a well-formed container");
+            xqvm::InstructionStream::new(program.code()).count() as u64
+        };
+        for shape in ALL_SHAPES {
+            let links = chain_max_links(shape);
+            assert_eq!(
+                instructions(shape, links) - instructions(shape, 0),
+                u64::from(links) * chain_link_instructions(shape),
+                "{shape:?}"
+            );
+        }
+    }
 }

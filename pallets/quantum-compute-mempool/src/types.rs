@@ -21,6 +21,49 @@ pub const EXPIRY_BUCKET_SHARE: u32 = 4;
 
 /// Maximum closed orders and expiry buckets inspected by one retention sweep.
 pub const MAX_PRUNED_ORDERS_PER_BLOCK: u32 = 8;
+
+/// The path `finalise_order` took with an order (U1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinaliseOutcome {
+    /// Expired with accepted solutions: payouts, result, solution pruning.
+    Solved,
+    /// Expired with none: auto-closed and scheduled for pruning.
+    Unsolved,
+    /// Missing or no longer `Opened`: returned before any write.
+    Skipped,
+}
+
+/// The orders one `on_initialize` pass handled, by the path they took (U1).
+/// Solved orders are charged at their measured maximum; unsolved ones, and
+/// stale entries (missing, or not in the state the pass expects), which do a
+/// subset of an unsolved order's work and are never free, at the unsolved
+/// path's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderCounts {
+    pub solved: u32,
+    pub unsolved: u32,
+}
+
+impl OrderCounts {
+    pub fn total(&self) -> u32 {
+        self.solved.saturating_add(self.unsolved)
+    }
+
+    /// Count a finalised order; a skipped one is priced as unsolved.
+    pub fn note(&mut self, outcome: FinaliseOutcome) {
+        match outcome {
+            FinaliseOutcome::Solved => self.solved = self.solved.saturating_add(1),
+            FinaliseOutcome::Unsolved | FinaliseOutcome::Skipped => {
+                self.unsolved = self.unsolved.saturating_add(1)
+            }
+        }
+    }
+
+    pub fn add(&mut self, other: OrderCounts) {
+        self.solved = self.solved.saturating_add(other.solved);
+        self.unsolved = self.unsolved.saturating_add(other.unsolved);
+    }
+}
 const _: () =
     assert!(EXPIRY_BUCKET_SHARE > 0 && EXPIRY_BUCKET_SHARE < MAX_FINALISED_ORDERS_PER_BLOCK);
 
@@ -79,11 +122,16 @@ pub enum MinerType {
     TypeInfo,
 )]
 pub enum RewardResolution {
-    /// Winner-take-all.
+    /// Winner-take-all. Cannot be diluted by near-copies from other accounts.
     SingleBest,
-    /// Split proportionally among the top N solvers.
+    /// Split by rank among the k solvers ranked, at most N: the leader weighs
+    /// k, the next k-1, down to 1.
+    /// On an open order, near-copies of a revealed answer from other accounts
+    /// each take a share; use `SingleBest` or Bid mode if that matters (QUI-2583).
     TopNWeighted { n: u32 },
-    /// Split equally among the top N solvers.
+    /// Split equally among the top N solvers. On an open order, near-copies of
+    /// a revealed answer from other accounts each take an equal share; use
+    /// `SingleBest` or Bid mode if that matters (QUI-2583).
     TopNEqual { n: u32 },
 }
 
@@ -223,6 +271,13 @@ pub struct JobSolution<AccountId, BlockNumber, Solutions> {
     /// Canonical answer of the best row (W1-012): `blake2_256` of the row
     /// after flip normalisation and with isolated spins set to `+1`.
     pub answer: sp_core::H256,
+    /// Ordering time (W3-001): the block of the commitment this submission
+    /// was revealed against, or of its arrival when uncommitted. Ranks ties in
+    /// energy.
+    pub effective_at: BlockNumber,
+    /// The order's arrival counter at acceptance (W3-001 N2): breaks ties in
+    /// `(energy, effective_at)` deterministically, by arrival.
+    pub seq: u32,
 }
 
 /// Registered solver metadata.
@@ -241,20 +296,100 @@ pub struct SolverInfo<AccountId, Balance, BlockNumber> {
 #[derive(
     Clone, Debug, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, TypeInfo,
 )]
-pub struct RankedSolver<AccountId> {
+pub struct RankedSolver<AccountId, BlockNumber> {
     pub solver: AccountId,
     pub energy_milli: i64,
     /// The solver's canonical answer (W1-012); see [`JobSolution::answer`].
     pub answer: sp_core::H256,
+    /// Ordering time (W3-001): the block of the commitment this submission
+    /// was revealed against, or of its arrival when uncommitted. Ranks ties in
+    /// energy.
+    pub effective_at: BlockNumber,
+    /// The order's arrival counter at acceptance (W3-001 N2): breaks ties in
+    /// `(energy, effective_at)` deterministically, by arrival.
+    pub seq: u32,
+}
+
+impl<AccountId, BlockNumber: Copy> RankedSolver<AccountId, BlockNumber> {
+    /// Rank order (W3-001): lower energy, then earlier effective time, then
+    /// earlier arrival.
+    pub fn rank_key(&self) -> (i64, BlockNumber, u32) {
+        (self.energy_milli, self.effective_at, self.seq)
+    }
 }
 
 /// SingleBest frontrunner state.
 #[derive(
     Clone, Debug, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, TypeInfo,
 )]
-pub struct FrontRunner<AccountId> {
+pub struct FrontRunner<AccountId, BlockNumber> {
     pub solver: AccountId,
     pub energy_milli: i64,
+    /// Ordering time (W3-001): the block of the commitment this submission
+    /// was revealed against, or of its arrival when uncommitted. Ranks ties in
+    /// energy.
+    pub effective_at: BlockNumber,
+    /// The order's arrival counter at acceptance (W3-001 N2): breaks ties in
+    /// `(energy, effective_at)` deterministically, by arrival.
+    pub seq: u32,
+}
+
+impl<AccountId, BlockNumber: Copy> FrontRunner<AccountId, BlockNumber> {
+    /// Rank order (W3-001); see [`RankedSolver::rank_key`].
+    pub fn rank_key(&self) -> (i64, BlockNumber, u32) {
+        (self.energy_milli, self.effective_at, self.seq)
+    }
+}
+
+/// An outstanding answer commitment (W3-001): the hash a solver committed
+/// to and the block it committed in (the effective time its reveal will
+/// carry).
+#[derive(
+    Clone, Debug, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, TypeInfo,
+)]
+pub struct AnswerCommitment<BlockNumber> {
+    pub commitment: sp_core::H256,
+    pub commit_block: BlockNumber,
+}
+
+/// The commitment cleanup queue's counters (W3-001 rework), in the shape of
+/// pallet-revive's `DeletionQueueManager`: `insert` is the next key to queue
+/// an order at, `delete` the next to drain. Both wrap; the queue is empty
+/// when they are equal. `u64`, unlike revive's `u32`, so `insert` can never
+/// wrap round onto a live `delete` (that would take 2^64 pushes).
+#[derive(
+    Clone,
+    Debug,
+    Decode,
+    DecodeWithMemTracking,
+    Default,
+    Encode,
+    Eq,
+    MaxEncodedLen,
+    PartialEq,
+    TypeInfo,
+)]
+pub struct CleanupQueueCounter {
+    pub insert: u64,
+    pub delete: u64,
+}
+
+/// The owner of a canonical answer on an order (W1-012, extended by W3-001):
+/// the solver, and the energy and ordering key of its accepted submission, so
+/// a contested answer and a ranking recompute need no payload reads.
+#[derive(
+    Clone, Debug, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, TypeInfo,
+)]
+pub struct AnswerOwner<AccountId, BlockNumber> {
+    pub solver: AccountId,
+    pub best_energy_milli: i64,
+    /// Ordering time (W3-001): the block of the commitment this submission
+    /// was revealed against, or of its arrival when uncommitted. Ranks ties in
+    /// energy.
+    pub effective_at: BlockNumber,
+    /// The order's arrival counter at acceptance (W3-001 N2): breaks ties in
+    /// `(energy, effective_at)` deterministically, by arrival.
+    pub seq: u32,
 }
 
 /// Summary of a settled winner used for off-chain result delivery.

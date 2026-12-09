@@ -428,14 +428,13 @@ fn execute_step_limit_too_high() {
             bounded(bytecode),
         ));
 
-        // MaxStepLimit in mock is 100_000
         assert_noop!(
             Xqvm::execute(
                 RuntimeOrigin::signed(1),
                 hash,
                 BoundedVec::default(),
                 0,
-                100_001,
+                MaxStepLimit::get() + 1,
             ),
             Error::<Test>::StepLimitTooHigh
         );

@@ -162,6 +162,9 @@ impl frame_system::Config for Test {
     type AccountId = AccountId;
     type Lookup = sp_runtime::traits::IdentityLookup<AccountId>;
     type AccountData = pallet_balances::AccountData<Balance>;
+    // Non-zero, as in miner-registry's mock: the `on_idle` commitment cleanup
+    // (W3-001 rework) meters its reads against the remaining weight.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 impl pallet_balances::Config for Test {
@@ -182,7 +185,22 @@ impl pallet_balances::Config for Test {
 }
 
 parameter_types! {
+    /// W3-006: job-order storage-deposit rates. Zero by default, so the
+    /// balance arithmetic of tests that predate the deposit is unchanged; the
+    /// deposit tests set them (`OrderDepositPerItem::set`).
+    pub static OrderDepositPerItem: Balance = 0;
+    pub static OrderDepositPerByte: Balance = 0;
+    /// W3-001: the runtimes use 4 (C3). One by default, the least
+    /// `integrity_test` accepts, so the timing of tests that predate it
+    /// (`block_wait` 1) is unchanged; the tests of the minimum raise it, and
+    /// the lifecycle tests of a zero wait set it to 0 locally.
+    pub static MinBlockWait: u64 = 1;
+    /// W3-001 rework: as in the runtimes; two tests lower it.
+    pub static MaxCommitmentCleanupPerBlock: u32 = 4096;
     pub static ExistentialDeposit: Balance = 1;
+    /// D3: settable, so the runtime-economics benchmark sweep can use the
+    /// runtimes' 1 UNIT; 10 by default.
+    pub static MinReward: Balance = 10;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
     pub VmStepWeight: frame_support::weights::Weight = frame_support::weights::Weight::from_parts(10_000, 0);
@@ -195,7 +213,6 @@ parameter_types! {
     pub const MaxOrdersPerProposer: u32 = 8;
     pub const MaxDeadlineBlocks: u64 = 100;
     pub const MaxBlockWait: u64 = 20;
-    pub const MinReward: Balance = 10;
     pub const EscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"py/qcmpe");
     pub const ResultTtlBlocks: u64 = 10;
     pub const OrderRetentionBlocks: u64 = 20;
@@ -213,6 +230,10 @@ impl pallet_quantum_compute_mempool::Config for Test {
     type MaxBlockWait = MaxBlockWait;
     type MinReward = MinReward;
     type EscrowPalletId = EscrowPalletId;
+    type OrderDepositPerItem = OrderDepositPerItem;
+    type OrderDepositPerByte = OrderDepositPerByte;
+    type MinBlockWait = MinBlockWait;
+    type MaxCommitmentCleanupPerBlock = MaxCommitmentCleanupPerBlock;
     type ResultTtlBlocks = ResultTtlBlocks;
     type OrderRetentionBlocks = OrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Test>;

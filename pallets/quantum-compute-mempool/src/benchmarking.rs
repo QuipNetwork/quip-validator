@@ -12,7 +12,7 @@ use frame_support::{
     BoundedVec,
 };
 use frame_system::RawOrigin;
-use sp_runtime::traits::{Hash as _, SaturatedConversion, Saturating, Zero};
+use sp_runtime::traits::{Hash as _, One, SaturatedConversion, Saturating, Zero};
 
 fn bounded<T, S>(items: Vec<T>) -> BoundedVec<T, S>
 where
@@ -169,9 +169,9 @@ fn params_with_dimensions<T: Config>(
         // node outside every edge and with no field would be isolated, and
         // rows differing only there are one answer (W1-004 keys by the W1-012
         // canonical form). Non-zero fields keep `distinct_rows` pairwise
-        // distinct answers, the dedupe's worst case, for every `e`. 1 milli,
-        // so a single field placed on spin 0 can still dominate the energy
-        // (`setup_solution_replacement`).
+        // distinct answers, the dedupe's worst case, for every `e`. Aligned
+        // with a ferromagnetic coupling, they make all +1 the unique ground
+        // state (`setup_solution_replacement`).
         h_values: bounded(vec![1; node_count as usize]),
         j_values: bounded(vec![-1_000; edge_count as usize]),
         max_energy_milli: None,
@@ -236,15 +236,111 @@ fn seed_answer_index<T: Config>(order_id: u64) {
         OrderAnswers::<T>::insert(
             order_id,
             synthetic_answer(index),
-            account::<T::AccountId>("indexed-solver", index, 0),
+            types::AnswerOwner {
+                solver: account::<T::AccountId>("indexed-solver", index, 0),
+                best_energy_milli: 0,
+                effective_at: Zero::zero(),
+                seq: index,
+            },
         );
     }
+}
+
+/// B8b (W3-001 cap displacement): fill an order to the solver cap with a
+/// displaceable worst. Every incumbent gets its answer-index entry, its
+/// ranking entry, a payee and a maximum-size solution; `solution_count` is at
+/// the cap and the arrival counter is past them. Incumbent `i` is at energy
+/// `1e9 + i`, so incumbent 31 is the worst by the full rank key and any real
+/// answer ranks strictly better. The worst's solution is at maximum
+/// dimensions, though its size changes neither ref time nor proof:
+/// `OrderSolutions::remove` is a kill, which reads nothing, and under state
+/// version 1 a large value sits behind its hash, so deleting it does not
+/// bring the value into the proof. Returns the worst.
+fn fill_order_to_cap<T: Config>(order_id: u64) -> T::AccountId {
+    let cap = types::MAX_SOLVERS_PER_OPEN_ORDER;
+    let payee = types::WinnerPayee::V1 {
+        chain_id: 20033,
+        address: sp_core::H160::repeat_byte(2),
+    };
+    let mut ranked = Vec::new();
+    for index in 0..cap {
+        let incumbent: T::AccountId = account("incumbent", index, 0);
+        let energy = 1_000_000_000_i64.saturating_add(i64::from(index));
+        let answer = synthetic_answer(index);
+        OrderAnswers::<T>::insert(
+            order_id,
+            answer,
+            types::AnswerOwner {
+                solver: incumbent.clone(),
+                best_energy_milli: energy,
+                effective_at: Zero::zero(),
+                seq: index,
+            },
+        );
+        OrderSolutions::<T>::insert(
+            order_id,
+            &incumbent,
+            types::JobSolution {
+                solver: incumbent.clone(),
+                solver_type: types::MinerType::Cpu,
+                solutions: solutions_with_dimensions::<T>(
+                    T::MaxNodes::get(),
+                    T::MaxSolutions::get(),
+                ),
+                best_energy_milli: energy,
+                diversity_milli: 0,
+                num_valid: T::MaxSolutions::get(),
+                submitted_at: Zero::zero(),
+                answer,
+                effective_at: Zero::zero(),
+                seq: index,
+            },
+        );
+        OrderPayees::<T>::insert(order_id, &incumbent, payee);
+        ranked.push(types::RankedSolver {
+            solver: incumbent,
+            energy_milli: energy,
+            answer,
+            effective_at: Zero::zero(),
+            seq: index,
+        });
+    }
+    OrderTopSolvers::<T>::insert(order_id, bounded::<_, _>(ranked));
+    NextSubmissionSeq::<T>::insert(order_id, cap);
+    JobOrders::<T>::mutate(order_id, |order| {
+        if let Some(order) = order {
+            order.solution_count = cap;
+        }
+    });
+    account("incumbent", cap.saturating_sub(1), 0)
 }
 
 /// One row: the `index`-th row of `distinct_rows(node_count, _, 1)`, so
 /// different indices are different answers (W1-012) on a connected topology.
 fn nth_distinct_solution<T: Config>(node_count: u32, index: u32) -> SolutionsOf<T> {
     bounded(vec![distinct_row(node_count, index, 1)])
+}
+
+/// How many of `distinct_rows`' rows 1, 2, ... are distinct answers other
+/// than row 0's: at most `2^(n-1) - 1` below 33 free spins.
+fn worse_distinct(node_count: u32, solution_count: u32) -> u32 {
+    let free = node_count.saturating_sub(1);
+    if free >= 32 {
+        solution_count
+    } else {
+        solution_count.min((1u32 << free) - 1)
+    }
+}
+
+/// `worse_distinct(n, s)` rows of `node_count` spins: `distinct_rows`' rows
+/// 1, 2, ..., every one a distinct answer and none of them row 0 (all +1),
+/// so each is strictly worse than row 0 under `params_with_dimensions`.
+fn worse_distinct_rows<T: Config>(node_count: u32, solution_count: u32) -> SolutionsOf<T> {
+    bounded(
+        (1..=worse_distinct(node_count, solution_count))
+            .map(|solution_index| distinct_row(node_count, solution_index, 1))
+            .collect(),
+    )
 }
 
 /// How many distinct answers `distinct_rows` can hold: `node_count - 1` free
@@ -346,6 +442,48 @@ fn fill_proposer_index<T: Config>(proposer: &T::AccountId, order_id: u64) {
     ProposerOrders::<T>::insert(proposer, bounded::<_, T::MaxOrdersPerProposer>(ids));
 }
 
+/// A bid allow-list at its bounds, so an order's record is maximum-size
+/// (architect R4 on U1a): `MaxBidMiners` distinct accounts with `first`
+/// among them, and `miner_types` at its bound of 8. Benches set it after
+/// proposing, as the claim setup rotates its allow-list.
+fn full_bid_mode<T: Config>(first: &T::AccountId) -> JobModeOf<T> {
+    let mut miners = vec![first.clone()];
+    miners.extend((1..T::MaxBidMiners::get()).map(|i| account::<T::AccountId>("bid-miner", i, 0)));
+    let miner_types = vec![
+        types::MinerType::Cpu,
+        types::MinerType::Gpu,
+        types::MinerType::QpuDwave,
+        types::MinerType::QpuIbm,
+        types::MinerType::QpuIonq,
+        types::MinerType::QpuPasqal,
+        types::MinerType::Asic,
+        types::MinerType::Cpu,
+    ];
+    let mode = types::JobMode::Bid {
+        miners: Some(bounded(miners)),
+        miner_types: Some(bounded(miner_types)),
+    };
+    assert_eq!(
+        codec::Encode::encoded_size(&mode),
+        <JobModeOf<T> as codec::MaxEncodedLen>::max_encoded_len(),
+        "the bid allow-list is at its bounds"
+    );
+    mode
+}
+
+/// A full `ProposerOrders` index for `proposer` that contains `order_id`; the
+/// fillers count down from `u64::MAX`, so they never name a real order. A slot
+/// release then scans the whole bound.
+fn full_index_containing<T: Config>(proposer: &T::AccountId, order_id: u64) {
+    let mut ids = vec![order_id];
+    let mut filler = u64::MAX;
+    while ids.len() < T::MaxOrdersPerProposer::get() as usize {
+        ids.push(filler);
+        filler = filler.saturating_sub(1);
+    }
+    ProposerOrders::<T>::insert(proposer, bounded::<_, T::MaxOrdersPerProposer>(ids));
+}
+
 // Shared maximal settlement setup; lifecycle variants are measured separately.
 fn setup_claim_reward<T: Config>() -> (T::AccountId, T::AccountId, Vec<T::AccountId>, u64) {
     let caller: T::AccountId = whitelisted_caller();
@@ -389,6 +527,8 @@ fn setup_claim_reward<T: Config>() -> (T::AccountId, T::AccountId, Vec<T::Accoun
                 solver: winner.clone(),
                 energy_milli: -i64::from(winner_count) + index as i64,
                 answer: synthetic_answer(index as u32),
+                effective_at: Zero::zero(),
+                seq: index as u32,
             })
             .collect(),
     );
@@ -450,13 +590,15 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
     let proposer: T::AccountId = whitelisted_caller();
     let solver: T::AccountId = account("solver", 0, 0);
     register_solver_for::<T>(&solver);
-    let mut params = params_with_dimensions::<T>(n, e, Some(achievable_distinct(n, s)));
-    // A dominant field on spin 0 makes every first-spin-minus row strictly
-    // worse than its negation (the first-spin-plus row) at every dimension,
-    // without relying on a fabricated stored score. A row's negation changes
-    // its energy by twice the sum of h_i * s_i; the other n - 1 fields are 1
-    // milli each, so |h_0| > 2n outweighs them for every row.
-    params.h_values[0] = -(2 * i32::try_from(n).expect("n fits i32") + 1_000);
+    // The seeded payload is rows 1..=s (`worse_distinct_rows`), the
+    // replacement rows 0..s (`solutions_with_dimensions`): row 0, all +1, is
+    // the unique ground state of these params at every dimension, so the
+    // replacement is a real improvement without a fabricated stored score.
+    // A row scores as the better of its flip twins (B5f), C - |F| with C the
+    // coupling and F the field term: all +1 has the least C (every coupling
+    // -1000 satisfied) and the largest |F| (n fields of 1 milli, aligned),
+    // and any other row has |F| <= n - 2.
+    let params = params_with_dimensions::<T>(n, e, Some(worse_distinct(n, s)));
     let order_id = propose_order_for::<T>(
         &proposer,
         params,
@@ -474,7 +616,7 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
     assert!(QuantumComputeMempool::<T>::submit_solution_with_payee(
         RawOrigin::Signed(solver.clone()).into(),
         order_id,
-        distinct_rows::<T>(n, s, -1),
+        worse_distinct_rows::<T>(n, s),
         payee,
     )
     .is_ok());
@@ -487,6 +629,8 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
                 solver: account("ranked-solver", index, 0),
                 energy_milli: old_energy + i64::from(index),
                 answer: synthetic_answer(index),
+                effective_at: Zero::zero(),
+                seq: index,
             })
             .collect(),
     );
@@ -627,6 +771,8 @@ mod benchmarks {
                     solver: account("ranked-solver", index, 0),
                     energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
                     answer: synthetic_answer(index),
+                    effective_at: Zero::zero(),
+                    seq: index,
                 })
                 .collect(),
         );
@@ -710,6 +856,8 @@ mod benchmarks {
                     solver: account("ranked-solver", index, 0),
                     energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
                     answer: synthetic_answer(index),
+                    effective_at: Zero::zero(),
+                    seq: index,
                 })
                 .collect(),
         );
@@ -732,6 +880,82 @@ mod benchmarks {
 
         assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
         assert_eq!(OrderPayees::<T>::get(order_id, &solver), Some(payee));
+    }
+
+    /// B8b (W3-001 cap displacement, owner decision E2): a NEW solver's
+    /// submission to an order at the 32-solver cap that ranks strictly better
+    /// than the worst incumbent, which it displaces -- the path the other
+    /// submission benchmarks never reach: a miss on the answer index, a scan
+    /// of all 32 index entries for the worst, the worst's index entry,
+    /// solution and payee removed, and the ranking rebuilt from the index.
+    ///
+    /// Worst case, and why:
+    /// - `submit_solution_with_payee`: the plain call does the same
+    ///   displacement work and no more -- both read the payee requirement;
+    ///   the payee call adds the destination checks, the `OrderPayees` write
+    ///   and `SolutionPayeeSet`, while a fresh solver's plain submission
+    ///   writes no payee. The public submission weight is shared by both
+    ///   calls, so it rests on this.
+    /// - `TopNEqual { n: 32 }`: `recompute_ranking` writes all 32 ranked
+    ///   entries; `TopNWeighted` takes the same branch (same cost) and
+    ///   `SingleBest` writes only the front runner.
+    /// - The worst's solution at maximum dimensions (`fill_order_to_cap`).
+    #[benchmark]
+    fn submit_solution_displacement(
+        n: Linear<2, { T::MaxNodes::get() }>,
+        e: Linear<1, { T::MaxEdges::get() }>,
+        s: Linear<1, { T::MaxSolutions::get() }>,
+    ) {
+        let proposer: T::AccountId = whitelisted_caller();
+        let solver: T::AccountId = account("solver", 0, 0);
+        register_solver_for::<T>(&solver);
+        let min_solutions = achievable_distinct(n, s);
+        let order_id = propose_order_for::<T>(
+            &proposer,
+            params_with_dimensions::<T>(n, e, Some(min_solutions)),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::TopNEqual {
+                n: types::MAX_REWARD_WINNERS,
+            },
+            types::ResultDelivery::OnChainOnly,
+        );
+        let worst = fill_order_to_cap::<T>(order_id);
+        OrderPayeeRequirements::<T>::insert(order_id, 20033);
+        let payee = types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(1),
+        };
+
+        #[extrinsic_call]
+        QuantumComputeMempool::submit_solution_with_payee(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            solutions_with_dimensions::<T>(n, s),
+            payee,
+        );
+
+        assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
+        assert!(!OrderSolutions::<T>::contains_key(order_id, &worst));
+        assert!(!OrderPayees::<T>::contains_key(order_id, &worst));
+        assert!(!OrderAnswers::<T>::iter_prefix_values(order_id).any(|owner| owner.solver == worst));
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
+        );
+        assert_eq!(
+            JobOrders::<T>::get(order_id).expect("order").solution_count,
+            types::MAX_SOLVERS_PER_OPEN_ORDER
+        );
+        assert!(frame_system::Pallet::<T>::events()
+            .iter()
+            .any(|record| record.event
+                == Event::<T>::SolutionDisplaced {
+                    order_id,
+                    displaced: worst.clone(),
+                    by: solver.clone(),
+                }
+                .into()));
     }
 
     // Reading/replacing the largest previously accepted payload is a separate
@@ -819,11 +1043,18 @@ mod benchmarks {
     #[benchmark(extra)]
     fn claim_reward_dust() {
         let (caller, proposer, winners, order_id) = setup_claim_reward::<T>();
-        // With the reward in the order's escrow the proposer holds no reserve,
-        // so it cannot sit at dust: below ED its account is reaped. Reap it
-        // outright. Settlement must still pay every winner from the escrow,
-        // burn nothing, and leave the proposer either reaped or holding at
-        // least ED -- never dust.
+        // The proposer at its poorest at claim time. Its account cannot be
+        // reaped then (D2): the order's storage deposit (W3-006) stays
+        // reserved on it until `prune_closed_orders`, after the claim; a
+        // reserved balance keeps the account alive, and while anything is
+        // reserved its free balance cannot fall below ED (with no other
+        // provider). So the poorest reachable proposer holds exactly ED free
+        // plus the deposit. (With
+        // zero deposit rates, as in the mock by default, nothing is reserved
+        // and the poorest is a reaped account.) Settlement must still pay
+        // every winner from the escrow, burn nothing, leave the deposit
+        // reserved, and leave the proposer's free balance 0 or at least ED --
+        // never dust.
         //
         // What this case does NOT bound: a remainder transfer. The weighted
         // split adds its rounding to rank 0, so the shares sum to the whole
@@ -832,16 +1063,25 @@ mod benchmarks {
         // so the smallest share, reward / 528, is 1024 / 528 * floor >= ED.
         // So the remainder is 0 here and neither the transfer back to the
         // proposer nor the rank-0 fallback runs.
-        fund_account::<T>(&proposer, Zero::zero());
-        assert!(!frame_system::Pallet::<T>::account_exists(&proposer));
+        let deposit = OrderDeposit::<T>::get(order_id).unwrap_or_default();
+        let poorest = if deposit.is_zero() {
+            Zero::zero()
+        } else {
+            T::Currency::minimum_balance()
+        };
+        fund_account::<T>(&proposer, poorest);
+        assert_eq!(T::Currency::free_balance(&proposer), poorest);
+        assert!(T::Currency::reserved_balance(&proposer) >= deposit);
         let issuance = T::Currency::total_issuance();
 
         #[extrinsic_call]
         QuantumComputeMempool::claim_reward(RawOrigin::Signed(caller), order_id);
 
         verify_claim_reward::<T>(order_id, &winners);
-        let left = T::Currency::total_balance(&proposer);
-        assert!(left.is_zero() || left >= T::Currency::minimum_balance());
+        let free = T::Currency::free_balance(&proposer);
+        assert!(free.is_zero() || free >= T::Currency::minimum_balance());
+        // The deposit is released only by the retention prune.
+        assert!(T::Currency::reserved_balance(&proposer) >= deposit);
         assert_eq!(T::Currency::total_issuance(), issuance);
     }
 
@@ -852,8 +1092,11 @@ mod benchmarks {
             &proposer,
             benchmark_reward::<T>(),
             types::RewardResolution::SingleBest,
-            1u32.into(),
-            1u32.into(),
+            // C3: deadline and block_wait at MinBlockWait (4 in the runtimes),
+            // the shortest deadline allowed. The state below is forced
+            // directly, so no block need pass.
+            T::MinBlockWait::get(),
+            T::MinBlockWait::get(),
             types::ResultDelivery::OnChainOnly,
         );
         JobOrders::<T>::mutate(order_id, |maybe_order| {
@@ -865,7 +1108,15 @@ mod benchmarks {
         fill_proposer_index::<T>(&proposer, order_id);
         let now = frame_system::Pallet::<T>::block_number().saturating_add(1u32.into());
         frame_system::Pallet::<T>::set_block_number(now);
-        QuantumComputeMempool::<T>::on_initialize(now);
+        // W3-006: finalisation now closes an unsolved order itself, so
+        // `reclaim_order` settles only one that finalisation left `Expired` (a
+        // failed refund). Put the order in that state directly. B4c's lazy path
+        // (an `Opened` order past expiry) supersedes this.
+        JobOrders::<T>::mutate(order_id, |maybe_order| {
+            maybe_order.as_mut().expect("benchmark order exists").status =
+                types::OrderStatus::Expired;
+        });
+        OpenOrders::<T>::remove(order_id);
 
         #[extrinsic_call]
         QuantumComputeMempool::reclaim_order(RawOrigin::Signed(proposer.clone()), order_id);
@@ -900,8 +1151,11 @@ mod benchmarks {
                 miner_types: None,
             },
             types::RewardResolution::SingleBest,
-            2u32.into(),
-            1u32.into(),
+            // C3: deadline and block_wait at MinBlockWait (4 in the runtimes)
+            // and at least 1. Solved at C, it closes at C + MinBlockWait,
+            // where `on_initialize` finalises it.
+            T::MinBlockWait::get().max(One::one()),
+            T::MinBlockWait::get().max(One::one()),
             types::ResultDelivery::CallbackWithPoll {
                 endpoint: bounded(b"https://solver.example/poll".to_vec()),
             },
@@ -913,11 +1167,13 @@ mod benchmarks {
             sample_solution::<T>(),
         )
         .is_ok());
-        frame_system::Pallet::<T>::set_block_number(2u32.into());
-        QuantumComputeMempool::<T>::on_initialize(2u32.into());
+        let close = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(close);
+        QuantumComputeMempool::<T>::on_initialize(close);
         assert!(OrderResults::<T>::get(order_id).is_some());
         frame_system::Pallet::<T>::set_block_number(
-            T::ResultTtlBlocks::get().saturating_add(2u32.into()),
+            T::ResultTtlBlocks::get().saturating_add(close),
         );
 
         #[extrinsic_call]
@@ -931,16 +1187,9 @@ mod benchmarks {
     /// a maximum-length endpoint, including the `OrderResults` write.
     #[benchmark]
     fn finalise_expired_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
-        let proposer: T::AccountId = whitelisted_caller();
         let winner_count = types::MAX_REWARD_WINNERS;
         let reward = benchmark_reward::<T>().saturating_mul(winner_count.saturated_into());
-        fund_account::<T>(
-            &proposer,
-            reward
-                .saturating_mul(k.saturating_add(1).saturated_into())
-                .saturating_mul(2u32.saturated_into()),
-        );
-        let spec_id = register_spec_for::<T>(&proposer);
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
         let winners: Vec<T::AccountId> = (0..winner_count)
             .map(|index| account("winner", index, 0))
             .collect();
@@ -950,7 +1199,16 @@ mod benchmarks {
         let bid_miner = winners.first().expect("winner set is nonempty").clone();
 
         let mut order_ids = Vec::new();
-        for _ in 0..k {
+        for i in 0..k {
+            // One funded, non-whitelisted proposer per order (cold account and
+            // index), each with a full `ProposerOrders` index.
+            let proposer: T::AccountId = account("proposer", i, 0);
+            fund_account::<T>(
+                &proposer,
+                reward
+                    .saturating_mul(2u32.saturated_into())
+                    .saturating_add(benchmark_funding::<T>()),
+            );
             let order_id = NextOrderId::<T>::get();
             assert!(QuantumComputeMempool::<T>::propose_job(
                 RawOrigin::Signed(proposer.clone()).into(),
@@ -962,8 +1220,12 @@ mod benchmarks {
                     miner_types: None,
                 },
                 types::RewardResolution::TopNWeighted { n: winner_count },
-                1u32.into(),
-                1u32.into(),
+                // C3: deadline and block_wait at MinBlockWait (4 in the
+                // runtimes) and at least 1: every winner submits at C, so the
+                // order must stay open after the first. It closes at
+                // C + MinBlockWait.
+                T::MinBlockWait::get().max(One::one()),
+                T::MinBlockWait::get().max(One::one()),
                 types::ResultDelivery::CallbackWithPoll {
                     endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
                 },
@@ -997,10 +1259,12 @@ mod benchmarks {
                     entry.num_valid = T::MaxSolutions::get();
                 });
             }
+            full_index_containing::<T>(&proposer, order_id);
             order_ids.push(order_id);
         }
 
-        let expiry_block = frame_system::Pallet::<T>::block_number().saturating_add(1u32.into());
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
         frame_system::Pallet::<T>::set_block_number(expiry_block);
         // Measure one full bucket, not the empty buckets before it.
         NextExpiryBucket::<T>::put(expiry_block);
@@ -1047,8 +1311,29 @@ mod benchmarks {
             .saturating_add(T::OrderRetentionBlocks::get());
         OrdersPrunableAt::<T>::remove(now, template_id);
         NextPruneBucket::<T>::put(now);
+        // B8b-5: the template's own deposit is released here, not measured;
+        // each pruned order below carries its own.
+        if let Some(deposit) = OrderDeposit::<T>::take(template_id) {
+            T::Currency::unreserve(&order.proposer, deposit);
+        }
         let first = winners.first().expect("nonempty winners");
+        let mut proposers = Vec::new();
         for id in 0..u64::from(k) {
+            // B8b-5: every pruned order releases its storage deposit to its
+            // own proposer -- up to `MAX_PRUNED_ORDERS_PER_BLOCK` distinct
+            // accounts, each read and written -- at the size the pallet's
+            // own formula charges for the order.
+            let proposer: T::AccountId = account("prune-proposer", id as u32, 0);
+            let mut order = order.clone();
+            order.proposer = proposer.clone();
+            let deposit = QuantumComputeMempool::<T>::order_deposit(&order);
+            fund_account::<T>(
+                &proposer,
+                deposit.saturating_add(T::Currency::minimum_balance().saturating_mul(2u32.into())),
+            );
+            assert!(T::Currency::reserve(&proposer, deposit).is_ok());
+            OrderDeposit::<T>::insert(id, deposit);
+            proposers.push((proposer, deposit));
             JobOrders::<T>::insert(id, &order);
             OrderResults::<T>::insert(id, &result);
             OrderTopSolvers::<T>::insert(id, &ranking);
@@ -1057,6 +1342,8 @@ mod benchmarks {
                 types::FrontRunner {
                     solver: first.clone(),
                     energy_milli: -1,
+                    effective_at: Zero::zero(),
+                    seq: 0,
                 },
             );
             OrderPayeeRequirements::<T>::insert(id, 20033);
@@ -1064,7 +1351,16 @@ mod benchmarks {
             OrdersPrunableAt::<T>::insert(now, id, ());
             for (winner_index, winner) in (0u32..).zip(&winners) {
                 // Defensive cleanup also covers a full answer index (W1-012).
-                OrderAnswers::<T>::insert(id, synthetic_answer(winner_index), winner);
+                OrderAnswers::<T>::insert(
+                    id,
+                    synthetic_answer(winner_index),
+                    types::AnswerOwner {
+                        solver: winner.clone(),
+                        best_energy_milli: -1,
+                        effective_at: order.created_at,
+                        seq: winner_index,
+                    },
+                );
                 OrderPayees::<T>::insert(
                     id,
                     winner,
@@ -1088,6 +1384,8 @@ mod benchmarks {
                         num_valid: T::MaxSolutions::get(),
                         submitted_at: order.created_at,
                         answer: synthetic_answer(winner_index),
+                        effective_at: order.created_at,
+                        seq: winner_index,
                     },
                 );
             }
@@ -1107,8 +1405,711 @@ mod benchmarks {
             assert!(OrderPayees::<T>::iter_key_prefix(id).next().is_none());
             assert!(OrderSolutions::<T>::iter_key_prefix(id).next().is_none());
             assert!(OrderAnswers::<T>::iter_key_prefix(id).next().is_none());
+            let (proposer, deposit) = &proposers[id as usize];
+            assert!(!OrderDeposit::<T>::contains_key(id));
+            assert!(T::Currency::reserved_balance(proposer).is_zero());
+            assert!(frame_system::Pallet::<T>::events()
+                .iter()
+                .any(|record| record.event
+                    == Event::<T>::OrderDepositReleased {
+                        order_id: id,
+                        proposer: proposer.clone(),
+                        amount: *deposit,
+                    }
+                    .into()));
         }
         assert!(!NextPruneBucket::<T>::exists());
+    }
+
+    /// W3-006 (design §B4 v2 item 2): `finalise_order`'s auto-close of `k`
+    /// unsolved, maximum-size orders -- the escrow refund, the `JobOrders`
+    /// re-write, the slot release from a full `ProposerOrders` index and the
+    /// pruning schedule. `on_initialize` charges it on top of
+    /// `finalise_expired_orders`, which measures solved orders.
+    #[benchmark]
+    fn auto_close_unsolved(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        let mut proposers = Vec::new();
+        let mut order_ids = Vec::new();
+        for i in 0..k {
+            // One funded, non-whitelisted proposer per order, so each refund
+            // and slot release touches a cold account and index (B4d).
+            let proposer: T::AccountId = account("proposer", i, 0);
+            // Reward plus a maximum-size order's storage deposit.
+            fund_account::<T>(
+                &proposer,
+                benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+            );
+            let order_id = NextOrderId::<T>::get();
+            assert!(QuantumComputeMempool::<T>::propose_job(
+                RawOrigin::Signed(proposer.clone()).into(),
+                spec_id,
+                params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+                benchmark_reward::<T>(),
+                types::JobMode::Open,
+                types::RewardResolution::SingleBest,
+                // C3: deadline and block_wait at MinBlockWait (4 in the
+                // runtimes), the shortest deadline allowed. The state
+                // `finalise_order` leaves is forced below.
+                T::MinBlockWait::get(),
+                T::MinBlockWait::get(),
+                types::ResultDelivery::OnChainOnly,
+            )
+            .is_ok());
+            full_index_containing::<T>(&proposer, order_id);
+            proposers.push(proposer);
+            order_ids.push(order_id);
+        }
+        // The state `finalise_order` leaves before the auto-close.
+        let orders: Vec<_> = order_ids
+            .iter()
+            .map(|&id| {
+                OpenOrders::<T>::remove(id);
+                JobOrders::<T>::mutate(id, |maybe_order| {
+                    let order = maybe_order.as_mut().expect("benchmark order exists");
+                    order.status = types::OrderStatus::Expired;
+                    (id, order.clone())
+                })
+            })
+            .collect();
+
+        #[block]
+        {
+            for (id, order) in orders {
+                QuantumComputeMempool::<T>::auto_close_unsolved(id, order);
+            }
+        }
+
+        for (&id, proposer) in order_ids.iter().zip(&proposers) {
+            assert_eq!(
+                JobOrders::<T>::get(id).expect("order exists").status,
+                types::OrderStatus::Closed
+            );
+            assert!(
+                T::Currency::total_balance(&QuantumComputeMempool::<T>::escrow_account(id))
+                    .is_zero()
+            );
+            let index = ProposerOrders::<T>::get(proposer);
+            assert!(!index.contains(&id));
+            assert_eq!(index.len() as u32, T::MaxOrdersPerProposer::get() - 1);
+        }
+    }
+
+    /// U1 (owner decision 2, 2026-12-03): `on_initialize` finalising `k`
+    /// unsolved orders, the path a minimal unsolved order takes through
+    /// `finalise_order`: the status write, the `OpenOrders` removal, the
+    /// commitment probe and the cleanup-queue push (every order carries a
+    /// commitment, the attack's own path), and the auto-close -- the escrow
+    /// refund that reaps the escrow, the `JobOrders` re-write, the slot
+    /// release from a full `ProposerOrders` index and the pruning schedule.
+    /// Maximum-size orders (a full bid allow-list and `CallbackWithPoll` with
+    /// a maximum endpoint), each from its own cold proposer, all in one expiry
+    /// bucket, measured through the whole hook so the cursor reads and the
+    /// bucket visit are inside the fit.
+    #[benchmark]
+    fn finalise_unsolved_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        // `CallbackWithPoll` needs a bid list; the miner never submits, and
+        // the list is filled to its bounds after proposing.
+        let bid_miner: T::AccountId = account("bid-miner", 0, 0);
+        register_solver_for::<T>(&bid_miner);
+        let mut proposers = Vec::new();
+        let mut order_ids = Vec::new();
+        for i in 0..k {
+            let proposer: T::AccountId = account("proposer", i, 0);
+            // Reward plus a maximum-size order's storage deposit.
+            fund_account::<T>(
+                &proposer,
+                benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+            );
+            let order_id = NextOrderId::<T>::get();
+            assert!(QuantumComputeMempool::<T>::propose_job(
+                RawOrigin::Signed(proposer.clone()).into(),
+                spec_id,
+                params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+                benchmark_reward::<T>(),
+                types::JobMode::Bid {
+                    miners: Some(bounded(vec![bid_miner.clone()])),
+                    miner_types: None,
+                },
+                types::RewardResolution::SingleBest,
+                T::MinBlockWait::get().max(One::one()),
+                T::MinBlockWait::get().max(One::one()),
+                types::ResultDelivery::CallbackWithPoll {
+                    endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
+                },
+            )
+            .is_ok());
+            JobOrders::<T>::mutate(order_id, |maybe_order| {
+                maybe_order.as_mut().expect("benchmark order exists").mode =
+                    full_bid_mode::<T>(&bid_miner);
+            });
+            full_index_containing::<T>(&proposer, order_id);
+            // A payee requirement, as a proposal with one leaves it.
+            OrderPayeeRequirements::<T>::insert(order_id, 20033);
+            // One commitment never revealed: finalisation probes the prefix
+            // and queues the order for cleanup.
+            AnswerCommitments::<T>::insert(
+                order_id,
+                account::<T::AccountId>("committer", i, 0),
+                types::AnswerCommitment {
+                    commitment: sp_core::H256::repeat_byte(i as u8),
+                    commit_block: Zero::zero(),
+                },
+            );
+            proposers.push(proposer);
+            order_ids.push(order_id);
+        }
+        // With no solution, each order expires at its hard deadline.
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(expiry_block);
+        // Measure one full bucket, not the empty buckets before it.
+        NextExpiryBucket::<T>::put(expiry_block);
+        OldestExpiryBucket::<T>::put(expiry_block);
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::on_initialize(expiry_block);
+        }
+
+        assert_eq!(
+            CommitmentCleanupCounter::<T>::get().insert,
+            u64::from(k),
+            "every finalised order is queued for cleanup"
+        );
+        let events = frame_system::Pallet::<T>::events();
+        let emitted = |event: Event<T>| {
+            let event: <T as frame_system::Config>::RuntimeEvent = event.into();
+            events.iter().any(|record| record.event == event)
+        };
+        for (&id, proposer) in order_ids.iter().zip(&proposers) {
+            let order = JobOrders::<T>::get(id).expect("order exists");
+            assert_eq!(order.status, types::OrderStatus::Closed);
+            assert_eq!(order.solution_count, 0);
+            // The four events of the unsolved path.
+            assert!(emitted(Event::<T>::OrderExpired { order_id: id }));
+            assert!(emitted(Event::<T>::EscrowReleased {
+                order_id: id,
+                escrow: QuantumComputeMempool::<T>::escrow_account(id),
+                to_proposer: order.reward,
+            }));
+            assert!(emitted(Event::<T>::RewardReclaimed {
+                order_id: id,
+                proposer: proposer.clone(),
+                amount: order.reward,
+            }));
+            assert!(emitted(Event::<T>::OrderClosed {
+                order_id: id,
+                successful: false
+            }));
+            assert!(!OpenOrders::<T>::contains_key(id));
+            assert!(
+                T::Currency::total_balance(&QuantumComputeMempool::<T>::escrow_account(id))
+                    .is_zero()
+            );
+            let index = ProposerOrders::<T>::get(proposer);
+            assert!(!index.contains(&id));
+            assert_eq!(index.len() as u32, T::MaxOrdersPerProposer::get() - 1);
+        }
+    }
+
+    /// U1: `on_initialize` pruning `k` closed unsolved orders, through the
+    /// whole hook: what pruning an unsolved order touches -- the queue entry,
+    /// the maximum-size record (a full bid allow-list and `CallbackWithPoll`
+    /// with a maximum endpoint), the deposit released to its own cold
+    /// proposer, the payee requirement, and the three empty solution, answer
+    /// and payee prefix probes. Each order reaches `Closed` through `finalise_order`'s
+    /// own auto-close.
+    #[benchmark]
+    fn prune_unsolved_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        // `CallbackWithPoll` needs a bid list; the miner never submits, and
+        // the list is filled to its bounds after proposing.
+        let bid_miner: T::AccountId = account("bid-miner", 0, 0);
+        register_solver_for::<T>(&bid_miner);
+        let mut proposers = Vec::new();
+        let mut order_ids = Vec::new();
+        for i in 0..k {
+            let proposer: T::AccountId = account("prune-proposer", i, 0);
+            fund_account::<T>(
+                &proposer,
+                benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+            );
+            let order_id = NextOrderId::<T>::get();
+            assert!(QuantumComputeMempool::<T>::propose_job(
+                RawOrigin::Signed(proposer.clone()).into(),
+                spec_id,
+                params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+                benchmark_reward::<T>(),
+                types::JobMode::Bid {
+                    miners: Some(bounded(vec![bid_miner.clone()])),
+                    miner_types: None,
+                },
+                types::RewardResolution::SingleBest,
+                T::MinBlockWait::get().max(One::one()),
+                T::MinBlockWait::get().max(One::one()),
+                types::ResultDelivery::CallbackWithPoll {
+                    endpoint: bounded(vec![b'x'; <ConstU32<256> as Get<u32>>::get() as usize]),
+                },
+            )
+            .is_ok());
+            JobOrders::<T>::mutate(order_id, |maybe_order| {
+                maybe_order.as_mut().expect("benchmark order exists").mode =
+                    full_bid_mode::<T>(&bid_miner);
+            });
+            OrderPayeeRequirements::<T>::insert(order_id, 20033);
+            proposers.push(proposer);
+            order_ids.push(order_id);
+        }
+        // Expire and auto-close every order through the hook.
+        let expiry_block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::MinBlockWait::get().max(One::one()));
+        frame_system::Pallet::<T>::set_block_number(expiry_block);
+        QuantumComputeMempool::<T>::on_initialize(expiry_block);
+        let deposits: Vec<_> = order_ids
+            .iter()
+            .map(|&id| {
+                let order = JobOrders::<T>::get(id).expect("order exists");
+                assert_eq!(order.status, types::OrderStatus::Closed);
+                OrderDeposit::<T>::get(id).expect("order deposit held")
+            })
+            .collect();
+        let now = expiry_block.saturating_add(T::OrderRetentionBlocks::get());
+        frame_system::Pallet::<T>::set_block_number(now);
+        // Nothing left to finalise; one prune bucket holds every order.
+        NextExpiryBucket::<T>::put(now.saturating_add(One::one()));
+        OldestExpiryBucket::<T>::put(now.saturating_add(One::one()));
+        if k > 0 {
+            assert_eq!(NextPruneBucket::<T>::get(), Some(now));
+        }
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::on_initialize(now);
+        }
+
+        for ((&id, proposer), deposit) in order_ids.iter().zip(&proposers).zip(&deposits) {
+            assert!(!JobOrders::<T>::contains_key(id));
+            assert!(!OrderDeposit::<T>::contains_key(id));
+            assert!(!OrderPayeeRequirements::<T>::contains_key(id));
+            assert!(T::Currency::reserved_balance(proposer).is_zero());
+            assert!(frame_system::Pallet::<T>::events()
+                .iter()
+                .any(|record| record.event
+                    == Event::<T>::OrderDepositReleased {
+                        order_id: id,
+                        proposer: proposer.clone(),
+                        amount: *deposit,
+                    }
+                    .into()));
+        }
+        assert!(!NextPruneBucket::<T>::exists());
+    }
+
+    /// B5a2 (R8 on B5a): the mock's `MinBlockWait` is 1, so the suite above
+    /// would not notice a setup proposing below the runtimes' minimum of 4
+    /// (C3; `benchmark-preflight` and `benchmark-weights` run at 4), as a
+    /// block wait or, since C3, a deadline. Run every registered benchmark
+    /// again at 4, the `extra` ones included (B5a3, kimi's R8 on B5a2).
+    #[cfg(test)]
+    #[test]
+    fn every_benchmark_runs_at_the_runtime_min_block_wait() {
+        use crate::mock::{new_test_ext, MinBlockWait, Test};
+        use frame_benchmarking::Benchmarking;
+        let names: Vec<Vec<u8>> = <Pallet<Test> as Benchmarking>::benchmarks(true)
+            .into_iter()
+            .map(|benchmark| benchmark.name)
+            .collect();
+        assert!(names.len() > 10, "the benchmarks are listed");
+        // B8b: the cap-displacement cases are swept too.
+        for displacement in [
+            &b"submit_solution_displacement"[..],
+            b"reveal_solution_displacement",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_slice() == displacement),
+                "{} is run",
+                String::from_utf8_lossy(displacement)
+            );
+        }
+        // The `extra` benchmarks, so the inventory cannot silently shrink.
+        for extra in [
+            &b"submit_solution_replacement"[..],
+            b"submit_solution_clear_payee",
+            b"claim_reward_dust",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_slice() == extra),
+                "{} is run",
+                String::from_utf8_lossy(extra)
+            );
+        }
+        let mut failed = Vec::new();
+        for name in names {
+            new_test_ext().execute_with(|| {
+                MinBlockWait::set(4);
+                if let Err(error) = Pallet::<Test>::test_bench_by_name(&name) {
+                    failed.push((String::from_utf8_lossy(&name).into_owned(), error));
+                }
+            });
+        }
+        assert!(failed.is_empty(), "at MinBlockWait 4: {failed:?}");
+    }
+
+    /// D3: the mock's economics hide what the runtimes do -- its order
+    /// deposit rates are 0 (nothing stays reserved on a proposer), its ED is
+    /// 1, its `MinReward` 10 and its `MinBlockWait` 1. Run every registered
+    /// benchmark, the `extra` ones included, with the runtimes' economics:
+    /// `MinReward` 1 UNIT, ED 1 milli-UNIT (`EXISTENTIAL_DEPOSIT`), order
+    /// deposit rates of 200 milli-UNIT per item and 10 micro-UNIT per byte
+    /// (`StorageDepositPerItem`/`PerByte`), and `MinBlockWait` 4 (1 UNIT =
+    /// 10^12). `claim_reward_dust` failed `benchmark-weights` on the
+    /// reference machine this way while every mock run passed.
+    /// `metadata_v16` pins these five; change them together.
+    #[cfg(test)]
+    #[test]
+    fn every_benchmark_runs_with_runtime_like_economics() {
+        use crate::mock::{
+            new_test_ext, ExistentialDeposit, MinBlockWait, MinReward, OrderDepositPerByte,
+            OrderDepositPerItem, Test,
+        };
+        use frame_benchmarking::Benchmarking;
+        let names: Vec<Vec<u8>> = <Pallet<Test> as Benchmarking>::benchmarks(true)
+            .into_iter()
+            .map(|benchmark| benchmark.name)
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.as_slice() == b"claim_reward_dust"),
+            "the extra benchmarks are run"
+        );
+        // B8b: the cap-displacement cases are swept too.
+        for displacement in [
+            &b"submit_solution_displacement"[..],
+            b"reveal_solution_displacement",
+        ] {
+            assert!(
+                names.iter().any(|name| name.as_slice() == displacement),
+                "{} is run",
+                String::from_utf8_lossy(displacement)
+            );
+        }
+        // A benchmark's setup asserts panic rather than return an error:
+        // catch each one, so every failing benchmark is listed.
+        let mut failed = Vec::new();
+        for name in names {
+            let outcome = std::panic::catch_unwind(|| {
+                new_test_ext().execute_with(|| {
+                    const UNIT: u128 = 1_000_000_000_000;
+                    MinBlockWait::set(4);
+                    MinReward::set(UNIT);
+                    ExistentialDeposit::set(UNIT / 1_000);
+                    OrderDepositPerItem::set(200 * UNIT / 1_000);
+                    OrderDepositPerByte::set(10 * UNIT / 1_000_000);
+                    Pallet::<Test>::test_bench_by_name(&name)
+                })
+            });
+            let label = String::from_utf8_lossy(&name).into_owned();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failed.push(format!("{label}: {error:?}")),
+                Err(_) => failed.push(format!("{label}: panicked")),
+            }
+        }
+        assert!(failed.is_empty(), "with runtime-like economics: {failed:?}");
+    }
+
+    /// W3-001 B5d: a reveal -- `submit_solution_with_payee`'s worst case (a
+    /// full ranking and answer index), plus reading the commitment, hashing
+    /// the submitted solutions for the preimage and consuming the commitment.
+    /// B5e: on a full order, the revealed answer was copied a block after the
+    /// commitment, so the reveal evicts the copy (its solution and payee
+    /// removed) and rebuilds the ranking from the full answer index.
+    #[benchmark]
+    fn reveal_solution(
+        n: Linear<2, { T::MaxNodes::get() }>,
+        e: Linear<1, { T::MaxEdges::get() }>,
+        s: Linear<1, { T::MaxSolutions::get() }>,
+    ) {
+        let proposer: T::AccountId = whitelisted_caller();
+        let solver: T::AccountId = account("solver", 0, 0);
+        register_solver_for::<T>(&solver);
+        let min_solutions = s
+            .saturating_sub(1)
+            .max(1)
+            .min(achievable_distinct(n, s))
+            .max(1);
+        let order_id = propose_order_for::<T>(
+            &proposer,
+            params_with_dimensions::<T>(n, e, Some(min_solutions)),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::TopNEqual {
+                n: types::MAX_REWARD_WINNERS,
+            },
+            types::ResultDelivery::OnChainOnly,
+        );
+        let ranked: TopSolversOf<T> = bounded(
+            (0..types::MAX_REWARD_WINNERS)
+                .map(|index| types::RankedSolver {
+                    solver: account("ranked-solver", index, 0),
+                    energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
+                    answer: synthetic_answer(index),
+                    effective_at: Zero::zero(),
+                    seq: index,
+                })
+                .collect(),
+        );
+        OrderTopSolvers::<T>::insert(order_id, ranked);
+        seed_answer_index::<T>(order_id);
+        OrderPayeeRequirements::<T>::insert(order_id, 20033);
+        let payee = types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(1),
+        };
+        // The commitment, made in this block and revealed in the next.
+        let solutions = solutions_with_dimensions::<T>(n, s);
+        let salt = [7u8; 32];
+        let now = frame_system::Pallet::<T>::block_number();
+        AnswerCommitments::<T>::insert(
+            order_id,
+            &solver,
+            types::AnswerCommitment {
+                commitment: QuantumComputeMempool::<T>::answer_commitment(
+                    order_id,
+                    &solver,
+                    &solutions,
+                    &Some(payee),
+                    &salt,
+                ),
+                commit_block: now,
+            },
+        );
+        // The copy, a block later: the 32nd index entry, and the order full.
+        let copier: T::AccountId = account("copier", 0, 0);
+        register_solver_for::<T>(&copier);
+        frame_system::Pallet::<T>::set_block_number(now.saturating_add(One::one()));
+        assert!(QuantumComputeMempool::<T>::submit_solution_with_payee(
+            RawOrigin::Signed(copier.clone()).into(),
+            order_id,
+            solutions.clone(),
+            payee,
+        )
+        .is_ok());
+        JobOrders::<T>::mutate(order_id, |order| {
+            if let Some(order) = order {
+                order.solution_count = types::MAX_SOLVERS_PER_OPEN_ORDER;
+            }
+        });
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
+        );
+        frame_system::Pallet::<T>::set_block_number(now.saturating_add(2u32.into()));
+
+        #[extrinsic_call]
+        QuantumComputeMempool::reveal_solution(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            solutions,
+            Some(payee),
+            salt,
+        );
+
+        assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
+        assert!(!OrderSolutions::<T>::contains_key(order_id, &copier));
+        assert!(!OrderPayees::<T>::contains_key(order_id, &copier));
+        assert!(!AnswerCommitments::<T>::contains_key(order_id, &solver));
+        assert_eq!(
+            OrderSolutions::<T>::get(order_id, &solver)
+                .expect("revealed")
+                .effective_at,
+            now
+        );
+    }
+
+    /// B8b (W3-001 cap displacement): a reveal by a NEW solver at the
+    /// 32-solver cap whose answer no one holds, so there is no eviction, and
+    /// which ranks strictly better than the worst incumbent: it displaces the
+    /// worst. Measured beside `reveal_solution`'s eviction case because it
+    /// does more -- the same commitment read, preimage hash and consumption,
+    /// the same removals and ranking rebuild, plus a miss on the answer index
+    /// and a scan of all 32 entries for the worst, and one more index
+    /// removal. Same worst case as `submit_solution_displacement`: a payee,
+    /// `TopNEqual { 32 }`, the worst's solution at maximum dimensions.
+    #[benchmark]
+    fn reveal_solution_displacement(
+        n: Linear<2, { T::MaxNodes::get() }>,
+        e: Linear<1, { T::MaxEdges::get() }>,
+        s: Linear<1, { T::MaxSolutions::get() }>,
+    ) {
+        let proposer: T::AccountId = whitelisted_caller();
+        let solver: T::AccountId = account("solver", 0, 0);
+        register_solver_for::<T>(&solver);
+        let min_solutions = achievable_distinct(n, s);
+        let order_id = propose_order_for::<T>(
+            &proposer,
+            params_with_dimensions::<T>(n, e, Some(min_solutions)),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::TopNEqual {
+                n: types::MAX_REWARD_WINNERS,
+            },
+            types::ResultDelivery::OnChainOnly,
+        );
+        let worst = fill_order_to_cap::<T>(order_id);
+        OrderPayeeRequirements::<T>::insert(order_id, 20033);
+        let payee = types::WinnerPayee::V1 {
+            chain_id: 20033,
+            address: sp_core::H160::repeat_byte(1),
+        };
+        // The commitment, made in this block and revealed in the next.
+        let solutions = solutions_with_dimensions::<T>(n, s);
+        let salt = [7u8; 32];
+        let now = frame_system::Pallet::<T>::block_number();
+        AnswerCommitments::<T>::insert(
+            order_id,
+            &solver,
+            types::AnswerCommitment {
+                commitment: QuantumComputeMempool::<T>::answer_commitment(
+                    order_id,
+                    &solver,
+                    &solutions,
+                    &Some(payee),
+                    &salt,
+                ),
+                commit_block: now,
+            },
+        );
+        frame_system::Pallet::<T>::set_block_number(now.saturating_add(One::one()));
+
+        #[extrinsic_call]
+        QuantumComputeMempool::reveal_solution(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            solutions,
+            Some(payee),
+            salt,
+        );
+
+        assert!(!AnswerCommitments::<T>::contains_key(order_id, &solver));
+        assert_eq!(
+            OrderSolutions::<T>::get(order_id, &solver)
+                .expect("revealed")
+                .effective_at,
+            now
+        );
+        assert!(!OrderSolutions::<T>::contains_key(order_id, &worst));
+        assert!(!OrderPayees::<T>::contains_key(order_id, &worst));
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
+        );
+        assert_eq!(
+            JobOrders::<T>::get(order_id).expect("order").solution_count,
+            types::MAX_SOLVERS_PER_OPEN_ORDER
+        );
+        assert!(frame_system::Pallet::<T>::events()
+            .iter()
+            .any(|record| record.event
+                == Event::<T>::SolutionDisplaced {
+                    order_id,
+                    displaced: worst.clone(),
+                    by: solver.clone(),
+                }
+                .into()));
+    }
+
+    /// W3-001 B5c: a FIRST commitment (a new entry) by a registered solver on
+    /// a maximum-size open order -- the worst `commit_answer`.
+    #[benchmark]
+    fn commit_answer() {
+        let proposer: T::AccountId = account("proposer", 0, 0);
+        fund_account::<T>(
+            &proposer,
+            benchmark_funding::<T>().saturating_mul(2u32.saturated_into()),
+        );
+        let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
+        let order_id = NextOrderId::<T>::get();
+        assert!(QuantumComputeMempool::<T>::propose_job(
+            RawOrigin::Signed(proposer).into(),
+            spec_id,
+            params_with_dimensions::<T>(T::MaxNodes::get(), T::MaxEdges::get(), None),
+            benchmark_reward::<T>(),
+            types::JobMode::Open,
+            types::RewardResolution::SingleBest,
+            10u32.into(),
+            T::MinBlockWait::get().max(One::one()),
+            types::ResultDelivery::OnChainOnly,
+        )
+        .is_ok());
+        let solver: T::AccountId = account("committer", 0, 0);
+        register_solver_for::<T>(&solver);
+        fund_account::<T>(&solver, benchmark_funding::<T>());
+
+        #[extrinsic_call]
+        QuantumComputeMempool::commit_answer(
+            RawOrigin::Signed(solver.clone()),
+            order_id,
+            sp_core::H256::repeat_byte(1),
+        );
+
+        assert!(AnswerCommitments::<T>::contains_key(order_id, &solver));
+    }
+
+    /// W3-001 rework: one `on_idle` cleanup pass that empties a queued
+    /// order of `n` leftover commitments -- the counter and head reads, one
+    /// `clear_prefix` over the `n` entries and the pop. The entries are
+    /// committed to the backend before the measured block, as they are for a
+    /// finalised order. `n` runs to the runtimes' `MaxCommitmentCleanupPerBlock`
+    /// (4,096), the most one block deletes. Measured on the reference
+    /// machine since `1a8f5d2`.
+    #[benchmark]
+    fn cleanup_commitments(n: Linear<0, 4_096>) {
+        assert!(
+            n <= T::MaxCommitmentCleanupPerBlock::get(),
+            "n within the per-block cap"
+        );
+        let order_id = 0u64;
+        for i in 0..n {
+            let committer: T::AccountId = account("committer", i, 0);
+            AnswerCommitments::<T>::insert(
+                order_id,
+                committer,
+                types::AnswerCommitment {
+                    commitment: sp_core::H256::repeat_byte(i as u8),
+                    commit_block: Zero::zero(),
+                },
+            );
+        }
+        // Queued in an earlier block than the one that drains it.
+        frame_system::Pallet::<T>::set_block_number(2u32.into());
+        CommitmentCleanupQueue::<T>::insert(
+            0,
+            (
+                order_id,
+                frame_system::pallet_prelude::BlockNumberFor::<T>::from(1u32),
+            ),
+        );
+        CommitmentCleanupCounter::<T>::put(types::CleanupQueueCounter {
+            insert: 1,
+            delete: 0,
+        });
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::cleanup_commitments(
+                2u32.into(),
+                frame_support::weights::Weight::MAX,
+            );
+        }
+
+        assert!(AnswerCommitments::<T>::iter_prefix(order_id)
+            .next()
+            .is_none());
+        assert_eq!(CommitmentCleanupCounter::<T>::get().delete, 1);
     }
 
     /// The mock's ED of 1 makes `ED - 1` zero, so a "dust" assertion holds

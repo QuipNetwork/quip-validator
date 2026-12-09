@@ -33,14 +33,14 @@ use frame_support::{
     traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, InstanceFilter, VariantCountOf},
     weights::{
         constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
-        IdentityFee, Weight,
+        ConstantMultiplier, Weight,
     },
 };
 use frame_system::limits::{BlockLength, BlockWeights};
-use pallet_transaction_payment::{ConstFeeMultiplier, FungibleAdapter, Multiplier};
+use pallet_transaction_payment::{FungibleAdapter, Multiplier, TargetedFeeAdjustment};
 use sp_runtime::{
     traits::{BlakeTwo256, ConvertInto, One, OpaqueKeys},
-    FixedU128, Perbill,
+    FixedPointNumber, FixedU128, Perbill, Perquintill,
 };
 use sp_version::RuntimeVersion;
 
@@ -60,7 +60,7 @@ const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
 pub const NORMAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 512 * 1024;
 pub const OPERATIONAL_BLOCK_LENGTH: u32 = 3 * 1024 * 1024 + 768 * 1024;
 pub const MANDATORY_BLOCK_LENGTH: u32 = 5 * 1024 * 1024;
-const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
+pub(crate) const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
 
 parameter_types! {
     pub const BlockHashCount: BlockNumber = 2400;
@@ -383,7 +383,104 @@ impl pallet_proxy::Config for Runtime {
 // recorded proxy relationship, which is the standard pure-proxy custody flow.
 
 parameter_types! {
-    pub FeeMultiplier: Multiplier = Multiplier::one();
+    /// F1 (owner decision 1c, 2026-12-03): congestion pricing. The weight part
+    /// of every fee is multiplied by `NextFeeMultiplier`, which
+    /// `TargetedFeeAdjustment` moves each block toward keeping the Normal
+    /// class at `FeeTargetBlockFullness`: a full Normal block raises it by a
+    /// factor of 1 + 2.0002e-4 (about x17.8 a day of full blocks; the floor to
+    /// the cap in about 33 hours), an empty one lowers it by 1 - 1.9998e-4.
+    /// Recovery from the cap is slower the closer the load stays to the
+    /// target (mythos): about 32.6 hours of idle blocks, about 3.4 days at 30%
+    /// Normal fullness, about 13.6 days at 45%.
+    ///
+    /// - It reads the Normal class only: filling the Operational class
+    ///   (QUI-2579) pays the multiplier but does not raise it, and a block full
+    ///   of Mandatory and Operational weight leaves it unchanged or lower.
+    /// - Only the weight part scales. The base fee and the length fee
+    ///   (`TransactionByteFee`) do not: length-bound spam stays a byte-fee
+    ///   matter.
+    /// - Revive's gas price follows it (`evm_base_fee` is 1 gwei at the floor,
+    ///   50 gwei at the cap). `eth_gasPrice` returns the base fee with no
+    ///   margin, and a transaction priced below the base fee is
+    ///   `InvalidTransaction::Payment`: rejected, not queued. So a wallet that
+    ///   quotes exactly `eth_gasPrice` fails under congestion when its
+    ///   transaction misses the next block and the multiplier has risen (by
+    ///   at most 0.02% a block); any margin of 0.02% a block or more covers it.
+    /// - Ref time is always the limiting dimension (the block's proof limit is
+    ///   `u64::MAX`), so the mempool's proof floors never move the multiplier.
+    /// - The fee figures quoted in this runtime and the mempool's storage price
+    ///   ("UNIT/MB", the commit fee) are at the floor, a multiplier of 1.
+    ///
+    /// Target 50% of the Normal class (mythos): honest load below about eight
+    /// `submit_solution`s a block never raises fees; above it, honest load
+    /// pays congestion pricing too.
+    pub const FeeTargetBlockFullness: Perquintill = Perquintill::from_percent(50);
+    /// How fast the multiplier moves: 4/10,000 (owner).
+    pub FeeAdjustmentVariable: Multiplier = Multiplier::saturating_from_rational(4, 10_000);
+    /// The floor is today's multiplier, 1: fees never fall below today's, and
+    /// genesis (`NextFeeMultiplier` defaults to 1) is unchanged.
+    pub FeeMinimumMultiplier: Multiplier = Multiplier::one();
+    /// The cap, 50x (owner): bounds the eth gas price and the fee arithmetic.
+    /// At 50 a `set_code` council close (about 8.6 QUIP) still fits the
+    /// 10 QUIP float (bot `0cc95c2`: `query_info` on a signed close whose
+    /// weight bound is `dispatch_as_root(set_code)`'s; 0.17 at 1).
+    ///
+    /// CAVEAT (owner decision pending): at 50 a quantum-pow proof's fee does
+    /// NOT stay under the 1 QUIP block reward at the reference topology. A
+    /// proof of 20 solutions (`QuantumMaxSolutions`) over the Advantage2
+    /// counts the solver-core fixtures use (4,577 nodes, 41,515 edges; about
+    /// 13 KB) weighs 125.8 ms by `submit_proof`'s formula and pays about
+    /// 6.3 QUIP at 50, 0.13 at 1 (bot `0cc95c2`, `compute_fee`). Over an
+    /// empty topology (n = e = 0) it pays about 0.30 QUIP at 50. The fee
+    /// logic is unchanged.
+    ///
+    /// The crossover (mythos): the reference proof's fee is about 0.0019 QUIP
+    /// of length plus 0.1264 QUIP of weight times the multiplier, so it
+    /// passes the 1 QUIP reward at about 7.9x. Full Normal blocks raise the
+    /// multiplier by about 0.02% a block, so it gets there after about
+    /// 10,300 blocks (about 17 h at 6 s); 75%-full blocks take about 34 h.
+    /// A proof that loses (`InvalidNonce`, once another proof has won the
+    /// round) is rejected in dispatch, not in validation, so it still pays
+    /// the full fee.
+    /// Owner decision 2026-12-04: accepted proofs will be refunded
+    /// (QUI-2609, before mainnet).
+    pub FeeMaximumMultiplier: Multiplier = Multiplier::saturating_from_integer(50);
+    /// The length fee (W3-005): a tenth of a `MICRO_UNIT` per encoded byte of
+    /// an extrinsic, signature included (the owner's rate). Before it was one
+    /// planck per byte (`IdentityFee`), so a block filled with bytes cost
+    /// almost nothing beyond weight: one remark the size of a 3.5 MiB Normal
+    /// block cost about 0.041 QUIP, now about 0.41 QUIP (0.37 of it length).
+    /// Measured on real signed extrinsics (release runtime, 2026-11-26), at
+    /// the floor fee multiplier (F1: the weight parts scale with it, up to 50x):
+    /// - every signed extrinsic carries about 1,700 B of hybrid H4 signature
+    ///   and extensions, so it pays at least about 0.00017 QUIP for length: a
+    ///   transfer is about 0.0012 QUIP (was 0.00098);
+    /// - a runtime upgrade is a 2/3 Foundation motion (`FoundationOrigin` is a
+    ///   collective origin; a member's own signed `dispatch_as_root` is
+    ///   `BadOrigin`). Through `dispatch_as_root(set_code)` the member who
+    ///   proposes carries the ~1.6 MB Wasm and pays about 0.17 QUIP for
+    ///   `propose` (fee + ED needed: the fee is withdrawn keeping the account
+    ///   alive), `close` about 0.17 (its weight bound) and each vote about
+    ///   0.0012. Through `dispatch_as_root(authorize_upgrade(hash))` `propose`
+    ///   is about 0.0018 QUIP and each other extrinsic as above, and the code
+    ///   then goes in as an unsigned `apply_authorized_upgrade`, which pays no
+    ///   fee;
+    /// - a quantum-pow proof of 20 solutions (`QuantumMaxSolutions`) over the
+    ///   Advantage2 counts (4,577 nodes, 41,515 edges, about 13 KB) is about
+    ///   0.13 QUIP, 12.8% of the default 1 QUIP block reward; over an empty
+    ///   topology about 0.0085 (bot `0cc95c2`, `compute_fee` on
+    ///   `submit_proof`'s weight; miner proofs pay the normal fee);
+    /// - a maximum-size `propose_job` (~642 KB) is about 0.072 QUIP, 7.2% of
+    ///   `QuantumMinReward`;
+    /// - a one-solution `submit_solution` (5,000 spins, ~6.7 KB) pays about
+    ///   0.00067 QUIP for length, about a third of the smallest TopN-32 share
+    ///   at `QuantumMinReward` (1/528, ~0.0019 QUIP; an equal TopN-32 share is
+    ///   0.031). Its weight dominates: about 0.29 QUIP is withdrawn up front,
+    ///   and after the VM-cap refund a successful submit pays about 0.088
+    ///   (Advantage2-sized order, no program) and a `reveal_solution` about
+    ///   0.090, whatever the length;
+    /// - an `eth_transact` at the payload cap adds about 0.125 QUIP to its gas.
+    pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 
 impl pallet_transaction_payment::Config for Runtime {
@@ -391,8 +488,14 @@ impl pallet_transaction_payment::Config for Runtime {
     type OnChargeTransaction = FungibleAdapter<Balances, ()>;
     type OperationalFeeMultiplier = ConstU8<5>;
     type WeightToFee = pallet_revive::evm::fees::BlockRatioFee<1, 1, Runtime, Balance>;
-    type LengthToFee = IdentityFee<Balance>;
-    type FeeMultiplierUpdate = ConstFeeMultiplier<FeeMultiplier>;
+    type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
+    type FeeMultiplierUpdate = TargetedFeeAdjustment<
+        Self,
+        FeeTargetBlockFullness,
+        FeeAdjustmentVariable,
+        FeeMinimumMultiplier,
+        FeeMaximumMultiplier,
+    >;
     type WeightInfo = pallet_transaction_payment::weights::SubstrateWeight<Runtime>;
 }
 
@@ -919,6 +1022,13 @@ parameter_types! {
     pub const QuantumMaxOrdersPerProposer: u32 = 32;
     pub const QuantumMaxDeadlineBlocks: BlockNumber = 1_000;
     pub const QuantumMaxBlockWait: BlockNumber = 100;
+    /// W3-001 (rework C3): the shortest block wait and deadline, 4, so a
+    /// commitment has three later blocks to reveal in.
+    pub const QuantumMinBlockWait: BlockNumber = 4;
+    /// W3-001 rework: the most leftover answer commitments `on_idle` deletes
+    /// in one block, above the at most about 2,209 commits a full Normal class
+    /// admits (its maximum over a commit's call weight; length admits more).
+    pub const QuantumMaxCommitmentCleanupPerBlock: u32 = 4_096;
     pub const QuantumMinReward: Balance = UNIT;
     /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).
     pub const QuantumEscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"qp/escrw");
@@ -949,6 +1059,18 @@ parameter_types! {
     pub const QuantumPowMinTargetProofBlocks: u32 = 80;
     pub const QuantumPowMaxTargetProofBlocks: u32 = 400;
     pub const QuantumPowMaxProofsPerBlock: u32 = 8;
+    /// Bound on the miners with an accepted proof in one block (W3-009): past
+    /// `QuantumPowMaxProofsPerBlock` a better proof still replaces the best,
+    /// so the submitter set must not bind before the block does. The runtime
+    /// charges the composed `submit_proof` weight; its cheapest accepted case
+    /// (`MinNodes` 16 nodes, one edge, one solution) is ~5.39e9 ps on the
+    /// 08ac62e reference weights, so a 1.5e12 ps Normal block admits at most
+    /// ~278. 400 leaves room for a
+    /// regeneration that makes the base cheaper; the set costs only its
+    /// decode (~17.8 us native at 300 entries, ~12.8 KB encoded at 400). The
+    /// runtime test `the_proof_submitter_bound_covers_a_normal_block_of_the_
+    /// cheapest_proofs` is the source of truth for the inequality.
+    pub const QuantumPowMaxProofSubmittersPerBlock: u32 = 400;
     /// Upper bound on the cardinality of `allowed_h_values`, `allowed_j_values`,
     /// and `allowed_spin_values` per registered topology. Set well above the
     /// expected real-world maximum (the legacy ternary spec uses 3 for h; the
@@ -1063,6 +1185,11 @@ impl pallet_quantum_compute_mempool::Config for Runtime {
     type VmProgramValidationWeight = QuantumProgramValidationWeight;
     type VM = pallet_quantum_compute_mempool::xqvm::XqvmAdapter<Runtime>;
     type EscrowPalletId = QuantumEscrowPalletId;
+    // W3-006: job orders pay storage at the same rates as stored programs.
+    type OrderDepositPerItem = StorageDepositPerItem;
+    type OrderDepositPerByte = StorageDepositPerByte;
+    type MinBlockWait = QuantumMinBlockWait;
+    type MaxCommitmentCleanupPerBlock = QuantumMaxCommitmentCleanupPerBlock;
     type WeightInfo = pallet_quantum_compute_mempool::weights::SubstrateWeight<Runtime>;
 }
 
@@ -1089,6 +1216,7 @@ impl pallet_quantum_pow::Config for Runtime {
         { pallet_emission_controller::ISING_SUBNET },
     >;
     type MaxProofsPerBlock = QuantumPowMaxProofsPerBlock;
+    type MaxProofSubmittersPerBlock = QuantumPowMaxProofSubmittersPerBlock;
     type MaxAllowedValues = QuantumPowMaxAllowedValues;
     type CurveCEasyMilli = QuantumPowCurveCEasyMilli;
     type CurveCKneeMilli = QuantumPowCurveCKneeMilli;
@@ -1756,6 +1884,284 @@ mod xqvm_weights {
             "priced {} ps/step is not above the measured {measured} ps/step",
             XqvmWeightPerStep::get().ref_time(),
         );
+    }
+
+    /// Every W8 lookup-chain row at the generated weights: its shape, its
+    /// link's measured lookup cost -- the bench's slope less the link's other
+    /// opcodes at the `execute_step` slope and its program load at
+    /// `execute`'s per-byte slope, one byte an instruction (W8q) -- and the
+    /// steps the VM charges for that lookup (`chain_lookup_steps`). Shared by
+    /// the 1.0x guard and the rule check (R1).
+    fn lookup_chain_rows() -> Vec<(pallet_xqvm::lookup_chain::ChainShape, u64, u64)> {
+        use pallet_xqvm::{
+            lookup_chain::{
+                chain_link_instructions, chain_lookup_steps, chain_non_lookup_ops, ChainShape,
+                ALL_SHAPES,
+            },
+            SubstrateWeight, WeightInfo,
+        };
+        type W = SubstrateWeight<Runtime>;
+        let slope = |f: fn(u32) -> Weight| f(1).saturating_sub(f(0)).ref_time();
+        let step = slope(W::execute_step);
+        // `execute`'s weight per program byte (W8p).
+        let per_byte = W::execute(1, 0).saturating_sub(W::execute(0, 0)).ref_time();
+        ALL_SHAPES
+            .into_iter()
+            .map(|shape| {
+                // An exhaustive match, so a shape added to `ALL_SHAPES` can't
+                // be left out of the guard (claude R8 item 5 on W8n).
+                let bench: fn(u32) -> Weight = match shape {
+                    ChainShape::ModelLine => W::execute_model_getline_chain,
+                    ChainShape::ModelQuad => W::execute_model_getquad_chain,
+                    ChainShape::ColumnScan => W::execute_strided_colsum,
+                    ChainShape::ColumnScanWide => W::execute_strided_colsum_wide,
+                    ChainShape::IntegerSample => W::execute_sample_getline_chain,
+                    ChainShape::Vector => W::execute_vecget_chain,
+                    ChainShape::VectorWrite => W::execute_vecset_scattered,
+                    ChainShape::SampleWrite => W::execute_sample_setline_scattered,
+                    ChainShape::SampleAdd => W::execute_sample_addline_scattered,
+                    ChainShape::EnergyScattered => W::execute_energy_scattered,
+                    ChainShape::EnergySparse => W::execute_energy_sparse,
+                };
+                let measured = slope(bench);
+                // A fit that failed and returned 0 must not pass as cheap
+                // (mythos).
+                assert!(measured > 0, "{shape:?}: no measured slope");
+                let others = chain_non_lookup_ops(shape, MaxVmMemory::get());
+                // W8q: `execute(s, o)` charges a link's program load; credit
+                // its sound lower bound, one `NOP`-calibrated byte an
+                // instruction.
+                let credit = chain_link_instructions(shape).saturating_mul(per_byte);
+                let lookup = measured
+                    .saturating_sub(step.saturating_mul(others))
+                    .saturating_sub(credit);
+                (shape, lookup, chain_lookup_steps(shape, MaxVmMemory::get()))
+            })
+            .collect()
+    }
+
+    /// W8 (QUI-2543): every one-step opcode whose work is a lookup, walked as
+    /// a dependent chain over a structure just under `MaxVmMemory`
+    /// (`pallet_xqvm::lookup_chain`), costs per link at most what the steps
+    /// it charges are priced at. A link's other opcodes (`PUSH`, `POP`) are
+    /// taken out at the measured `execute_step` slope first, and its program
+    /// load at `execute`'s per-byte slope, one byte an instruction (W8q:
+    /// `execute(s, o)` charges it, and B is calibrated on 1-byte `NOP`s), so
+    /// the lookup is held to its own steps (claude R8). Scattered indexed writes and
+    /// `ENERGY`'s quadratic terms are held to their charges the
+    /// same way: per write, and per quadratic term. `ENERGY`'s per-sample
+    /// steps buy no work, so they are neither credited nor priced
+    /// (`chain_unworked_steps`, W8j): its link is held to `measured - 2 *
+    /// execute_step <= q * MODEL_QUAD_TERM_STEPS * XqvmWeightPerStep`. The slopes come from the generated weights;
+    /// if one exceeds the price, raise the opcode's step charge in xqvm or
+    /// `XqvmWeightPerStep` -- a decision for the architect.
+    #[test]
+    fn xqvm_lookup_chains_cost_at_most_their_charged_steps() {
+        use pallet_xqvm::lookup_chain::CHAIN_STEP_FLOOR;
+        let per_step = XqvmWeightPerStep::get().ref_time();
+        for (shape, lookup, steps) in lookup_chain_rows() {
+            let priced = per_step.saturating_mul(steps);
+            assert!(
+                lookup <= priced,
+                "{shape:?}: a link's lookup costs {lookup} ps, priced {priced} ps ({steps} steps)"
+            );
+        }
+        // Each benchmark runs its chain's setup and every link inside one
+        // `execute` at `MaxStepLimit` (claude R8 item 6 on W8n).
+        assert_eq!(
+            MaxVmMemory::get(),
+            1_048_576,
+            "CHAIN_STEP_FLOOR is measured at 1 MiB"
+        );
+        assert!(
+            MaxStepLimit::get() >= CHAIN_STEP_FLOOR,
+            "MaxStepLimit {} cannot run the largest chain bench ({CHAIN_STEP_FLOOR} steps)",
+            MaxStepLimit::get()
+        );
+    }
+
+    /// R1 (architect, claude R8 on the final charges): every lookup's charge
+    /// follows the rule the xqvm charges were set by, not just the guard's
+    /// 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)` steps, plus
+    /// the cache margin: a one-line vec or sample read (`IntegerSample`,
+    /// `Vector`) at least 2 steps, a model descent (`ModelLine`, `ModelQuad`)
+    /// one step above the rule. Lists every row under its floor.
+    #[test]
+    fn xqvm_lookup_charges_follow_the_rule() {
+        use pallet_xqvm::lookup_chain::ChainShape;
+        let per_step = XqvmWeightPerStep::get().ref_time();
+        let under: Vec<String> = lookup_chain_rows()
+            .into_iter()
+            .filter_map(|(shape, lookup, steps)| {
+                let rule = lookup
+                    .saturating_mul(5)
+                    .div_ceil(per_step.saturating_mul(4));
+                let floor = match shape {
+                    ChainShape::ModelLine | ChainShape::ModelQuad => rule + 1,
+                    ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
+                    _ => rule,
+                };
+                (steps < floor)
+                    .then(|| format!("{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"))
+            })
+            .collect();
+        assert!(
+            under.is_empty(),
+            "lookup charges under the rule: {under:#?}"
+        );
+    }
+}
+
+/// F1 (owner decision 1c): congestion pricing through `TargetedFeeAdjustment`.
+#[cfg(test)]
+mod fee_multiplier {
+    use super::*;
+    use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+    use sp_runtime::traits::Convert;
+
+    type Update = <Runtime as pallet_transaction_payment::Config>::FeeMultiplierUpdate;
+
+    fn ext() -> sp_io::TestExternalities {
+        use sp_runtime::BuildStorage;
+        let mut ext = sp_io::TestExternalities::new(
+            crate::RuntimeGenesisConfig::default()
+                .build_storage()
+                .unwrap(),
+        );
+        ext.execute_with(|| crate::System::set_block_number(1));
+        ext
+    }
+
+    fn normal_max() -> Weight {
+        RuntimeBlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_total
+            .expect("Normal has a maximum")
+    }
+
+    /// The next multiplier after a block whose classes consumed `normal`,
+    /// `operational` and `mandatory`.
+    fn next(
+        previous: Multiplier,
+        normal: Weight,
+        operational: Weight,
+        mandatory: Weight,
+    ) -> Multiplier {
+        frame_system::BlockWeight::<Runtime>::mutate(|consumed| {
+            consumed.set(normal, DispatchClass::Normal);
+            consumed.set(operational, DispatchClass::Operational);
+            consumed.set(mandatory, DispatchClass::Mandatory);
+        });
+        Update::convert(previous)
+    }
+
+    fn ratio(after: Multiplier, before: Multiplier) -> f64 {
+        after.to_float() / before.to_float()
+    }
+
+    /// A full Normal block raises the multiplier by 1 + v/2 + (v/2)^2/2 =
+    /// 1 + 2.0002e-4, an empty one lowers it by 1 - 1.9998e-4 (v = 4e-4,
+    /// target 50%).
+    #[test]
+    fn full_normal_blocks_raise_the_multiplier_and_empty_ones_lower_it() {
+        ext().execute_with(|| {
+            let start = Multiplier::saturating_from_integer(2);
+            let up = ratio(
+                next(start, normal_max(), Weight::zero(), Weight::zero()),
+                start,
+            );
+            assert!((up - (1.0 + 2.0002e-4)).abs() < 1e-9, "full block: x{up}");
+            let down = ratio(
+                next(start, Weight::zero(), Weight::zero(), Weight::zero()),
+                start,
+            );
+            assert!(
+                (down - (1.0 - 1.9998e-4)).abs() < 1e-9,
+                "empty block: x{down}"
+            );
+            // At the target it holds.
+            let held = next(start, normal_max() / 2, Weight::zero(), Weight::zero());
+            assert!((ratio(held, start) - 1.0).abs() < 1e-9);
+        });
+    }
+
+    /// Never below 1 (today's fee), never above 50.
+    #[test]
+    fn the_multiplier_stays_between_one_and_fifty() {
+        ext().execute_with(|| {
+            let one = Multiplier::one();
+            let cap = FeeMaximumMultiplier::get();
+            assert_eq!(cap, Multiplier::saturating_from_integer(50));
+            assert_eq!(
+                next(one, Weight::zero(), Weight::zero(), Weight::zero()),
+                one
+            );
+            assert_eq!(next(cap, normal_max(), Weight::zero(), Weight::zero()), cap);
+            // A day and a half of full blocks reaches the cap and stops there.
+            let mut m = one;
+            for _ in 0..21_600 {
+                m = next(m, normal_max(), Weight::zero(), Weight::zero());
+            }
+            assert_eq!(m, cap);
+            for _ in 0..28_800 {
+                m = next(m, Weight::zero(), Weight::zero(), Weight::zero());
+            }
+            assert_eq!(m, one);
+        });
+    }
+
+    /// mythos: only the Normal class moves it. A block full of Operational and
+    /// Mandatory weight leaves the multiplier unchanged or lower.
+    #[test]
+    fn operational_and_mandatory_weight_do_not_raise_the_multiplier() {
+        ext().execute_with(|| {
+            let start = Multiplier::saturating_from_integer(2);
+            let max_block = RuntimeBlockWeights::get().max_block;
+            let after = next(start, Weight::zero(), max_block, max_block);
+            assert!(after <= start, "{after:?} > {start:?}");
+        });
+    }
+
+    /// The weight part of a commit's fee scales with the multiplier; the base
+    /// fee and the length fee do not.
+    #[test]
+    fn only_the_weight_part_of_a_fee_scales() {
+        ext().execute_with(|| {
+            let call = crate::RuntimeCall::QuantumComputeMempool(
+                pallet_quantum_compute_mempool::Call::commit_answer {
+                    order_id: 0,
+                    commitment: sp_core::H256::zero(),
+                },
+            );
+            let info = call.get_dispatch_info();
+            let fee_at = |m: u32| {
+                pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                    Multiplier::saturating_from_integer(m),
+                );
+                crate::TransactionPayment::compute_fee_details(200, &info, 0)
+                    .inclusion_fee
+                    .expect("a signed call pays an inclusion fee")
+            };
+            let (floor, capped) = (fee_at(1), fee_at(50));
+            assert_eq!(capped.base_fee, floor.base_fee);
+            assert_eq!(capped.len_fee, floor.len_fee);
+            assert!(floor.adjusted_weight_fee > 0);
+            assert_eq!(capped.adjusted_weight_fee, 50 * floor.adjusted_weight_fee);
+        });
+    }
+
+    /// Revive's gas price follows the multiplier: 1 gwei at the floor, 50 at
+    /// the cap.
+    #[test]
+    fn the_eth_gas_price_follows_the_multiplier() {
+        ext().execute_with(|| {
+            let gwei = sp_core::U256::from(1_000_000_000u64);
+            assert_eq!(crate::Revive::evm_base_fee(), gwei);
+            pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                FeeMaximumMultiplier::get(),
+            );
+            assert_eq!(crate::Revive::evm_base_fee(), gwei * 50);
+        });
     }
 }
 
