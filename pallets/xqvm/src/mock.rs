@@ -50,7 +50,9 @@ parameter_types! {
     pub const MaxProgramBlocks: u32 = 2_048;
     pub const MaxLoopDepth: u32 = 32;
     pub const MaxCallDataLen: u32 = 32;
-    pub const MaxOutputSlots: u32 = 32;
+    // The runtime's value: the weights are generated against 256, and the
+    // execute benchmark's output-slot range (0..=256) must fit (W1-008 R4).
+    pub const MaxOutputSlots: u32 = 256;
     pub const MaxStepLimit: u64 = 100_000;
     pub const MaxVmMemory: u64 = 1_024;
     pub const TestWeightPerStep: Weight = Weight::from_parts(1_000, 0);
@@ -75,7 +77,37 @@ impl pallet_xqvm::Config for Test {
     type MaxStepLimit = MaxStepLimit;
     type MaxVmMemory = MaxVmMemory;
     type WeightPerStep = TestWeightPerStep;
-    type WeightInfo = ();
+    type WeightInfo = TestXqvmWeights;
+}
+
+/// Test weights with a deliberately non-zero output-slot slope on `execute`,
+/// so the `execute` plumbing test (W1-008 part 2) can observe that the
+/// declared `output_slots` reaches both the pre-charged and the actual weight.
+///
+/// Every other component, and `execute` at `o == 0`, delegates unchanged to
+/// the substrate reference weights (`()`), so tests that use zero output slots
+/// (including the refund test, which pins actual weight to `()`) are
+/// unaffected. The reference weights ship a zero `o` coefficient until the
+/// owner regenerates them; this mock supplies a non-zero one so the plumbing
+/// is testable now rather than only after regeneration.
+pub struct TestXqvmWeights;
+impl crate::WeightInfo for TestXqvmWeights {
+    fn store_program(s: u32, b: u32) -> Weight {
+        <() as crate::WeightInfo>::store_program(s, b)
+    }
+    fn execute(s: u32, o: u32) -> Weight {
+        <() as crate::WeightInfo>::execute(s, o)
+            .saturating_add(Weight::from_parts(1_000_000, 8).saturating_mul(o.into()))
+    }
+    fn execute_step(t: u32) -> Weight {
+        <() as crate::WeightInfo>::execute_step(t)
+    }
+    fn remove_program(s: u32) -> Weight {
+        <() as crate::WeightInfo>::remove_program(s)
+    }
+    fn evict_program(s: u32) -> Weight {
+        <() as crate::WeightInfo>::evict_program(s)
+    }
 }
 
 /// Balance every test account starts with. Comfortably above the largest

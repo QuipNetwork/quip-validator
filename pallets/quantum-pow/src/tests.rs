@@ -8,7 +8,7 @@ use crate::{
 };
 use frame_support::{
     assert_noop, assert_ok,
-    traits::{Get, Hooks, StorageVersion},
+    traits::{Get, Hooks},
     BoundedVec,
 };
 use quantum_validation::{
@@ -727,6 +727,103 @@ fn submit_proof_accepts_valid_proof() {
     });
 }
 
+/// W1-004: copies and global flips are one answer. The two-node test topology
+/// has exactly two flip classes, so five rows built from its four candidates
+/// (two distinct answers plus three copies) do not meet a five-solution gate,
+/// while the same rows meet a two-solution one.
+#[test]
+fn submit_proof_counts_distinct_answers_only() {
+    for min_solutions in [5, 2] {
+        new_test_ext().execute_with(|| {
+            assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+            let (nodes, edges, topology_hash) = registered_topology();
+            set_difficulty_default(DifficultyConfig {
+                min_solutions,
+                ..easy_difficulty()
+            });
+            let proof = proof_for(1, &nodes, &edges, topology_hash, &[0, 1, 2, 3, 0]);
+            if min_solutions == 5 {
+                assert_noop!(
+                    QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+                    crate::Error::<Test>::InsufficientSolutions
+                );
+            } else {
+                assert_ok!(QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof));
+            }
+        });
+    }
+}
+
+/// W1-004 with isolated spins (claude's R8 repro; owner decision 2026-11-22):
+/// on a chain 0-1-2 plus nodes 3 and 4 with no field and no coupling, the four
+/// (s3, s4) variants of one chain assignment are ONE answer. They used to count
+/// as four, so one solver met a four-solution gate alone.
+#[test]
+fn submit_proof_counts_isolated_spin_variants_as_one_answer() {
+    for min_solutions in [4, 1] {
+        new_test_ext().execute_with(|| {
+            assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+            let nodes = bounded::<_, MaxNodes>(vec![0, 1, 2, 3, 4]);
+            let edges = bounded::<_, MaxEdges>(vec![(0, 1), (1, 2)]);
+            // Every field is 0, so nodes 3 and 4 (in no edge) are isolated.
+            let h_spec = AllowedValueSpec::Set(bounded::<_, MaxAllowedValues>(vec![0]));
+            let topology_hash = topology::hash_topology(
+                &nodes,
+                &edges,
+                &h_spec.as_slice(),
+                &allowed_j_spec().as_slice(),
+                &allowed_spin_spec().as_slice(),
+            );
+            assert_ok!(QuantumPow::register_topology(
+                RuntimeOrigin::root(),
+                nodes.clone(),
+                edges.clone(),
+                h_spec,
+                allowed_j_spec(),
+                allowed_spin_spec(),
+            ));
+            MineableTopologies::<Test>::insert(topology_hash, ());
+            set_difficulty_default(DifficultyConfig {
+                min_solutions,
+                ..easy_difficulty()
+            });
+            // The nonce exactly as `proof_for` derives it; the rows are given.
+            let mut salt = [0u8; 32];
+            salt[..4].copy_from_slice(b"salt");
+            let nonce = derive_nonce(
+                &LastProofBlockHash::<Test>::get().0,
+                &crate::Pallet::<Test>::account_to_bytes(&1),
+                &salt,
+            );
+            let proof = QuantumProof {
+                topology_hash,
+                nonce,
+                salt,
+                solutions: bounded::<_, MaxSolutions>(
+                    [
+                        [1i8, -1, 1, 1, 1],
+                        [1, -1, 1, 1, -1],
+                        [1, -1, 1, -1, 1],
+                        [1, -1, 1, -1, -1],
+                    ]
+                    .iter()
+                    .map(|row| pack_spins(row))
+                    .collect::<Vec<_>>(),
+                ),
+                device_access_time_us: 0,
+            };
+            if min_solutions == 4 {
+                assert_noop!(
+                    QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+                    crate::Error::<Test>::InsufficientSolutions
+                );
+            } else {
+                assert_ok!(QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof));
+            }
+        });
+    }
+}
+
 #[test]
 fn submit_proof_rejects_invalid_nonce() {
     new_test_ext().execute_with(|| {
@@ -1012,48 +1109,6 @@ fn curve_constants_are_recalibrated() {
 }
 
 #[test]
-fn migration_v2_to_v3_carries_difficulty_and_whitelists_default() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology(); // also whitelists in the helper
-                                                  // Simulate a pre-v3 chain: remove the per-topology entry + whitelist
-                                                  // the helper added, write the OLD global value at its raw key, drop to v2.
-        Difficulties::<Test>::remove(hash);
-        MineableTopologies::<Test>::remove(hash);
-        let old = DifficultyConfig {
-            min_solutions: 7,
-            max_energy_milli: -14_620,
-            min_diversity_milli: 300,
-        };
-        let old_key = crate::migration::v3::old_difficulty_key::<Test>();
-        frame_support::storage::unhashed::put(&old_key, &old);
-        StorageVersion::new(2).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert_eq!(
-            Difficulties::<Test>::get(hash),
-            Some(old),
-            "global difficulty carried to default topology"
-        );
-        assert!(
-            MineableTopologies::<Test>::contains_key(hash),
-            "default topology whitelisted"
-        );
-        assert!(
-            frame_support::storage::unhashed::get::<DifficultyConfig>(&old_key).is_none(),
-            "old global value removed"
-        );
-        // on_runtime_upgrade steps cumulatively through v5.
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-        // The live threshold for the default now equals the carried value.
-        assert_eq!(
-            QuantumPow::current_difficulty_for(hash, System::block_number()),
-            old
-        );
-    });
-}
-
-#[test]
 fn every_slow_win_hardens_regardless_of_who_won_before() {
     // Regression guard for the retired dominant-winner rule, which eased a
     // slow win once the same account had won three qblocks in a row. On
@@ -1081,204 +1136,6 @@ fn every_slow_win_hardens_regardless_of_who_won_before() {
                  active {active}, next {next}"
             );
         }
-    });
-}
-
-#[test]
-fn migration_v5_to_v6_removes_winner_streak_and_keeps_qblocks() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        // A v5 chain carries a `WinnerStreak` value and `QBlocks` entries in
-        // the current layout. v6 must drop the former and must not re-run
-        // the v5 re-encode over the latter.
-        let key = crate::migration::v6::winner_streak_key::<Test>();
-        frame_support::storage::unhashed::put(&key, &(1_u64, 3_u32));
-        let qblock = crate::types::QBlock {
-            miner: 1,
-            salt: [7u8; 32],
-            energy_milli: -1_000,
-            reward: 50,
-            submitted_at: 5,
-            difficulty: DifficultyConfig::default(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(9),
-            topology_hash: hash,
-            device_access_time_us: 42,
-        };
-        QBlocks::<Test>::insert(5, qblock.clone());
-        StorageVersion::new(5).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(
-            frame_support::storage::unhashed::get_raw(&key).is_none(),
-            "v6 removes the retired WinnerStreak value"
-        );
-        assert_eq!(
-            QBlocks::<Test>::get(5),
-            Some(qblock),
-            "v6 leaves current-layout qblocks untouched"
-        );
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-#[test]
-fn migration_below_v2_wipes_then_bumps_to_v6() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        QBlockCount::<Test>::put(9);
-        StorageVersion::new(1).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(RegisteredTopologies::<Test>::iter().next().is_none());
-        assert_eq!(DefaultTopology::<Test>::get(), None);
-        assert_eq!(QBlockCount::<Test>::get(), 0);
-        assert!(!MineableTopologies::<Test>::contains_key(hash));
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-/// Pre-v4 `QBlock` layout (no `topology_hash`), used to plant an old-format
-/// entry so the v3 → v4 backfill can be exercised end-to-end.
-#[derive(codec::Encode)]
-struct OldQBlockV3 {
-    miner: u64,
-    salt: [u8; 32],
-    energy_milli: i64,
-    reward: u128,
-    submitted_at: u64,
-    difficulty: DifficultyConfig,
-    last_proof_block_hash: sp_core::H256,
-}
-
-#[test]
-fn migration_pre_v4_backfills_topology_and_device_time() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        DefaultTopology::<Test>::put(hash);
-        StorageVersion::new(3).put::<QuantumPow>();
-
-        // A stale pre-111 BlockBestProof would decode-fail post-upgrade
-        // (ProofRecord gained trailing fields); v5 kills it like v3 did.
-        let old_record_key =
-            frame_support::storage::storage_prefix(b"QuantumPow", b"BlockBestProof");
-        frame_support::storage::unhashed::put(&old_record_key, &[7u8; 4]);
-
-        // Plant an old-layout qblock straight at its storage key so it decodes
-        // only under the pre-v4 shape.
-        let block: u64 = 7;
-        let old = OldQBlockV3 {
-            miner: 1,
-            salt: [3u8; 32],
-            energy_milli: -42_000,
-            reward: 50,
-            submitted_at: block,
-            difficulty: easy_difficulty(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(9),
-        };
-        let key = QBlocks::<Test>::hashed_key_for(block);
-        frame_support::storage::unhashed::put(&key, &old);
-
-        QuantumPow::on_runtime_upgrade();
-
-        let raw = frame_support::storage::unhashed::get_raw(&old_record_key);
-        assert!(
-            raw.is_none(),
-            "kill() must remove the raw BlockBestProof bytes, not just decode to None"
-        );
-
-        let migrated = QBlocks::<Test>::get(block).expect("qblock survives the v5 re-encode");
-        assert_eq!(migrated.miner, 1);
-        assert_eq!(migrated.salt, [3u8; 32]);
-        assert_eq!(migrated.energy_milli, -42_000);
-        assert_eq!(migrated.reward, 50);
-        assert_eq!(migrated.difficulty, easy_difficulty());
-        assert_eq!(
-            migrated.last_proof_block_hash,
-            sp_core::H256::repeat_byte(9)
-        );
-        // Backfilled with the default topology — correct for a pre-binding block.
-        assert_eq!(migrated.topology_hash, hash);
-        // Pre-112 blocks carry no self-reported compute time — backfilled 0.
-        assert_eq!(migrated.device_access_time_us, 0);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-/// Shipped-v4 `QBlock` layout (`topology_hash`, no `device_access_time_us`) —
-/// the shape the deployed spec-111 chain holds — used to plant an entry so
-/// the v4 → v5 append can be exercised end-to-end.
-#[derive(codec::Encode)]
-struct OldQBlockV4 {
-    miner: u64,
-    salt: [u8; 32],
-    energy_milli: i64,
-    reward: u128,
-    submitted_at: u64,
-    difficulty: DifficultyConfig,
-    last_proof_block_hash: sp_core::H256,
-    topology_hash: sp_core::H256,
-}
-
-#[test]
-fn migration_v4_to_v5_appends_device_time_preserving_topology() {
-    new_test_ext().execute_with(|| {
-        let (_, _, default_hash) = registered_topology();
-        DefaultTopology::<Test>::put(default_hash);
-        StorageVersion::new(4).put::<QuantumPow>();
-
-        // The planted block records a NON-default topology: the v4 → v5 path
-        // must preserve it, not re-backfill with the default.
-        let recorded = sp_core::H256::repeat_byte(0xCD);
-        let block: u64 = 11;
-        let old = OldQBlockV4 {
-            miner: 2,
-            salt: [4u8; 32],
-            energy_milli: -13_000,
-            reward: 75,
-            submitted_at: block,
-            difficulty: easy_difficulty(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(8),
-            topology_hash: recorded,
-        };
-        let key = QBlocks::<Test>::hashed_key_for(block);
-        frame_support::storage::unhashed::put(&key, &old);
-
-        QuantumPow::on_runtime_upgrade();
-
-        let migrated = QBlocks::<Test>::get(block).expect("qblock survives the v5 append");
-        assert_eq!(migrated.miner, 2);
-        assert_eq!(migrated.energy_milli, -13_000);
-        assert_eq!(migrated.reward, 75);
-        assert_eq!(
-            migrated.topology_hash, recorded,
-            "v4 → v5 must preserve the stored topology, not backfill the default"
-        );
-        assert_eq!(migrated.device_access_time_us, 0);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-#[test]
-fn migration_noop_at_v6() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        let d = DifficultyConfig {
-            min_solutions: 7,
-            max_energy_milli: -1_000,
-            min_diversity_milli: 300,
-        };
-        Difficulties::<Test>::insert(hash, d);
-        QBlockCount::<Test>::put(9);
-        StorageVersion::new(6).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(RegisteredTopologies::<Test>::contains_key(hash));
-        assert_eq!(Difficulties::<Test>::get(hash), Some(d));
-        assert_eq!(QBlockCount::<Test>::get(), 9);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
     });
 }
 
@@ -3664,5 +3521,139 @@ fn target_proof_blocks_gates_decay() {
             at_slow, start,
             "a 200-block target must not ease before block 200"
         );
+    });
+}
+
+// --- W1-007: weights and the difficulty API never decode the full topology ---
+
+/// Register a 16-node ring (the mock's MaxNodes) and make it the mineable
+/// default. Returns its hash and the encoded node list, which appears in a
+/// storage proof only if the full `RegisteredTopologies` value was read.
+fn register_ring() -> (sp_core::H256, Vec<u8>) {
+    let nodes = bounded::<_, MaxNodes>((0..16u32).collect());
+    let edges = bounded::<_, MaxEdges>((0..16u32).map(|i| (i, (i + 1) % 16)).collect());
+    let hash = topology::hash_topology(
+        &nodes,
+        &edges,
+        &allowed_h_spec().as_slice(),
+        &allowed_j_spec().as_slice(),
+        &allowed_spin_spec().as_slice(),
+    );
+    assert_ok!(QuantumPow::register_topology(
+        RuntimeOrigin::root(),
+        nodes.clone(),
+        edges,
+        allowed_h_spec(),
+        allowed_j_spec(),
+        allowed_spin_spec(),
+    ));
+    (hash, codec::Encode::encode(&nodes))
+}
+
+/// True when any storage-proof node contains `needle`.
+fn proof_contains<'a>(mut nodes: impl Iterator<Item = &'a Vec<u8>>, needle: &[u8]) -> bool {
+    nodes.any(|node| node.windows(needle.len()).any(|window| window == needle))
+}
+
+#[test]
+fn weight_and_difficulty_api_never_read_the_full_topology() {
+    use frame_support::{dispatch::GetDispatchInfo, traits::UnfilteredDispatchable};
+    let mut ext = new_test_ext();
+    let (hash, encoded_nodes) = ext.execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        register_ring()
+    });
+    ext.commit_all().unwrap();
+    let proof_call = |ext: &mut sp_io::TestExternalities| {
+        ext.execute_with(|| {
+            let mut proof = proof_for(1, &bounded(vec![0, 1]), &bounded(vec![(0, 1)]), hash, &[0]);
+            proof.solutions = bounded(vec![bounded(vec![0u8; 2]); 3]);
+            crate::Call::<Test>::submit_proof { proof }
+        })
+    };
+    let call = proof_call(&mut ext);
+
+    // The submit_proof weight closure.
+    let (weight, proof) = ext.execute_and_prove(|| call.get_dispatch_info().call_weight);
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "weight closure read the full topology"
+    );
+    assert_eq!(
+        weight,
+        <Test as crate::Config>::WeightInfo::submit_proof(16, 16, 3),
+        "the weight for a real topology is unchanged"
+    );
+
+    // The difficulty API and the curve behind on_finalize.
+    let (difficulty, proof) = ext.execute_and_prove(|| QuantumPow::difficulty_for_api(hash));
+    assert!(difficulty.is_some());
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "difficulty API read the full topology"
+    );
+    let (curve, proof) = ext.execute_and_prove(|| QuantumPow::energy_curve_for(hash));
+    assert!(curve.is_some());
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "energy curve read the full topology"
+    );
+
+    // Positive control: dispatch does read the full topology, so the detector
+    // can see a read when one happens.
+    let (_, proof) = ext.execute_and_prove(|| {
+        let _ = call
+            .clone()
+            .dispatch_bypass_filter(RuntimeOrigin::signed(1));
+    });
+    assert!(
+        proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "detector missed the dispatch read"
+    );
+}
+
+#[test]
+fn unregistered_topology_is_charged_base_and_rejected_from_the_summary() {
+    use frame_support::dispatch::GetDispatchInfo;
+    new_test_ext().execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        let (nodes, edges, hash) = registered_topology();
+        let mut proof = proof_for(1, &nodes, &edges, hash, &[0]);
+        proof.topology_hash = sp_core::H256::repeat_byte(9);
+        let call = crate::Call::<Test>::submit_proof {
+            proof: proof.clone(),
+        };
+        assert_eq!(
+            call.get_dispatch_info().call_weight,
+            <Test as crate::Config>::WeightInfo::submit_proof(0, 0, 1)
+        );
+        assert_noop!(
+            QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+            crate::Error::<Test>::TopologyNotRegistered
+        );
+        assert_eq!(
+            QuantumPow::difficulty_for_api(sp_core::H256::repeat_byte(9)),
+            None
+        );
+    });
+}
+
+#[test]
+fn topology_summary_matches_the_meta_for_every_registered_topology() {
+    new_test_ext().execute_with(|| {
+        let _ = registered_topology();
+        let _ = register_ring();
+        let _ = registered_zero_field_topology();
+        let mut checked = 0;
+        for (hash, meta) in RegisteredTopologies::<Test>::iter() {
+            let summary = crate::TopologySummary::<Test>::get(hash).expect("summary exists");
+            assert_eq!(summary.nodes, meta.nodes.len() as u32);
+            assert_eq!(summary.edges, meta.edges.len() as u32);
+            assert_eq!(summary.allowed_h_values, meta.allowed_h_values);
+            assert_eq!(summary.allowed_j_values, meta.allowed_j_values);
+            checked += 1;
+        }
+        assert_eq!(checked, 3);
+        assert_eq!(crate::TopologySummary::<Test>::iter().count(), 3);
     });
 }

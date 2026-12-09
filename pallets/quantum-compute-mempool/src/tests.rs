@@ -6,11 +6,7 @@ use crate::{
     Event as QuantumComputeMempoolEvent, JobOrders, JobSpecs, NextExpiryBucket, NextOrderId,
     OpenOrders, OrderFrontRunner, OrderSolutions, OrdersExpiringAt, Solvers,
 };
-use frame_support::{
-    assert_noop, assert_ok,
-    traits::{Hooks, StorageVersion},
-    BoundedVec,
-};
+use frame_support::{assert_noop, assert_ok, traits::Hooks, BoundedVec};
 use sp_runtime::traits::Hash;
 
 fn bounded<T, S>(items: Vec<T>) -> BoundedVec<T, S>
@@ -59,6 +55,37 @@ fn weighted_params() -> crate::IsingParamsOf<Test> {
         min_diversity_milli: None,
         min_solutions: None,
     }
+}
+
+/// A ferromagnetic chain of `n` nodes: every spin is coupled, so no spin is
+/// isolated and each flip class of a row is its own answer (W1-012).
+fn chain_params(n: u32) -> crate::IsingParamsOf<Test> {
+    crate::types::IsingParams {
+        nodes: bounded((0..n).collect()),
+        edges: bounded((0..n - 1).map(|i| (i, i + 1)).collect()),
+        h_values: bounded(vec![0; n as usize]),
+        j_values: bounded(vec![-1_000; (n - 1) as usize]),
+        max_energy_milli: None,
+        min_diversity_milli: None,
+        min_solutions: None,
+    }
+}
+
+/// A one-row submission on `chain_params(n)`: spin 0 is +1 and spin `i >= 1`
+/// is -1 when bit `i - 1` of `k` is set, so each `k < 2^(n-1)` is a distinct
+/// answer. `k = 0` is the unique ground state; every other `k` is worse.
+fn chain_row(n: u32, k: u32) -> crate::SolutionsOf<Test> {
+    bounded(vec![bounded(
+        (0..n)
+            .map(|i| {
+                if i >= 1 && (k >> (i - 1)) & 1 == 1 {
+                    -1
+                } else {
+                    1
+                }
+            })
+            .collect(),
+    )])
 }
 
 fn register_spec() -> <Test as frame_system::Config>::Hash {
@@ -317,59 +344,6 @@ fn open_order_ids_filter_lazily_expired_orders() {
 }
 
 #[test]
-fn network_upgrade_wipes_mempool_and_reseeds_default_spec() {
-    new_test_ext().execute_with(|| {
-        // v0.2-style state: a registered (non-default) spec plus an order id.
-        let spec_id = register_spec();
-        assert!(JobSpecs::<Test>::contains_key(spec_id));
-        NextOrderId::<Test>::put(7);
-        // Simulate the on-chain v0.2 storage version so the guard fires.
-        StorageVersion::new(1).put::<QuantumComputeMempool>();
-
-        QuantumComputeMempool::on_runtime_upgrade();
-
-        // Old data is dropped, not carried forward...
-        assert!(
-            !JobSpecs::<Test>::contains_key(spec_id),
-            "v0.2 job specs must be wiped"
-        );
-        assert_eq!(NextOrderId::<Test>::get(), 0, "order counter must reset");
-        // ...and only the canonical default Ising spec is reseeded.
-        let default_id = QuantumComputeMempool::default_ising_spec_id();
-        assert!(
-            JobSpecs::<Test>::contains_key(default_id),
-            "default Ising spec must be reseeded"
-        );
-        assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(4)
-        );
-    });
-}
-
-#[test]
-fn network_upgrade_is_noop_once_at_v3() {
-    new_test_ext_with_default_ising_spec(true).execute_with(|| {
-        // Fresh chain already at the post-upgrade version: the guard must
-        // short-circuit so live state is neither wiped nor re-seeded.
-        StorageVersion::new(4).put::<QuantumComputeMempool>();
-        let spec_id = QuantumComputeMempool::default_ising_spec_id();
-        let pre = JobSpecs::<Test>::get(spec_id).unwrap();
-
-        QuantumComputeMempool::on_runtime_upgrade();
-
-        // The version guard short-circuits: nothing is wiped or re-seeded.
-        let post = JobSpecs::<Test>::get(spec_id).unwrap();
-        assert_eq!(post.builder, pre.builder);
-        assert_eq!(post.registered_at, pre.registered_at);
-        assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(4)
-        );
-    });
-}
-
-#[test]
 fn root_register_job_spec_emits_event_with_provided_builder() {
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
@@ -403,29 +377,6 @@ fn root_register_job_spec_emits_event_with_provided_builder() {
 }
 
 #[test]
-fn network_upgrade_does_not_emit_job_spec_registered_event() {
-    new_test_ext().execute_with(|| {
-        System::set_block_number(1);
-        StorageVersion::new(1).put::<QuantumComputeMempool>();
-
-        let _ = QuantumComputeMempool::on_runtime_upgrade();
-
-        let emitted = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::QuantumComputeMempool(
-                    QuantumComputeMempoolEvent::JobSpecRegistered { .. },
-                ),
-            )
-        });
-        assert!(
-            !emitted,
-            "network-upgrade reseed must be silent (no JobSpecRegistered)",
-        );
-    });
-}
-
-#[test]
 fn propose_job_stores_order_and_reserves_reward() {
     new_test_ext().execute_with(|| {
         let spec_id = register_spec();
@@ -444,7 +395,10 @@ fn propose_job_stores_order_and_reserves_reward() {
 
         let order = JobOrders::<Test>::get(0).unwrap();
         assert_eq!(order.reward, 100);
-        assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(1), 100);
+        // W1-006: the reward sits in the order's own escrow account, not in a
+        // reserve on the proposer.
+        assert_eq!(escrow_balance(0), 100);
+        assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(1), 0);
     });
 }
 
@@ -643,7 +597,7 @@ fn claim_reward_rejects_unsolved_expired_order() {
             crate::types::OrderStatus::Expired
         );
         assert!(!OpenOrders::<Test>::contains_key(0));
-        assert_eq!(Balances::reserved_balance(1), 100);
+        assert_eq!(escrow_balance(0), 100);
     });
 }
 
@@ -684,9 +638,15 @@ fn claim_reward_later_transfer_failure_rolls_back_entire_settlement() {
             0,
             alternate_solution()
         ));
-        // Unreserving restores 1,000,000. The first payout (51) fits within
-        // the 75 transferable units; the second payout (50) then fails.
-        Balances::set_lock(*b"settle!!", &1, 999_925, WithdrawReasons::TRANSFER);
+        // The escrow (101) never carries a lock in production; one is placed
+        // here only to make a later payout fail. The first payout (51) leaves
+        // 50, which still covers the 50 lock; the second (50) then fails.
+        Balances::set_lock(
+            *b"settle!!",
+            &QuantumComputeMempool::escrow_account(0),
+            50,
+            WithdrawReasons::TRANSFER,
+        );
         run_to_block(2);
         let result_before = crate::OrderResults::<Test>::get(0).expect("hook published result");
         let index_before = crate::ProposerOrders::<Test>::get(1);
@@ -699,9 +659,15 @@ fn claim_reward_later_transfer_failure_rolls_back_entire_settlement() {
         // first transfer and any events emitted by the failed settlement.
         // Hook expiry and its prepublished result remain committed.
         assert_eq!(Balances::free_balance(1), 999_899);
-        assert_eq!(Balances::reserved_balance(1), 101);
-        assert_eq!(Balances::free_balance(2), 1_000_000);
-        assert_eq!(Balances::free_balance(3), 1_000_000);
+        assert_eq!(escrow_balance(0), 101);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_000 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
+        assert_eq!(
+            Balances::free_balance(3),
+            1_000_000 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
         assert_eq!(Balances::free_balance(4), 1_000_000);
         for solver in [2, 3] {
             assert_eq!(Solvers::<Test>::get(solver).unwrap().rewards_earned, 0);
@@ -717,13 +683,19 @@ fn claim_reward_later_transfer_failure_rolls_back_entire_settlement() {
         assert!(crate::ProposerOrders::<Test>::contains_key(1));
         assert_eq!(crate::ProposerOrders::<Test>::get(1), index_before);
 
-        Balances::remove_lock(*b"settle!!", &1);
+        Balances::remove_lock(*b"settle!!", &QuantumComputeMempool::escrow_account(0));
         assert_ok!(QuantumComputeMempool::claim_reward(
             RuntimeOrigin::signed(4),
             0
         ));
-        assert_eq!(Balances::free_balance(2), 1_000_051);
-        assert_eq!(Balances::free_balance(3), 1_000_050);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_051 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
+        assert_eq!(
+            Balances::free_balance(3),
+            1_000_050 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
         assert_eq!(Solvers::<Test>::get(2).unwrap().rewards_earned, 51);
         assert_eq!(Solvers::<Test>::get(3).unwrap().rewards_earned, 50);
         assert_eq!(JobSpecs::<Test>::get(spec_id).unwrap().successful_orders, 1);
@@ -805,7 +777,10 @@ fn claim_reward_single_best_transfers_and_closes_order() {
         assert_eq!(order.status, crate::types::OrderStatus::Closed);
         assert_eq!(Balances::reserved_balance(1), 0);
         assert_eq!(Balances::free_balance(1), 999_900);
-        assert_eq!(Balances::free_balance(2), 1_000_100);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_100 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
         assert_eq!(Solvers::<Test>::get(2).unwrap().rewards_earned, 100);
         assert_eq!(JobSpecs::<Test>::get(spec_id).unwrap().successful_orders, 1);
         assert!(!OpenOrders::<Test>::contains_key(0));
@@ -892,7 +867,7 @@ fn claim_reward_propagates_vm_result_validation_error() {
 
         let order = JobOrders::<Test>::get(0).unwrap();
         assert_eq!(order.status, crate::types::OrderStatus::Expired);
-        assert_eq!(Balances::reserved_balance(1), 100);
+        assert_eq!(escrow_balance(0), 100);
     });
 }
 
@@ -976,8 +951,14 @@ fn claim_reward_top_n_equal_splits_remainder_to_best() {
         assert!(!Solvers::<Test>::contains_key(4));
 
         assert_eq!(Balances::reserved_balance(1), 0);
-        assert_eq!(Balances::free_balance(2), 1_000_051);
-        assert_eq!(Balances::free_balance(3), 1_000_050);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_051 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
+        assert_eq!(
+            Balances::free_balance(3),
+            1_000_050 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
     });
 }
 
@@ -1027,8 +1008,14 @@ fn claim_reward_top_n_weighted_splits_by_rank() {
         assert!(!Solvers::<Test>::contains_key(4));
 
         assert_eq!(Balances::reserved_balance(1), 0);
-        assert_eq!(Balances::free_balance(2), 1_000_067);
-        assert_eq!(Balances::free_balance(3), 1_000_033);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_067 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
+        assert_eq!(
+            Balances::free_balance(3),
+            1_000_033 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
     });
 }
 
@@ -1553,7 +1540,12 @@ fn submit_solution_keeps_only_vectors_within_the_ceiling_from_a_mixed_submission
     });
 }
 
-fn propose_single_best(proposer: u64, deadline_blocks: u64, block_wait: u64) -> u64 {
+/// Free balance of order `order_id`'s reward escrow account (W1-006).
+fn escrow_balance(order_id: u64) -> u128 {
+    Balances::free_balance(QuantumComputeMempool::escrow_account(order_id))
+}
+
+fn propose_single_best(proposer: AccountId, deadline_blocks: u64, block_wait: u64) -> u64 {
     let spec_id = match JobSpecs::<Test>::iter_keys().next() {
         Some(spec_id) => spec_id,
         None => register_spec(),
@@ -1770,7 +1762,8 @@ fn on_initialize_finalises_at_most_the_per_block_cap_and_carries_overflow() {
         assert_eq!(status_count(&ids, OrderStatus::Expired), 8);
         assert_eq!(status_count(&ids, OrderStatus::Opened), 1);
         assert_eq!(bucket_ids(2).len(), 1);
-        assert_eq!(NextExpiryBucket::<Test>::get(), 2);
+        assert_eq!(crate::OldestExpiryBucket::<Test>::get(), 2);
+        assert_eq!(NextExpiryBucket::<Test>::get(), 3);
 
         run_to_block(3);
         assert_eq!(status_count(&ids, OrderStatus::Expired), 9);
@@ -1918,7 +1911,10 @@ fn claim_reward_pays_without_emitting_result_ready() {
                 successful: true,
             })
         )));
-        assert_eq!(Balances::free_balance(2), 1_000_100);
+        assert_eq!(
+            Balances::free_balance(2),
+            1_000_100 - <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
     });
 }
 
@@ -1955,68 +1951,6 @@ fn expiry_without_solutions_emits_no_result_ready() {
             record.event,
             RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::ResultReady { .. })
         )));
-    });
-}
-
-#[test]
-fn network_upgrade_v2_to_v3_indexes_open_orders() {
-    new_test_ext_with_default_ising_spec(true).execute_with(|| {
-        // Two v2-style open orders at block 1: one expiring at block 2, one
-        // at block 6. v2 had no expiry index, so clear what propose_job wrote.
-        let past = propose_single_best(1, 1, 1);
-        let future = propose_single_best(1, 5, 1);
-        let _ = OrdersExpiringAt::<Test>::clear(u32::MAX, None);
-        NextExpiryBucket::<Test>::kill();
-        StorageVersion::new(2).put::<QuantumComputeMempool>();
-        System::set_block_number(3);
-
-        QuantumComputeMempool::on_runtime_upgrade();
-
-        assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(4)
-        );
-        assert_eq!(NextOrderId::<Test>::get(), 2, "v2 orders are kept");
-        assert_eq!(
-            bucket_ids(4),
-            vec![past],
-            "past expiry lands in the next block"
-        );
-        assert_eq!(bucket_ids(6), vec![future]);
-        assert_eq!(NextExpiryBucket::<Test>::get(), 4);
-        assert_eq!(
-            JobOrders::<Test>::get(past).unwrap().status,
-            OrderStatus::Opened
-        );
-
-        run_to_block(4);
-        assert_eq!(
-            JobOrders::<Test>::get(past).unwrap().status,
-            OrderStatus::Expired
-        );
-        assert_eq!(
-            JobOrders::<Test>::get(future).unwrap().status,
-            OrderStatus::Opened
-        );
-    });
-}
-
-#[cfg(feature = "try-runtime")]
-#[test]
-fn post_upgrade_rejects_an_open_order_missing_from_its_bucket() {
-    new_test_ext_with_default_ising_spec(true).execute_with(|| {
-        StorageVersion::new(2).put::<QuantumComputeMempool>();
-        let order_id = propose_single_best(1, 1, 1);
-        let _ = OrdersExpiringAt::<Test>::clear(u32::MAX, None);
-        NextExpiryBucket::<Test>::kill();
-        System::set_block_number(3);
-        let state = QuantumComputeMempool::pre_upgrade().unwrap();
-
-        QuantumComputeMempool::on_runtime_upgrade();
-        assert!(OrdersExpiringAt::<Test>::contains_key(4, order_id));
-        OrdersExpiringAt::<Test>::remove(4, order_id);
-
-        assert!(QuantumComputeMempool::post_upgrade(state).is_err());
     });
 }
 
@@ -2115,11 +2049,23 @@ fn only_strict_improvements_replace_payloads_for_every_payout_mode() {
                 .map_err(|error| error.error),
                 crate::Error::<Test>::SolutionNotImproved
             );
-            // Equal energy from a different solver does not displace the incumbent.
+            // Another solver cannot take the incumbent's answer (W1-012); in
+            // this two-spin topology every other equal-energy row is that
+            // answer. Equal energy across distinct answers is covered by
+            // w1_012::equal_energy_distinct_answer_does_not_displace_the_incumbent.
+            assert_noop!(
+                QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(3),
+                    0,
+                    sample_solution()
+                )
+                .map_err(|error| error.error),
+                crate::Error::<Test>::DuplicateAnswer
+            );
             assert_ok!(QuantumComputeMempool::submit_solution(
                 RuntimeOrigin::signed(3),
                 0,
-                sample_solution()
+                alternate_solution()
             ));
             match resolution {
                 RewardResolution::SingleBest => {
@@ -2133,11 +2079,13 @@ fn only_strict_improvements_replace_payloads_for_every_payout_mode() {
                     vec![2, 3]
                 ),
             }
+            // The same solver resubmitting its own answer meets the
+            // must-improve rule, not DuplicateAnswer (W1-012).
             assert_noop!(
                 QuantumComputeMempool::submit_solution(
                     RuntimeOrigin::signed(3),
                     0,
-                    sample_solution()
+                    alternate_solution()
                 )
                 .map_err(|error| error.error),
                 crate::Error::<Test>::SolutionNotImproved
@@ -2148,7 +2096,10 @@ fn only_strict_improvements_replace_payloads_for_every_payout_mode() {
 
 #[test]
 fn stored_subset_always_contains_its_ranked_energy_vector() {
-    for count in [None, Some(0), Some(1), Some(2), Some(3)] {
+    // [1, -1] and [-1, 1] are global flips (energies 500 and 1500 under
+    // weighted_params), so they are one answer (W1-004) and only the
+    // lower-energy [1, -1] is kept: three rows give two distinct answers.
+    for count in [None, Some(0), Some(1), Some(2)] {
         new_test_ext().execute_with(|| {
             let spec = register_spec();
             assert_ok!(QuantumComputeMempool::register_solver(
@@ -2180,7 +2131,7 @@ fn stored_subset_always_contains_its_ranked_energy_vector() {
             ));
             let stored = OrderSolutions::<Test>::get(0, 2).unwrap();
             assert_eq!(stored.solutions[0].as_slice(), &[1, 1]);
-            assert_eq!(stored.solutions.len(), count.unwrap_or(3).max(1) as usize);
+            assert_eq!(stored.solutions.len(), count.unwrap_or(2).max(1) as usize);
             let order = JobOrders::<Test>::get(0).unwrap();
             let p = order.ising_params;
             let minimum = stored
@@ -2203,7 +2154,7 @@ fn stored_subset_always_contains_its_ranked_energy_vector() {
                 minimum,
                 OrderFrontRunner::<Test>::get(0).unwrap().energy_milli
             );
-            // Deterministic distance tie chooses the earlier input after the best.
+            // The flip class keeps its lowest-energy member, [1, -1].
             if stored.solutions.len() > 1 {
                 assert_eq!(stored.solutions[1].as_slice(), &[1, -1]);
             }
@@ -2212,14 +2163,127 @@ fn stored_subset_always_contains_its_ranked_energy_vector() {
 }
 
 #[test]
+fn copies_and_flips_do_not_count_as_distinct_answers() {
+    // W1-004. Requiring three answers from rows that hold only two distinct
+    // ones fails, and one answer submitted four times (with flips) is one.
+    for (rows, count) in [
+        (vec![vec![1, -1], vec![1, 1], vec![-1, 1]], 3),
+        (vec![vec![1, 1], vec![-1, -1], vec![1, 1], vec![-1, -1]], 2),
+    ] {
+        new_test_ext().execute_with(|| {
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(2),
+                MinerType::Cpu
+            ));
+            let mut params = weighted_params();
+            params.min_solutions = Some(count);
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                params,
+                100,
+                JobMode::Open,
+                RewardResolution::SingleBest,
+                10,
+                5,
+                ResultDelivery::OnChainOnly
+            ));
+            let rows = bounded(rows.into_iter().map(bounded).collect());
+            assert_noop!(
+                QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(2), 0, rows)
+                    .map_err(|error| error.error),
+                crate::Error::<Test>::InsufficientSolutions
+            );
+        });
+    }
+}
+
+#[test]
+fn isolated_spin_variants_count_as_one_answer() {
+    // W1-004 with isolated spins (claude's R8 repro; owner decision
+    // 2026-11-22): on a chain 0-1-2 plus nodes 3 and 4 with no field and no
+    // coupling, the four (s3, s4) variants of one chain assignment are ONE
+    // answer. They used to count as four, meeting a four-solution gate alone.
+    for (count, accepted) in [(4, false), (1, true)] {
+        new_test_ext().execute_with(|| {
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(2),
+                MinerType::Cpu
+            ));
+            let params = crate::types::IsingParams {
+                nodes: bounded(vec![0, 1, 2, 3, 4]),
+                edges: bounded(vec![(0, 1), (1, 2)]),
+                h_values: bounded(vec![0; 5]),
+                j_values: bounded(vec![-1_000, -1_000]),
+                max_energy_milli: None,
+                min_diversity_milli: None,
+                min_solutions: Some(count),
+            };
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                params,
+                100,
+                JobMode::Open,
+                RewardResolution::SingleBest,
+                10,
+                5,
+                ResultDelivery::OnChainOnly
+            ));
+            let rows = bounded(
+                [
+                    [1i8, 1, 1, 1, 1],
+                    [1, 1, 1, 1, -1],
+                    [1, 1, 1, -1, 1],
+                    [1, 1, 1, -1, -1],
+                ]
+                .iter()
+                .map(|row| bounded(row.to_vec()))
+                .collect(),
+            );
+            if accepted {
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(2),
+                    0,
+                    rows
+                ));
+            } else {
+                assert_noop!(
+                    QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(2), 0, rows)
+                        .map_err(|error| error.error),
+                    crate::Error::<Test>::InsufficientSolutions
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn best_anchoring_does_not_waive_diversity_or_count_requirements() {
-    for (count, diversity, expected) in [
+    // [1, -1] and [1, 1] are distinct answers at symmetric distance 1 of 2
+    // (diversity 500); the best, [1, 1], is not first. [-1, -1] and [1, 1] are
+    // global flips, so they are one answer and fail any count above 1 (W1-004).
+    for (rows, count, diversity, expected) in [
         (
+            vec![vec![1, -1], vec![1, 1]],
             Some(2),
-            Some(500),
+            Some(501),
             crate::Error::<Test>::InsufficientDiversity,
         ),
-        (Some(3), None, crate::Error::<Test>::InsufficientSolutions),
+        (
+            vec![vec![-1, -1], vec![1, 1]],
+            Some(2),
+            None,
+            crate::Error::<Test>::InsufficientSolutions,
+        ),
+        (
+            vec![vec![1, -1], vec![1, 1]],
+            Some(3),
+            None,
+            crate::Error::<Test>::InsufficientSolutions,
+        ),
     ] {
         new_test_ext().execute_with(|| {
             let spec = register_spec();
@@ -2241,12 +2305,11 @@ fn best_anchoring_does_not_waive_diversity_or_count_requirements() {
                 5,
                 ResultDelivery::OnChainOnly
             ));
-            // Global inverses have zero symmetric diversity; best is not first.
             assert_noop!(
                 QuantumComputeMempool::submit_solution(
                     RuntimeOrigin::signed(2),
                     0,
-                    bounded(vec![bounded(vec![-1, -1]), bounded(vec![1, 1])])
+                    bounded(rows.into_iter().map(bounded).collect())
                 )
                 .map_err(|error| error.error),
                 expected
@@ -2332,13 +2395,16 @@ fn proposer_can_complete_more_than_a_lifetime_cap() {
                 OrderStatus::Closed
             );
         }
-        assert_eq!(JobOrders::<Test>::iter().count(), 40);
+        assert_eq!(NextOrderId::<Test>::get(), 40);
+        assert_eq!(
+            JobOrders::<Test>::iter().count(),
+            OrderRetentionBlocks::get() as usize
+        );
     });
 }
 
 #[test]
 fn missing_reserve_cannot_close_or_release_a_slot() {
-    use frame_support::traits::ReservableCurrency;
     for solved in [false, true] {
         new_test_ext().execute_with(|| {
             assert_ok!(QuantumComputeMempool::register_solver(
@@ -2354,7 +2420,10 @@ fn missing_reserve_cannot_close_or_release_a_slot() {
                 ));
             }
             run_to_block(2);
-            let _ = Balances::slash_reserved(&1, 1);
+            // An escrow that no longer holds the full reward (here, slashed by
+            // 1) must fail closed: nothing is paid and the order stays open.
+            let escrow = QuantumComputeMempool::escrow_account(id);
+            let _ = <Balances as frame_support::traits::Currency<AccountId>>::slash(&escrow, 1);
             if solved {
                 assert_noop!(
                     QuantumComputeMempool::claim_reward(RuntimeOrigin::signed(4), id),
@@ -2366,13 +2435,20 @@ fn missing_reserve_cannot_close_or_release_a_slot() {
                     crate::Error::<Test>::RewardReserveMissing
                 );
             }
-            assert_eq!(Balances::reserved_balance(1), 99);
+            assert_eq!(escrow_balance(id), 99);
             assert!(crate::ProposerOrders::<Test>::get(1).contains(&id));
             assert_eq!(
                 JobOrders::<Test>::get(id).unwrap().status,
                 OrderStatus::Expired
             );
-            assert_ok!(Balances::reserve(&1, 1));
+            assert_ok!(
+                <Balances as frame_support::traits::Currency<AccountId>>::transfer(
+                    &4,
+                    &escrow,
+                    1,
+                    frame_support::traits::ExistenceRequirement::AllowDeath
+                )
+            );
             if solved {
                 assert_ok!(QuantumComputeMempool::claim_reward(
                     RuntimeOrigin::signed(4),
@@ -2412,7 +2488,7 @@ fn propose_required_payee(resolution: RewardResolution) {
         20033,
     ));
     assert_eq!(crate::OrderPayeeRequirements::<Test>::get(0), Some(20033));
-    assert_eq!(Balances::reserved_balance(1), 100);
+    assert_eq!(escrow_balance(0), 100);
 }
 
 #[test]
@@ -2441,7 +2517,12 @@ fn required_payees_bind_each_signed_winner_and_survive_native_closure() {
                 assert_ok!(QuantumComputeMempool::submit_solution_with_payee(
                     RuntimeOrigin::signed(solver),
                     0,
-                    sample_solution(),
+                    // One answer per solver (W1-012).
+                    if solver == 2 {
+                        sample_solution()
+                    } else {
+                        alternate_solution()
+                    },
                     payee(20033, solver as u8)
                 ));
                 // Even an existing destination does not authorize a legacy submission.
@@ -2665,33 +2746,6 @@ fn required_payee_proposal_reuses_native_checks_and_has_no_partial_writes() {
 }
 
 #[test]
-fn metadata_storage_version_bump_does_not_reindex_or_backfill() {
-    new_test_ext().execute_with(|| {
-        // Individual pallet genesis builders omit the runtime on_genesis hook.
-        <QuantumComputeMempool as frame_support::traits::OnGenesis>::on_genesis();
-        assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(4)
-        );
-        let id = propose_single_best(1, 10, 5);
-        OrdersExpiringAt::<Test>::remove(11, id);
-        OrdersExpiringAt::<Test>::insert(3, id, ());
-        StorageVersion::new(3).put::<QuantumComputeMempool>();
-        QuantumComputeMempool::on_runtime_upgrade();
-        assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(4)
-        );
-        assert!(OrdersExpiringAt::<Test>::contains_key(3, id));
-        assert!(!OrdersExpiringAt::<Test>::contains_key(11, id));
-        assert!(crate::OrderPayeeRequirements::<Test>::iter()
-            .next()
-            .is_none());
-        assert!(crate::OrderPayees::<Test>::iter().next().is_none());
-    });
-}
-
-#[test]
 fn payee_calls_append_indices_and_keep_legacy_submission_bytes() {
     use codec::Encode;
     let old = crate::Call::<Test>::submit_solution {
@@ -2892,3 +2946,1282 @@ fn submission_wrapper_covers_every_full_measured_case_without_double_charging_db
 
 #[path = "vm_tests.rs"]
 mod vm_tests;
+
+#[test]
+fn vv_poc_open_order_ids_limit_one_decodes_one_order() {
+    new_test_ext().execute_with(|| {
+        let spec_id = register_spec();
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec_id,
+            sample_params(),
+            100,
+            JobMode::Open,
+            RewardResolution::SingleBest,
+            10,
+            5,
+            ResultDelivery::OnChainOnly,
+        ));
+        let template = JobOrders::<Test>::get(0).unwrap();
+        for id in 1..=10_000 {
+            JobOrders::<Test>::insert(id, template.clone());
+            OpenOrders::<Test>::insert(id, ());
+        }
+
+        crate::OPEN_ORDER_DECODES.with(|count| count.set(0));
+        let ids = QuantumComputeMempool::open_order_ids(None, 1);
+        let decodes = crate::OPEN_ORDER_DECODES.with(|count| count.get());
+        if decodes > 1 {
+            eprintln!("VV-BUG-REPRODUCED: limit=1 decoded {decodes} full orders");
+        }
+        assert_eq!(ids, vec![0]);
+        assert_eq!(decodes, 1, "limit=1 should decode only the returned order");
+    });
+}
+
+#[test]
+fn a6f_open_order_caps_solvers_and_prunes() {
+    new_test_ext().execute_with(|| {
+        let cap: AccountId = 32; // keep in sync with types::MAX_SOLVERS_PER_OPEN_ORDER
+        let first_solver: AccountId = 10;
+        // Fund and register cap + 1 distinct solvers (the mock only endows
+        // accounts 1..=4, so top up the rest to cover the deposit + fees).
+        for who in first_solver..=first_solver + cap {
+            let _ = <Balances as frame_support::traits::Currency<AccountId>>::make_free_balance_be(
+                &who, 1_000_000,
+            );
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(who),
+                MinerType::Cpu
+            ));
+        }
+        let spec_id = register_spec();
+        // Seven chained spins hold 64 answers, one per solver (W1-012).
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec_id,
+            chain_params(7),
+            100,
+            JobMode::Open,
+            RewardResolution::TopNEqual { n: 3 },
+            2,
+            1,
+            ResultDelivery::OnChainOnly,
+        ));
+        // The first `cap` distinct solvers are admitted.
+        for who in first_solver..first_solver + cap {
+            assert_ok!(QuantumComputeMempool::submit_solution(
+                RuntimeOrigin::signed(who),
+                0,
+                chain_row(7, (who - first_solver) as u32)
+            ));
+        }
+        assert_eq!(
+            OrderSolutions::<Test>::iter_prefix(0).count() as AccountId,
+            cap,
+            "every distinct solver up to the cap should be stored"
+        );
+        // The (cap + 1)-th distinct solver is rejected once the cap exists.
+        // On pinned source there is no cap, so this submission succeeds and the
+        // assertion below fails.
+        let over = QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(first_solver + cap),
+            0,
+            chain_row(7, cap as u32),
+        );
+        assert!(
+            over.is_err(),
+            "the (cap + 1)-th distinct solver must be rejected by the per-order cap"
+        );
+        // Settlement at expiry prunes every stored submission. On pinned source
+        // nothing prunes OrderSolutions, so the prefix is non-empty here.
+        run_to_block(2);
+        assert_ok!(QuantumComputeMempool::claim_reward(
+            RuntimeOrigin::signed(9),
+            0
+        ));
+        assert_eq!(
+            OrderSolutions::<Test>::iter_prefix(0).count(),
+            0,
+            "settlement must prune the per-order submission map"
+        );
+    });
+}
+
+#[test]
+fn full_solver_cap_allows_improvements_without_new_payload_slots() {
+    use frame_support::traits::Currency;
+    new_test_ext().execute_with(|| {
+        let id = NextOrderId::<Test>::get();
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            register_spec(),
+            chain_params(7),
+            100,
+            JobMode::Open,
+            RewardResolution::SingleBest,
+            2,
+            1,
+            ResultDelivery::OnChainOnly,
+        ));
+        // 32 distinct non-ground answers (W1-012), then solver 10 improves to
+        // the ground state.
+        for who in 10..42 {
+            let _ = Balances::make_free_balance_be(&who, 1_000_000);
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(who),
+                MinerType::Cpu
+            ));
+            assert_ok!(QuantumComputeMempool::submit_solution(
+                RuntimeOrigin::signed(who),
+                id,
+                chain_row(7, (who - 9) as u32)
+            ));
+        }
+        assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 32);
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(10),
+            id,
+            chain_row(7, 0)
+        ));
+        assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 32);
+        assert_eq!(OrderSolutions::<Test>::iter_key_prefix(id).count(), 32);
+        run_to_block(2);
+        assert!(OrderSolutions::<Test>::iter_key_prefix(id).next().is_none());
+        assert_eq!(crate::OrderFrontRunner::<Test>::get(id).unwrap().solver, 10);
+        assert_ok!(QuantumComputeMempool::claim_reward(
+            RuntimeOrigin::signed(4),
+            id
+        ));
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().status,
+            OrderStatus::Closed
+        );
+    });
+}
+
+#[test]
+fn a6f_solver_registration_reserves_deposit() {
+    new_test_ext().execute_with(|| {
+        let who: AccountId = 2;
+        let ed = <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance();
+        assert!(ed > 0);
+        let before = Balances::reserved_balance(who);
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(who),
+            MinerType::Cpu
+        ));
+        assert_eq!(
+            Balances::reserved_balance(who),
+            before + ed,
+            "register_solver did not reserve the registration deposit"
+        );
+        assert!(Solvers::<Test>::contains_key(who));
+    });
+}
+
+#[test]
+fn solver_deposit_failure_and_duplicates_are_atomic_and_refund_is_once() {
+    new_test_ext().execute_with(|| {
+        let initial = Balances::free_balance(2);
+        assert_noop!(
+            QuantumComputeMempool::register_solver(RuntimeOrigin::signed(99), MinerType::Cpu),
+            pallet_balances::Error::<Test>::InsufficientBalance
+        );
+        assert!(!Solvers::<Test>::contains_key(99));
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(2),
+            MinerType::Cpu
+        ));
+        let reserved = Balances::reserved_balance(2);
+        assert_eq!(
+            reserved,
+            <Balances as frame_support::traits::Currency<AccountId>>::minimum_balance()
+        );
+        assert_noop!(
+            QuantumComputeMempool::register_solver(RuntimeOrigin::signed(2), MinerType::Cpu),
+            crate::Error::<Test>::SolverAlreadyRegistered
+        );
+        assert_eq!(Balances::reserved_balance(2), reserved);
+        assert_ok!(QuantumComputeMempool::deregister_solver(
+            RuntimeOrigin::signed(2)
+        ));
+        assert_eq!(Balances::free_balance(2), initial);
+        assert_eq!(Balances::reserved_balance(2), 0);
+        assert_noop!(
+            QuantumComputeMempool::deregister_solver(RuntimeOrigin::signed(2)),
+            crate::Error::<Test>::SolverNotRegistered
+        );
+    });
+}
+
+// QUIP-26 handover, with a thread-local ED override and an above-ED leader
+// control. Deregistration keeps the reaped-winner case valid after QUIP-29.
+#[test]
+fn poc_reaped_sub_ed_winner_locks_order_reward() {
+    new_test_ext().execute_with(|| {
+        ExistentialDeposit::set(50);
+        for solver in [2, 3] {
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(solver),
+                MinerType::Cpu
+            ));
+        }
+        let spec_id = register_spec();
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec_id,
+            sample_params(),
+            101,
+            JobMode::Bid {
+                miners: Some(bounded(vec![2, 3])),
+                miner_types: None
+            },
+            RewardResolution::TopNWeighted { n: 2 },
+            2,
+            1,
+            ResultDelivery::OnChainOnly
+        ));
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(2),
+            0,
+            sample_solution()
+        ));
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(3),
+            0,
+            alternate_solution()
+        ));
+        assert_ok!(QuantumComputeMempool::deregister_solver(
+            RuntimeOrigin::signed(3)
+        ));
+        let bal3 = Balances::free_balance(3);
+        assert_ok!(Balances::transfer_allow_death(
+            RuntimeOrigin::signed(3),
+            4,
+            bal3
+        ));
+        assert_eq!(Balances::free_balance(3), 0);
+        run_to_block(2);
+        let leader_before = Balances::free_balance(2);
+        let proposer_before = Balances::free_balance(1);
+        let issuance = Balances::total_issuance();
+        assert_ok!(QuantumComputeMempool::claim_reward(
+            RuntimeOrigin::signed(4),
+            0
+        ));
+        assert_eq!(
+            JobOrders::<Test>::get(0).unwrap().status,
+            OrderStatus::Closed
+        );
+        assert_eq!(Balances::reserved_balance(1), 0);
+        assert_eq!(Balances::free_balance(2), leader_before + 68);
+        assert_eq!(Balances::free_balance(3), 0);
+        assert_eq!(Balances::free_balance(1), proposer_before + 33);
+        assert_eq!(Balances::total_issuance(), issuance);
+        assert_eq!(Solvers::<Test>::get(2).unwrap().rewards_earned, 68);
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::RewardClaimed {
+                solver: 3,
+                ..
+            })
+        )));
+    });
+}
+
+#[test]
+fn overflowing_expiry_head_and_later_bucket_both_progress_within_budget() {
+    new_test_ext().execute_with(|| {
+        let mut head = Vec::new();
+        for proposer in [1, 2, 3] {
+            for _ in 0..8 {
+                head.push(propose_single_best(proposer, 1, 1));
+            }
+        }
+        let later = propose_single_best(4, 2, 1);
+        run_to_block(2);
+        assert_eq!(status_count(&head, OrderStatus::Expired), 8);
+        let before = status_count(&head, OrderStatus::Expired);
+        run_to_block(3);
+        assert_eq!(
+            JobOrders::<Test>::get(later).unwrap().status,
+            OrderStatus::Expired,
+            "later due bucket must receive work before the head drains"
+        );
+        let after = status_count(&head, OrderStatus::Expired);
+        assert!(after >= before + 4 && after < head.len());
+        assert!(after - before < crate::types::MAX_FINALISED_ORDERS_PER_BLOCK as usize);
+        let mut previous = after;
+        for now in 4..=10 {
+            run_to_block(now);
+            let current = status_count(&head, OrderStatus::Expired);
+            assert!(current - previous <= crate::types::MAX_FINALISED_ORDERS_PER_BLOCK as usize);
+            assert!(
+                current > previous || current == head.len(),
+                "head must not starve"
+            );
+            previous = current;
+        }
+        assert_eq!(previous, head.len());
+        assert!(bucket_ids(2).is_empty() && bucket_ids(3).is_empty());
+    });
+}
+
+#[test]
+fn small_expiry_buckets_keep_fifo_order_with_the_same_total_budget() {
+    new_test_ext().execute_with(|| {
+        let early: Vec<_> = (0..3).map(|_| propose_single_best(1, 1, 1)).collect();
+        let later: Vec<_> = (0..6).map(|_| propose_single_best(2, 2, 1)).collect();
+        // A skipped hook models catching up to two due buckets at once.
+        System::set_block_number(3);
+        QuantumComputeMempool::on_initialize(3);
+        assert_eq!(status_count(&early, OrderStatus::Expired), 3);
+        assert_eq!(status_count(&later, OrderStatus::Expired), 5);
+        run_to_block(4);
+        assert_eq!(status_count(&later, OrderStatus::Expired), 6);
+    });
+}
+
+// QUIP-30 handover's six closed records now disappear after the retention
+// window, while the seventh unpaid record and its escrow remain claimable.
+#[test]
+fn closed_orders_are_retained_then_pruned_without_touching_unpaid_orders() {
+    new_test_ext().execute_with(|| {
+        for _ in 0..7 {
+            propose_single_best(1, 1, 1);
+        }
+        run_to_block(2);
+        for id in 0..6 {
+            assert_ok!(QuantumComputeMempool::reclaim_order(
+                RuntimeOrigin::signed(1),
+                id
+            ));
+        }
+        run_to_block(21);
+        assert_eq!(JobOrders::<Test>::iter_keys().count(), 7);
+        // Only the unclosed seventh order still holds its reward.
+        assert_eq!(escrow_balance(6), 100);
+        assert!((0..6).all(|id| escrow_balance(id) == 0));
+        run_to_block(22);
+        assert_eq!(JobOrders::<Test>::iter_keys().collect::<Vec<_>>(), vec![6]);
+        assert_eq!(escrow_balance(6), 100);
+        assert_eq!(NextOrderId::<Test>::get(), 7);
+        assert!(!crate::NextPruneBucket::<Test>::exists());
+        assert_noop!(
+            QuantumComputeMempool::reclaim_order(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::OrderNotFound
+        );
+        assert_ok!(QuantumComputeMempool::reclaim_order(
+            RuntimeOrigin::signed(1),
+            6
+        ));
+        assert_eq!(Balances::reserved_balance(1), 0);
+        assert_eq!(propose_single_best(1, 1, 1), 7);
+    });
+}
+
+#[test]
+fn retention_sweep_limits_work_and_resumes_the_bucket() {
+    new_test_ext().execute_with(|| {
+        for _ in 0..8 {
+            propose_single_best(1, 1, 1);
+        }
+        propose_single_best(4, 1, 1);
+        run_to_block(3);
+        for id in 0..9 {
+            let proposer = JobOrders::<Test>::get(id).unwrap().proposer;
+            assert_ok!(QuantumComputeMempool::reclaim_order(
+                RuntimeOrigin::signed(proposer),
+                id
+            ));
+        }
+        run_to_block(22);
+        assert_eq!(JobOrders::<Test>::iter_keys().count(), 9);
+        run_to_block(23);
+        assert_eq!(JobOrders::<Test>::iter_keys().count(), 1);
+        assert_eq!(crate::NextPruneBucket::<Test>::get(), Some(23));
+        run_to_block(24);
+        assert_eq!(JobOrders::<Test>::iter_keys().count(), 0);
+        assert!(!crate::NextPruneBucket::<Test>::exists());
+    });
+}
+
+#[test]
+fn retention_sweep_preserves_poll_ttl_then_removes_all_auxiliary_records() {
+    new_test_ext().execute_with(|| {
+        propose_required_payee(RewardResolution::TopNEqual { n: 2 });
+        JobOrders::<Test>::mutate(0, |order| {
+            order.as_mut().unwrap().delivery = ResultDelivery::CallbackWithPoll {
+                endpoint: bounded(b"https://example.invalid/result".to_vec()),
+            };
+        });
+        for solver in [2, 3] {
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(solver),
+                MinerType::Cpu
+            ));
+            assert_ok!(QuantumComputeMempool::submit_solution_with_payee(
+                RuntimeOrigin::signed(solver),
+                0,
+                // One answer per solver (W1-012).
+                if solver == 2 {
+                    sample_solution()
+                } else {
+                    alternate_solution()
+                },
+                payee(20033, solver as u8)
+            ));
+        }
+        run_to_block(6);
+        assert_ok!(QuantumComputeMempool::claim_reward(
+            RuntimeOrigin::signed(4),
+            0
+        ));
+        assert_eq!(crate::OrderPayees::<Test>::iter_prefix(0).count(), 2);
+        assert!(crate::OrderPayeeRequirements::<Test>::contains_key(0));
+        assert!(!OrderFrontRunner::<Test>::contains_key(0));
+        // Exercise defensive cleanup of sparse stale data as well.
+        OrderFrontRunner::<Test>::insert(
+            0,
+            crate::types::FrontRunner {
+                solver: 2,
+                energy_milli: -1_000,
+            },
+        );
+        assert!(crate::OrderTopSolvers::<Test>::contains_key(0));
+        run_to_block(15);
+        assert!(crate::OrderResults::<Test>::contains_key(0));
+        assert!(JobOrders::<Test>::contains_key(0));
+        run_to_block(25);
+        assert!(JobOrders::<Test>::contains_key(0));
+        run_to_block(26);
+        assert!(!JobOrders::<Test>::contains_key(0));
+        assert_eq!(crate::OrderPayees::<Test>::iter_prefix(0).count(), 0);
+        assert!(!crate::OrderPayeeRequirements::<Test>::contains_key(0));
+        assert!(!OrderFrontRunner::<Test>::contains_key(0));
+        assert!(!crate::OrderTopSolvers::<Test>::contains_key(0));
+        assert!(!crate::OrderResults::<Test>::contains_key(0));
+        assert_eq!(OrderSolutions::<Test>::iter_prefix(0).count(), 0);
+        assert!(!OpenOrders::<Test>::contains_key(0));
+    });
+}
+
+#[test]
+fn retention_sweep_bounds_empty_buckets_and_fails_closed_on_unpaid_queue_entry() {
+    new_test_ext().execute_with(|| {
+        let id = propose_single_best(1, 1, 1);
+        run_to_block(2);
+        crate::OrdersPrunableAt::<Test>::insert(12, id, ());
+        crate::NextPruneBucket::<Test>::put(0);
+        System::set_block_number(12);
+        let charged = QuantumComputeMempool::on_initialize(12);
+        assert!(charged.all_gte(crate::weights::closed_order_pruning_weight::<Test>(0, 8)));
+        assert!(charged.all_gte(
+            <<Test as crate::Config>::WeightInfo as crate::weights::WeightInfo>::prune_closed_orders(0)
+        ));
+        assert_eq!(crate::NextPruneBucket::<Test>::get(), Some(8));
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().status,
+            OrderStatus::Expired
+        );
+        run_to_block(13);
+        assert!(!crate::NextPruneBucket::<Test>::exists());
+        assert_eq!(
+            JobOrders::<Test>::get(id).unwrap().status,
+            OrderStatus::Expired
+        );
+        assert_eq!(escrow_balance(id), 100);
+        assert_ok!(QuantumComputeMempool::reclaim_order(
+            RuntimeOrigin::signed(1),
+            id
+        ));
+    });
+}
+
+#[test]
+fn pruning_weight_providers_cover_every_bounded_cleanup_shape() {
+    use crate::{benchmark_weights, types, weights};
+    for orders in 0..=types::MAX_PRUNED_ORDERS_PER_BLOCK {
+        for buckets in 0..=u64::from(types::MAX_PRUNED_ORDERS_PER_BLOCK) {
+            let floor = weights::closed_order_pruning_weight::<Test>(orders, buckets);
+            for bound in [
+                <benchmark_weights::SubstrateWeight<Test> as benchmark_weights::WeightInfo>::prune_closed_orders(orders),
+                <() as benchmark_weights::WeightInfo>::prune_closed_orders(orders),
+                <weights::SubstrateWeight<Test> as weights::WeightInfo>::prune_closed_orders(orders),
+                <() as weights::WeightInfo>::prune_closed_orders(orders),
+            ] {
+                assert!(bound.all_gte(floor), "cleanup bound below existing floor: {orders} orders, {buckets} buckets");
+            }
+        }
+    }
+}
+
+// --- W1-006: per-order reward escrow ---
+
+mod w1_006 {
+    use super::*;
+    use frame_support::traits::{
+        Currency, ExistenceRequirement, LockableCurrency, WithdrawReasons,
+    };
+
+    fn spend(from: AccountId, to: AccountId, amount: u128) {
+        assert_ok!(<Balances as Currency<AccountId>>::transfer(
+            &from,
+            &to,
+            amount,
+            ExistenceRequirement::KeepAlive
+        ));
+    }
+
+    fn solve_and_expire(order_id: u64, solver: AccountId) {
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(solver),
+            MinerType::Cpu
+        ));
+        assert_ok!(QuantumComputeMempool::submit_solution(
+            RuntimeOrigin::signed(solver),
+            order_id,
+            sample_solution()
+        ));
+        run_to_block(System::block_number() + 20);
+        assert_eq!(
+            JobOrders::<Test>::get(order_id).unwrap().status,
+            OrderStatus::Expired
+        );
+    }
+
+    fn escrow_exists(order_id: u64) -> bool {
+        System::account_exists(&QuantumComputeMempool::escrow_account(order_id))
+    }
+
+    #[test]
+    fn reward_must_be_spendable_from_the_proposer() {
+        new_test_ext().execute_with(|| {
+            let spec = register_spec();
+            let propose = |who: AccountId| {
+                QuantumComputeMempool::propose_job(
+                    RuntimeOrigin::signed(who),
+                    spec,
+                    sample_params(),
+                    100,
+                    JobMode::Open,
+                    RewardResolution::SingleBest,
+                    10,
+                    5,
+                    ResultDelivery::OnChainOnly,
+                )
+            };
+            // Frozen: a vesting-style lock that the reward would breach.
+            Balances::set_lock(*b"vesting ", &1, 999_950, WithdrawReasons::all());
+            assert_noop!(propose(1), crate::Error::<Test>::RewardNotSpendable);
+            // Unavailable: not enough funds at all.
+            let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&7, 50);
+            assert_noop!(propose(7), crate::Error::<Test>::RewardNotSpendable);
+            // Not expendable: paying it would reap the proposer.
+            let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&8, 100);
+            assert_noop!(propose(8), crate::Error::<Test>::RewardNotSpendable);
+        });
+    }
+
+    #[test]
+    fn pre_existing_freeze_then_spending_after_posting_still_pays_the_solver() {
+        // Under the old reserve escrow the reserve backed this freeze, so the
+        // proposer could spend after posting and the claim then failed with
+        // TokenError::Frozen. The escrow account holds the reward instead.
+        new_test_ext().execute_with(|| {
+            Balances::set_lock(*b"vesting ", &1, 999_800, WithdrawReasons::all());
+            let id = propose_single_best(1, 1, 1);
+            spend(1, 4, 100);
+            let before = Balances::free_balance(2);
+            solve_and_expire(id, 2);
+            let after_registration = Balances::free_balance(2);
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                id
+            ));
+            assert_eq!(Balances::free_balance(2), after_registration + 100);
+            assert!(Balances::free_balance(2) > before);
+            assert_eq!(escrow_balance(id), 0);
+            assert!(!escrow_exists(id));
+        });
+    }
+
+    #[test]
+    fn freeze_created_after_posting_then_spending_still_pays_the_solver() {
+        new_test_ext().execute_with(|| {
+            let id = propose_single_best(1, 1, 1);
+            // A freeze arrives after posting (as a vested transfer would add
+            // one) and the proposer spends down to it.
+            Balances::set_lock(*b"vesting ", &1, 999_850, WithdrawReasons::all());
+            spend(1, 4, 50);
+            solve_and_expire(id, 2);
+            let before = Balances::free_balance(2);
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                id
+            ));
+            assert_eq!(Balances::free_balance(2), before + 100);
+            assert!(!escrow_exists(id));
+        });
+    }
+
+    #[test]
+    fn reclaim_returns_the_whole_reward_and_reaps_the_escrow() {
+        new_test_ext().execute_with(|| {
+            let id = propose_single_best(1, 1, 1);
+            let after_posting = Balances::free_balance(1);
+            assert_eq!(escrow_balance(id), 100);
+            run_to_block(2);
+            assert_ok!(QuantumComputeMempool::reclaim_order(
+                RuntimeOrigin::signed(1),
+                id
+            ));
+            assert_eq!(Balances::free_balance(1), after_posting + 100);
+            assert_eq!(escrow_balance(id), 0);
+            assert!(!escrow_exists(id));
+        });
+    }
+
+    #[test]
+    fn escrow_holds_exactly_the_reward_until_close_and_nothing_after() {
+        new_test_ext().execute_with(|| {
+            let ids: Vec<u64> = (0..3).map(|_| propose_single_best(1, 1, 1)).collect();
+            let check = || {
+                for &id in &ids {
+                    let order = JobOrders::<Test>::get(id).unwrap();
+                    let expected = if order.status == OrderStatus::Closed {
+                        0
+                    } else {
+                        order.reward
+                    };
+                    assert_eq!(escrow_balance(id), expected, "order {id}");
+                }
+            };
+            check(); // all Open
+            run_to_block(2);
+            assert!(ids
+                .iter()
+                .all(|&id| JobOrders::<Test>::get(id).unwrap().status == OrderStatus::Expired));
+            check(); // all Expired, unclaimed
+            assert_ok!(QuantumComputeMempool::reclaim_order(
+                RuntimeOrigin::signed(1),
+                ids[1]
+            ));
+            check(); // one Closed
+                     // Distinct accounts per order.
+            let accounts: alloc::collections::BTreeSet<_> = ids
+                .iter()
+                .map(|&id| QuantumComputeMempool::escrow_account(id))
+                .collect();
+            assert_eq!(accounts.len(), ids.len());
+        });
+    }
+
+    #[test]
+    fn a_skipped_sub_ed_share_returns_to_the_proposer_without_dust_loss() {
+        new_test_ext().execute_with(|| {
+            // ED 40: a 2-winner weighted split of 100 pays 67 and 33, so the
+            // 33 share is below ED and skipped. It must reach the proposer,
+            // and the escrow must end at exactly 0 with no dust burned.
+            ExistentialDeposit::set(40);
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                sample_params(),
+                100,
+                JobMode::Open,
+                RewardResolution::TopNWeighted { n: 2 },
+                1,
+                1,
+                ResultDelivery::OnChainOnly,
+            ));
+            for (solver, rows) in [(2, sample_solution()), (3, alternate_solution())] {
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(solver),
+                    MinerType::Cpu
+                ));
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(solver),
+                    0,
+                    rows
+                ));
+            }
+            run_to_block(2);
+            let proposer_before = Balances::free_balance(1);
+            let solvers_before = Balances::free_balance(2) + Balances::free_balance(3);
+            let issuance = Balances::total_issuance();
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                0
+            ));
+            assert_eq!(Balances::free_balance(1), proposer_before + 33);
+            assert_eq!(
+                Balances::free_balance(2) + Balances::free_balance(3),
+                solvers_before + 67
+            );
+            assert_eq!(Balances::total_issuance(), issuance, "no dust was burned");
+            assert_eq!(escrow_balance(0), 0);
+            assert!(!escrow_exists(0));
+        });
+    }
+
+    #[test]
+    fn with_every_share_below_ed_the_whole_reward_returns_and_the_escrow_is_reaped() {
+        new_test_ext().execute_with(|| {
+            // ED 60: a 2-winner equal split of 100 is 50 and 50, both below
+            // ED, so no winner is paid (`paid` is empty). The whole reward goes
+            // back to the proposer in one transfer that must be AllowDeath:
+            // KeepAlive would refuse to empty the escrow.
+            ExistentialDeposit::set(60);
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                sample_params(),
+                100,
+                JobMode::Open,
+                RewardResolution::TopNEqual { n: 2 },
+                1,
+                1,
+                ResultDelivery::OnChainOnly,
+            ));
+            for (solver, rows) in [(2, sample_solution()), (3, alternate_solution())] {
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(solver),
+                    MinerType::Cpu
+                ));
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(solver),
+                    0,
+                    rows
+                ));
+            }
+            run_to_block(2);
+            let proposer_before = Balances::free_balance(1);
+            let solvers_before = Balances::free_balance(2) + Balances::free_balance(3);
+            let issuance = Balances::total_issuance();
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                0
+            ));
+            assert_eq!(Balances::free_balance(1), proposer_before + 100);
+            assert_eq!(
+                Balances::free_balance(2) + Balances::free_balance(3),
+                solvers_before,
+                "no winner share is paid"
+            );
+            assert_eq!(Balances::total_issuance(), issuance, "nothing was burned");
+            assert_eq!(escrow_balance(0), 0);
+            assert!(!escrow_exists(0), "the escrow is reaped");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "MinReward must be at least the existential deposit")]
+    fn integrity_test_requires_min_reward_at_least_ed() {
+        new_test_ext().execute_with(|| {
+            // The mock's MinReward is 10; an ED above it must fail the check.
+            ExistentialDeposit::set(11);
+            <QuantumComputeMempool as Hooks<u64>>::integrity_test();
+        });
+    }
+
+    fn dust_lost_events() -> usize {
+        System::events()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.event,
+                    RuntimeEvent::Balances(pallet_balances::Event::DustLost { .. })
+                )
+            })
+            .count()
+    }
+
+    fn reward_claimed(solver: AccountId) -> Option<u128> {
+        System::events()
+            .iter()
+            .find_map(|record| match &record.event {
+                RuntimeEvent::QuantumComputeMempool(crate::Event::RewardClaimed {
+                    solver: who,
+                    amount,
+                    ..
+                }) if *who == solver => Some(*amount),
+                _ => None,
+            })
+    }
+
+    /// Reap the proposer's own account (it holds no reserve since W1-006).
+    fn reap_proposer() {
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&1, 0);
+        assert!(!System::account_exists(&1));
+    }
+
+    #[test]
+    fn a_sub_ed_remainder_the_reaped_proposer_cannot_take_goes_to_rank_zero() {
+        new_test_ext().execute_with(|| {
+            // ED 40: a 2-winner weighted split of 100 pays 67 and 33; the 33
+            // share is skipped. The proposer reaped itself, so it cannot take a
+            // 33 remainder: rank 0 gets it, and nothing is burned.
+            ExistentialDeposit::set(40);
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                sample_params(),
+                100,
+                JobMode::Open,
+                RewardResolution::TopNWeighted { n: 2 },
+                1,
+                1,
+                ResultDelivery::OnChainOnly,
+            ));
+            for (solver, rows) in [(2, sample_solution()), (3, alternate_solution())] {
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(solver),
+                    MinerType::Cpu
+                ));
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(solver),
+                    0,
+                    rows
+                ));
+            }
+            run_to_block(2);
+            reap_proposer();
+            let (before_2, before_3) = (Balances::free_balance(2), Balances::free_balance(3));
+            let issuance = Balances::total_issuance();
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                0
+            ));
+            assert_eq!(
+                Balances::free_balance(2),
+                before_2 + 100,
+                "rank 0 takes 67 + 33"
+            );
+            assert_eq!(
+                Balances::free_balance(3),
+                before_3,
+                "the sub-ED share is skipped"
+            );
+            assert_eq!(Balances::total_balance(&1), 0, "the proposer stays reaped");
+            assert_eq!(Balances::total_issuance(), issuance, "no dust was burned");
+            assert_eq!(dust_lost_events(), 0);
+            assert_eq!(reward_claimed(2), Some(100));
+            assert_eq!(Solvers::<Test>::get(2).unwrap().rewards_earned, 100);
+            assert_eq!(reward_claimed(3), None);
+            assert_eq!(escrow_balance(0), 0);
+            assert!(!escrow_exists(0));
+        });
+    }
+
+    #[test]
+    fn several_skipped_shares_and_a_reaped_proposer_all_go_to_rank_zero() {
+        new_test_ext().execute_with(|| {
+            // ED 10: a 3-winner weighted split of 19 pays 10, 6 and 3. Both
+            // the 6 and the 3 are skipped; their 9 is below ED and the proposer
+            // is reaped, so rank 0 takes the whole 19.
+            ExistentialDeposit::set(10);
+            let spec = register_spec();
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec,
+                chain_params(3),
+                19,
+                JobMode::Open,
+                RewardResolution::TopNWeighted { n: 3 },
+                1,
+                1,
+                ResultDelivery::OnChainOnly,
+            ));
+            // Energies on the 3-chain: k = 0 is -2000, k = 2 is 0, k = 1 is 2000.
+            for (solver, k) in [(2, 0), (3, 2), (4, 1)] {
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(solver),
+                    MinerType::Cpu
+                ));
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(solver),
+                    0,
+                    chain_row(3, k)
+                ));
+            }
+            run_to_block(2);
+            assert_eq!(
+                crate::OrderTopSolvers::<Test>::get(0)
+                    .iter()
+                    .map(|entry| entry.solver)
+                    .collect::<Vec<_>>(),
+                vec![2, 3, 4]
+            );
+            reap_proposer();
+            let before: Vec<u128> = [2, 3, 4].map(Balances::free_balance).to_vec();
+            let issuance = Balances::total_issuance();
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                0
+            ));
+            let after: Vec<u128> = [2, 3, 4].map(Balances::free_balance).to_vec();
+            assert_eq!(after, vec![before[0] + 19, before[1], before[2]]);
+            assert_eq!(Balances::total_issuance(), issuance, "no dust was burned");
+            assert_eq!(dust_lost_events(), 0);
+            assert_eq!(reward_claimed(2), Some(19));
+            assert_eq!(escrow_balance(0), 0);
+            assert!(!escrow_exists(0));
+        });
+    }
+}
+
+/// W1-012: one place per distinct answer, enforced through the OrderAnswers
+/// index (one entry per solver: its current canonical answer).
+mod w1_012 {
+    use super::*;
+    use crate::OrderAnswers;
+    use codec::Encode;
+    use frame_support::traits::Currency;
+    use sp_runtime::DispatchResult;
+
+    fn solver(who: AccountId) {
+        let _ = Balances::make_free_balance_be(&who, 1_000_000);
+        assert_ok!(QuantumComputeMempool::register_solver(
+            RuntimeOrigin::signed(who),
+            MinerType::Cpu
+        ));
+    }
+
+    fn propose(params: crate::IsingParamsOf<Test>, resolution: RewardResolution) -> u64 {
+        let id = NextOrderId::<Test>::get();
+        let spec = match JobSpecs::<Test>::iter_keys().next() {
+            Some(spec) => spec,
+            None => register_spec(),
+        };
+        assert_ok!(QuantumComputeMempool::propose_job(
+            RuntimeOrigin::signed(1),
+            spec,
+            params,
+            100,
+            JobMode::Open,
+            resolution,
+            2,
+            1,
+            ResultDelivery::OnChainOnly,
+        ));
+        id
+    }
+
+    fn submit(who: AccountId, id: u64, rows: crate::SolutionsOf<Test>) -> DispatchResult {
+        QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(who), id, rows)
+            .map(|_| ())
+            .map_err(|error| error.error)
+    }
+
+    fn row(spins: &[i8]) -> crate::SolutionsOf<Test> {
+        bounded(vec![bounded(spins.to_vec())])
+    }
+
+    /// The index holds exactly each stored solver's answer, mapped to it.
+    fn assert_index_consistent(id: u64) {
+        let mut stored = 0;
+        for (who, entry) in OrderSolutions::<Test>::iter_prefix(id) {
+            assert_eq!(OrderAnswers::<Test>::get(id, entry.answer), Some(who));
+            stored += 1;
+        }
+        assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), stored);
+    }
+
+    /// No raw key remains under twox128(pallet) ++ twox128(OrderAnswers) ++
+    /// blake2_128_concat(order), with the prefix built from literals.
+    fn assert_no_answer_keys(id: u64) {
+        use sp_core::hashing::{blake2_128, twox_128};
+        let mut prefix = Vec::new();
+        prefix.extend(twox_128(b"QuantumComputeMempool"));
+        prefix.extend(twox_128(b"OrderAnswers"));
+        prefix.extend(blake2_128(&id.encode()));
+        prefix.extend(id.encode());
+        let next = sp_io::storage::next_key(&prefix);
+        assert!(
+            !next.is_some_and(|key| key.starts_with(&prefix)),
+            "answer index entries remain for order {id}"
+        );
+    }
+
+    #[test]
+    fn answer_index_key_layout_is_pinned() {
+        use sp_core::hashing::{blake2_128, twox_128};
+        new_test_ext().execute_with(|| {
+            let (id, answer) = (7_u64, sp_core::H256::repeat_byte(0xAB));
+            let mut expected = Vec::new();
+            expected.extend(twox_128(b"QuantumComputeMempool"));
+            expected.extend(twox_128(b"OrderAnswers"));
+            expected.extend(blake2_128(&id.encode()));
+            expected.extend(id.encode());
+            expected.extend(blake2_128(&answer.encode()));
+            expected.extend(answer.encode());
+            assert_eq!(OrderAnswers::<Test>::hashed_key_for(id, answer), expected);
+        });
+    }
+
+    #[test]
+    fn duplicate_answers_are_rejected_across_solvers_ranked_or_not() {
+        new_test_ext().execute_with(|| {
+            let id = propose(chain_params(4), RewardResolution::SingleBest);
+            for who in [2, 3, 4] {
+                solver(who);
+            }
+            // Solver 2 holds a worse answer and is not ranked once solver 3
+            // takes the front-runner slot.
+            assert_ok!(submit(2, id, chain_row(4, 3)));
+            assert_ok!(submit(3, id, chain_row(4, 0)));
+            assert_eq!(OrderFrontRunner::<Test>::get(id).unwrap().solver, 3);
+            for taken in [3, 0] {
+                assert_noop!(
+                    submit(4, id, chain_row(4, taken)),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+            }
+            // A distinct answer is accepted.
+            assert_ok!(submit(4, id, chain_row(4, 5)));
+            assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 3);
+            assert_index_consistent(id);
+        });
+    }
+
+    #[test]
+    fn canonical_equivalents_are_one_answer() {
+        new_test_ext().execute_with(|| {
+            // Nodes 0-1-2 chained; node 3 has no field and no coupling.
+            let mut params = chain_params(4);
+            params.edges = bounded(vec![(0, 1), (1, 2)]);
+            params.j_values = bounded(vec![-1_000, -1_000]);
+            let id = propose(params, RewardResolution::TopNEqual { n: 3 });
+            for who in [2, 3] {
+                solver(who);
+            }
+            assert_ok!(submit(2, id, row(&[1, -1, 1, 1])));
+            for equivalent in [
+                [-1, 1, -1, -1], // global flip
+                [1, -1, 1, -1],  // isolated spin differs
+                [-1, 1, -1, 1],  // both
+            ] {
+                assert_noop!(
+                    submit(3, id, row(&equivalent)),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+            }
+            assert_ok!(submit(3, id, row(&[1, 1, -1, 1])));
+            assert_index_consistent(id);
+        });
+    }
+
+    /// The answer a submission is indexed under is the canonical form of its
+    /// BEST row, wherever that row sits in the submission. Every other W1-012
+    /// test submits one row, where row 0 is the best row; here the best row
+    /// is the middle one, and flipped, so keying the first row or the last
+    /// row both fail.
+    #[test]
+    fn the_answer_key_is_the_best_row_wherever_it_is_submitted() {
+        new_test_ext().execute_with(|| {
+            let id = propose(chain_params(4), RewardResolution::TopNEqual { n: 3 });
+            for who in [2, 3, 4] {
+                solver(who);
+            }
+            let worse: &[i8] = &[1, -1, -1, 1]; // two domain walls
+            let ground_flipped: &[i8] = &[-1, -1, -1, -1];
+            let one_wall: &[i8] = &[1, 1, -1, -1]; // one domain wall
+            assert_ok!(submit(
+                2,
+                id,
+                bounded(vec![
+                    bounded(worse.to_vec()),
+                    bounded(ground_flipped.to_vec()),
+                    bounded(one_wall.to_vec())
+                ])
+            ));
+            // Solver 2's answer is the ground state, in canonical form ...
+            assert_noop!(
+                submit(3, id, row(&[1, 1, 1, 1])),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+            // ... and neither of its other rows holds a place in the index.
+            assert_ok!(submit(3, id, row(worse)));
+            assert_ok!(submit(4, id, row(one_wall)));
+            assert_index_consistent(id);
+        });
+    }
+
+    #[test]
+    fn same_solver_same_answer_meets_the_improvement_rule() {
+        new_test_ext().execute_with(|| {
+            let id = propose(chain_params(4), RewardResolution::SingleBest);
+            solver(2);
+            assert_ok!(submit(2, id, chain_row(4, 3)));
+            // The flip of its own row is its own answer: not a duplicate.
+            assert_noop!(
+                submit(2, id, row(&[-1, 1, -1, -1])),
+                crate::Error::<Test>::SolutionNotImproved
+            );
+        });
+    }
+
+    #[test]
+    fn improvement_frees_the_previous_answer() {
+        new_test_ext().execute_with(|| {
+            let id = propose(chain_params(4), RewardResolution::TopNEqual { n: 3 });
+            for who in [2, 3] {
+                solver(who);
+            }
+            let old = chain_row(4, 3);
+            assert_ok!(submit(2, id, old.clone()));
+            assert_noop!(
+                submit(3, id, old.clone()),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+            assert_ok!(submit(2, id, chain_row(4, 0)));
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 1);
+            assert_ok!(submit(3, id, old));
+            assert_index_consistent(id);
+        });
+    }
+
+    #[test]
+    fn equal_energy_distinct_answer_does_not_displace_the_incumbent() {
+        new_test_ext().execute_with(|| {
+            // On a 3-chain, k = 2 ([1, 1, -1]) and k = 3 ([1, -1, -1]) each have
+            // one domain wall: equal energy, different answers.
+            let id = propose(chain_params(3), RewardResolution::SingleBest);
+            for who in [2, 3] {
+                solver(who);
+            }
+            assert_ok!(submit(2, id, chain_row(3, 2)));
+            assert_ok!(submit(3, id, chain_row(3, 3)));
+            assert_eq!(
+                OrderSolutions::<Test>::get(id, 2)
+                    .unwrap()
+                    .best_energy_milli,
+                OrderSolutions::<Test>::get(id, 3)
+                    .unwrap()
+                    .best_energy_milli
+            );
+            assert_eq!(OrderFrontRunner::<Test>::get(id).unwrap().solver, 2);
+        });
+    }
+
+    #[test]
+    fn expiry_and_retention_pruning_clear_the_answer_index() {
+        // The answers are COMMITTED before each clear: `clear_prefix`'s limit
+        // applies to backend keys only and removes overlay keys regardless, so
+        // without the commits a limit of 1 would pass this test.
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| {
+            let id = propose(chain_params(4), RewardResolution::TopNEqual { n: 2 });
+            for who in [2, 3] {
+                solver(who);
+            }
+            assert_ok!(submit(2, id, chain_row(4, 1)));
+            assert_ok!(submit(3, id, chain_row(4, 2)));
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 2);
+            id
+        });
+        ext.commit_all().expect("commit");
+        ext.execute_with(|| {
+            // Expiry finalises the order and prunes its solutions and answers.
+            run_to_block(2);
+            assert_eq!(
+                JobOrders::<Test>::get(id).unwrap().status,
+                OrderStatus::Expired
+            );
+            assert_no_answer_keys(id);
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                id
+            ));
+            assert_no_answer_keys(id);
+            // Retention pruning of the closed order also clears the index
+            // (defensively: plant stray entries first).
+            OrderAnswers::<Test>::insert(id, sp_core::H256::repeat_byte(1), 2);
+            OrderAnswers::<Test>::insert(id, sp_core::H256::repeat_byte(2), 3);
+        });
+        ext.commit_all().expect("commit");
+        ext.execute_with(|| {
+            run_to_block(System::block_number() + 21);
+            assert!(!JobOrders::<Test>::contains_key(id));
+            assert_no_answer_keys(id);
+        });
+    }
+
+    #[test]
+    fn answer_index_matches_solutions_after_a_random_sequence() {
+        new_test_ext().execute_with(|| {
+            let id = propose(chain_params(5), RewardResolution::TopNWeighted { n: 4 });
+            let solvers: Vec<AccountId> = (10..18).collect();
+            for &who in &solvers {
+                solver(who);
+            }
+            let mut state = 0x2545_f491_4f6c_dd1d_u64;
+            let (mut accepted, mut duplicates) = (0, 0);
+            for _ in 0..400 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let who = solvers[(state % solvers.len() as u64) as usize];
+                let k = ((state >> 8) % 16) as u32;
+                let flip = (state >> 16) & 1 == 1;
+                let mut rows = chain_row(5, k);
+                if flip {
+                    for spin in rows[0].iter_mut() {
+                        *spin = -*spin;
+                    }
+                }
+                match submit(who, id, rows) {
+                    Ok(()) => accepted += 1,
+                    Err(error) if error == crate::Error::<Test>::DuplicateAnswer.into() => {
+                        duplicates += 1
+                    }
+                    Err(error) => {
+                        assert_eq!(error, crate::Error::<Test>::SolutionNotImproved.into())
+                    }
+                }
+                assert_index_consistent(id);
+            }
+            // The sequence exercises both accept and duplicate paths.
+            assert!(accepted >= solvers.len() && duplicates > 0);
+            // Each stored answer hashes the canonical form of its best row.
+            for (_, entry) in OrderSolutions::<Test>::iter_prefix(id) {
+                let params = JobOrders::<Test>::get(id).unwrap().ising_params;
+                let topology = quantum_validation::TopologyIndex::new(
+                    params.nodes.as_slice(),
+                    params.edges.as_slice(),
+                )
+                .unwrap();
+                let best = entry
+                    .solutions
+                    .iter()
+                    .find(|row| {
+                        quantum_validation::energy_of_solution_indexed(
+                            row.as_slice(),
+                            params.h_values.as_slice(),
+                            params.j_values.as_slice(),
+                            &topology,
+                        )
+                        .unwrap()
+                            == entry.best_energy_milli
+                    })
+                    .unwrap();
+                let canonical = quantum_validation::canonical_answer_row(
+                    best.as_slice(),
+                    params.h_values.as_slice(),
+                    params.j_values.as_slice(),
+                    &topology,
+                )
+                .unwrap();
+                assert_eq!(
+                    entry.answer,
+                    sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()))
+                );
+            }
+        });
+    }
+}

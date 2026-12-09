@@ -187,6 +187,19 @@ workflow:
     # walk never crosses it. Point the builder at the checkout directly.
     WASM_BUILD_WORKSPACE_HINT: $CI_PROJECT_DIR
   cache: []
+  # Hold a SHARED lock on this job's cache slot, $slot/.in-use (main's name and
+  # flags, c63fd2f), for as long as the job shell lives, so no prune -- this
+  # branch's or main's, from any job's after_script -- sweeps or removes a slot
+  # that is in use. scripts/ci-cache-lock.sh is SOURCED: GitLab runs
+  # before_script and script in one shell
+  # (https://docs.gitlab.com/ci/yaml/#before_script), so its fd 9 -- and the
+  # lock -- stays held until the script ends; after_script runs in a new shell
+  # without it. It waits up to 1200 s for a prune, then fails, and fails rather
+  # than run unlocked if it cannot lock the live slot in three attempts. A job
+  # that defines its own before_script must start it with
+  # `!reference [.cargo-host-cache, before_script]`, or it runs unlocked.
+  before_script:
+    - . ./scripts/ci-cache-lock.sh
   # after_script also runs when the job fails or is cancelled on timeout, which
   # is exactly when a slot is left half-written. The script exits 0 on every
   # path: a prune must never turn a green build red.
@@ -204,7 +217,15 @@ cargo-test:
   tags: [docker, amd64]
   interruptible: true
   timeout: 90m
+  variables:
+    # Own-slot ceiling in cargo-sweep's logical bytes, ~1.3x the measured
+    # working set (~88-105 GiB: fmt, clippy, tests, node, release runtimes),
+    # so the after_script sweep never evicts what the next run reuses.
+    CI_CACHE_MAX_SIZE: 140GiB
   script:
+    # Self-test of the cache prune that this job's after_script runs (fake
+    # cargo, temp volume; seconds).
+    - bash scripts/test-prune-ci-cache.sh
     - cargo fmt --all -- --check
     - cargo clippy --workspace --lib --bins --tests -- -D warnings
     - cargo test --workspace --lib --bins --tests
@@ -270,7 +291,10 @@ browser-signer-test:
         - .npm/
   variables:
     npm_config_cache: $CI_PROJECT_DIR/.npm
+    # Own-slot ceiling, logical bytes, ~1.3x the measured ~68 GiB working set.
+    CI_CACHE_MAX_SIZE: 90GiB
   before_script:
+    - !reference [.cargo-host-cache, before_script]
     # nodejs, npm, curl and git are baked into the toolchain image
     # (.gitlab/ci-toolchain.Dockerfile) rather than fetched here.
     - rustup target add wasm32-unknown-unknown
@@ -288,6 +312,7 @@ browser-signer-test:
         cargo binstall --no-confirm --locked "wasm-pack@${WASM_PACK_VERSION}"
       fi
   script:
+    - node --test scripts/resolve-xqvm-source.test.mjs
     - cargo test -p quip-transaction-crypto-core -p quip-transaction-crypto -p quip-transaction-crypto-wasm
     - cargo test -p quip-protocol-runtime --test signing_fixture
     - cargo check -p quip-transaction-crypto-wasm --target wasm32-unknown-unknown
@@ -338,6 +363,14 @@ benchmark-preflight:
   tags: [docker, amd64]
   interruptible: true
   timeout: 90m
+  variables:
+    # Own-slot ceiling, logical bytes, ~1.3x the measured ~76 GiB working set.
+    CI_CACHE_MAX_SIZE: 100GiB
+  # Both parents define before_script and the later one would replace the
+  # other; run the slot lock first, then the benchmark tooling install.
+  before_script:
+    - !reference [.cargo-host-cache, before_script]
+    - !reference [.revive-benchmark-tooling, before_script]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - when: never
@@ -385,11 +418,46 @@ weights-staleness-check:
   timeout: 10m
   variables:
     GIT_DEPTH: "0"
+  # Yellow must keep meaning "stale". The scanner reports stale with exit 1, so
+  # only exit 1 is an allowed failure; anything else -- including the scanner's
+  # own self-test failing, which exits 3 below -- is a broken check and goes red.
+  allow_failure:
+    exit_codes: [1]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      allow_failure: true
   script:
+    # Prove the placeholder scan can still see a placeholder before trusting
+    # its verdict; a scan that always passes would otherwise stay green.
+    - |
+      if ! bash scripts/test-weights-staleness-placeholder.sh; then
+        echo "weights-staleness-check: the placeholder-scan self-test FAILED, so the scanner is broken and its verdict below cannot be trusted" >&2
+        exit 3
+      fi
     - ./scripts/check-weights-staleness.sh
+
+# Blocking release gate: no release ships a benchmark placeholder weight. A
+# placeholder (`BENCHMARK-PLACEHOLDER`) marks a weight that has not been measured
+# on the reference machine yet; the manual `benchmark-weights` job replaces it.
+# The advisory weights-staleness-check above only warns, so this is the check
+# that stops one reaching a release.
+#
+# Runs on release tags (`v*`) and on merge requests into the default branch.
+# It deliberately does not run on merge requests into other branches, such as
+# the audit integration branch, which carries placeholders until regeneration
+# by design. No allow_failure: a hit is red.
+benchmark-placeholder-gate:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 10m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+  script:
+    # The scanner's own self-test first: a broken scanner must not pass a tag.
+    - bash scripts/test-weights-staleness-placeholder.sh
+    - ./scripts/check-weights-staleness.sh --placeholders-only
 
 # The Python signer crate (crates/transaction-crypto-py) is *excluded* from the
 # workspace — its macOS `dynamic_lookup` link requirement would perturb the
@@ -741,6 +809,15 @@ ci-image-pypi-publish-amd64:
 
 .node-kaniko-build:
   extends: .kaniko-build
+  # B2: on a release tag, publishing waits for the placeholder-weight gate. The
+  # gate exists only on v* tags and MRs into main; `optional` keeps other tags
+  # building. (Not on .kaniko-build itself: the CI-image builds extend it and
+  # run in an earlier stage than the gate.)
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   variables:
     KANIKO_CONTEXT: $CI_PROJECT_DIR
     KANIKO_DOCKERFILE: $CI_PROJECT_DIR/Dockerfile
@@ -750,6 +827,15 @@ ci-image-pypi-publish-amd64:
 
 .evm-sidecar-kaniko-build:
   extends: .kaniko-build
+  # B2: on a release tag, publishing waits for the placeholder-weight gate. The
+  # gate exists only on v* tags and MRs into main; `optional` keeps other tags
+  # building. (Not on .kaniko-build itself: the CI-image builds extend it and
+  # run in an earlier stage than the gate.)
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   variables:
     KANIKO_CONTEXT: $CI_PROJECT_DIR
     KANIKO_DOCKERFILE: $CI_PROJECT_DIR/docker/revive-eth-rpc.Dockerfile
@@ -811,7 +897,12 @@ kaniko-build-evm-sidecar-arm64:
 # shallow tip. FLOATING_TAGS is space-separated (empty when none apply).
 resolve-floating-tag:
   stage: build
-  needs: [{job: dependency-gate, optional: true}]
+  # B2: wait for the placeholder-weight gate on a release tag (see above).
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   rules: !reference [.publish-rules, rules]
   image:
     name: alpine/git:latest
@@ -1019,6 +1110,9 @@ manifest-evm-sidecar:
   timeout: 15m
   needs:
     - job: dependency-gate
+      optional: true
+    # B2: no upload while a placeholder weight remains (gate on v* tags).
+    - job: benchmark-placeholder-gate
       optional: true
     - release:build-pypi
     - release:smoke-pypi-amd64

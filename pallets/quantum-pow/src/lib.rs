@@ -38,6 +38,7 @@ type PackedSpinBytesOf<T> = frame_support::pallet_prelude::BoundedVec<u8, <T as 
 type PackedSolutionsOf<T> =
     frame_support::pallet_prelude::BoundedVec<PackedSpinBytesOf<T>, <T as Config>::MaxSolutions>;
 type QuantumProofOf<T> = types::QuantumProof<PackedSolutionsOf<T>>;
+type TopologySummaryInfoOf<T> = types::TopologySummaryInfo<AllowedValueSetOf<T>>;
 type TopologyMetaOf<T> =
     types::TopologyMeta<NodesOf<T>, EdgesOf<T>, AllowedValueSetOf<T>, BlockNumberOf<T>>;
 type MinerInfoOf<T> = types::MinerInfo<BalanceOf<T>, BlockNumberOf<T>>;
@@ -136,15 +137,18 @@ pub mod pallet {
     };
     use frame_system::pallet_prelude::*;
     use quantum_validation::{
-        calculate_diversity, derive_nonce, energy_of_solution_indexed,
+        calculate_diversity, derive_nonce, distinct_solutions, energy_of_solution_indexed,
         generate_ising_model_indexed,
         packed::{packed_solution_byte_len, spin_signs, unpack_solution},
-        select_diverse, validate_topology_consistency, AllowedValueSpec, MilliValue, TopologyIndex,
+        select_diverse, validate_topology_consistency, AllowedValueSpec, AnswerCanonicalizer,
+        MilliValue, TopologyIndex,
     };
     use sp_core::H256;
     use sp_runtime::traits::{One, SaturatedConversion, Saturating, Zero};
 
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(6);
+    // v7 (W1-007): adds `TopologySummary`, written at registration. No
+    // migration (owner O-B2: the testnet is reset and mainnet launches fresh).
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(7);
 
     #[pallet::pallet]
     #[pallet::storage_version(STORAGE_VERSION)]
@@ -237,6 +241,14 @@ pub mod pallet {
     #[pallet::storage]
     pub type RegisteredTopologies<T: Config> =
         StorageMap<_, Blake2_128Concat, H256, TopologyMetaOf<T>>;
+
+    /// Dimensions and h/j value specs of each registered topology (W1-007),
+    /// written with `RegisteredTopologies` and never removed. The source of
+    /// truth for registration: weights, difficulty curves and the difficulty
+    /// API read only this, so they never decode a full topology.
+    #[pallet::storage]
+    pub type TopologySummary<T: Config> =
+        StorageMap<_, Blake2_128Concat, H256, TopologySummaryInfoOf<T>>;
 
     #[pallet::storage]
     pub type DefaultTopology<T: Config> = StorageValue<_, H256>;
@@ -476,136 +488,6 @@ pub mod pallet {
             <T as Config>::WeightInfo::register_miner().saturating_add(T::RewardPayment::weight())
         }
 
-        /// Cumulative storage migration to the in-code `STORAGE_VERSION`.
-        ///
-        /// v2 → v3: difficulty becomes per-topology and a mineable whitelist
-        /// is introduced.
-        ///
-        /// - on-chain `== 2`: carry the single global `Difficulty` into
-        ///   `Difficulties[DefaultTopology]`, seed `MineableTopologies` with
-        ///   the default, and remove the old global value.
-        /// - on-chain `< 2`: legacy v0.2 wipe (old encodings cannot be
-        ///   carried), then proceed with empty per-topology state.
-        ///
-        /// v3 → v4 (SHIPPED in spec 111): `QBlock` gained a trailing
-        /// `topology_hash`. The deployed 111 chain is at storage v4 with
-        /// entries in that 8-field layout.
-        ///
-        /// v4 → v5 (spec 112): `QBlock` gains a trailing
-        /// `device_access_time_us`. Entries encoded without it would fail to
-        /// decode (silently reading back as `None`), so every `QBlocks` value
-        /// is re-encoded with `device_access_time_us = 0` (never reported
-        /// pre-112). Two entry paths:
-        ///
-        /// - on-chain `== 4` (the deployed 111 chain): entries already carry
-        ///   `topology_hash`; only the device time is appended, preserving
-        ///   the stored per-block topology.
-        /// - on-chain `< 4` (chains coming through the v3 step): entries are
-        ///   in the 7-field pre-topology layout; both `topology_hash`
-        ///   (backfilled with the default topology — the only topology
-        ///   mineable before per-topology binding) and the device time are
-        ///   appended in a single re-encode.
-        ///
-        /// Both paths kill any stale `BlockBestProof` (`ProofRecord` also
-        /// changed shape).
-        ///
-        /// v5 → v6 (spec 118): the dominant-winner easing rule is removed
-        /// together with the `WinnerStreak` value it read. The step kills
-        /// the retired key; no other value changes shape.
-        ///
-        /// The steps are cumulative: a v2 chain runs v3 then the combined
-        /// v5 backfill; a v4 chain runs only the device-time append; a `< 2`
-        /// chain wipes (which clears `QBlocks`, leaving nothing to
-        /// translate). Every path then drops `WinnerStreak`.
-        fn on_runtime_upgrade() -> Weight {
-            let on_chain = Pallet::<T>::on_chain_storage_version();
-            if on_chain >= STORAGE_VERSION {
-                return T::DbWeight::get().reads(1);
-            }
-
-            let mut weight = Weight::zero();
-
-            if on_chain < StorageVersion::new(3) {
-                weight = weight.saturating_add(if on_chain == StorageVersion::new(2) {
-                    crate::migration::v3::carry_forward::<T>()
-                } else {
-                    crate::migration::v3::wipe::<T>()
-                });
-            }
-
-            if on_chain < StorageVersion::new(5) {
-                weight = weight.saturating_add(if on_chain == StorageVersion::new(4) {
-                    crate::migration::v5::append_device_time::<T>()
-                } else {
-                    crate::migration::v5::backfill_from_pre_topology::<T>()
-                });
-            }
-
-            weight = weight.saturating_add(crate::migration::v6::remove_winner_streak::<T>());
-
-            STORAGE_VERSION.put::<Pallet<T>>();
-            weight.saturating_add(T::DbWeight::get().reads_writes(1, 1))
-        }
-
-        #[cfg(feature = "try-runtime")]
-        fn pre_upgrade() -> Result<Vec<u8>, sp_runtime::TryRuntimeError> {
-            // Capture whether the chain was at v2 (as a bool) + the default
-            // topology so post_upgrade can assert the carry-forward preserved
-            // it. StorageVersion has no Into<u16> in this SDK fork; == is
-            // available and a bool is Encode/Decode, so we use that.
-            let was_v2 = Pallet::<T>::on_chain_storage_version() == StorageVersion::new(2);
-            // Count `QBlocks` entries via `iter_keys`, which decodes only the
-            // (unchanged) keys — safe against the old value layout. The v4
-            // translate must preserve this count exactly; a dropped entry
-            // means an old value failed to decode and was silently discarded.
-            let qblocks = QBlocks::<T>::iter_keys().count() as u64;
-            Ok((was_v2, DefaultTopology::<T>::get(), qblocks).encode())
-        }
-
-        #[cfg(feature = "try-runtime")]
-        fn post_upgrade(state: Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-            ensure!(
-                Pallet::<T>::on_chain_storage_version() >= STORAGE_VERSION,
-                "storage version must be >= 6 after upgrade"
-            );
-            ensure!(
-                frame_support::storage::unhashed::get_raw(
-                    &crate::migration::v6::winner_streak_key::<T>()
-                )
-                .is_none(),
-                "v6 must remove the retired WinnerStreak value"
-            );
-            let (was_v2, default, qblocks_before): (bool, Option<H256>, u64) =
-                Decode::decode(&mut &state[..]).map_err(|_| "pre_upgrade state decode failed")?;
-            // Every qblock must survive the v5 re-encode and now decode under
-            // the new layout. A count mismatch means an entry was dropped.
-            ensure!(
-                QBlocks::<T>::iter().count() as u64 == qblocks_before,
-                "the v5 re-encode must preserve every QBlocks entry"
-            );
-            if was_v2 {
-                // The old global `Difficulty` value must be gone.
-                ensure!(
-                    frame_support::storage::unhashed::get::<types::DifficultyConfig>(
-                        &crate::migration::v3::old_difficulty_key::<T>()
-                    )
-                    .is_none(),
-                    "v2→v3 must remove the old global Difficulty value"
-                );
-                if let Some(hash) = default {
-                    ensure!(
-                        Difficulties::<T>::contains_key(hash),
-                        "v2→v3 must seed Difficulties[DefaultTopology]"
-                    );
-                    ensure!(
-                        MineableTopologies::<T>::contains_key(hash),
-                        "v2→v3 must whitelist the default topology"
-                    );
-                }
-            }
-            Ok(())
-        }
-
         fn integrity_test() {
             // The hardening band interpolates between the fast anchor and the
             // target, so the target must leave room above the anchor; and the
@@ -833,10 +715,19 @@ pub mod pallet {
                 &allowed_spin_values.as_slice(),
             );
             ensure!(
-                !RegisteredTopologies::<T>::contains_key(topology_hash),
+                !TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyAlreadyRegistered
             );
 
+            TopologySummary::<T>::insert(
+                topology_hash,
+                TopologySummaryInfoOf::<T> {
+                    nodes: nodes.len() as u32,
+                    edges: edges.len() as u32,
+                    allowed_h_values: allowed_h_values.clone(),
+                    allowed_j_values: allowed_j_values.clone(),
+                },
+            );
             RegisteredTopologies::<T>::insert(
                 topology_hash,
                 TopologyMetaOf::<T> {
@@ -879,7 +770,7 @@ pub mod pallet {
         pub fn set_default_topology(origin: OriginFor<T>, topology_hash: H256) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             ensure!(
@@ -911,7 +802,7 @@ pub mod pallet {
         ) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             ensure!(
@@ -943,7 +834,7 @@ pub mod pallet {
             curve_c: crate::difficulty::CurveC,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            let topology = RegisteredTopologies::<T>::get(topology_hash)
+            let topology = TopologySummary::<T>::get(topology_hash)
                 .ok_or(Error::<T>::TopologyNotRegistered)?;
             // The `c` values must be strictly increasing easy -> knee -> hard,
             // and must yield a well-ordered energy curve for this topology.
@@ -952,8 +843,8 @@ pub mod pallet {
                 Error::<T>::InvalidCurve
             );
             let curve = crate::difficulty::EnergyCurve::new(
-                topology.nodes.len() as u32,
-                topology.edges.len() as u32,
+                topology.nodes,
+                topology.edges,
                 curve_c,
                 &topology.allowed_h_values.as_slice(),
                 &topology.allowed_j_values.as_slice(),
@@ -1023,8 +914,10 @@ pub mod pallet {
             // Validation cost scales with the registered topology's dimensions and the
             // number of submitted solutions. `QuantumProof` only carries `topology_hash`
             // and `solutions`, so node/edge counts come from the same topology lookup
-            // validation performs. An unregistered hash does O(1) work before rejecting
-            // with `TopologyNotRegistered`, so it is charged the base weight (n = e = 0);
+            // validation performs, read from the fixed-size `TopologySummary` so the
+            // weight never decodes the full topology (W1-007). An unregistered hash
+            // has no summary and does O(1) work before rejecting with
+            // `TopologyNotRegistered`, so it is charged the base weight (n = e = 0);
             // every solution-scaled term multiplies by n or e, so `solutions` adds
             // nothing on that path. The base-only charge relies on all dispatch checks
             // before the topology lookup staying O(1). Conversely, a registered
@@ -1037,8 +930,8 @@ pub mod pallet {
             // cost observed on node02, not a claim of literal O(n·e) complexity.
             // TopologyIndex uses BTreeMap construction and lookups, whose structural
             // behavior is closer to n·log(n) + e·log(n).
-            let (nodes, edges) = RegisteredTopologies::<T>::get(proof.topology_hash)
-                .map(|topology| (topology.nodes.len() as u32, topology.edges.len() as u32))
+            let (nodes, edges) = TopologySummary::<T>::get(proof.topology_hash)
+                .map(|summary| (summary.nodes, summary.edges))
                 .unwrap_or((0, 0));
             let solutions = proof.solutions.len() as u32;
             <T as Config>::WeightInfo::submit_proof(nodes, edges, solutions)
@@ -1058,10 +951,17 @@ pub mod pallet {
                 Error::<T>::NoSolutionsSubmitted
             );
 
-            // Topology lookup is the source of truth for nodes, edges, and the
-            // allowed value sets. The proof's `topology_hash` is the only
-            // identity claim; there are no `proof.nodes`/`proof.edges` to
-            // cross-check.
+            // Registration is decided by the summary, before the full topology
+            // is read (W1-007). The topology lookup is then the source of truth
+            // for nodes, edges, and the allowed value sets. The proof's
+            // `topology_hash` is the only identity claim; there are no
+            // `proof.nodes`/`proof.edges` to cross-check. This is the one
+            // dispatch path that decodes the full meta, and only after the
+            // origin, miner and per-block checks above.
+            ensure!(
+                TopologySummary::<T>::contains_key(proof.topology_hash),
+                Error::<T>::TopologyNotRegistered
+            );
             let topology = RegisteredTopologies::<T>::get(proof.topology_hash)
                 .ok_or(Error::<T>::TopologyNotRegistered)?;
             ensure!(
@@ -1163,7 +1063,7 @@ pub mod pallet {
         pub fn add_mineable_topology(origin: OriginFor<T>, topology_hash: H256) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             if !MineableTopologies::<T>::contains_key(topology_hash) {
@@ -1211,10 +1111,15 @@ pub mod pallet {
             DefaultTopology::<T>::get()
         }
 
+        /// The full registered topology. This decodes every node and edge (up
+        /// to `MaxNodes` and `MaxEdges`), by design: it backs the
+        /// `topology_meta` runtime API, which exists to return them. Anything
+        /// that needs only dimensions or value specs reads `TopologySummary`.
         pub fn topology_meta(hash: H256) -> Option<TopologyMetaOf<T>> {
             RegisteredTopologies::<T>::get(hash)
         }
 
+        /// The default topology in full; decodes it, like [`Self::topology_meta`].
         pub fn default_topology_meta() -> Option<(H256, TopologyMetaOf<T>)> {
             let topology_hash = DefaultTopology::<T>::get()?;
             let topology = RegisteredTopologies::<T>::get(topology_hash)?;
@@ -1297,7 +1202,7 @@ pub mod pallet {
         /// Per-topology live difficulty (decay applied). Returns `None` if
         /// `topology_hash` has never been registered.
         pub fn difficulty_for_api(topology_hash: H256) -> Option<types::DifficultyConfig> {
-            RegisteredTopologies::<T>::contains_key(topology_hash).then(|| {
+            TopologySummary::<T>::contains_key(topology_hash).then(|| {
                 Self::current_difficulty_for(
                     topology_hash,
                     frame_system::Pallet::<T>::block_number(),
@@ -1419,7 +1324,9 @@ pub mod pallet {
         pub(crate) fn energy_curve_for(
             topology_hash: H256,
         ) -> Option<crate::difficulty::EnergyCurve> {
-            let topology = RegisteredTopologies::<T>::get(topology_hash)?;
+            // Fixed-size summary only: on_finalize and the difficulty API run
+            // this, and must not decode the full topology (W1-007).
+            let topology = TopologySummary::<T>::get(topology_hash)?;
             // Prefer a per-topology override; fall back to the runtime
             // constants when none is set (the legacy calibration).
             let curve_c = TopologyCurveC::<T>::get(topology_hash).unwrap_or_else(|| {
@@ -1430,8 +1337,8 @@ pub mod pallet {
                 }
             });
             crate::difficulty::EnergyCurve::new(
-                topology.nodes.len() as u32,
-                topology.edges.len() as u32,
+                topology.nodes,
+                topology.edges,
                 curve_c,
                 &topology.allowed_h_values.as_slice(),
                 &topology.allowed_j_values.as_slice(),
@@ -1469,22 +1376,17 @@ pub mod pallet {
 
             let mut energies = Vec::with_capacity(decoded.len());
             for spins in decoded.iter() {
-                let energy = energy_of_solution_indexed(
-                    spins,
-                    h,
-                    topology.edges.as_slice(),
-                    j,
-                    topology_index,
-                )
-                .map_err(|err| match err {
-                    quantum_validation::ValidationError::SolutionLengthMismatch { .. } => {
-                        DispatchError::from(Error::<T>::SolutionLengthMismatch)
-                    }
-                    quantum_validation::ValidationError::InvalidSpinValue { .. } => {
-                        DispatchError::from(Error::<T>::InvalidSpinValues)
-                    }
-                    _ => DispatchError::from(Error::<T>::InvalidTopology),
-                })?;
+                let energy = energy_of_solution_indexed(spins, h, j, topology_index).map_err(
+                    |err| match err {
+                        quantum_validation::ValidationError::SolutionLengthMismatch { .. } => {
+                            DispatchError::from(Error::<T>::SolutionLengthMismatch)
+                        }
+                        quantum_validation::ValidationError::InvalidSpinValue { .. } => {
+                            DispatchError::from(Error::<T>::InvalidSpinValues)
+                        }
+                        _ => DispatchError::from(Error::<T>::InvalidTopology),
+                    },
+                )?;
                 energies.push(energy);
             }
 
@@ -1499,16 +1401,37 @@ pub mod pallet {
                 !energy_valid_indices.is_empty(),
                 Error::<T>::InsufficientEnergy
             );
-            let best_energy_milli = energy_valid_indices
-                .iter()
-                .map(|&index| energies[index])
-                .min()
-                .ok_or(Error::<T>::InsufficientEnergy)?;
 
-            let energy_valid_solutions: Vec<&[i8]> = energy_valid_indices
+            // W1-004: only distinct answers count. Rows with the same canonical
+            // form (W1-012) are one answer: identical, global spin flips (owner
+            // O-B3, regardless of energy), or differing only in isolated spins
+            // -- no field and no non-zero coupling, so no effect on the energy
+            // (owner decision 2026-11-22). Each class keeps its lowest-energy
+            // member. The best energy, the diversity target, the selection and
+            // the reported count are all taken over this distinct set.
+            // Isolation is syntactic: a spin with no field whose only couplings
+            // are a self-loop or duplicate edges that cancel stays non-isolated
+            // (owner, 2026-11-23).
+            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
+            let valid_rows: Vec<&[i8]> = energy_valid_indices
                 .iter()
                 .map(|&index| decoded[index].as_slice())
                 .collect();
+            let valid_energies: Vec<_> = energy_valid_indices
+                .iter()
+                .map(|&index| energies[index])
+                .collect();
+            let distinct = distinct_solutions(&valid_rows, &valid_energies, &canonicalizer)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
+            let best_energy_milli = distinct
+                .iter()
+                .map(|&index| valid_energies[index])
+                .min()
+                .ok_or(Error::<T>::InsufficientEnergy)?;
+
+            let energy_valid_solutions: Vec<&[i8]> =
+                distinct.iter().map(|&index| valid_rows[index]).collect();
 
             let target_count = energy_valid_solutions
                 .len()
@@ -1520,6 +1443,12 @@ pub mod pallet {
                 .map(|&index| energy_valid_solutions[index])
                 .collect();
 
+            // Diversity is measured on the raw selected rows, so spins that
+            // cannot change the energy (isolated ones, and those with no field
+            // whose only couplings are a self-loop or duplicate edges that
+            // cancel, which the canonicaliser does not treat as isolated) still
+            // count. Both accepted by the owner on
+            // 2026-11-23 (dec_20261123_074855_b6618ed7).
             let diversity_milli = calculate_diversity(&selected_solutions)
                 .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
 
@@ -1528,192 +1457,6 @@ pub mod pallet {
                 diversity_milli,
                 valid_solution_count: energy_valid_solutions.len() as u32,
             })
-        }
-    }
-}
-
-pub(crate) mod migration {
-    pub(crate) mod v3 {
-        use crate::pallet::{Config, Difficulties, MineableTopologies, Pallet};
-        use crate::{types, BlockBestProof, DefaultTopology};
-        use frame_support::traits::{Get, PalletInfoAccess};
-        use frame_support::weights::Weight;
-        use frame_support::{StorageHasher, Twox128};
-
-        /// Raw storage key of the pre-v3 global `Difficulty` StorageValue:
-        /// `twox128(pallet_name) ++ twox128("Difficulty")`.
-        pub(crate) fn old_difficulty_key<T: Config>() -> [u8; 32] {
-            let mut key = [0u8; 32];
-            key[..16].copy_from_slice(&Twox128::hash(
-                <Pallet<T> as PalletInfoAccess>::name().as_bytes(),
-            ));
-            key[16..].copy_from_slice(&Twox128::hash(b"Difficulty"));
-            key
-        }
-
-        /// 2 → 3: carry the global difficulty into the per-topology map keyed
-        /// by the default topology, whitelist the default, drop the old value.
-        pub(crate) fn carry_forward<T: Config>() -> Weight {
-            let key = old_difficulty_key::<T>();
-            let old: types::DifficultyConfig =
-                frame_support::storage::unhashed::get(&key).unwrap_or_default();
-            let reads = 2u64; // DefaultTopology + old Difficulty
-            let mut writes = 0u64;
-            if let Some(default_hash) = DefaultTopology::<T>::get() {
-                Difficulties::<T>::insert(default_hash, old);
-                MineableTopologies::<T>::insert(default_hash, ());
-                writes = writes.saturating_add(2);
-            }
-            // Drop the old global value. Also kill any transient pre-v3
-            // `BlockBestProof`: `ProofRecord` gains a `topology_hash` field in
-            // v3, so a stale entry would be a different shape. It is always
-            // empty across an upgrade boundary (`on_finalize` take()s it every
-            // block) and `BlockBestProof` is `OptionQuery` (decode failure ⇒
-            // `None`, never a panic) — `kill()` removes all doubt for free.
-            frame_support::storage::unhashed::kill(&key);
-            BlockBestProof::<T>::kill();
-            writes = writes.saturating_add(2);
-            T::DbWeight::get().reads_writes(reads, writes)
-        }
-
-        /// `< 2`: clear the whole pallet prefix (legacy v0.2 encodings).
-        pub(crate) fn wipe<T: Config>() -> Weight {
-            let pallet_prefix = Twox128::hash(<Pallet<T> as PalletInfoAccess>::name().as_bytes());
-            let cleared =
-                frame_support::storage::unhashed::clear_prefix(&pallet_prefix, None, None).backend;
-            T::DbWeight::get().reads_writes(1, u64::from(cleared))
-        }
-    }
-
-    pub(crate) mod v5 {
-        use crate::pallet::{Config, QBlocks};
-        use crate::{types, AccountIdOf, BalanceOf, BlockNumberOf, DefaultTopology};
-        use codec::Decode;
-        use frame_support::traits::Get;
-        use frame_support::weights::Weight;
-        use sp_core::H256;
-
-        /// The pre-v4 (pre-topology) `QBlock` layout: [`types::QBlock`] minus
-        /// the trailing `topology_hash` and `device_access_time_us`. Kept only
-        /// so entries from chains that never ran the v4 step can be decoded
-        /// and re-encoded with both fields appended.
-        #[derive(Decode)]
-        struct PreTopologyQBlock<AccountId, Balance, BlockNumber> {
-            miner: AccountId,
-            salt: [u8; 32],
-            energy_milli: i64,
-            reward: Balance,
-            submitted_at: BlockNumber,
-            difficulty: types::DifficultyConfig,
-            last_proof_block_hash: H256,
-        }
-
-        /// The v4 `QBlock` layout as SHIPPED in spec 111 (the deployed
-        /// chain): carries `topology_hash` but not `device_access_time_us`.
-        #[derive(Decode)]
-        struct V4QBlock<AccountId, Balance, BlockNumber> {
-            miner: AccountId,
-            salt: [u8; 32],
-            energy_milli: i64,
-            reward: Balance,
-            submitted_at: BlockNumber,
-            difficulty: types::DifficultyConfig,
-            last_proof_block_hash: H256,
-            topology_hash: H256,
-        }
-
-        /// Kill any stale `BlockBestProof`: `ProofRecord` gained a trailing
-        /// field, and while the value is always empty across an upgrade
-        /// boundary (`on_finalize` take()s it every block) and OptionQuery
-        /// decode failure reads as `None`, `kill()` removes all doubt for
-        /// free — same reasoning as the v3 step.
-        fn kill_stale_best_proof<T: Config>() {
-            crate::BlockBestProof::<T>::kill();
-        }
-
-        /// `< 4` → 5: re-encode every `QBlocks` entry from the 7-field
-        /// pre-topology layout, backfilling `topology_hash` with the default
-        /// topology (`H256::zero()` when none is set — blocks won before
-        /// per-topology binding were all mined against the default, so this
-        /// is the historically-correct value) and `device_access_time_us`
-        /// with 0 (never reported before spec 112).
-        pub(crate) fn backfill_from_pre_topology<T: Config>() -> Weight {
-            let backfill = DefaultTopology::<T>::get().unwrap_or_default();
-            let mut count = 0u64;
-            QBlocks::<T>::translate::<
-                PreTopologyQBlock<AccountIdOf<T>, BalanceOf<T>, BlockNumberOf<T>>,
-                _,
-            >(|_block, old| {
-                count = count.saturating_add(1);
-                Some(types::QBlock {
-                    miner: old.miner,
-                    salt: old.salt,
-                    energy_milli: old.energy_milli,
-                    reward: old.reward,
-                    submitted_at: old.submitted_at,
-                    difficulty: old.difficulty,
-                    last_proof_block_hash: old.last_proof_block_hash,
-                    topology_hash: backfill,
-                    device_access_time_us: 0,
-                })
-            });
-            kill_stale_best_proof::<T>();
-            // One read + one write per entry, plus the `DefaultTopology`
-            // read and the `BlockBestProof` kill.
-            T::DbWeight::get().reads_writes(count.saturating_add(1), count.saturating_add(1))
-        }
-
-        /// 4 → 5: re-encode every `QBlocks` entry from the shipped v4 layout,
-        /// appending `device_access_time_us = 0` and PRESERVING the stored
-        /// `topology_hash` — post-binding blocks may record non-default
-        /// topologies, so no backfill here.
-        pub(crate) fn append_device_time<T: Config>() -> Weight {
-            let mut count = 0u64;
-            QBlocks::<T>::translate::<V4QBlock<AccountIdOf<T>, BalanceOf<T>, BlockNumberOf<T>>, _>(
-                |_block, old| {
-                    count = count.saturating_add(1);
-                    Some(types::QBlock {
-                        miner: old.miner,
-                        salt: old.salt,
-                        energy_milli: old.energy_milli,
-                        reward: old.reward,
-                        submitted_at: old.submitted_at,
-                        difficulty: old.difficulty,
-                        last_proof_block_hash: old.last_proof_block_hash,
-                        topology_hash: old.topology_hash,
-                        device_access_time_us: 0,
-                    })
-                },
-            );
-            kill_stale_best_proof::<T>();
-            // One read + one write per entry, plus the `BlockBestProof` kill.
-            T::DbWeight::get().reads_writes(count, count.saturating_add(1))
-        }
-    }
-
-    pub(crate) mod v6 {
-        use crate::pallet::{Config, Pallet};
-        use frame_support::traits::{Get, PalletInfoAccess};
-        use frame_support::weights::Weight;
-        use frame_support::{StorageHasher, Twox128};
-
-        /// Raw storage key of the retired `WinnerStreak` StorageValue:
-        /// `twox128(pallet_name) ++ twox128("WinnerStreak")`.
-        pub(crate) fn winner_streak_key<T: Config>() -> [u8; 32] {
-            let mut key = [0u8; 32];
-            key[..16].copy_from_slice(&Twox128::hash(
-                <Pallet<T> as PalletInfoAccess>::name().as_bytes(),
-            ));
-            key[16..].copy_from_slice(&Twox128::hash(b"WinnerStreak"));
-            key
-        }
-
-        /// 5 → 6: drop the `WinnerStreak` value. The dominant-winner easing
-        /// rule that read it is gone, so the value would otherwise sit in
-        /// state unread.
-        pub(crate) fn remove_winner_streak<T: Config>() -> Weight {
-            frame_support::storage::unhashed::kill(&winner_streak_key::<T>());
-            T::DbWeight::get().writes(1)
         }
     }
 }

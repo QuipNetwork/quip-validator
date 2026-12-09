@@ -41,6 +41,10 @@ pub use weights::*;
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+#[cfg(test)]
+std::thread_local! {
+    static OPEN_ORDER_DECODES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 use frame_support::traits::{Currency, Get};
 
 type AccountIdOf<T> = <T as frame_system::Config>::AccountId;
@@ -184,20 +188,30 @@ pub mod pallet {
     use frame_support::{
         dispatch::DispatchResultWithPostInfo,
         pallet_prelude::*,
-        traits::{ExistenceRequirement::AllowDeath, ReservableCurrency, StorageVersion},
+        traits::{
+            ExistenceRequirement::{AllowDeath, KeepAlive},
+            ReservableCurrency, StorageVersion,
+        },
+        PalletId,
     };
     use frame_system::pallet_prelude::*;
     use quantum_validation::{
-        calculate_diversity, energy_of_solution_indexed, TopologyIndex, ValidationError,
+        calculate_diversity, distinct_solutions, energy_of_solution_indexed, AnswerCanonicalizer,
+        TopologyIndex, ValidationError,
     };
-    use sp_runtime::traits::{Hash as _, One, SaturatedConversion, Saturating, Zero};
+    use sp_runtime::traits::{
+        AccountIdConversion, Hash as _, One, SaturatedConversion, Saturating, Zero,
+    };
 
     /// v2 dropped all v0.2 mempool data on the network upgrade and reseeded
     /// the canonical default plain Ising spec. v3 adds the expiry index
     /// (`OrdersExpiringAt`, `NextExpiryBucket`) and indexes the open orders
     /// already in storage.
     // v4 adds sparse optional payee metadata; runtime119 launches at fresh genesis.
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(4);
+    // v5 (W1-012): JobSolution and RankedSolver gain `answer: H256`. No
+    // migration (owner O-B2): no in-place upgrade reaches a chain with open
+    // orders (testnet reset, fresh mainnet). See `on_runtime_upgrade`.
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(5);
 
     #[pallet::pallet]
     #[pallet::storage_version(STORAGE_VERSION)]
@@ -236,13 +250,13 @@ pub mod pallet {
         #[pallet::constant]
         type ResultTtlBlocks: Get<BlockNumberFor<Self>>;
 
+        /// Retention after closure before bounded automatic order cleanup.
+        #[pallet::constant]
+        type OrderRetentionBlocks: Get<BlockNumberFor<Self>>;
+
         /// Canonical plain Ising job spec id exposed through metadata for SDKs.
         #[pallet::constant]
         type DefaultIsingSpecId: Get<Self::Hash>;
-
-        /// Account recorded as the builder when the runtime migration backfills
-        /// the canonical default spec on already-running chains.
-        type DefaultJobSpecBuilder: Get<Self::AccountId>;
 
         type ProgramSource: xqvm::ProgramLookup<Self::Hash>;
 
@@ -261,6 +275,13 @@ pub mod pallet {
         type VmProgramValidationWeight: Get<Weight>;
 
         type VM: xqvm::QuantumVm<Self::AccountId, BalanceOf<Self>, Self::Hash>;
+
+        /// Root of the per-order reward escrow accounts (W1-006): order `id`'s
+        /// reward is held in `EscrowPalletId.into_sub_account_truncating(id)`
+        /// from proposal until the order closes.
+        #[pallet::constant]
+        type EscrowPalletId: Get<PalletId>;
+
         type WeightInfo: WeightInfo;
     }
 
@@ -274,7 +295,7 @@ pub mod pallet {
         /// Builder account recorded on the canonical default plain Ising spec.
         ///
         /// `None` keeps genesis empty, which is useful for tests that exercise
-        /// registration or migration paths directly.
+        /// registration paths directly.
         pub default_ising_spec_builder: Option<T::AccountId>,
     }
 
@@ -306,6 +327,15 @@ pub mod pallet {
     #[pallet::storage]
     pub type NextOrderId<T: Config> = StorageValue<_, u64, ValueQuery>;
 
+    /// Closed orders indexed by the block when their retention window ends.
+    #[pallet::storage]
+    pub type OrdersPrunableAt<T: Config> =
+        StorageDoubleMap<_, Twox64Concat, BlockNumberFor<T>, Twox64Concat, u64, (), OptionQuery>;
+
+    /// Earliest retention bucket to inspect, absent when no cleanup is queued.
+    #[pallet::storage]
+    pub type NextPruneBucket<T: Config> = StorageValue<_, BlockNumberFor<T>>;
+
     /// Recovery index for orders that are still considered open by stored
     /// lifecycle state. Expired orders are removed lazily when the pallet next
     /// touches them; runtime APIs filter against the current block so callers
@@ -323,10 +353,13 @@ pub mod pallet {
     pub type OrdersExpiringAt<T: Config> =
         StorageDoubleMap<_, Twox64Concat, BlockNumberFor<T>, Twox64Concat, u64, (), OptionQuery>;
 
-    /// Earliest `OrdersExpiringAt` bucket that `on_initialize` has not yet
-    /// drained. It lags the current block only while a backlog carries over.
+    /// Next bucket visited by the fairness scan, independently of the head.
     #[pallet::storage]
     pub type NextExpiryBucket<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+    /// Oldest expiry bucket not yet drained; advanced with bounded work.
+    #[pallet::storage]
+    pub type OldestExpiryBucket<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
 
     #[pallet::storage]
     pub type OrderSolutions<T: Config> = StorageDoubleMap<
@@ -337,6 +370,15 @@ pub mod pallet {
         T::AccountId,
         JobSolutionOf<T>,
     >;
+
+    /// Answer index (W1-012): for each order, every solver's current canonical
+    /// answer, mapped to that solver. At most one entry per solver, so at most
+    /// `MAX_SOLVERS_PER_OPEN_ORDER` per order; cleared with the order's
+    /// solutions. Makes the duplicate-answer check a single read instead of a
+    /// scan of the (large) solution payloads.
+    #[pallet::storage]
+    pub type OrderAnswers<T: Config> =
+        StorageDoubleMap<_, Blake2_128Concat, u64, Blake2_128Concat, sp_core::H256, T::AccountId>;
 
     /// Immutable destination chain required by a native proposal; no payment activation.
     #[pallet::storage]
@@ -460,6 +502,19 @@ pub mod pallet {
             solver: T::AccountId,
             payee: Option<types::WinnerPayee>,
         },
+        /// The order's reward moved from the proposer into its escrow account.
+        EscrowFunded {
+            order_id: u64,
+            escrow: T::AccountId,
+            amount: BalanceOf<T>,
+        },
+        /// The order closed and its escrow account was emptied: `to_proposer`
+        /// went back to the proposer and the rest to the paid winners.
+        EscrowReleased {
+            order_id: u64,
+            escrow: T::AccountId,
+            to_proposer: BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -500,7 +555,8 @@ pub mod pallet {
         InvalidDiversityConfig,
         /// A solver may replace its accepted payload only with a lower energy.
         SolutionNotImproved,
-        /// Reserved funds are insufficient; retain the order and retry after recovery.
+        /// The order's escrow account does not hold its reward; the order is
+        /// kept and nothing is paid.
         RewardReserveMissing,
         InvalidPayeeChain,
         PayeeRequired,
@@ -524,12 +580,21 @@ pub mod pallet {
         VmStepLimitExceeded,
         /// The transform exceeded the per-execution memory bound.
         VmMemoryLimitExceeded,
+        /// An open order already holds the maximum number of distinct solvers.
+        OrderSolverCapReached,
+        /// The reward is not spendable from the proposer's balance: it is
+        /// unavailable, frozen (for example vesting), or would leave the
+        /// proposer below the existential deposit.
+        RewardNotSpendable,
+        /// Another solver already submitted the same answer for this order
+        /// (identical, globally flipped, or differing only in isolated spins).
+        DuplicateAnswer,
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(<T as Config>::WeightInfo::register_solver())]
+        #[pallet::weight(<T as Config>::WeightInfo::register_solver().saturating_add(weights::solver_deposit_weight::<T>()))]
         pub fn register_solver(
             origin: OriginFor<T>,
             solver_type: types::MinerType,
@@ -539,6 +604,9 @@ pub mod pallet {
                 !Solvers::<T>::contains_key(&who),
                 Error::<T>::SolverAlreadyRegistered
             );
+
+            // Refundable ED deposit makes each registered identity cost funds.
+            T::Currency::reserve(&who, T::Currency::minimum_balance())?;
 
             Solvers::<T>::insert(
                 &who,
@@ -556,7 +624,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(<T as Config>::WeightInfo::deregister_solver())]
+        #[pallet::weight(<T as Config>::WeightInfo::deregister_solver().saturating_add(weights::solver_deposit_weight::<T>()))]
         pub fn deregister_solver(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -564,6 +632,7 @@ pub mod pallet {
                 Error::<T>::SolverNotRegistered
             );
             Solvers::<T>::remove(&who);
+            let _ = T::Currency::unreserve(&who, T::Currency::minimum_balance());
             Self::deposit_event(Event::SolverDeregistered { who });
             Ok(())
         }
@@ -677,7 +746,7 @@ pub mod pallet {
         /// Settle an expired solved order. Any signed account may call; rewards
         /// go only to the selected solvers, with no bounty for the caller.
         #[pallet::call_index(5)]
-        #[pallet::weight(<T as Config>::WeightInfo::claim_reward())]
+        #[pallet::weight(<T as Config>::WeightInfo::claim_reward().saturating_add(weights::solution_pruning_weight::<T>()).saturating_add(weights::schedule_order_pruning_weight::<T>()))]
         pub fn claim_reward(origin: OriginFor<T>, order_id: u64) -> DispatchResult {
             let _caller = ensure_signed(origin)?;
             let mut order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
@@ -701,15 +770,57 @@ pub mod pallet {
                 winners.as_slice(),
             )?;
 
-            let unreserved = T::Currency::unreserve(&order.proposer, order.reward);
-            ensure!(unreserved.is_zero(), Error::<T>::RewardReserveMissing);
-
-            for (winner, payout_u128, _) in &payouts {
-                let payout: BalanceOf<T> = (*payout_u128).saturated_into();
-                if payout.is_zero() {
-                    continue;
+            let escrow = Self::escrow_account(order_id);
+            ensure!(
+                T::Currency::free_balance(&escrow) >= order.reward,
+                Error::<T>::RewardReserveMissing
+            );
+            // Do not let a reaped recipient with a sub-ED share revert every
+            // other winner's payment: sub-ED shares are skipped and return to
+            // the proposer with the rest of the remainder (or, when the
+            // proposer cannot receive it, go to rank 0; see below).
+            let minimum = T::Currency::minimum_balance();
+            let mut paid: Vec<(T::AccountId, BalanceOf<T>)> = payouts
+                .iter()
+                .map(|(winner, payout, _)| (winner.clone(), (*payout).saturated_into()))
+                .filter(|(_, payout): &(T::AccountId, BalanceOf<T>)| *payout >= minimum)
+                .collect();
+            let paid_total = paid
+                .iter()
+                .fold(BalanceOf::<T>::zero(), |total, (_, payout)| {
+                    total.saturating_add(*payout)
+                });
+            let remainder = order.reward.saturating_sub(paid_total);
+            // The remainder goes back first. While a winner share is still due
+            // the escrow keeps at least that share (every paid share is >= ED),
+            // so KeepAlive holds; with nothing to pay it is a full release.
+            // A proposer who reaped their own account cannot receive a sub-ED
+            // remainder. Then it is added to rank 0's payout instead, so nothing
+            // is burned and no winner's payment is reverted. Rank 0 holds the
+            // largest share, so it is paid (and first in `paid`) whenever any
+            // winner is; with no winner paid the remainder is the whole reward
+            // (>= MinReward >= ED), which the proposer can always receive.
+            let mut to_proposer = BalanceOf::<T>::zero();
+            if !remainder.is_zero() {
+                let proposer_can_receive =
+                    remainder >= minimum || !T::Currency::total_balance(&order.proposer).is_zero();
+                if proposer_can_receive {
+                    let requirement = if paid.is_empty() {
+                        AllowDeath
+                    } else {
+                        KeepAlive
+                    };
+                    T::Currency::transfer(&escrow, &order.proposer, remainder, requirement)?;
+                    to_proposer = remainder;
+                } else if let Some((_, rank_zero)) = paid.first_mut() {
+                    *rank_zero = rank_zero.saturating_add(remainder);
                 }
-                T::Currency::transfer(&order.proposer, winner, payout, AllowDeath)?;
+            }
+
+            for (winner, payout) in &paid {
+                let payout = *payout;
+                // The last payout leaves the escrow at zero and reaps it.
+                T::Currency::transfer(&escrow, winner, payout, AllowDeath)?;
                 Solvers::<T>::mutate(winner, |maybe_solver| {
                     if let Some(solver) = maybe_solver {
                         solver.rewards_earned = solver.rewards_earned.saturating_add(payout);
@@ -722,10 +833,18 @@ pub mod pallet {
                 });
             }
 
+            Self::deposit_event(Event::EscrowReleased {
+                order_id,
+                escrow,
+                to_proposer,
+            });
+
             order.status = types::OrderStatus::Closed;
             JobOrders::<T>::insert(order_id, &order);
             OpenOrders::<T>::remove(order_id);
+            Self::prune_solutions(order_id);
             Self::release_proposer_slot(&order.proposer, order_id);
+            Self::schedule_order_pruning(order_id);
             JobSpecs::<T>::mutate(order.spec_id, |maybe_spec| {
                 if let Some(spec) = maybe_spec {
                     spec.successful_orders = spec.successful_orders.saturating_add(1);
@@ -740,7 +859,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(6)]
-        #[pallet::weight(<T as Config>::WeightInfo::reclaim_order())]
+        #[pallet::weight(<T as Config>::WeightInfo::reclaim_order().saturating_add(weights::solution_pruning_weight::<T>()).saturating_add(weights::schedule_order_pruning_weight::<T>()))]
         pub fn reclaim_order(origin: OriginFor<T>, order_id: u64) -> DispatchResult {
             let caller = ensure_signed(origin)?;
             let mut order = JobOrders::<T>::get(order_id).ok_or(Error::<T>::OrderNotFound)?;
@@ -755,13 +874,25 @@ pub mod pallet {
             );
             ensure!(order.solution_count == 0, Error::<T>::NoSolutionsAccepted);
 
-            let unreserved = T::Currency::unreserve(&caller, order.reward);
-            ensure!(unreserved.is_zero(), Error::<T>::RewardReserveMissing);
+            let escrow = Self::escrow_account(order_id);
+            ensure!(
+                T::Currency::free_balance(&escrow) >= order.reward,
+                Error::<T>::RewardReserveMissing
+            );
+            // The whole reward (>= MinReward >= ED) goes back and reaps the escrow.
+            T::Currency::transfer(&escrow, &caller, order.reward, AllowDeath)?;
+            Self::deposit_event(Event::EscrowReleased {
+                order_id,
+                escrow,
+                to_proposer: order.reward,
+            });
 
             order.status = types::OrderStatus::Closed;
             JobOrders::<T>::insert(order_id, &order);
             OpenOrders::<T>::remove(order_id);
+            Self::prune_solutions(order_id);
             Self::release_proposer_slot(&order.proposer, order_id);
+            Self::schedule_order_pruning(order_id);
 
             Self::deposit_event(Event::RewardReclaimed {
                 order_id,
@@ -849,126 +980,72 @@ pub mod pallet {
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        /// v5 (W1-012) adds `answer` to `JobSolution` and `RankedSolver` with no
+        /// migration (owner O-B2). That is sound only on a chain without orders:
+        /// with orders, their stored solutions and rankings would stop decoding.
+        /// Such a chain is left untouched and a warning is logged.
+        fn on_runtime_upgrade() -> Weight {
+            let on_chain = StorageVersion::get::<Pallet<T>>();
+            if on_chain >= STORAGE_VERSION {
+                return T::DbWeight::get().reads(1);
+            }
+            if JobOrders::<T>::iter_keys().next().is_some() {
+                log::warn!(
+                    target: "runtime::quantum-compute-mempool",
+                    "storage version {on_chain:?} < 5 with existing orders: not upgrading; \
+                     the JobSolution/RankedSolver layout changed without a migration, and the \
+                     OrderAnswers index starts empty, so orders open before the upgrade detect \
+                     duplicates only among answers submitted after it (W1-012); and orders \
+                     open before the per-order escrow hold their reward as a reserve on the \
+                     proposer, which nothing releases: claim_reward and reclaim_order both \
+                     find no escrow (RewardReserveMissing) and the reserve stays stranded \
+                     (W1-006)"
+                );
+                return T::DbWeight::get().reads(2);
+            }
+            STORAGE_VERSION.put::<Pallet<T>>();
+            T::DbWeight::get().reads_writes(2, 1)
+        }
+
         fn integrity_test() {
             weights::check_claim_reward_weight::<T>();
+            assert!(
+                T::OrderRetentionBlocks::get() >= T::ResultTtlBlocks::get(),
+                "order retention must cover the poll-result TTL"
+            );
+            assert!(
+                !T::OrderRetentionBlocks::get().is_zero(),
+                "order retention must be positive"
+            );
+            // W1-006: propose_job's KeepAlive transfer of `reward >= MinReward`
+            // is what creates the order's escrow account, and settlement relies
+            // on a full-reward release to the proposer being receivable.
+            assert!(
+                T::MinReward::get() >= T::Currency::minimum_balance(),
+                "MinReward must be at least the existential deposit"
+            );
         }
 
         /// Finalise the orders whose effective expiry is at or before `now`.
         ///
         /// Work is bounded by `MAX_FINALISED_ORDERS_PER_BLOCK`. Overflow
-        /// stays in its bucket and carries over to the next block.
+        /// shares capacity with later due buckets while the head progresses.
         fn on_initialize(now: BlockNumberFor<T>) -> Weight {
             let (finalised, buckets_visited) = Self::finalise_expired_orders(now);
+            let (pruned, prune_buckets) = Self::prune_closed_orders(now);
             <T as Config>::WeightInfo::finalise_expired_orders(finalised)
-                .saturating_add(T::DbWeight::get().reads(buckets_visited))
-        }
-
-        /// Cumulative migration to the in-code `STORAGE_VERSION`.
-        ///
-        /// - on-chain `< 2`: the v0.2 wipe. Clear the pallet prefix and reseed
-        ///   the canonical default plain Ising spec exactly as genesis would.
-        ///   The reseed is best-effort: a failure emits a defensive log and the
-        ///   version still moves so this never retries every block; operators
-        ///   can backfill via root `register_job_spec`.
-        /// - on-chain `< 3`: index every open order by its effective expiry so
-        ///   `on_initialize` finalises it. Orders already past expiry are
-        ///   finalised from the upgrade block onwards, eight per block, because
-        ///   migrations run before `System::initialize` so `now + 1` is the
-        ///   upgrade block.
-        /// - on-chain `3`: bump the schema marker for sparse payee maps only.
-        ///   Runtime 119 is a fresh-genesis reset; no payees are imported/backfilled.
-        fn on_runtime_upgrade() -> Weight {
-            use frame_support::{traits::PalletInfoAccess, StorageHasher};
-
-            let on_chain = Pallet::<T>::on_chain_storage_version();
-            if on_chain >= STORAGE_VERSION {
-                return T::DbWeight::get().reads(1);
-            }
-
-            let mut weight = T::DbWeight::get().reads(1);
-
-            if on_chain < 2 {
-                let pallet_prefix = frame_support::Twox128::hash(
-                    <Pallet<T> as PalletInfoAccess>::name().as_bytes(),
-                );
-                let cleared =
-                    frame_support::storage::unhashed::clear_prefix(&pallet_prefix, None, None)
-                        .backend;
-
-                if let Err(err) =
-                    Self::insert_default_ising_spec(T::DefaultJobSpecBuilder::get(), false)
-                {
-                    frame_support::defensive!(
-                        "on_runtime_upgrade: failed to reseed default Ising spec",
-                        err
-                    );
-                }
-                // 1 write per cleared key + reseed (~2 writes).
-                weight = weight.saturating_add(
-                    T::DbWeight::get().writes(u64::from(cleared).saturating_add(2)),
-                );
-            }
-
-            // v2 -> v3. After a wipe there are no orders, so this is cheap.
-            if on_chain < 3 {
-                weight = weight.saturating_add(Self::index_open_orders_for_expiry());
-            }
-
-            STORAGE_VERSION.put::<Pallet<T>>();
-            weight.saturating_add(T::DbWeight::get().writes(1))
-        }
-
-        #[cfg(feature = "try-runtime")]
-        fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
-            Ok(Pallet::<T>::on_chain_storage_version().encode())
-        }
-
-        #[cfg(feature = "try-runtime")]
-        fn post_upgrade(state: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-            let pre_version = StorageVersion::decode(&mut state.as_slice())
-                .map_err(|_| sp_runtime::TryRuntimeError::Other("bad pre_upgrade state"))?;
-            ensure!(
-                Pallet::<T>::on_chain_storage_version() >= STORAGE_VERSION,
-                sp_runtime::TryRuntimeError::Other("storage version not bumped"),
-            );
-            let spec_id = T::DefaultIsingSpecId::get();
-            let spec = JobSpecs::<T>::get(spec_id).ok_or(sp_runtime::TryRuntimeError::Other(
-                "default Ising spec missing after network upgrade",
-            ))?;
-            if pre_version < StorageVersion::new(2) {
-                ensure!(
-                    spec.builder == T::DefaultJobSpecBuilder::get(),
-                    sp_runtime::TryRuntimeError::Other("default Ising spec builder mismatch"),
-                );
-                ensure!(
-                    NextOrderId::<T>::get() == 0,
-                    sp_runtime::TryRuntimeError::Other("network upgrade must leave orders wiped"),
-                );
-            }
-            // Only the v2 -> v3 indexing guarantees this bucket. Afterwards a
-            // backlog order may legitimately sit in an earlier bucket.
-            if pre_version < StorageVersion::new(3) {
-                for order_id in OpenOrders::<T>::iter_keys() {
-                    let Some(order) = JobOrders::<T>::get(order_id) else {
-                        continue;
-                    };
-                    if order.status != types::OrderStatus::Opened {
-                        continue;
-                    }
-                    let bucket = Self::expiry_bucket(lifecycle::effective_expiry(
-                        order.created_at,
-                        order.first_solution_at,
-                        &order.timing,
-                    ));
-                    ensure!(
-                        OrdersExpiringAt::<T>::contains_key(bucket, order_id),
-                        sp_runtime::TryRuntimeError::Other(
-                            "open order missing from its expiry bucket"
-                        ),
-                    );
-                }
-            }
-            Ok(())
+                // Extra cursor plus the bounded look-ahead key on every visit.
+                .saturating_add(T::DbWeight::get().reads_writes(1 + 2 * buckets_visited, 1))
+                .saturating_add(Weight::from_parts(
+                    50_000_000,
+                    5_000 + 5_000 * buckets_visited,
+                ))
+                .saturating_add(
+                    weights::solution_pruning_weight::<T>().saturating_mul(u64::from(finalised)),
+                )
+                .saturating_add(<T as Config>::WeightInfo::prune_closed_orders(pruned).max(
+                    weights::closed_order_pruning_weight::<T>(pruned, prune_buckets),
+                ))
         }
     }
 
@@ -1015,10 +1092,17 @@ pub mod pallet {
                 return Vec::new();
             }
 
-            let now = frame_system::Pallet::<T>::block_number();
             let mut ids: Vec<u64> = OpenOrders::<T>::iter_keys()
                 .filter(|order_id| start_after.map(|cursor| *order_id > cursor).unwrap_or(true))
+                .collect();
+            ids.sort_unstable();
+            let now = frame_system::Pallet::<T>::block_number();
+            // Key enumeration/sorting remain O(N)/O(N log N). Decode only until
+            // the requested live page is filled; stale keys may add reads.
+            ids.into_iter()
                 .filter(|order_id| {
+                    #[cfg(test)]
+                    crate::OPEN_ORDER_DECODES.with(|count| count.set(count.get() + 1));
                     let Some(order) = JobOrders::<T>::get(order_id) else {
                         return false;
                     };
@@ -1030,16 +1114,13 @@ pub mod pallet {
                             &order.timing,
                         )
                 })
-                .collect();
-
-            ids.sort_unstable();
-            ids.truncate(limit);
-            ids
+                .take(limit)
+                .collect()
         }
 
         /// Derive the storage key hash for a job spec tuple.
         ///
-        /// All spec registration paths use this helper so genesis, migration,
+        /// All spec registration paths use this helper so genesis
         /// and the root extrinsic agree on `spec_id` derivation.
         fn job_spec_id(
             name: &BoundedVec<u8, ConstU32<128>>,
@@ -1058,7 +1139,7 @@ pub mod pallet {
         /// Insert the canonical default plain Ising spec.
         ///
         /// `builder` is stored as attribution on the resulting `JobSpec`.
-        /// `emit_event` is `false` for genesis/migration and `true` only when
+        /// `emit_event` is `false` for genesis and `true` only when
         /// this helper is reused by an extrinsic path.
         fn insert_default_ising_spec(
             builder: T::AccountId,
@@ -1197,9 +1278,28 @@ pub mod pallet {
                 .try_push(NextOrderId::<T>::get())
                 .map_err(|_| Error::<T>::OrderLimitReached)?;
 
-            T::Currency::reserve(&proposer, reward)?;
-
             let order_id = NextOrderId::<T>::get();
+            // W1-006: move the reward into the order's own escrow account now.
+            // The transfer enforces the SDK's spendability rule (total after
+            // the transfer must still cover any freeze) and keeps the proposer
+            // alive; afterwards nothing the proposer does can shrink or block
+            // the reward, because the escrow account has no locks or holds.
+            let escrow = Self::escrow_account(order_id);
+            T::Currency::transfer(&proposer, &escrow, reward, KeepAlive).map_err(|error| {
+                match error {
+                    DispatchError::Token(
+                        sp_runtime::TokenError::FundsUnavailable
+                        | sp_runtime::TokenError::Frozen
+                        | sp_runtime::TokenError::NotExpendable,
+                    ) => Error::<T>::RewardNotSpendable.into(),
+                    other => other,
+                }
+            })?;
+            Self::deposit_event(Event::EscrowFunded {
+                order_id,
+                escrow,
+                amount: reward,
+            });
             NextOrderId::<T>::put(order_id.saturating_add(1));
 
             let created_at = frame_system::Pallet::<T>::block_number();
@@ -1367,34 +1467,62 @@ pub mod pallet {
             );
 
             let mut valid_solutions: Vec<Vec<i8>> = Vec::new();
-            let mut best_energy = i64::MAX;
-            let mut best_index = 0;
+            let mut valid_energies: Vec<i64> = Vec::new();
 
             for solution in &transformed_solutions {
-                let energy = energy_of_solution_indexed(
-                    solution.as_slice(),
-                    h_values,
-                    edges,
-                    j_values,
-                    &topology,
-                )
-                .map_err(Self::map_validation_error)?;
+                let energy =
+                    energy_of_solution_indexed(solution.as_slice(), h_values, j_values, &topology)
+                        .map_err(Self::map_validation_error)?;
                 if let Some(max_energy) = order.ising_params.max_energy_milli {
                     if energy > max_energy {
                         continue;
                     }
                 }
 
-                if energy < best_energy {
-                    best_energy = energy;
-                    best_index = valid_solutions.len();
-                }
                 valid_solutions.push(solution.as_slice().to_vec());
+                valid_energies.push(energy);
             }
 
             ensure!(!valid_solutions.is_empty(), Error::<T>::InsufficientEnergy);
 
+            // W1-004: only distinct answers count. Rows with the same canonical
+            // form (W1-012) are one answer: identical, global spin flips (owner
+            // O-B3, regardless of energy), or differing only in isolated spins
+            // -- no field and no non-zero coupling, so no effect on the energy
+            // (owner decision 2026-11-22). Each class keeps its lowest-energy
+            // member. Everything below -- best answer, solution count,
+            // selection and diversity -- works on this distinct set.
+            // Isolation is syntactic: a spin with no field whose only couplings
+            // are a self-loop or duplicate edges that cancel stays non-isolated
+            // (owner, 2026-11-23).
+            let canonicalizer = AnswerCanonicalizer::new(h_values, j_values, &topology)
+                .map_err(Self::map_validation_error)?;
+            let distinct = distinct_solutions(&valid_solutions, &valid_energies, &canonicalizer)
+                .map_err(Self::map_validation_error)?;
+            let valid_energies: Vec<i64> = distinct
+                .iter()
+                .map(|&index| valid_energies[index])
+                .collect();
+            let valid_solutions: Vec<Vec<i8>> = distinct
+                .into_iter()
+                .map(|index| core::mem::take(&mut valid_solutions[index]))
+                .collect();
+            let mut best_energy = i64::MAX;
+            let mut best_index = 0;
+            for (index, &energy) in valid_energies.iter().enumerate() {
+                if energy < best_energy {
+                    best_energy = energy;
+                    best_index = index;
+                }
+            }
+
             let previous = OrderSolutions::<T>::get(order_id, &solver);
+            // solution_count increments only on the first accepted submission
+            // by an account. Improvements reuse its existing slot and payload.
+            ensure!(
+                previous.is_some() || order.solution_count < types::MAX_SOLVERS_PER_OPEN_ORDER,
+                Error::<T>::OrderSolverCapReached
+            );
             ensure!(
                 previous
                     .as_ref()
@@ -1429,6 +1557,12 @@ pub mod pallet {
                 );
             }
 
+            // Diversity is measured on the raw selected rows, so spins that
+            // cannot change the energy (isolated ones, and those with no field
+            // whose only couplings are a self-loop or duplicate edges that
+            // cancel, which the canonicaliser does not treat as isolated) still
+            // count. Both accepted by the owner on
+            // 2026-11-23 (dec_20261123_074855_b6618ed7).
             let diversity_milli =
                 calculate_diversity(&selected_solutions).map_err(Self::map_validation_error)?;
             if let Some(min_diversity) = order.ising_params.min_diversity_milli {
@@ -1448,7 +1582,30 @@ pub mod pallet {
                 .try_into()
                 .expect("selected subset cannot exceed MaxSolutions");
 
+            // W1-012: one place per distinct answer. The canonical answer of
+            // the transformed, scored best row must not belong to another
+            // solver on this order -- ranked or not -- checked before anything
+            // is written, so a duplicate never takes a slot. One read of the
+            // answer index. The same solver resubmitting the same answer falls
+            // through to the must-improve rule above.
+            // The canonicalizer built for the dedupe above: same h, j and
+            // topology, so the same bytes as canonical_answer_row, without
+            // rebuilding the isolation mask.
+            let canonical = canonicalizer
+                .canonical(valid_solutions[best_index].as_slice())
+                .map_err(Self::map_validation_error)?;
+            let answer = sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()));
+            ensure!(
+                OrderAnswers::<T>::get(order_id, answer).is_none_or(|owner| owner == solver),
+                Error::<T>::DuplicateAnswer
+            );
+
             let is_new_solver = previous.is_none();
+            // Keep exactly one index entry per solver: its current answer.
+            if let Some(previous) = previous.as_ref() {
+                OrderAnswers::<T>::remove(order_id, previous.answer);
+            }
+            OrderAnswers::<T>::insert(order_id, answer, &solver);
             OrderSolutions::<T>::insert(
                 order_id,
                 &solver,
@@ -1460,6 +1617,7 @@ pub mod pallet {
                     diversity_milli,
                     num_valid: selected_solutions.len() as u32,
                     submitted_at: now,
+                    answer,
                 },
             );
 
@@ -1495,7 +1653,7 @@ pub mod pallet {
                 });
             }
 
-            Self::update_ranking(order_id, &order.resolution, &solver, best_energy)?;
+            Self::update_ranking(order_id, &order.resolution, &solver, best_energy, answer)?;
             if OrderPayees::<T>::get(order_id, &solver) != payee {
                 match payee {
                     Some(destination) => OrderPayees::<T>::insert(order_id, &solver, destination),
@@ -1606,81 +1764,78 @@ pub mod pallet {
             }
         }
 
-        /// Schedule every open order for finalisation and point the cursor at
-        /// the next block. Used once by the v2 -> v3 migration.
-        /// Since `frame_executive` runs migrations before `System::initialize`,
-        /// the `now + 1` cursor is the upgrade block itself and overdue orders
-        /// can finalise in that same block.
-        ///
-        /// Weight counts the initial block-number read, each `OpenOrders` key and
-        /// `JobOrders` value read, and the block-number read in each `schedule_expiry`.
-        /// Writes cover each expiry entry and the `NextExpiryBucket` cursor.
-        fn index_open_orders_for_expiry() -> Weight {
-            let now = frame_system::Pallet::<T>::block_number();
-            let mut reads: u64 = 1;
-            let mut writes: u64 = 1;
-
-            for order_id in OpenOrders::<T>::iter_keys() {
-                reads = reads.saturating_add(2);
-                let Some(order) = JobOrders::<T>::get(order_id) else {
-                    continue;
-                };
-                if order.status != types::OrderStatus::Opened {
-                    continue;
-                }
-                let expiry = lifecycle::effective_expiry(
-                    order.created_at,
-                    order.first_solution_at,
-                    &order.timing,
-                );
-                Self::schedule_expiry(order_id, expiry);
-                reads = reads.saturating_add(1);
-                writes = writes.saturating_add(1);
-            }
-
-            NextExpiryBucket::<T>::put(now.saturating_add(One::one()));
-            T::DbWeight::get().reads_writes(reads, writes)
-        }
-
-        /// Drain expiry buckets at or before `now`, at most
-        /// `MAX_FINALISED_ORDERS_PER_BLOCK` orders and as many bucket reads
-        /// per call.
-        ///
-        /// Each loop iteration either drains one bucket and advances, or
-        /// stops on a bucket that may still hold entries so the next block
-        /// resumes there. The bucket budget bounds the loop when the cursor
-        /// lags behind `now` across empty buckets. Returns the number of
-        /// orders finalised and the number of buckets visited.
+        /// Drain at most eight orders/bucket visits. The head gets its share
+        /// first, then the saved scan serves later due buckets. If the scan is
+        /// caught up, unused capacity returns to the head. Only two cursors are
+        /// stored; processed keys are removed, so no per-bucket list is needed.
         fn finalise_expired_orders(now: BlockNumberFor<T>) -> (u32, u64) {
-            let mut order_budget = types::MAX_FINALISED_ORDERS_PER_BLOCK;
-            let mut bucket_budget = types::MAX_FINALISED_ORDERS_PER_BLOCK;
-            let mut bucket = NextExpiryBucket::<T>::get();
-            let mut finalised: u32 = 0;
-            let mut buckets_visited: u64 = 0;
-
-            while bucket <= now && order_budget > 0 && bucket_budget > 0 {
-                let order_ids: Vec<u64> = OrdersExpiringAt::<T>::iter_key_prefix(bucket)
-                    .take(order_budget as usize)
-                    .collect();
-                let taken = order_ids.len() as u32;
-                for order_id in order_ids {
-                    OrdersExpiringAt::<T>::remove(bucket, order_id);
-                    Self::finalise_order(order_id);
-                }
-                finalised = finalised.saturating_add(taken);
-                buckets_visited = buckets_visited.saturating_add(1);
-
-                if taken == order_budget {
-                    // The bucket may hold more entries. Resume here next block.
+            let mut remaining = types::MAX_FINALISED_ORDERS_PER_BLOCK;
+            let mut visits = types::MAX_FINALISED_ORDERS_PER_BLOCK;
+            let mut head_share = types::EXPIRY_BUCKET_SHARE;
+            let mut head = OldestExpiryBucket::<T>::get();
+            let mut scan = NextExpiryBucket::<T>::get();
+            let mut overflow = false;
+            while head <= now && head_share > 0 && visits > 0 {
+                let (taken, drained) = Self::drain_expiry_bucket(head, head_share);
+                remaining -= taken;
+                head_share -= taken;
+                visits -= 1;
+                if !drained {
+                    overflow = true;
                     break;
                 }
-                order_budget = order_budget.saturating_sub(taken);
-                bucket_budget = bucket_budget.saturating_sub(1);
-                bucket = bucket.saturating_add(One::one());
+                head = head.saturating_add(One::one());
             }
+            if overflow {
+                let first_later = head.saturating_add(One::one());
+                scan = if scan > now {
+                    first_later
+                } else {
+                    scan.max(first_later)
+                };
+            } else {
+                // With no overflowing head, preserve ordinary FIFO ordering.
+                scan = head;
+            }
+            while scan <= now && remaining > 0 && visits > 0 {
+                let (taken, drained) =
+                    Self::drain_expiry_bucket(scan, remaining.min(types::EXPIRY_BUCKET_SHARE));
+                remaining -= taken;
+                visits -= 1;
+                if scan == head && drained {
+                    head = head.saturating_add(One::one());
+                }
+                scan = scan.saturating_add(One::one());
+            }
+            if overflow && scan > now && remaining > 0 && visits > 0 {
+                let (taken, drained) = Self::drain_expiry_bucket(head, remaining);
+                remaining -= taken;
+                visits -= 1;
+                if drained {
+                    head = head.saturating_add(One::one());
+                }
+            }
+            OldestExpiryBucket::<T>::put(head);
+            NextExpiryBucket::<T>::put(scan);
+            (
+                types::MAX_FINALISED_ORDERS_PER_BLOCK - remaining,
+                u64::from(types::MAX_FINALISED_ORDERS_PER_BLOCK - visits),
+            )
+        }
 
-            NextExpiryBucket::<T>::put(bucket);
-            (finalised, buckets_visited)
+        fn drain_expiry_bucket(bucket: BlockNumberFor<T>, limit: u32) -> (u32, bool) {
+            // One extra key distinguishes a drained bucket from a full share.
+            let mut ids: Vec<u64> = OrdersExpiringAt::<T>::iter_key_prefix(bucket)
+                .take(limit.saturating_add(1) as usize)
+                .collect();
+            let drained = ids.len() <= limit as usize;
+            ids.truncate(limit as usize);
+            let taken = ids.len() as u32;
+            for order_id in ids {
+                OrdersExpiringAt::<T>::remove(bucket, order_id);
+                Self::finalise_order(order_id);
+            }
+            (taken, drained)
         }
 
         /// Mark an open order expired at its effective expiry and announce the
@@ -1716,6 +1871,86 @@ pub mod pallet {
                     frame_support::defensive!("finalise_order: payouts unavailable", err);
                 }
             }
+            Self::prune_solutions(order_id);
+        }
+
+        fn schedule_order_pruning(order_id: u64) {
+            let when = frame_system::Pallet::<T>::block_number()
+                .saturating_add(T::OrderRetentionBlocks::get());
+            OrdersPrunableAt::<T>::insert(when, order_id, ());
+            NextPruneBucket::<T>::mutate(|cursor| {
+                *cursor = Some(cursor.map_or(when, |current| current.min(when)));
+            });
+        }
+
+        /// Retain closed records for at least the configured window. A bounded
+        /// backlog can delay deletion further; unpaid expired orders are never
+        /// queued. Cleanup also removes all sparse auxiliary per-order state.
+        pub(crate) fn prune_closed_orders(now: BlockNumberFor<T>) -> (u32, u64) {
+            let Some(mut bucket) = NextPruneBucket::<T>::get() else {
+                return (0, 0);
+            };
+            if bucket > now {
+                return (0, 0);
+            }
+            let mut remaining = types::MAX_PRUNED_ORDERS_PER_BLOCK;
+            let mut visits = 0u64;
+            while bucket <= now
+                && remaining > 0
+                && visits < u64::from(types::MAX_PRUNED_ORDERS_PER_BLOCK)
+            {
+                let ids: Vec<_> = OrdersPrunableAt::<T>::iter_key_prefix(bucket)
+                    .take(remaining as usize)
+                    .collect();
+                let taken = ids.len() as u32;
+                for order_id in ids {
+                    OrdersPrunableAt::<T>::remove(bucket, order_id);
+                    // Fail closed if an inconsistent queue entry names an unpaid order.
+                    if JobOrders::<T>::get(order_id)
+                        .is_some_and(|order| order.status == types::OrderStatus::Closed)
+                    {
+                        JobOrders::<T>::remove(order_id);
+                        Self::prune_solutions(order_id);
+                        let _ = OrderPayees::<T>::clear_prefix(
+                            order_id,
+                            types::MAX_SOLVERS_PER_OPEN_ORDER,
+                            None,
+                        );
+                        OrderPayeeRequirements::<T>::remove(order_id);
+                        OrderFrontRunner::<T>::remove(order_id);
+                        OrderTopSolvers::<T>::remove(order_id);
+                        OrderResults::<T>::remove(order_id);
+                        OpenOrders::<T>::remove(order_id);
+                    }
+                }
+                visits += 1;
+                let exhausted = taken == remaining;
+                remaining -= taken;
+                if exhausted {
+                    break;
+                }
+                bucket = bucket.saturating_add(One::one());
+            }
+            if OrdersPrunableAt::<T>::iter_keys().next().is_none() {
+                NextPruneBucket::<T>::kill();
+            } else {
+                NextPruneBucket::<T>::put(bucket);
+            }
+            (types::MAX_PRUNED_ORDERS_PER_BLOCK - remaining, visits)
+        }
+
+        /// Admission caps this prefix at 32 entries, including replacements.
+        /// Expiry freezes further submissions; payouts use the retained ranking.
+        fn prune_solutions(order_id: u64) {
+            let _ = OrderSolutions::<T>::clear_prefix(
+                order_id,
+                types::MAX_SOLVERS_PER_OPEN_ORDER,
+                None,
+            );
+            // The answer index holds at most one entry per solver, so the same
+            // bound clears it in the same step (W1-012).
+            let _ =
+                OrderAnswers::<T>::clear_prefix(order_id, types::MAX_SOLVERS_PER_OPEN_ORDER, None);
         }
 
         fn update_ranking(
@@ -1723,6 +1958,7 @@ pub mod pallet {
             resolution: &types::RewardResolution,
             solver: &T::AccountId,
             best_energy: i64,
+            answer: sp_core::H256,
         ) -> Result<(), DispatchError> {
             match resolution {
                 types::RewardResolution::SingleBest => {
@@ -1756,6 +1992,7 @@ pub mod pallet {
                         types::RankedSolver {
                             solver: solver.clone(),
                             energy_milli: best_energy,
+                            answer,
                         },
                         *n as usize,
                     );
@@ -1779,6 +2016,12 @@ pub mod pallet {
                 }
             }
             Ok(())
+        }
+
+        /// The account holding order `order_id`'s reward from proposal until the
+        /// order closes (W1-006). One per order, derived from `EscrowPalletId`.
+        pub fn escrow_account(order_id: u64) -> T::AccountId {
+            T::EscrowPalletId::get().into_sub_account_truncating(order_id)
         }
 
         fn compute_payouts(

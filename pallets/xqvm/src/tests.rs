@@ -97,6 +97,65 @@ fn store_invalid_bytecode_fails() {
     });
 }
 
+// W1-003a: the stored bytes must be the program's own canonical encoding.
+// `Program::decode` validates the CRC and length but ignores the header's
+// slot bytes (5 = input_slots, 6 = output_slots) -- it recomputes them -- so a
+// program whose header slot bytes are tampered still decodes and verifies, and
+// on the base (no canonical check) would be stored under a different hash.
+#[test]
+fn store_rejects_non_canonical_header_slot_bytes() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let canonical = build_program(|b| {
+            b.emit_halt();
+        });
+        assert_eq!(canonical.len(), XQBC_HEADER_LEN + 1);
+        // Control: the canonical form stores.
+        assert_ok!(Xqvm::store_program(
+            RuntimeOrigin::signed(1),
+            bounded(canonical.clone())
+        ));
+
+        for index in [5usize, 6] {
+            let mut tampered = canonical.clone();
+            tampered[index] ^= 0xFF;
+            assert_ne!(tampered, canonical);
+            // Still decodes to the same program: it is the canonical check,
+            // not decode, that rejects it (fail-on-base + mutation control --
+            // remove the check and this store succeeds).
+            assert!(Program::decode(&tampered).is_ok());
+            assert_noop!(
+                Xqvm::store_program(RuntimeOrigin::signed(2), bounded(tampered)),
+                Error::<Test>::NonCanonicalProgram
+            );
+        }
+    });
+}
+
+// A program whose header slot bytes are the canonical (recomputed) values --
+// here non-zero, from a real INPUT/OUTPUT -- is accepted: the check admits the
+// canonical form, it does not merely reject non-zero slot bytes.
+#[test]
+fn store_accepts_canonical_non_zero_slot_bytes() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let canonical = build_program(|b| {
+            b.emit_push(0)
+                .emit_input(Register(0))
+                .emit_push(0)
+                .emit_output(Register(0))
+                .emit_halt();
+        });
+        // The canonical header carries the recomputed non-zero slot counts.
+        assert_eq!(canonical[5], 1, "input_slots");
+        assert_eq!(canonical[6], 1, "output_slots");
+        assert_ok!(Xqvm::store_program(
+            RuntimeOrigin::signed(1),
+            bounded(canonical)
+        ));
+    });
+}
+
 // ── execute ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -306,13 +365,13 @@ fn execute_too_many_output_slots() {
             bounded(bytecode),
         ));
 
-        // MaxOutputSlots in mock is 32
+        // One past the mock's MaxOutputSlots.
         assert_noop!(
             Xqvm::execute(
                 RuntimeOrigin::signed(1),
                 hash,
                 BoundedVec::default(),
-                33,
+                MaxOutputSlots::get() + 1,
                 1_000,
             ),
             Error::<Test>::TooManyOutputSlots
@@ -390,6 +449,77 @@ fn store_rejects_a_jump_to_a_missing_target() {
             Xqvm::store_program(RuntimeOrigin::signed(1), bounded(bytecode)),
             Error::<Test>::VerifierUndefinedJumpTarget
         );
+    });
+}
+
+#[test]
+fn store_rejects_a_jump_across_a_loop_boundary() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+
+        // W1-011: a back-edge from inside a RANGE body to a TARGET before the
+        // opener -- the shape that re-entered a loop without its NEXT and
+        // piled up a loop frame per pass. Stack-neutral, so only the
+        // jump-span phase of xqvm 0.6.0 rejects it.
+        //   TARGET; PUSH1 0; PUSH1 1; RANGE; PUSH1 1; JUMPI1 0; NEXT; HALT
+        let bytecode = raw_program(vec![
+            0x00, 0x11, 0x00, 0x11, 0x01, 0x08, 0x11, 0x01, 0x02, 0x00, 0x07, HALT,
+        ]);
+
+        assert_noop!(
+            Xqvm::store_program(RuntimeOrigin::signed(1), bounded(bytecode)),
+            Error::<Test>::VerifierJumpAcrossLoopBoundary
+        );
+    });
+}
+
+/// `execute` does not re-verify: it decodes whatever `Programs` holds and
+/// runs it. In pallet-xqvm the jump-span check (W1-011) is enforced only at
+/// `store_program` (the mempool re-runs the verifier when it registers a job
+/// spec), so a program stored before the xqvm 0.6.0 verifier -- simulated
+/// here by writing `Programs` directly -- still piles up loop frames past
+/// `MaxLoopDepth`. The runtime's VM memory pins (`VM_FIXED_RUN_MEASURED`,
+/// `VM_SIGMA_ORDERS_PER_L`) and its "at most `MaxLoopDepth` frames" claims
+/// hold only on a chain whose every stored program passes the 0.6.0
+/// verifier; this test is what those docs point to. If `execute` ever
+/// re-verifies, this test fails and the precondition can be dropped.
+#[test]
+fn execute_does_not_re_verify_a_stored_program() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+
+        // A counted back-edge to above the RANGE opener: 1,000 passes, each
+        // opening a frame without its NEXT, then one NEXT and HALT. 1,000
+        // live frames against MaxLoopDepth 32.
+        let bytecode = build_program(|b| {
+            b.emit_push(1000).emit_stow(Register(5));
+            let again = b.label();
+            b.place(again).unwrap();
+            b.emit_push(0).emit_push(1).emit_range();
+            b.emit_load(Register(5)).emit_dec().emit_stow(Register(5));
+            b.emit_load(Register(5)).emit_jump_if(again);
+            b.emit_next().emit_halt();
+        });
+        assert_noop!(
+            Xqvm::store_program(RuntimeOrigin::signed(1), bounded(bytecode.clone())),
+            Error::<Test>::VerifierJumpAcrossLoopBoundary
+        );
+
+        let hash = program_hash(&bytecode);
+        Programs::<Test>::insert(hash, bounded(bytecode));
+        ProgramOwner::<Test>::insert(hash, 1);
+
+        assert_ok!(Xqvm::execute(
+            RuntimeOrigin::signed(1),
+            hash,
+            BoundedVec::default(),
+            0,
+            100_000,
+        ));
+        assert!(System::events().iter().any(|record| matches!(
+            &record.event,
+            RuntimeEvent::Xqvm(Event::ProgramExecuted { program_hash, .. }) if *program_hash == hash
+        )));
     });
 }
 
@@ -534,10 +664,9 @@ fn store_rejects_loops_nested_past_the_depth_bound() {
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
 
-        // Well under the block bound: nesting is what is wrong. The
-        // verifier walks every region's blocks once per enclosing loop, so
-        // without this check the cost of a program grows with depth times
-        // length, and it is spent before any fault is reported.
+        // Well under the block bound: the admission policy limits nesting
+        // independently. The pinned verifier no longer walks each loop body,
+        // but this dependency update does not relax the runtime's depth cap.
         let bytecode = nested_loops(MaxLoopDepth::get() + 1);
         let hash = program_hash(&bytecode);
 
@@ -734,12 +863,12 @@ fn execute_refunds_unused_size_and_steps() {
 
         // Refunded to what was actually done: this program's real length and
         // the one step it took.
-        let expected = <() as crate::WeightInfo>::execute(len)
+        let expected = <() as crate::WeightInfo>::execute(len, 0)
             .saturating_add(TestWeightPerStep::get().saturating_mul(1));
         assert_eq!(actual, expected);
 
         // And that is strictly less than what was pre-charged, on both axes.
-        let pre_charged = <() as crate::WeightInfo>::execute(MaxProgramSize::get())
+        let pre_charged = <() as crate::WeightInfo>::execute(MaxProgramSize::get(), 0)
             .saturating_add(TestWeightPerStep::get().saturating_mul(step_limit));
         assert!(
             actual.ref_time() < pre_charged.ref_time(),
@@ -755,12 +884,128 @@ fn execute_weight_grows_with_program_length() {
     // The whole point of the size component: a longer program costs more to
     // decode, because decoding rebuilds the jump table by walking every
     // instruction.
-    let short = <() as crate::WeightInfo>::execute(16);
-    let long = <() as crate::WeightInfo>::execute(65_536);
+    let short = <() as crate::WeightInfo>::execute(16, 0);
+    let long = <() as crate::WeightInfo>::execute(65_536, 0);
     assert!(
         long.ref_time() > short.ref_time(),
         "execute({}) should exceed execute(16)",
         65_536,
+    );
+}
+
+/// W1-008 part 2 plumbing: the declared `output_slots` must reach both the
+/// pre-charged weight and the actual weight, and the output-slot term must be
+/// charged identically on both sides (pre-charged, not refunded).
+///
+/// The mock `WeightInfo` (`TestXqvmWeights`) carries a non-zero output-slot
+/// slope, so a correctly wired dispatch shows `output_slots` in both places.
+/// This is also the mutation control: dropping `output_slots` from the
+/// pre-charge collapses the `get_dispatch_info` delta; dropping it from the
+/// actual weight collapses the `actual_weight` delta; charging it at
+/// `MaxOutputSlots` on one side and the declared count on the other makes the
+/// two deltas disagree. Each defeats a distinct assertion below.
+#[test]
+fn execute_charges_declared_output_slots_in_precharge_and_actual() {
+    use frame_support::dispatch::GetDispatchInfo;
+
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+
+        // A program that halts immediately: no work scales with output_slots,
+        // so any weight difference between the two runs is the output-slot term
+        // alone.
+        let bytecode = build_program(|b| {
+            b.emit_halt();
+        });
+        let hash = program_hash(&bytecode);
+        assert_ok!(Xqvm::store_program(
+            RuntimeOrigin::signed(1),
+            bounded(bytecode),
+        ));
+
+        let n = MaxOutputSlots::get();
+        assert!(n > 0, "test needs a non-zero MaxOutputSlots to vary");
+        let step_limit = 10_000u64;
+
+        let make_call = |slots: u32| crate::Call::<Test>::execute {
+            program_hash: hash,
+            calldata: BoundedVec::default(),
+            output_slots: slots,
+            step_limit,
+        };
+
+        // Pre-charge: declared weight must rise with declared output_slots.
+        let pre0 = make_call(0).get_dispatch_info().call_weight;
+        let pre_n = make_call(n).get_dispatch_info().call_weight;
+        assert!(
+            pre_n.ref_time() > pre0.ref_time(),
+            "pre-charged weight must include the declared output_slots",
+        );
+
+        // Actual: run both; the executed work is identical (immediate HALT),
+        // so the actual-weight difference is the kept output-slot term.
+        let act0 = Xqvm::execute(
+            RuntimeOrigin::signed(1),
+            hash,
+            BoundedVec::default(),
+            0,
+            step_limit,
+        )
+        .expect("HALT executes")
+        .actual_weight
+        .expect("execute reports actual weight");
+        let act_n = Xqvm::execute(
+            RuntimeOrigin::signed(1),
+            hash,
+            BoundedVec::default(),
+            n,
+            step_limit,
+        )
+        .expect("HALT executes")
+        .actual_weight
+        .expect("execute reports actual weight");
+        assert!(
+            act_n.ref_time() > act0.ref_time(),
+            "actual weight must include the declared output_slots and not refund it",
+        );
+
+        // Not refunded: the output-slot term is the same pre-charged and actual.
+        let pre_delta = pre_n.ref_time() - pre0.ref_time();
+        let act_delta = act_n.ref_time() - act0.ref_time();
+        assert_eq!(
+            pre_delta, act_delta,
+            "output-slot term must be charged identically pre-charge and actual (not refunded)",
+        );
+    });
+}
+
+/// Design test (ii), W1-008 part 2: the production `execute` weight must charge
+/// more for a declared output slot than for none. While `weights.rs` still
+/// carries the `BENCHMARK-PLACEHOLDER` sentinel the `o` coefficient is a
+/// deliberate zero, so this skips with a notice. Once the reference machine
+/// regenerates `weights.rs`, the sentinel is gone and this assertion becomes
+/// binding automatically — no `#[ignore]` to remove, no edit needed. If the
+/// regenerated coefficient comes back at noise level (zero), this fails, which
+/// is the architect's cue to take it to the owner rather than ship a zero term.
+#[test]
+fn execute_weight_charges_output_slots_once_regenerated() {
+    if include_str!("weights.rs").contains("BENCHMARK-PLACEHOLDER") {
+        eprintln!(
+            "skipping: the execute output-slot weight is an unmeasured \
+             BENCHMARK-PLACEHOLDER (zero); run the benchmark-weights job to make \
+             this assertion binding"
+        );
+        return;
+    }
+    let s = 1_024u32;
+    let none = <crate::SubstrateWeight<Test> as crate::WeightInfo>::execute(s, 0);
+    let one = <crate::SubstrateWeight<Test> as crate::WeightInfo>::execute(s, 1);
+    assert!(
+        one.ref_time() > none.ref_time(),
+        "regenerated execute weight must rise with declared output slots: \
+         execute({s}, 1) ref_time {} !> execute({s}, 0) ref_time {}",
+        one.ref_time(),
+        none.ref_time(),
     );
 }
 
@@ -1333,4 +1578,213 @@ fn a_removed_program_can_be_stored_again() {
         assert_eq!(held(2), Xqvm::deposit_for(16));
         assert_eq!(held(1), 0);
     });
+}
+
+// Audit acceptance goes through the signed dispatchable: rejecting after a
+// direct verifier call would not prove that an untrusted transaction returns.
+#[test]
+fn audit_signed_store_rejects_all_register_cycle_without_hanging() {
+    use std::{sync::mpsc, time::Duration};
+
+    for registers in [255_u16, 256] {
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            new_test_ext().execute_with(|| {
+                let bytecode = build_program(|b| {
+                    b.emit(xqvm::Instruction::Nop {});
+                    let cycle = b.label();
+                    b.place(cycle).unwrap();
+                    b.emit(xqvm::Instruction::Target {});
+                    for slot in 0..registers {
+                        b.emit(xqvm::Instruction::Bsmx {
+                            reg: Register(slot as u8),
+                        });
+                    }
+                    b.emit_jump(cycle).emit_halt();
+                });
+                let program = Program::decode(&bytecode).unwrap();
+                let shape = ControlFlowShape::of(program.code());
+                assert!(shape.blocks <= MaxProgramBlocks::get());
+                assert!(shape.loop_depth <= MaxLoopDepth::get());
+                let hash = program_hash(&bytecode);
+                assert_noop!(
+                    Xqvm::store_program(RuntimeOrigin::signed(1), bounded(bytecode)),
+                    Error::<Test>::VerifierStackFault,
+                );
+                assert!(!Programs::<Test>::contains_key(hash));
+                assert!(!ProgramOwner::<Test>::contains_key(hash));
+                assert!(!crate::ProgramDeposit::<Test>::contains_key(hash));
+                assert_eq!(Balances::free_balance(1), INITIAL_BALANCE);
+            });
+            sender.send(()).unwrap();
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("signed all-register-cycle rejection must terminate");
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn audit_signed_store_distinguishes_dead_reads_and_rejects_hidden_peak() {
+    use xqvm::{bytecode::codec, Instruction};
+
+    new_test_ext().execute_with(|| {
+        let code = |live: bool| {
+            let mut instructions = Vec::new();
+            if !live {
+                instructions.push(Instruction::Halt {});
+            }
+            instructions.extend([
+                Instruction::Target {},
+                Instruction::Drop { reg: Register(0) },
+                Instruction::Jump2 { label: 1 },
+                Instruction::Target {},
+                Instruction::Load { reg: Register(0) },
+                Instruction::Halt {},
+            ]);
+            raw_program(instructions.iter().flat_map(codec::encode).collect())
+        };
+        let dead = code(false);
+        let hash = program_hash(&dead);
+        assert_ok!(Xqvm::store_program(RuntimeOrigin::signed(1), bounded(dead)));
+        assert_eq!(ProgramOwner::<Test>::get(hash), Some(1));
+        assert_noop!(
+            Xqvm::store_program(RuntimeOrigin::signed(1), bounded(code(true))),
+            Error::<Test>::VerifierReadUnsetRegister,
+        );
+        for peak in [8192, 8193] {
+            let bytecode = build_program(|b| {
+                for _ in 0..peak {
+                    b.emit_push(1);
+                }
+                b.emit_sclr().emit_halt();
+            });
+            if peak == 8192 {
+                assert_ok!(Xqvm::store_program(
+                    RuntimeOrigin::signed(1),
+                    bounded(bytecode)
+                ));
+            } else {
+                assert_noop!(
+                    Xqvm::store_program(RuntimeOrigin::signed(1), bounded(bytecode)),
+                    Error::<Test>::VerifierStackFault,
+                );
+            }
+        }
+    });
+}
+
+// W1-003a repin gate. A checked-in corpus of canonical program bytes with
+// their pinned identity hashes. The corpus is synthetic, not historical: no
+// programs exist on chain to draw from (`store_program` is filtered on runtime
+// 121, and the testnet `Programs` map is empty), so the entries are chosen to
+// exercise the encoder's header computation rather than sampled from use. The bytes are stored literally, not rebuilt
+// from the builder, so a future xqvm repin that changes the canonical encoding
+// -- the header's recomputed slot bytes, the CRC, or the layout -- breaks
+// `decode(x).encode() == x`, and any change to the hashed bytes breaks the
+// pinned hash. The gate therefore cannot be satisfied vacuously by
+// regenerating fixtures; regenerate it deliberately (the `print_canonical_corpus`
+// helper lives in this file's git history) only after reviewing the diff.
+#[test]
+fn canonical_corpus_round_trips_and_hashes_are_pinned() {
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+    // The output-slot entry is 256 `PUSH1 0; OUTPUT r0` pairs (`11000f00`)
+    // behind its literal header: spelled as a repeat, but still literal bytes.
+    let many_outputs = format!(
+        "585142430100ff00000405e4a51ab911010b00{}ff",
+        "11000f00".repeat(256)
+    );
+    // (canonical XQBC bytes, BlakeTwo256 hash, header input slots, header
+    // output slots) -- halt, input/output, arithmetic, a model builder, a range
+    // loop, and three entries for scan's lexical slot counting: INPUT/OUTPUT in
+    // dead code after HALT (still counted), INPUT inside a RANGE...NEXT body
+    // (counted once), and 256 OUTPUTs (the output count saturates at 255).
+    let corpus: Vec<(&str, &str, u8, u8)> = vec![
+        (
+            "5851424301000000000001ff000000ff",
+            "6868acc3b12d6fefd2cbe190b3a80f83b4501b3d83777a6089f4ae0d9f8d67cc",
+            0,
+            0,
+        ),
+        (
+            "585142430101010000000976532f4311000e0011000f00ff",
+            "04a2b90df7ef476042a1507c79dc70390debed539e57ccd7e7888c7ce3a6e993",
+            1,
+            1,
+        ),
+        (
+            "5851424301000000000008e725b11111061107220b00ff",
+            "d59b0eb6206a76cf4b603c8cf053e1d6b2d3ac877acb196374f48ee905f7db50",
+            0,
+            0,
+        ),
+        (
+            "585142430100000000000b9304092d11044000110011016100ff",
+            "91fe729a703e1d93cc5fc492773e00a92c1543fac076b8994372da370d223c21",
+            0,
+            0,
+        ),
+        (
+            "5851424301000000000008482a67471100110308f007ff",
+            "db0ca5528a09843a19b6c32ece331d577a066570995a482562060d7b3f0198c7",
+            0,
+            0,
+        ),
+        // HALT; PUSH1 0; INPUT r0; PUSH1 0; OUTPUT r0; HALT -- dead slots count.
+        (
+            "585142430101010000000a9297848fff11000e0011000f00ff",
+            "a399e3d621b2e1180d0427e50f7e81b8e6cbe60daed0cd254725d24f9c5414d5",
+            1,
+            1,
+        ),
+        // PUSH1 0; PUSH1 1; RANGE; PUSH1 0; INPUT r0; NEXT; HALT.
+        (
+            "585142430101000000000b0a176d6b110011010811000e0007ff",
+            "afe198a7fdd91d7648a80b9b97c82c851e689b07727aff7b320829b9cec57069",
+            1,
+            0,
+        ),
+        // PUSH1 1; STOW r0; 256 x (PUSH1 0; OUTPUT r0); HALT.
+        (
+            many_outputs.as_str(),
+            "1b50324f0704d06d657a4ec8e3499ebf393c5a3a82d1c875bf94e960ee2baa23",
+            0,
+            255,
+        ),
+    ];
+    for (bytes_hex, hash_hex, input_slots, output_slots) in corpus {
+        let bytes = unhex(bytes_hex);
+        // Canonical round-trip: decode then re-encode must reproduce the bytes.
+        let reencoded = Program::decode(&bytes)
+            .expect("corpus program decodes")
+            .encode();
+        assert_eq!(reencoded, bytes, "non-canonical corpus entry {bytes_hex}");
+        // The header's slot bytes are what scan's lexical count computed.
+        let program = Program::decode(&bytes).expect("corpus program decodes");
+        assert_eq!(
+            (program.input_slots(), program.output_slots()),
+            (input_slots, output_slots),
+            "header slot counts moved for corpus entry {bytes_hex}"
+        );
+        // Pinned identity hash: a silent hash move fails here.
+        assert_eq!(
+            program_hash(&bytes).as_ref(),
+            unhex(hash_hex).as_slice(),
+            "hash moved for corpus entry {bytes_hex}"
+        );
+        // The pallet admits the canonical form.
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            assert_ok!(Xqvm::store_program(
+                RuntimeOrigin::signed(1),
+                bounded(bytes.clone())
+            ));
+        });
+    }
 }

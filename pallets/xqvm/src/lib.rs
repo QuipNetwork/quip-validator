@@ -105,14 +105,10 @@ pub mod pallet {
 
         /// Maximum static loop nesting depth of a stored program.
         ///
-        /// The verifier walks every loop region's blocks once per enclosing
-        /// loop, so its work is the block count times the nesting depth, and
-        /// nested loops are cheap to write: one `RANGE` and one `NEXT` per
-        /// level. Without this cap a program under `MaxProgramBlocks` could
-        /// still make verification quadratic in its length. Measured
-        /// natively, 2,048 nested `RANGE`/`NEXT` pairs take 255 ms to
-        /// verify and 16,384 take 20 s -- and that cost is paid before the
-        /// verifier gets round to rejecting them.
+        /// Retains the admission policy for structured nesting. The pinned
+        /// verifier checks exact heights in one traversal, without separate
+        /// loop-body walks. Register-heavy cyclic joins still require
+        /// reference-machine cost calibration (QUI-2353).
         #[pallet::constant]
         type MaxLoopDepth: Get<u32>;
 
@@ -329,6 +325,21 @@ pub mod pallet {
         /// Appended rather than placed beside the other sample faults so
         /// that the indices of the existing variants do not move.
         VmSampleOutOfDomain,
+        /// The verifier exhausted a derived analysis work bound.
+        /// Indicates an analysis defect, not a normal bytecode fault.
+        /// Appended to preserve every existing pallet error index.
+        VerifierAnalysisBudgetExceeded,
+        /// The stored bytes are not the program's canonical encoding (W1-003a):
+        /// `Program::decode` recomputes the XQBC header's slot bytes, so bytes
+        /// that differ only in the header decode to the same program yet hash
+        /// differently. Rejected so `hash(bytecode)` is a stable identity.
+        /// Appended to preserve every existing pallet error index.
+        NonCanonicalProgram,
+        /// A jump's target lies in a different loop body from the jump
+        /// (W1-011, xqvm 0.6.0): a back-edge that re-enters a loop opener
+        /// without its `NEXT`, or a jump into or out of a loop body.
+        /// Appended to preserve every existing pallet error index.
+        VerifierJumpAcrossLoopBoundary,
     }
 
     /// Map a static-verification failure onto a dispatch error.
@@ -339,17 +350,60 @@ pub mod pallet {
     fn map_verifier_error<T: Config>(e: &xqvm::VerifierError) -> Error<T> {
         use xqvm::VerifierError as V;
         match e {
+            V::AnalysisBudgetExceeded => Error::<T>::VerifierAnalysisBudgetExceeded,
             V::TruncatedInstruction { .. } | V::BadOpcode { .. } => {
                 Error::<T>::VerifierBadInstruction
             }
             V::UndefinedJumpTarget { .. } => Error::<T>::VerifierUndefinedJumpTarget,
             V::NoActiveLoop { .. } | V::UnmatchedLoop { .. } => Error::<T>::VerifierLoopImbalance,
+            V::JumpAcrossLoopBoundary { .. } => Error::<T>::VerifierJumpAcrossLoopBoundary,
             V::ReadUnsetRegister { .. } => Error::<T>::VerifierReadUnsetRegister,
             V::RegisterTypeMismatch { .. } => Error::<T>::VerifierRegisterTypeMismatch,
             V::StackUnderflow { .. }
             | V::StackOverflowRisk { .. }
             | V::LoopStackImbalance { .. }
             | V::StackDepthMismatch { .. } => Error::<T>::VerifierStackFault,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn analysis_budget_failure_has_a_distinct_dispatch_error() {
+        assert!(matches!(
+            map_verifier_error::<crate::mock::Test>(&xqvm::VerifierError::AnalysisBudgetExceeded),
+            Error::<crate::mock::Test>::VerifierAnalysisBudgetExceeded
+        ));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn first_witness_stack_diagnostics_preserve_the_dispatch_error() {
+        use xqvm::VerifierError as V;
+
+        // The upstream FIFO policy can change which stack fault is reported.
+        // Offsets and depths remain upstream details; the dispatch ABI groups
+        // all four variants under the existing VerifierStackFault index.
+        for error in [
+            V::StackUnderflow { offset: 0 },
+            V::StackOverflowRisk {
+                offset: 1,
+                depth: 8193,
+            },
+            V::LoopStackImbalance {
+                opener: 2,
+                entry: 1,
+                exit: 0,
+            },
+            V::StackDepthMismatch {
+                target_offset: 3,
+                depth_a: 1,
+                depth_b: 0,
+            },
+        ] {
+            assert!(matches!(
+                map_verifier_error::<crate::mock::Test>(&error),
+                Error::<crate::mock::Test>::VerifierStackFault
+            ));
         }
     }
 
@@ -489,13 +543,18 @@ pub mod pallet {
         /// every account that runs it. It is also what lets `execute` skip
         /// re-verification later (QUI-1057).
         ///
-        /// The cost has two dimensions. Decoding is linear in the byte
-        /// length, which the call arguments give. Verification is linear in
-        /// the basic-block count (at a bounded nesting depth, which the
-        /// per-block price assumes at its maximum), and the count is only
-        /// known after decoding, so it is pre-charged at `MaxProgramBlocks`
-        /// and refunded to the actual count -- the shape `execute` uses for
-        /// its size.
+        /// Decoding is linear in byte length. After graph indexing, exact
+        /// stack heights require at most N block transfers and E edge checks.
+        /// Sparse register analysis permits 1024*N constant-work events and
+        /// 1024*E coordinate updates; must-init permits 256*N and 256*E.
+        /// Incoming meets are cached and block writes are summarised once.
+        /// These operation bounds do not replace reference-machine timing.
+        ///
+        /// The existing byte/block weight model pre-charges at
+        /// `MaxProgramBlocks` and refunds to the measured block count.
+        /// QUI-2353 must calibrate it against the bounded verifier on the
+        /// reference machine, especially register-heavy cyclic joins,
+        /// before this integration can restore program admission.
         ///
         /// The program is stored keyed by its Blake2-256 hash for
         /// deduplication.
@@ -516,6 +575,17 @@ pub mod pallet {
             // time the bounds protect, and it spends them before it reports
             // any fault.
             let program = Program::decode(&bytecode).map_err(|_| Error::<T>::InvalidBytecode)?;
+            // W1-003a: the stored bytes must be the program's own canonical
+            // encoding. `decode` validates the CRC and length but ignores the
+            // header's slot bytes (it recomputes them), so a non-canonical
+            // header decodes cleanly yet re-encodes -- and hashes -- to
+            // something else. Reject it here so the stored byte string is the
+            // unique canonical form behind each program hash. Cheap: `encode`
+            // is one allocation already bounded by the per-byte weight term.
+            ensure!(
+                program.encode().as_slice() == bytecode.as_slice(),
+                Error::<T>::NonCanonicalProgram
+            );
             let shape = ControlFlowShape::of(program.code());
             ensure!(
                 shape.blocks <= T::MaxProgramBlocks::get(),
@@ -625,11 +695,21 @@ pub mod pallet {
         /// * **Steps.** Pre-charged on the caller's `step_limit`, refunded to
         ///   the steps actually executed.
         ///
+        /// A third dimension is pre-charged but deliberately **not** refunded:
+        ///
+        /// * **Output slots (W1-008 part 2).** The caller declares
+        ///   `output_slots`, which sizes the VM's output vector up front. The
+        ///   declared count is known from the call arguments, so it is charged
+        ///   exactly — pre-charged and kept in the actual weight — rather than
+        ///   charged at `MaxOutputSlots` and refunded. Charging the declared
+        ///   count on both sides means a caller cannot declare a large output
+        ///   area, pay the base weight, and have the output cost refunded away.
+        ///
         /// The error path deliberately does not refund: over-charging a failed
         /// execution is the conservative direction.
         #[pallet::call_index(1)]
         #[pallet::weight(
-            T::WeightInfo::execute(T::MaxProgramSize::get())
+            T::WeightInfo::execute(T::MaxProgramSize::get(), *output_slots)
                 .saturating_add(
                     T::WeightPerStep::get().saturating_mul(*step_limit)
                 )
@@ -699,7 +779,10 @@ pub mod pallet {
                         outputs,
                     });
 
-                    let actual_weight = T::WeightInfo::execute(program_len)
+                    // `output_slots` is charged at the declared count, the same
+                    // value pre-charged above, so the output-slot term is kept
+                    // (not refunded). Only program size and steps are refunded.
+                    let actual_weight = T::WeightInfo::execute(program_len, output_slots)
                         .saturating_add(T::WeightPerStep::get().saturating_mul(steps_used));
                     Ok(PostDispatchInfo {
                         actual_weight: Some(actual_weight),

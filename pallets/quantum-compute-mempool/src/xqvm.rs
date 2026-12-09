@@ -56,7 +56,7 @@ pub struct TransformOutcome {
     pub steps_used: u64,
 }
 
-/// Deterministic xqvm 0.5.0 adapter with one budget shared by all submitted spins.
+/// Deterministic xqvm 0.6.0 adapter with one budget shared by all submitted spins.
 pub struct XqvmAdapter<T>(core::marker::PhantomData<T>);
 
 impl<T: crate::Config> QuantumVm<T::AccountId, crate::BalanceOf<T>, T::Hash> for XqvmAdapter<T> {
@@ -101,6 +101,23 @@ impl<T: crate::Config> QuantumVm<T::AccountId, crate::BalanceOf<T>, T::Hash> for
     }
 }
 
+/// Output slots a transform VM gets: one, for the transformed spin `VecInt`.
+/// The runtime's transform VM weight (`VmProgramLookupWeight`) charges exactly
+/// this many slots, so the adapter and that weight must read this one constant.
+pub const TRANSFORM_OUTPUT_SLOTS: u32 = 1;
+
+/// The transform calldata ABI: exactly one `VecInt` carrying a solution's
+/// spins. It can carry no model, sample or model vector. That is load-bearing
+/// for the runtime's VM memory bound: `LVAL` clones a model without charging
+/// memory, and it is unreachable on chain only because no on-chain input can
+/// populate a `VecXqmx` (see the runtime's `MaxVmMemory`). A change that lets
+/// this ABI carry a model must fail the runtime's calldata tripwire test.
+pub fn transform_calldata(solution: Vec<i8>) -> Vec<::xqvm::RegVal> {
+    alloc::vec![::xqvm::RegVal::VecInt(
+        solution.into_iter().map(i64::from).collect()
+    )]
+}
+
 impl<T: crate::Config> XqvmAdapter<T> {
     fn transform(
         hash: Option<&T::Hash>,
@@ -124,16 +141,18 @@ impl<T: crate::Config> XqvmAdapter<T> {
             // This narrow ABI transports integer spins in one VecInt. The
             // pallet-xqvm execute API accepts scalar integers; introducing
             // arbitrary model/sample output semantics here would be a liability.
-            // Only one VM lives at a time: drop it before the next solution.
-            // Peak residency is one VM cap plus bounded calldata/results and
-            // one decoded program, never MaxSolutions simultaneous VM caps.
+            // Only one VM lives at a time: drop it before the next solution, so
+            // peak VM residency is a single `MaxVmMemory` cap, never
+            // `MaxSolutions` simultaneous caps. Two terms are retained across
+            // the loop rather than per run: the one decoded program, and the
+            // `transformed` accumulator below, which grows one output per
+            // solution and is bounded by `MaxSolutions` × `MaxNodes` bytes
+            // (~0.1 MiB). Both are small beside a VM cap.
             let mut vm = Vm::new();
             vm.set_memory_limit(T::MaxVmMemory::get())
                 .set_step_limit(remaining)
-                .set_output_slots(1)
-                .set_calldata(alloc::vec![RegVal::VecInt(
-                    solution.into_iter().map(i64::from).collect()
-                )]);
+                .set_output_slots(TRANSFORM_OUTPUT_SLOTS as usize)
+                .set_calldata(transform_calldata(solution));
             let result = vm.run(&program);
             *steps_used = steps_used.saturating_add(vm.steps());
             result.map_err(|error| match error {

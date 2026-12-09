@@ -48,8 +48,13 @@ fn allowed_spin_set<T: Config>() -> AllowedValueSpec<AllowedValueSetOf<T>> {
     AllowedValueSpec::Set(bounded::<_, T::MaxAllowedValues>(vec![-SCALE, SCALE]))
 }
 
+/// No 0: with fewer edges than nodes (`submit_proof`'s `e` below `n`), a node
+/// outside every edge that drew a 0 field would be isolated, and rows differing
+/// only there are one answer (W1-004 keys by the W1-012 canonical form).
+/// Non-zero fields keep `valid_proof_for`'s rows pairwise distinct answers, the
+/// dedupe's worst case, for every `e`.
 fn allowed_h_set<T: Config>() -> AllowedValueSpec<AllowedValueSetOf<T>> {
-    AllowedValueSpec::Set(bounded::<_, T::MaxAllowedValues>(vec![-SCALE, 0, SCALE]))
+    AllowedValueSpec::Set(bounded::<_, T::MaxAllowedValues>(vec![-SCALE, SCALE]))
 }
 
 fn allowed_j_set<T: Config>() -> AllowedValueSpec<AllowedValueSetOf<T>> {
@@ -199,6 +204,17 @@ fn register_extra_topology_for<T: Config>(offset: u32) -> sp_core::H256 {
     topology_hash
 }
 
+/// How many distinct answers `valid_proof_for` can hold: `n - 1` free spins give
+/// at most `2^(n - 1)` flip classes.
+fn achievable_distinct(node_count: u32, solution_count: u32) -> u32 {
+    let free = node_count.saturating_sub(1);
+    if free >= 32 {
+        solution_count
+    } else {
+        solution_count.min(1u32 << free)
+    }
+}
+
 fn valid_proof_for<T: Config>(
     miner: &T::AccountId,
     topology_hash: sp_core::H256,
@@ -217,12 +233,20 @@ fn valid_proof_for<T: Config>(
     let solutions: PackedSolutionsOf<T> = bounded::<_, T::MaxSolutions>(
         (0..solution_count)
             .map(|solution_index| {
+                // Pairwise distinct answers (W1-004), the dedupe's worst case:
+                // spin 0 is +1 in every row, so no row is a global flip of
+                // another, and spin i >= 1 is negated when bit i - 1 of the
+                // row index is set. (The previous parity pattern made every
+                // row a copy or flip of the first.)
                 let spins: Vec<MilliValue> = (0..topology.nodes.len() as u32)
                     .map(|node_index| {
-                        if (node_index ^ solution_index).count_ones() % 2 == 0 {
-                            SCALE
-                        } else {
+                        let flipped = node_index >= 1
+                            && node_index <= 32
+                            && (solution_index >> (node_index - 1)) & 1 == 1;
+                        if flipped {
                             -SCALE
+                        } else {
+                            SCALE
                         }
                     })
                     .collect();
@@ -360,7 +384,8 @@ mod benchmarks {
         Difficulties::<T>::insert(
             topology_hash,
             types::DifficultyConfig {
-                min_solutions: s,
+                // Only distinct answers count (W1-004); cap at what n spins hold.
+                min_solutions: achievable_distinct(n, s),
                 ..easy_difficulty()
             },
         );
@@ -405,4 +430,112 @@ mod benchmarks {
     }
 
     impl_benchmark_test_suite!(QuantumPow, crate::mock::new_test_ext(), crate::mock::Test);
+}
+
+/// The `submit_proof` benchmark's generator at points with e < n and s > 1.
+/// Every generated row must be its own answer under the W1-012 canonical form
+/// W1-004 dedupes by, or the benchmark's `min_solutions` is unreachable. With a
+/// 0 in `allowed_h_set`, a node outside every edge can draw a 0 field, become
+/// isolated, and fold rows together. `impl_benchmark_test_suite!` runs 6
+/// values per component (`VALUES_PER_COMPONENT`: the low, the high and
+/// equidistant values between), each with the other components at their
+/// maxima, and with one nonce. Its only folding point is (16, 1, 8): n and s
+/// at the mock's maxima, e at its minimum. There that nonce draws non-zero
+/// fields on the uncovered spins, so putting 0 back (mutation M3b) failed no
+/// test before this one. Benchmark-preflight samples the other points, on the
+/// runtime.
+#[cfg(test)]
+mod generator_tests {
+    use super::*;
+    use crate::mock::{new_test_ext, Test};
+    use quantum_validation::{
+        generate_ising_model_indexed,
+        packed::{spin_signs, unpack_solution},
+        AnswerCanonicalizer, TopologyIndex,
+    };
+
+    #[test]
+    fn submit_proof_rows_are_pairwise_distinct_answers_at_interior_points() {
+        // (n, e, s), each e < n and s > 1. Rows differ in spins 1..=log2(s),
+        // and with few edges most of those spins lie outside every edge. The
+        // fields come from the proof nonce, which the miner account seeds, so
+        // each point is checked for several miners: one nonce can happen to
+        // put every 0 field on a covered spin.
+        for miner_index in 0..8u32 {
+            for (offset, (n, e, s)) in [
+                (16u32, 1u32, 8u32),
+                (16, 4, 8),
+                (8, 2, 4),
+                (12, 3, 8),
+                (6, 1, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                new_test_ext().execute_with(|| {
+                    let miner: <Test as frame_system::Config>::AccountId =
+                        account("miner", miner_index, 0);
+                    register_miner_for::<Test>(&miner);
+                    let (allowed_h, allowed_j, allowed_spin) = (
+                        allowed_h_set::<Test>(),
+                        allowed_j_set::<Test>(),
+                        allowed_spin_set::<Test>(),
+                    );
+                    let (nodes, edges, topology_hash) = topology_with_dimensions::<Test>(
+                        1_000 * offset as u32,
+                        n,
+                        e,
+                        &allowed_h,
+                        &allowed_j,
+                        &allowed_spin,
+                    );
+                    assert!(QuantumPow::<Test>::register_topology(
+                        RawOrigin::Root.into(),
+                        nodes,
+                        edges,
+                        allowed_h,
+                        allowed_j,
+                        allowed_spin,
+                    )
+                    .is_ok());
+                    let proof = valid_proof_for::<Test>(&miner, topology_hash, s);
+
+                    let topology = RegisteredTopologies::<Test>::get(topology_hash).unwrap();
+                    let index =
+                        TopologyIndex::new(topology.nodes.as_slice(), topology.edges.as_slice())
+                            .unwrap();
+                    let (h, j) = generate_ising_model_indexed(
+                        proof.nonce,
+                        topology.nodes.as_slice(),
+                        topology.edges.as_slice(),
+                        &topology.allowed_h_values.as_slice(),
+                        &topology.allowed_j_values.as_slice(),
+                        &index,
+                    )
+                    .unwrap();
+                    let canonicalizer = AnswerCanonicalizer::new(&h, &j, &index).unwrap();
+                    let spin_spec = topology.allowed_spin_values.as_slice();
+                    let mut answers: Vec<Vec<i8>> = proof
+                        .solutions
+                        .iter()
+                        .map(|packed| {
+                            let milli =
+                                unpack_solution(packed.as_slice(), n as usize, &spin_spec).unwrap();
+                            canonicalizer
+                                .canonical(&spin_signs(&milli).unwrap())
+                                .unwrap()
+                        })
+                        .collect();
+                    answers.sort();
+                    answers.dedup();
+                    assert_eq!(
+                        answers.len() as u32,
+                        achievable_distinct(n, s),
+                        "miner {miner_index}, n={n}, e={e}, s={s}: the generator's rows must be \
+                     pairwise distinct answers"
+                    );
+                });
+            }
+        }
+    }
 }

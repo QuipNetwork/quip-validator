@@ -8,11 +8,11 @@ use alloc::{vec, vec::Vec};
 use frame_benchmarking::v2::*;
 use frame_support::{
     pallet_prelude::ConstU32,
-    traits::{Currency, Get, Hooks},
+    traits::{Currency, Get, Hooks, ReservableCurrency},
     BoundedVec,
 };
 use frame_system::RawOrigin;
-use sp_runtime::traits::{Hash as _, SaturatedConversion, Saturating};
+use sp_runtime::traits::{Hash as _, SaturatedConversion, Saturating, Zero};
 
 fn bounded<T, S>(items: Vec<T>) -> BoundedVec<T, S>
 where
@@ -97,7 +97,14 @@ fn params_with_dimensions<T: Config>(
     types::IsingParams {
         nodes: bounded(nodes),
         edges: bounded(edges),
-        h_values: bounded(vec![0; node_count as usize]),
+        // A small non-zero field on every node: with fewer edges than nodes, a
+        // node outside every edge and with no field would be isolated, and
+        // rows differing only there are one answer (W1-004 keys by the W1-012
+        // canonical form). Non-zero fields keep `distinct_rows` pairwise
+        // distinct answers, the dedupe's worst case, for every `e`. 1 milli,
+        // so a single field placed on spin 0 can still dominate the energy
+        // (`setup_solution_replacement`).
+        h_values: bounded(vec![1; node_count as usize]),
         j_values: bounded(vec![-1_000; edge_count as usize]),
         max_energy_milli: None,
         min_diversity_milli: None,
@@ -105,24 +112,82 @@ fn params_with_dimensions<T: Config>(
     }
 }
 
-fn solutions_with_dimensions<T: Config>(node_count: u32, solution_count: u32) -> SolutionsOf<T> {
+/// `solution_count` rows of `node_count` spins that are pairwise distinct
+/// answers (W1-004) whenever enough spins exist: spin 0 is `first_spin` in every
+/// row, so no row is a global flip of another, and spin `i >= 1` is negated when
+/// bit `i - 1` of the row index is set. The sets for `first_spin = 1` and `-1`
+/// are exact negations of each other, row by row.
+fn distinct_rows<T: Config>(
+    node_count: u32,
+    solution_count: u32,
+    first_spin: i8,
+) -> SolutionsOf<T> {
     bounded(
         (0..solution_count)
-            .map(|solution_index| {
-                bounded(
-                    (0..node_count)
-                        .map(|node_index| {
-                            if (node_index + solution_index) % 3 == 0 {
-                                -1
-                            } else {
-                                1
-                            }
-                        })
-                        .collect(),
-                )
+            .map(|solution_index| distinct_row(node_count, solution_index, first_spin))
+            .collect(),
+    )
+}
+
+/// Row `index` of `distinct_rows`.
+fn distinct_row<S: Get<u32>>(node_count: u32, index: u32, first_spin: i8) -> BoundedVec<i8, S> {
+    bounded(
+        (0..node_count)
+            .map(|node_index| {
+                let flipped =
+                    node_index >= 1 && node_index <= 32 && (index >> (node_index - 1)) & 1 == 1;
+                if flipped {
+                    -first_spin
+                } else {
+                    first_spin
+                }
             })
             .collect(),
     )
+}
+
+/// The worst case for the W1-004 dedupe: every row a distinct answer.
+fn solutions_with_dimensions<T: Config>(node_count: u32, solution_count: u32) -> SolutionsOf<T> {
+    distinct_rows::<T>(node_count, solution_count, 1)
+}
+
+/// A placeholder answer for pre-seeded rankings, payloads and the answer
+/// index. It is not the hash of any row, so it cannot collide with a
+/// submitted answer.
+fn synthetic_answer(index: u32) -> sp_core::H256 {
+    let mut bytes = [0xA5u8; 32];
+    bytes[28..].copy_from_slice(&index.to_be_bytes());
+    sp_core::H256(bytes)
+}
+
+/// Fill the order's answer index (W1-012) with every other solver's entry, so
+/// the duplicate read, and on improvement the remove and insert, run against a
+/// full per-order index.
+fn seed_answer_index<T: Config>(order_id: u64) {
+    for index in 0..types::MAX_SOLVERS_PER_OPEN_ORDER.saturating_sub(1) {
+        OrderAnswers::<T>::insert(
+            order_id,
+            synthetic_answer(index),
+            account::<T::AccountId>("indexed-solver", index, 0),
+        );
+    }
+}
+
+/// One row: the `index`-th row of `distinct_rows(node_count, _, 1)`, so
+/// different indices are different answers (W1-012) on a connected topology.
+fn nth_distinct_solution<T: Config>(node_count: u32, index: u32) -> SolutionsOf<T> {
+    bounded(vec![distinct_row(node_count, index, 1)])
+}
+
+/// How many distinct answers `distinct_rows` can hold: `node_count - 1` free
+/// spins give at most `2^(node_count - 1)` flip classes.
+fn achievable_distinct(node_count: u32, solution_count: u32) -> u32 {
+    let free = node_count.saturating_sub(1);
+    if free >= 32 {
+        solution_count
+    } else {
+        solution_count.min(1u32 << free)
+    }
 }
 
 fn register_spec_for<T: Config>(builder: &T::AccountId) -> T::Hash {
@@ -141,6 +206,10 @@ fn register_spec_for<T: Config>(builder: &T::AccountId) -> T::Hash {
 }
 
 fn register_solver_for<T: Config>(solver: &T::AccountId) {
+    fund_account::<T>(
+        solver,
+        T::Currency::minimum_balance().saturating_mul(2u32.into()),
+    );
     assert!(QuantumComputeMempool::<T>::register_solver(
         RawOrigin::Signed(solver.clone()).into(),
         types::MinerType::Cpu,
@@ -251,6 +320,7 @@ fn setup_claim_reward<T: Config>() -> (T::AccountId, T::AccountId, Vec<T::Accoun
             .map(|(index, winner)| types::RankedSolver {
                 solver: winner.clone(),
                 energy_milli: -i64::from(winner_count) + index as i64,
+                answer: synthetic_answer(index as u32),
             })
             .collect(),
     );
@@ -289,6 +359,10 @@ fn verify_claim_reward<T: Config>(order_id: u64, winners: &[T::AccountId]) {
     let winner_count = types::MAX_REWARD_WINNERS;
     let order = JobOrders::<T>::get(order_id).expect("order exists");
     assert_eq!(order.status, types::OrderStatus::Closed);
+    // W1-006: settlement empties the order's escrow account.
+    assert!(
+        T::Currency::total_balance(&QuantumComputeMempool::<T>::escrow_account(order_id)).is_zero()
+    );
     assert!(!ProposerOrders::<T>::get(&order.proposer).contains(&order_id));
     assert!(!OpenOrders::<T>::contains_key(order_id));
     for winner in winners {
@@ -308,10 +382,13 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
     let proposer: T::AccountId = whitelisted_caller();
     let solver: T::AccountId = account("solver", 0, 0);
     register_solver_for::<T>(&solver);
-    let mut params = params_with_dimensions::<T>(n, e, Some(s));
-    // An isolated local field makes all-minus strictly worse than all-plus
-    // at every dimension, without relying on a fabricated stored score.
-    params.h_values[0] = -1_000;
+    let mut params = params_with_dimensions::<T>(n, e, Some(achievable_distinct(n, s)));
+    // A dominant field on spin 0 makes every first-spin-minus row strictly
+    // worse than its negation (the first-spin-plus row) at every dimension,
+    // without relying on a fabricated stored score. A row's negation changes
+    // its energy by twice the sum of h_i * s_i; the other n - 1 fields are 1
+    // milli each, so |h_0| > 2n outweighs them for every row.
+    params.h_values[0] = -(2 * i32::try_from(n).expect("n fits i32") + 1_000);
     let order_id = propose_order_for::<T>(
         &proposer,
         params,
@@ -329,7 +406,7 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
     assert!(QuantumComputeMempool::<T>::submit_solution_with_payee(
         RawOrigin::Signed(solver.clone()).into(),
         order_id,
-        bounded(vec![bounded(vec![-1; n as usize]); s as usize]),
+        distinct_rows::<T>(n, s, -1),
         payee,
     )
     .is_ok());
@@ -341,10 +418,12 @@ fn setup_solution_replacement<T: Config>(n: u32, e: u32, s: u32) -> (T::AccountI
             .map(|index| types::RankedSolver {
                 solver: account("ranked-solver", index, 0),
                 energy_milli: old_energy + i64::from(index),
+                answer: synthetic_answer(index),
             })
             .collect(),
     );
     OrderTopSolvers::<T>::insert(order_id, ranked);
+    seed_answer_index::<T>(order_id);
 
     (solver, order_id, old_energy)
 }
@@ -356,6 +435,10 @@ mod benchmarks {
     #[benchmark]
     fn register_solver() {
         let caller: T::AccountId = whitelisted_caller();
+        fund_account::<T>(
+            &caller,
+            T::Currency::minimum_balance().saturating_mul(2u32.into()),
+        );
 
         #[extrinsic_call]
         QuantumComputeMempool::register_solver(
@@ -363,7 +446,11 @@ mod benchmarks {
             types::MinerType::Cpu,
         );
 
-        assert!(Solvers::<T>::contains_key(caller));
+        assert!(Solvers::<T>::contains_key(&caller));
+        assert_eq!(
+            T::Currency::reserved_balance(&caller),
+            T::Currency::minimum_balance()
+        );
     }
 
     #[benchmark]
@@ -374,7 +461,12 @@ mod benchmarks {
         #[extrinsic_call]
         QuantumComputeMempool::deregister_solver(RawOrigin::Signed(caller.clone()));
 
-        assert!(!Solvers::<T>::contains_key(caller));
+        assert!(!Solvers::<T>::contains_key(&caller));
+        assert_eq!(T::Currency::reserved_balance(&caller), 0u32.into());
+        assert_eq!(
+            T::Currency::free_balance(&caller),
+            T::Currency::minimum_balance().saturating_mul(2u32.into())
+        );
     }
 
     #[benchmark]
@@ -432,6 +524,11 @@ mod benchmarks {
         );
 
         assert!(JobOrders::<T>::contains_key(0));
+        // W1-006: the reward moved into the order's escrow account.
+        assert_eq!(
+            T::Currency::free_balance(&QuantumComputeMempool::<T>::escrow_account(0)),
+            JobOrders::<T>::get(0).expect("order stored").reward
+        );
     }
 
     #[benchmark]
@@ -443,7 +540,12 @@ mod benchmarks {
         let proposer: T::AccountId = whitelisted_caller();
         let solver: T::AccountId = account("solver", 0, 0);
         register_solver_for::<T>(&solver);
-        let min_solutions = if s > 1 { s - 1 } else { 1 };
+        // Only distinct answers count (W1-004); cap at what n spins can hold.
+        let min_solutions = s
+            .saturating_sub(1)
+            .max(1)
+            .min(achievable_distinct(n, s))
+            .max(1);
         let order_id = propose_order_for::<T>(
             &proposer,
             params_with_dimensions::<T>(n, e, Some(min_solutions)),
@@ -459,10 +561,12 @@ mod benchmarks {
                 .map(|index| types::RankedSolver {
                     solver: account("ranked-solver", index, 0),
                     energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
+                    answer: synthetic_answer(index),
                 })
                 .collect(),
         );
         OrderTopSolvers::<T>::insert(order_id, ranked);
+        seed_answer_index::<T>(order_id);
 
         #[extrinsic_call]
         QuantumComputeMempool::submit_solution(
@@ -522,7 +626,12 @@ mod benchmarks {
         let proposer: T::AccountId = whitelisted_caller();
         let solver: T::AccountId = account("solver", 0, 0);
         register_solver_for::<T>(&solver);
-        let min_solutions = if s > 1 { s - 1 } else { 1 };
+        // Only distinct answers count (W1-004); cap at what n spins can hold.
+        let min_solutions = s
+            .saturating_sub(1)
+            .max(1)
+            .min(achievable_distinct(n, s))
+            .max(1);
         let order_id = propose_order_for::<T>(
             &proposer,
             params_with_dimensions::<T>(n, e, Some(min_solutions)),
@@ -538,10 +647,12 @@ mod benchmarks {
                 .map(|index| types::RankedSolver {
                     solver: account("ranked-solver", index, 0),
                     energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
+                    answer: synthetic_answer(index),
                 })
                 .collect(),
         );
         OrderTopSolvers::<T>::insert(order_id, ranked);
+        seed_answer_index::<T>(order_id);
 
         OrderPayeeRequirements::<T>::insert(order_id, 20033);
         let payee = types::WinnerPayee::V1 {
@@ -581,7 +692,7 @@ mod benchmarks {
         QuantumComputeMempool::submit_solution_with_payee(
             RawOrigin::Signed(solver.clone()),
             order_id,
-            bounded(vec![bounded(vec![1; n as usize]); s as usize]),
+            distinct_rows::<T>(n, s, 1),
             payee,
         );
 
@@ -608,7 +719,7 @@ mod benchmarks {
         QuantumComputeMempool::submit_solution(
             RawOrigin::Signed(solver.clone()),
             order_id,
-            bounded(vec![bounded(vec![1; n as usize]); s as usize]),
+            distinct_rows::<T>(n, s, 1),
         );
 
         assert!(
@@ -641,27 +752,35 @@ mod benchmarks {
     }
 
     // The public claim weight takes the maximum of both measured lifecycle cases.
+    // The name is kept so the WeightInfo trait does not change; since W1-006
+    // the second case is a proposer that reaped its own account after posting.
     #[benchmark(extra)]
     fn claim_reward_dust() {
         let (caller, proposer, winners, order_id) = setup_claim_reward::<T>();
-        let dust = T::Currency::minimum_balance().saturating_sub(1u32.into());
-        // A reserve is a consumer: an independent provider is needed before
-        // free balance can fall below ED. Settlement burns the dust and drops
-        // the balance provider; the independent provider keeps System alive.
-        // Mock ED=1 covers provider removal; production ED>1 also burns dust.
-        frame_system::Pallet::<T>::inc_providers(&proposer);
-        fund_account::<T>(&proposer, dust);
-        assert_eq!(T::Currency::free_balance(&proposer), dust);
+        // With the reward in the order's escrow the proposer holds no reserve,
+        // so it cannot sit at dust: below ED its account is reaped. Reap it
+        // outright. Settlement must still pay every winner from the escrow,
+        // burn nothing, and leave the proposer either reaped or holding at
+        // least ED -- never dust.
+        //
+        // What this case does NOT bound: a remainder transfer. The weighted
+        // split adds its rounding to rank 0, so the shares sum to the whole
+        // reward, and every share is >= ED for ANY constants: the reward is
+        // 32 * 32 * floor with floor = max(MinReward, ED) (setup_claim_reward),
+        // so the smallest share, reward / 528, is 1024 / 528 * floor >= ED.
+        // So the remainder is 0 here and neither the transfer back to the
+        // proposer nor the rank-0 fallback runs.
+        fund_account::<T>(&proposer, Zero::zero());
+        assert!(!frame_system::Pallet::<T>::account_exists(&proposer));
         let issuance = T::Currency::total_issuance();
 
         #[extrinsic_call]
         QuantumComputeMempool::claim_reward(RawOrigin::Signed(caller), order_id);
 
         verify_claim_reward::<T>(order_id, &winners);
-        assert_eq!(T::Currency::total_balance(&proposer), 0u32.into());
-        assert_eq!(frame_system::Pallet::<T>::providers(&proposer), 1);
-        assert_eq!(frame_system::Pallet::<T>::consumers(&proposer), 0);
-        assert_eq!(T::Currency::total_issuance(), issuance.saturating_sub(dust));
+        let left = T::Currency::total_balance(&proposer);
+        assert!(left.is_zero() || left >= T::Currency::minimum_balance());
+        assert_eq!(T::Currency::total_issuance(), issuance);
     }
 
     #[benchmark]
@@ -692,6 +811,11 @@ mod benchmarks {
         let order = JobOrders::<T>::get(order_id).expect("order exists");
         assert_eq!(order.status, types::OrderStatus::Closed);
         assert!(!ProposerOrders::<T>::get(&proposer).contains(&order_id));
+        // W1-006: reclaim empties the order's escrow account.
+        assert!(
+            T::Currency::total_balance(&QuantumComputeMempool::<T>::escrow_account(order_id))
+                .is_zero()
+        );
     }
 
     #[benchmark]
@@ -783,7 +907,7 @@ mod benchmarks {
                 },
             )
             .is_ok());
-            for winner in &winners {
+            for (winner_index, winner) in (0u32..).zip(&winners) {
                 // Rotate the fixture's bid allow-list because the mock's
                 // MaxBidMiners is smaller than the 32-winner settlement bound.
                 JobOrders::<T>::mutate(order_id, |maybe_order| {
@@ -796,9 +920,20 @@ mod benchmarks {
                 assert!(QuantumComputeMempool::<T>::submit_solution(
                     RawOrigin::Signed(winner.clone()).into(),
                     order_id,
-                    solutions_with_dimensions::<T>(T::MaxNodes::get(), 1),
+                    // One answer per winner (W1-012).
+                    nth_distinct_solution::<T>(T::MaxNodes::get(), winner_index),
                 )
                 .is_ok());
+            }
+            // Pruning must measure maximum encoded payloads for every slot,
+            // not only the one-solution setup needed to establish rankings.
+            for winner in &winners {
+                OrderSolutions::<T>::mutate(order_id, winner, |entry| {
+                    let entry = entry.as_mut().expect("accepted solver payload");
+                    entry.solutions =
+                        solutions_with_dimensions::<T>(T::MaxNodes::get(), T::MaxSolutions::get());
+                    entry.num_valid = T::MaxSolutions::get();
+                });
             }
             order_ids.push(order_id);
         }
@@ -807,6 +942,7 @@ mod benchmarks {
         frame_system::Pallet::<T>::set_block_number(expiry_block);
         // Measure one full bucket, not the empty buckets before it.
         NextExpiryBucket::<T>::put(expiry_block);
+        OldestExpiryBucket::<T>::put(expiry_block);
 
         #[block]
         {
@@ -816,6 +952,12 @@ mod benchmarks {
         for order_id in order_ids {
             let order = JobOrders::<T>::get(order_id).expect("order exists");
             assert_eq!(order.status, types::OrderStatus::Expired);
+            assert!(OrderSolutions::<T>::iter_key_prefix(order_id)
+                .next()
+                .is_none());
+            assert!(OrderAnswers::<T>::iter_key_prefix(order_id)
+                .next()
+                .is_none());
             assert_eq!(
                 OrderResults::<T>::get(order_id)
                     .expect("poll result is stored")
@@ -824,6 +966,101 @@ mod benchmarks {
                 winner_count as usize
             );
         }
+    }
+
+    /// Maximum closed record and all sparse auxiliary prefixes, including
+    /// defensive cleanup of 32 maximum-size orphaned solution payloads.
+    #[benchmark]
+    fn prune_closed_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
+        let (caller, _, winners, template_id) = setup_claim_reward::<T>();
+        assert!(QuantumComputeMempool::<T>::claim_reward(
+            RawOrigin::Signed(caller).into(),
+            template_id,
+        )
+        .is_ok());
+        let order = JobOrders::<T>::take(template_id).expect("closed template");
+        let result = OrderResults::<T>::take(template_id).expect("poll template");
+        let ranking = OrderTopSolvers::<T>::take(template_id);
+        let now = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::OrderRetentionBlocks::get());
+        OrdersPrunableAt::<T>::remove(now, template_id);
+        NextPruneBucket::<T>::put(now);
+        let first = winners.first().expect("nonempty winners");
+        for id in 0..u64::from(k) {
+            JobOrders::<T>::insert(id, &order);
+            OrderResults::<T>::insert(id, &result);
+            OrderTopSolvers::<T>::insert(id, &ranking);
+            OrderFrontRunner::<T>::insert(
+                id,
+                types::FrontRunner {
+                    solver: first.clone(),
+                    energy_milli: -1,
+                },
+            );
+            OrderPayeeRequirements::<T>::insert(id, 20033);
+            OpenOrders::<T>::insert(id, ());
+            OrdersPrunableAt::<T>::insert(now, id, ());
+            for (winner_index, winner) in (0u32..).zip(&winners) {
+                // Defensive cleanup also covers a full answer index (W1-012).
+                OrderAnswers::<T>::insert(id, synthetic_answer(winner_index), winner);
+                OrderPayees::<T>::insert(
+                    id,
+                    winner,
+                    types::WinnerPayee::V1 {
+                        chain_id: 20033,
+                        address: sp_core::H160::repeat_byte(255),
+                    },
+                );
+                OrderSolutions::<T>::insert(
+                    id,
+                    winner,
+                    types::JobSolution {
+                        solver: winner.clone(),
+                        solver_type: types::MinerType::Cpu,
+                        solutions: solutions_with_dimensions::<T>(
+                            T::MaxNodes::get(),
+                            T::MaxSolutions::get(),
+                        ),
+                        best_energy_milli: -1,
+                        diversity_milli: 0,
+                        num_valid: T::MaxSolutions::get(),
+                        submitted_at: order.created_at,
+                        answer: synthetic_answer(winner_index),
+                    },
+                );
+            }
+        }
+        frame_system::Pallet::<T>::set_block_number(now);
+        #[block]
+        {
+            QuantumComputeMempool::<T>::prune_closed_orders(now);
+        }
+        for id in 0..u64::from(k) {
+            assert!(!JobOrders::<T>::contains_key(id));
+            assert!(!OrderResults::<T>::contains_key(id));
+            assert!(!OrderTopSolvers::<T>::contains_key(id));
+            assert!(!OrderFrontRunner::<T>::contains_key(id));
+            assert!(!OrderPayeeRequirements::<T>::contains_key(id));
+            assert!(!OpenOrders::<T>::contains_key(id));
+            assert!(OrderPayees::<T>::iter_key_prefix(id).next().is_none());
+            assert!(OrderSolutions::<T>::iter_key_prefix(id).next().is_none());
+            assert!(OrderAnswers::<T>::iter_key_prefix(id).next().is_none());
+        }
+        assert!(!NextPruneBucket::<T>::exists());
+    }
+
+    /// The mock's ED of 1 makes `ED - 1` zero, so a "dust" assertion holds
+    /// vacuously there. Run the dust benchmark with an ED above one, as the
+    /// runtime has (benchmark-preflight runs it at the production ED).
+    #[cfg(test)]
+    #[test]
+    fn claim_reward_dust_runs_with_an_existential_deposit_above_one() {
+        use crate::mock::{new_test_ext, ExistentialDeposit, Test};
+        new_test_ext().execute_with(|| {
+            ExistentialDeposit::set(10);
+            assert_eq!(<Test as Config>::Currency::minimum_balance(), 10);
+            Pallet::<Test>::test_benchmark_claim_reward_dust().unwrap();
+        });
     }
 
     impl_benchmark_test_suite!(

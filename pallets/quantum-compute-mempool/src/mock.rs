@@ -1,8 +1,5 @@
 use crate as pallet_quantum_compute_mempool;
-use frame_support::{
-    derive_impl, parameter_types,
-    traits::{ConstU128, ConstU32, ConstU64},
-};
+use frame_support::{derive_impl, parameter_types, traits::ConstU32};
 use sp_runtime::BuildStorage;
 use std::cell::RefCell;
 
@@ -28,14 +25,14 @@ std::thread_local! {
 
 pub struct TestVm;
 
-impl pallet_quantum_compute_mempool::xqvm::QuantumVm<u64, Balance, sp_core::H256> for TestVm {
+impl pallet_quantum_compute_mempool::xqvm::QuantumVm<AccountId, Balance, sp_core::H256> for TestVm {
     fn validate_programs(
         _validation_program: Option<&sp_core::H256>,
         _transform_program: Option<&sp_core::H256>,
     ) -> sp_runtime::DispatchResult {
         if mock_vm_state().use_real_vm {
             return <crate::xqvm::XqvmAdapter<Test> as crate::xqvm::QuantumVm<
-                u64,
+                AccountId,
                 Balance,
                 sp_core::H256,
             >>::validate_programs(_validation_program, _transform_program);
@@ -54,12 +51,12 @@ impl pallet_quantum_compute_mempool::xqvm::QuantumVm<u64, Balance, sp_core::H256
         _spec_id: &sp_core::H256,
         _validation_program: Option<&sp_core::H256>,
         _transform_program: Option<&sp_core::H256>,
-        _solver: &u64,
+        _solver: &AccountId,
         solutions: Vec<Vec<i8>>,
     ) -> crate::xqvm::TransformOutcome {
         if mock_vm_state().use_real_vm {
             return <crate::xqvm::XqvmAdapter<Test> as crate::xqvm::QuantumVm<
-                u64,
+                AccountId,
                 Balance,
                 sp_core::H256,
             >>::transform_solutions(
@@ -88,7 +85,7 @@ impl pallet_quantum_compute_mempool::xqvm::QuantumVm<u64, Balance, sp_core::H256
         _spec_id: &sp_core::H256,
         _validation_program: Option<&sp_core::H256>,
         _transform_program: Option<&sp_core::H256>,
-        winners: &[crate::types::WinnerSummary<u64, Balance>],
+        winners: &[crate::types::WinnerSummary<AccountId, Balance>],
     ) -> sp_runtime::DispatchResult {
         MOCK_VM_STATE.with(|state| {
             let mut state = state.borrow_mut();
@@ -153,9 +150,17 @@ mod runtime {
     pub type QuantumComputeMempool = pallet_quantum_compute_mempool::Pallet<Test>;
 }
 
+/// Wider than the default u64 so per-order escrow sub-accounts
+/// (`PalletId::into_sub_account_truncating(order_id)`) stay distinct: eight
+/// bytes would keep only the "modl" prefix and half the PalletId, making every
+/// order share one account. Sixteen keep four bytes of the order id.
+pub type AccountId = u128;
+
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    type AccountId = AccountId;
+    type Lookup = sp_runtime::traits::IdentityLookup<AccountId>;
     type AccountData = pallet_balances::AccountData<Balance>;
 }
 
@@ -166,7 +171,7 @@ impl pallet_balances::Config for Test {
     type Balance = Balance;
     type RuntimeEvent = RuntimeEvent;
     type DustRemoval = ();
-    type ExistentialDeposit = ConstU128<1>;
+    type ExistentialDeposit = ExistentialDeposit;
     type AccountStore = System;
     type WeightInfo = ();
     type FreezeIdentifier = RuntimeFreezeReason;
@@ -177,6 +182,7 @@ impl pallet_balances::Config for Test {
 }
 
 parameter_types! {
+    pub static ExistentialDeposit: Balance = 1;
     pub static MaxTransformSteps: u64 = 1000;
     pub static VmMemory: u64 = 1024 * 1024;
     pub VmStepWeight: frame_support::weights::Weight = frame_support::weights::Weight::from_parts(10_000, 0);
@@ -190,7 +196,9 @@ parameter_types! {
     pub const MaxDeadlineBlocks: u64 = 100;
     pub const MaxBlockWait: u64 = 20;
     pub const MinReward: Balance = 10;
+    pub const EscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"py/qcmpe");
     pub const ResultTtlBlocks: u64 = 10;
+    pub const OrderRetentionBlocks: u64 = 20;
 }
 
 impl pallet_quantum_compute_mempool::Config for Test {
@@ -204,9 +212,10 @@ impl pallet_quantum_compute_mempool::Config for Test {
     type MaxDeadlineBlocks = MaxDeadlineBlocks;
     type MaxBlockWait = MaxBlockWait;
     type MinReward = MinReward;
+    type EscrowPalletId = EscrowPalletId;
     type ResultTtlBlocks = ResultTtlBlocks;
+    type OrderRetentionBlocks = OrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Test>;
-    type DefaultJobSpecBuilder = ConstU64<1>;
     type ProgramSource = TestProgramSource;
     type MaxTransformStepsPerSubmission = MaxTransformSteps;
     type MaxVmMemory = VmMemory;
@@ -224,6 +233,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 pub fn new_test_ext_with_default_ising_spec(
     seed_default_ising_spec: bool,
 ) -> sp_io::TestExternalities {
+    ExistentialDeposit::set(1);
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();

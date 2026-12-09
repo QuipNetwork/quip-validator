@@ -30,9 +30,7 @@ use frame_support::{
     derive_impl,
     dispatch::DispatchClass,
     parameter_types,
-    traits::{
-        ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, Get, InstanceFilter, VariantCountOf,
-    },
+    traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, InstanceFilter, VariantCountOf},
     weights::{
         constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
         IdentityFee, Weight,
@@ -40,7 +38,6 @@ use frame_support::{
 };
 use frame_system::limits::{BlockLength, BlockWeights};
 use pallet_transaction_payment::{ConstFeeMultiplier, FungibleAdapter, Multiplier};
-use sp_core::crypto::Ss58Codec;
 use sp_runtime::{
     traits::{BlakeTwo256, ConvertInto, One, OpaqueKeys},
     FixedU128, Perbill,
@@ -97,12 +94,6 @@ parameter_types! {
     pub const SS58Prefix: u8 = 42;
 }
 
-/// All migrations of the runtime, aside from the ones declared in the pallets.
-///
-/// This can be a tuple of types, each implementing `OnRuntimeUpgrade`.
-#[allow(unused_parens)]
-type SingleBlockMigrations = (validator_onboarding::InitializeStakingLimits,);
-
 /// Stable error shared by all runtime-upgrade entry points.
 pub const RUNTIME_IDENTITY_MISMATCH: &str = "Runtime spec_name does not match this network";
 
@@ -131,6 +122,7 @@ impl frame_system::SetCode<Runtime> for NetworkIdentityGuard {
 impl frame_system::Config for Runtime {
     /// The block type for the runtime.
     type Block = Block;
+    type BaseCallFilter = session_keys::SessionKeyCallFilter;
     /// Block & extrinsics weights: base values and limits.
     type BlockWeights = RuntimeBlockWeights;
     /// The maximum length of a block (in bytes).
@@ -152,8 +144,8 @@ impl frame_system::Config for Runtime {
     /// This is used as an identifier of the chain. 42 is the generic substrate prefix.
     type SS58Prefix = SS58Prefix;
     type MaxConsumers = frame_support::traits::ConstU32<16>;
-    type SingleBlockMigrations = SingleBlockMigrations;
     type OnSetCode = NetworkIdentityGuard;
+    type PostInherents = election::RestartZeroWeightSnapshot;
 }
 
 parameter_types! {
@@ -167,7 +159,7 @@ impl pallet_babe::Config for Runtime {
     type EpochDuration = EpochDuration;
     type ExpectedBlockTime = ExpectedBlockTime;
     type EpochChangeTrigger = pallet_babe::ExternalTrigger;
-    type DisabledValidators = ();
+    type DisabledValidators = crate::Session;
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;
@@ -175,7 +167,7 @@ impl pallet_babe::Config for Runtime {
     type EquivocationReportSystem = pallet_babe::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
-        crate::Historical,
+        slashing::ActiveBabeKeyOwner,
         slashing::ReportLongevity,
     >;
 }
@@ -192,6 +184,7 @@ impl pallet_grandpa::Config for Runtime {
     type EquivocationReportSystem = pallet_grandpa::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
+        // The GRANDPA current-session key-reassignment analogue remains accepted.
         crate::Historical,
         slashing::ReportLongevity,
     >;
@@ -208,7 +201,7 @@ impl pallet_session::Config for Runtime {
     type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
     type Keys = BoxedSessionKeys;
     type DisablingStrategy = pallet_session::disabling::UpToLimitWithReEnablingDisablingStrategy;
-    type WeightInfo = pallet_session::weights::SubstrateWeight<Runtime>;
+    type WeightInfo = session_keys::SessionWeights;
     type Currency = Balances;
     type KeyDeposit = ();
 }
@@ -216,7 +209,7 @@ impl pallet_session::Config for Runtime {
 impl pallet_timestamp::Config for Runtime {
     /// A timestamp: milliseconds since the unix epoch.
     type Moment = u64;
-    type OnTimestampSet = Babe;
+    type OnTimestampSet = (launch_time::TimestampFloor, Babe);
     type MinimumPeriod = ConstU64<{ SLOT_DURATION / 2 }>;
     type WeightInfo = ();
 }
@@ -471,26 +464,24 @@ parameter_types! {
     /// figure. A failed allocation traps the runtime; it is not a dispatch
     /// error anyone can report or pay for.
     ///
-    /// 2,048 blocks is ~7 MiB native, ~17 MiB in Wasm: the same one-eighth
-    /// share of the heap the VM itself gets through `MaxVmMemory`. It is
-    /// also far past any real program -- the toolchain's conformance
-    /// vectors are tens of instructions -- so the ceiling binds abuse, not
-    /// use. The bound is priced separately: `store_program` pre-charges
+    /// 2,048 blocks is ~7 MiB native, ~17 MiB in Wasm by that 2.4x estimate.
+    /// Measured on chain against the pinned verifier, a `store_program` of a
+    /// `MaxProgramSize` program at 2,048 blocks peaks at 3.76 MiB of importer
+    /// heap for each of the three shapes measured, all at `MaxProgramBlocks`
+    /// (census `l_store_program_verify_peak`), inside
+    /// the budget's 4 MiB non-VM term; the extrapolation overstates it. (The
+    /// old "one-eighth of the heap" matched the VM's old 16 MiB cap;
+    /// `MaxVmMemory` is now 1 MiB.) It is also far past any real program -- the 196 xquad conformance vectors
+    /// at the pinned revision have at most 8 basic blocks (median 1) -- so
+    /// the ceiling binds abuse, not use. The bound is priced separately: `store_program` pre-charges
     /// verification at this many blocks and refunds to the actual count.
     pub const MaxProgramBlocks: u32 = 2_048;
     /// Maximum static loop nesting in a stored program.
     ///
-    /// The verifier's loop check walks each region's blocks once per
-    /// enclosing loop, so its time is blocks times depth; without a depth
-    /// bound the block bound alone leaves verification quadratic in program
-    /// length, and the cost is spent before the verifier reports anything.
-    /// Measured natively: 2,048 bare nested `RANGE`/`NEXT` pairs take
-    /// 255 ms, 16,384 take 20 s.
-    ///
-    /// At 2,048 blocks, 32 levels cost ~2.7 ms native over the flat case
-    /// (~40 ns per block visit), which the per-block weight is measured
-    /// with. Real programs nest two or three deep; the VM's own dynamic
-    /// loop-stack limit is 8,192, which is a different resource.
+    /// This retains the structured-nesting admission policy. The pinned
+    /// verifier checks exact heights without separate loop-body walks.
+    /// QUI-2353 must calibrate register-heavy cyclic joins at the byte/block
+    /// caps on the reference machine before restoring program admission.
     pub const MaxLoopDepth: u32 = 32;
     pub const MaxCallDataLen: u32 = 256;
     pub const MaxOutputSlots: u32 = 256;
@@ -525,26 +516,205 @@ parameter_types! {
         slope.saturating_mul(STEP_WEIGHT_SAFETY_FACTOR)
     };
 
-    /// Maximum bytes a single `execute` may allocate inside the VM.
+    /// Maximum bytes a single `execute` run may allocate inside the VM
+    /// (W1-002). This is a **stateless per-run cap**: there is no block-scoped
+    /// counter. The block-level bound follows from the cap plus the Wasm
+    /// allocator's behaviour, argued below and measured by the census; it is not
+    /// a running total.
     ///
-    /// Sized against the Wasm runtime's heap rather than the block's weight
-    /// budget, because that is the resource it protects. The executor's
-    /// default is `DEFAULT_HEAP_ALLOC_PAGES` (2048) 64 KiB pages -- 128 MiB
-    /// -- shared by everything the block does: the storage overlay, decoded
-    /// extrinsics, and every other pallet in the same block. 16 MiB gives the
-    /// VM an eighth of that at the absolute bound and leaves the rest alone.
+    /// Why a per-run cap bounds the whole block. Importers run every extrinsic
+    /// in one 128 MiB heap (`Core_execute_block`), and the freeing-bump
+    /// allocator reuses a freed chunk only within its own power-of-two size
+    /// order (`sc-allocator` `freeing_bump.rs`: `Order::from_size` +
+    /// per-order free lists). VM runs are sequential and each frees all of its
+    /// own allocations on drop, so the heap a block's runs cause in a given
+    /// order is the *maximum* over runs of that order's live bytes, not the sum.
+    /// Whole-block VM growth is therefore expected to stay within
+    /// `Σ_orders (k · MaxVmMemory)`, independent of the number of runs, where
+    /// `k` covers power-of-two rounding and the `EQUALITY`/`ATLEASTW` input-vec
+    /// clones. The Σ term is not proved; it is measured, against xqvm 0.6.0.
+    /// The adversarial mixed-family order sweep reaches 17.32·L at the shipped
+    /// 1 MiB (census `c`; 17.54·L' at 256 KiB). It includes a linear model
+    /// whose coefficient `BTreeMap` is written in its worst insertion order
+    /// (`linear_anchored`: keys 0..5, then n-1 down to 5, leaving 5-entry
+    /// leaves; claude_reviewer's repin R8), the same charge in more 256-B
+    /// chunks than ascending order. The other holders that keep
+    /// small buffers alive -- the 252 free registers and up to 256 `OUTPUT`
+    /// clones in every order they fit, including size-2 models whose two
+    /// `BTreeMap` leaves take two 256-B chunks for 96 B of charge -- and the
+    /// value and loop stacks at their limits raise it to **19.30·L** (census
+    /// `k`, 19.3038; census `j`'s L' sweep 18.39 / 18.33 / 19.30 at 256 KiB /
+    /// 512 KiB / 1 MiB). That is pinned at **20·L** ([`VM_SIGMA_ORDERS_PER_L`])
+    /// in the budget test below, 0.70·L above the measurement.
     ///
-    /// It is not derived from `MaxStepLimit`, and must not be. The step
-    /// budget bounds allocation only incidentally, through whatever the
-    /// allocating opcodes happen to charge: a sample costs one step per
-    /// element and eight bytes per element, so the step limit alone would
-    /// permit an allocation well past the heap. That incidental coupling is
-    /// what this constant replaces with a stated bound.
+    /// Two xqvm 0.6.0 changes brought it down from 28.64·L under 0.5.0:
+    /// - the jump-span phase (W1-011) rejects at `store_program` a jump that
+    ///   crosses a loop-body boundary, so a back-edge can no longer re-enter a
+    ///   `RANGE`/`ITER` without its `NEXT`. The uncharged `LoopFrame` pile-up,
+    ///   up to `LOOP_LIMIT` frames each holding a slice copy, is gone: a
+    ///   program stored under that verifier holds at most `MaxLoopDepth` (32)
+    ///   frames (the precondition below says which chains this covers);
+    /// - `ENERGY` computes without cloning the sample (W1-013), so a sample no
+    ///   longer doubles in its order (census `c` dropped by about 2·L).
     ///
-    /// 16 MiB is 2,097,152 XQMX variables, orders of magnitude above any
-    /// problem the toolchain's own examples encode, so the ceiling binds
-    /// abuse rather than use.
-    pub const MaxVmMemory: u64 = 16 * 1024 * 1024;
+    /// The pin is derived for a cap that is a POWER OF TWO, and the budget test
+    /// still requires one: at any other cap the charged sample itself -- just
+    /// over half a next_pow2(L) chunk, still <= L -- lands in the order above
+    /// L's. Without the ENERGY clone that excess is now small (census `k`:
+    /// 19.3303·L at an emulated 768 KiB against 19.3038 at 1 MiB; 30.24·L
+    /// under 0.5.0), but the guard stays until Σ is re-derived for a specific
+    /// non-power-of-two cap.
+    ///
+    /// `LVAL` is not a `k ≈ 2` term. It charges steps only, and it can clone a
+    /// model into up to 255 registers per `ITER` frame. It is harmless today only
+    /// because no on-chain path can put a model into a `VecXqmx`: `VECX` creates
+    /// one empty, `VECPUSH` pushes integers only, `execute` calldata is integers
+    /// only, and transform calldata is one `VecInt`. That invariant is the
+    /// reason, and the calldata tripwire test below fails CI if a future ABI lets
+    /// calldata carry a model.
+    ///
+    /// "Frees on drop" is the VM's own allocations. One term outlives the run
+    /// but not the extrinsic: the compute-mempool accumulates a `transformed:
+    /// Vec<Vec<i8>>` across the per-solution VMs of a single `submit_solution`,
+    /// so it is retained for the extrinsic and freed when the extrinsic ends. Its
+    /// payload is `QuantumMaxSolutions` (20) × `QuantumMaxNodes` (5000) bytes;
+    /// its heap footprint under the allocator's chunk rule is 164,520 B
+    /// (≈ 0.16 MiB) -- inside the fixed-run term below and small beside the VM
+    /// caps. The `execute` path retains nothing comparable: a `ProgramExecuted`
+    /// event's outputs reach state through `Events::append`, a host storage
+    /// append, so they never reside in the Wasm heap this bound governs.
+    ///
+    /// Sizing (V-A step-0, measured through `sc_executor::WasmExecutor` with the
+    /// node's default heap; harness `runtime/tests/vm_heap_census.rs`). The
+    /// importer heap a block can be made to hold is:
+    ///
+    /// ```text
+    ///   Σ_orders(k·L)   order sweep + register/output holders  19.30·L max measured, 20·L pinned
+    /// + fixed_run       worst case, L-independent (below)       0.45 MiB
+    /// + block_residency encoded block + largest signed xt       44.0 MiB
+    /// + non_vm_baseline maximal store_program verify            3.8 MiB
+    /// ```
+    ///
+    /// `fixed_run` is the measured worst case of every per-run allocation the
+    /// VM memory meter does not charge (census test `i_worst_case_fixed_run`):
+    /// a `MaxProgramSize` (64 KiB) program, loaded and decoded, that the
+    /// `store_program` checks admit; the value stack pushed to its 8,192-entry
+    /// limit; all 256 registers and output slots; `MaxLoopDepth` (32) nested
+    /// loops; and a `TARGET`/`JUMP` chain filling the blocks `MaxProgramBlocks`
+    /// allows, so decode's jump table and its scan temporaries are at their
+    /// largest. The value stack is bounded by xqvm's `STACK_LIMIT` (8,192 `i64`
+    /// entries), not by the memory meter, so it is accounted for here. The
+    /// loop stack is bounded by `MaxLoopDepth` for a program stored under xqvm
+    /// 0.6.0's jump-span phase (W1-011; see the precondition below); under
+    /// 0.5.0 a back-edge could pile up `LOOP_LIMIT`
+    /// (8,192) uncharged frames (933,504 B with `ITER` slice copies), which
+    /// census `i` now asserts the verifier rejects.
+    ///
+    /// Importer heap net of an empty block, the larger of the two census
+    /// programs: 0.453 MiB (474,784 B with the jump chain; 471,944 B without);
+    /// the HALT-only baseline 0.025 MiB.
+    ///
+    /// At `L = 1 MiB`, on the measured terms: 19.30 + 0.45 + 44.0 + 3.76 ≈
+    /// 67.5 MiB (47.3 % free). The budget test sums the PINNED terms, and that
+    /// sum is the gate: 20 × 1 + 1 (fixed-run allowance) + 45 + 4 =
+    /// **70 MiB < 128 MiB**, 45.3 % free, above the 25 % floor. 16 MiB (the
+    /// original value) put the budget past 128 MiB: five `execute` calls built
+    /// a block only its author could import.
+    ///
+    /// | cap   | Σ measured | Σ pin | pinned sum | free   | 25 % floor | worst real block    |
+    /// |-------|------------|-------|------------|--------|------------|---------------------|
+    /// | 1 MiB | 19.30·L    | 20    | 70 MiB     | 45.3 % | passes     | 61.725 MiB, 51.8 %  |
+    /// | 2 MiB | 19.31·L    | 20    | 90 MiB     | 29.7 % | passes     | 76.936 MiB, 39.9 %  |
+    /// | 4 MiB | -          | 20    | 130 MiB    | -      | fails      | -                   |
+    ///
+    /// (Under xqvm 0.6.0. The 2 MiB row was MEASURED on a throwaway build with
+    /// both caps at 2 MiB, census `k` and `j` at that cap, not extrapolated,
+    /// and census `k` re-measured there with the `linear_anchored` run:
+    /// Σ 19.3093·L, the budget test passing with Σ 20, and the combined block
+    /// importing at 76.936 MiB high-water. It is kept as evidence for any later
+    /// raise; a different cap needs Σ re-measured there before it is pinned.)
+    ///
+    /// PRECONDITION (claude_reviewer's repin R8). The xqvm 0.6.0 terms here --
+    /// the fixed run, Σ and the "at most `MaxLoopDepth` frames" claims -- hold
+    /// only on a chain whose every `Programs` entry passes the xqvm 0.6.0
+    /// verifier: a fresh genesis, or an upgrade after which no stored program
+    /// fails it. The jump-span check runs at `store_program` (and at spec
+    /// registration, below); `execute` and the mempool transform decode and run
+    /// what is stored without re-verifying. pallet-xqvm's test
+    /// `execute_does_not_re_verify_a_stored_program` pins this for `execute`
+    /// only. The mempool registers a spec through `insert_job_spec` →
+    /// `validate_programs`, which re-runs the current verifier, so the
+    /// transform's exposure is a spec registered before an upgrade. A program
+    /// stored before 0.6.0 still piles up loop frames under this runtime:
+    /// 933,504 B of fixed run and about 26.7·L of Σ (measured at 1 MiB with the
+    /// 0.5.0 pile-up runs under this runtime; 28.64·L under 0.5.0), past both
+    /// pins. If such a chain is ever upgraded in place, re-verify or remove the
+    /// stored programs first.
+    ///
+    /// Why 1 MiB (owner decisions of 2026-11-22). Under xqvm 0.5.0 the cap went
+    /// 2 MiB → 1.5 MiB when `ITER` pile-ups raised Σ from 20·L to 29·L, then
+    /// 1.5 MiB → 1 MiB when 1.5 MiB, not a power of two, reached the next
+    /// allocator order (29.52·L, 30.24·L with every holder class). xqvm 0.6.0
+    /// (W1-011, W1-013) removes both effects for programs that pass its
+    /// verifier (the precondition above), and on the table above 2 MiB
+    /// would pass the floor again. The owner kept 1 MiB in favour of margin
+    /// (decision of 2026-11-22, dec_20261122_225113_7840c1d4). The summed upper bound is the gate; a real block is
+    /// only a second check. At 1 MiB that check reads: census `k`, the mixed
+    /// sweep plus the holder runs plus the ~2 MiB remark and fillers,
+    /// 61.725 MiB high-water (51.8 % free); census `g`, without the holders,
+    /// 60.97 MiB.
+    ///
+    /// Headroom for legitimate work, as measured rather than assumed. No
+    /// legitimate on-chain `execute` workload exists today: the live testnet's
+    /// `Programs` map is empty (and on main, e40cfba filters `store_program`).
+    /// Two runs were executed and measured (census test
+    /// `e_largest_legitimate_run`):
+    /// - a synthetic model-building run, the seeded `linear` program building
+    ///   a 4,096-variable model: 0.198 MiB of author heap;
+    /// - the maximal mempool transform (20 × 5,000 spins through an identity
+    ///   program on the real transform path), the largest run the runtime
+    ///   performs: about 160 KB charged per VM, the `INPUT` copy (5,000 × 16 B)
+    ///   plus the `OUTPUT` copy; its 40 KB calldata `Vec<i64>` sits outside the
+    ///   charge.
+    ///
+    /// So 1 MiB is about 6.5× the maximal identity transform. Separately, an
+    /// observation about the corpus rather than a heap measurement: the 196
+    /// xquad conformance vectors at the pinned revision assemble to at most
+    /// 16,403 B of bytecode (one stack-overflow stress vector; every other is
+    /// at most 1,047 B, median 30 B). Bytecode size does not bound allocation
+    /// (`PUSH n; BSMX` spends the full cap from a few bytes). As a heap
+    /// measurement, run natively on every vector: each one that succeeds under
+    /// the chain's budget charges at most 2,016 B of VM memory. Two
+    /// `xqmx-grid` vectors (`allocator_size_at_the_maximum`,
+    /// `model_growth_onto_the_maximum`) are designed SUCCESSES at their own
+    /// 64 GiB budget; on chain the meter refuses them with
+    /// `VmMemoryLimitExceeded` before allocating, which the on-chain replay
+    /// accepts. Re-measure when a real model-building transform is proposed.
+    ///
+    /// It is not derived from `MaxStepLimit`, and must not be: the step budget
+    /// bounds allocation only incidentally (a sample costs one step and eight
+    /// bytes per element), so it alone would permit an allocation well past the
+    /// heap. The pinned budget test below restates each measured term; its Σ term
+    /// is the measured maximum at the shipped power-of-two cap, with every
+    /// holder class, 19.30·L, pinned at 20·L.
+    pub const MaxVmMemory: u64 = 1_048_576;
+
+    /// Maximum bytes a single compute-mempool transform run may allocate inside
+    /// the VM. A distinct constant from [`MaxVmMemory`] so the `execute` and
+    /// transform caps can diverge, but set to the same 1 MiB today (the
+    /// budget uses the larger of the two, so both must move together): the mempool
+    /// builds a fresh `Vm` with the full cap per solution
+    /// (`quantum-compute-mempool/src/xqvm.rs`), one instance at a time, so the
+    /// same `Σ_orders(k·L)` argument bounds the per-run VM memory. A transform
+    /// transports at most `QuantumMaxNodes` (5000) i64 spins, ~40 KiB, well
+    /// under the cap. What the per-run cap does *not* cover is the per-extrinsic
+    /// retained output: `submit_solution` keeps a `transformed: Vec<Vec<i8>>`
+    /// live across all of a batch's per-solution VMs, bounded by
+    /// `QuantumMaxSolutions` (20) × `QuantumMaxNodes` (5000) bytes of payload,
+    /// 164,520 B of heap by the allocator's chunk rule, and freed when the
+    /// extrinsic ends. See [`MaxVmMemory`]; the pinned budget
+    /// test accounts for it inside the fixed-run term.
+    pub const MaxTransformVmMemory: u64 = 1_048_576;
 
     /// Derived from block weight budget so a single execute call always
     /// fits in one block.  Uses 50 % of the normal dispatch budget to
@@ -563,7 +733,7 @@ parameter_types! {
         // Reserve half for other extrinsics.
         let budget = normal.ref_time() / 2;
         // Subtract the worst-case decode overhead, then divide by per-step cost.
-        let base = pallet_xqvm::SubstrateWeight::<Runtime>::execute(MaxProgramSize::get())
+        let base = pallet_xqvm::SubstrateWeight::<Runtime>::execute(MaxProgramSize::get(), MaxOutputSlots::get())
             .ref_time();
         let per_step = XqvmWeightPerStep::get().ref_time().max(1);
         budget.saturating_sub(base) / per_step
@@ -604,7 +774,11 @@ parameter_types! {
     pub const QuantumMaxDeadlineBlocks: BlockNumber = 1_000;
     pub const QuantumMaxBlockWait: BlockNumber = 100;
     pub const QuantumMinReward: Balance = UNIT;
+    /// Root of the compute-mempool's per-order reward escrow accounts (W1-006).
+    pub const QuantumEscrowPalletId: frame_support::PalletId = frame_support::PalletId(*b"qp/escrw");
     pub const QuantumResultTtlBlocks: BlockNumber = 10_000;
+    // Audit retention policy is 28 eras, independent of the unbonding period.
+    pub const QuantumOrderRetentionBlocks: BlockNumber = 28 * 6 * crate::network_params::EPOCH_DURATION_SLOTS as u32;
     pub const QuantumPowMaxNodes: u32 = 5_000;
     pub const QuantumPowMaxEdges: u32 = 50_000;
     pub const QuantumPowMaxSolutions: u32 = 32;
@@ -668,24 +842,13 @@ parameter_types! {
     pub const MinerRegistryMaxDockerImageBytes: u32 = 256;
     pub const MinerRegistryDescriptorDepositBase: Balance = MILLI_UNIT;
     pub const MinerRegistryDescriptorDepositPerByte: Balance = MICRO_UNIT;
-}
-
-/// Account attributed as the builder for migration-inserted default job specs.
-///
-/// Genesis presets can record each preset's actual root account directly, but
-/// runtime migrations need one chain-independent account baked into the
-/// runtime. This is operator 1's account on quip-testnet; note that spec 120
-/// removed `pallet-sudo`, so the attribution no longer implies any sudo key.
-pub const QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58: &str =
-    "5GZMoWFMoNGLZKT1tduLMQQQC7dBQo4MHkYqriCdDATXqaYi";
-
-pub struct QuantumDefaultJobSpecBuilder;
-
-impl Get<AccountId> for QuantumDefaultJobSpecBuilder {
-    fn get() -> AccountId {
-        AccountId::from_ss58check(QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58)
-            .expect("default job spec builder SS58 address is valid")
-    }
+    // W1-009 retention (O-D1): 5,040 qblocks = 28 days x 180 qblocks/day (one
+    // qblock per 80 blocks x 6 s = 480 s). The coordinator reads only the
+    // current candidate qblock; older history is kept for auditing only.
+    pub const MinerRegistryParticipationRetention: u64 = 5_040;
+    // Per-block `clear_prefix` limit for retention pruning; matches the
+    // upper bound of the `prune_participation` benchmark component.
+    pub const MinerRegistryMaxParticipationPrunePerBlock: u32 = 1_000;
 }
 
 /// The source owns bounded, content-addressed bytes admitted by pallet-xqvm's
@@ -701,13 +864,29 @@ parameter_types! {
     // Conservative reuse of the bounded execute base for every possible VM
     // instance, including lookup/decode, setup and proof. The adapter decodes
     // once, so repeated decode/read charges overestimate that part of the batch.
+    // A transform VM gets exactly `TRANSFORM_OUTPUT_SLOTS` (1) output slots, so
+    // that is what each instance is charged for -- not `MaxOutputSlots`, whose
+    // worst case is a user `execute` and stays in the MaxStepLimit derivation.
     pub QuantumProgramLookupWeight: Weight =
-        pallet_xqvm::SubstrateWeight::<Runtime>::execute(MaxProgramSize::get())
-            .saturating_mul(u64::from(QuantumMaxSolutions::get()));
+        pallet_xqvm::SubstrateWeight::<Runtime>::execute(
+            MaxProgramSize::get(),
+            pallet_quantum_compute_mempool::xqvm::TRANSFORM_OUTPUT_SLOTS,
+        )
+        .saturating_mul(u64::from(QuantumMaxSolutions::get()));
     // Registration checks up to two programs; the call charges each bound.
     pub QuantumProgramValidationWeight: Weight =
         pallet_xqvm::SubstrateWeight::<Runtime>::store_program(MaxProgramSize::get(), MaxProgramBlocks::get());
 }
+
+// QUIP-26: rank-weighted TopN has the smallest tail share. Keep the
+// production constants above ED, independently of the defensive payout skip.
+const _: () = {
+    let winners = pallet_quantum_compute_mempool::types::MAX_REWARD_WINNERS as u128;
+    assert!(
+        QuantumMinReward::get() / (winners * (winners + 1) / 2) >= EXISTENTIAL_DEPOSIT,
+        "minimum compute reward permits a sub-ED winner share"
+    );
+};
 
 impl pallet_quantum_compute_mempool::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
@@ -721,15 +900,16 @@ impl pallet_quantum_compute_mempool::Config for Runtime {
     type MaxBlockWait = QuantumMaxBlockWait;
     type MinReward = QuantumMinReward;
     type ResultTtlBlocks = QuantumResultTtlBlocks;
+    type OrderRetentionBlocks = QuantumOrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Runtime>;
-    type DefaultJobSpecBuilder = QuantumDefaultJobSpecBuilder;
     type ProgramSource = QuantumProgramSource;
     type MaxTransformStepsPerSubmission = QuantumMaxTransformSteps;
-    type MaxVmMemory = MaxVmMemory;
+    type MaxVmMemory = MaxTransformVmMemory;
     type VmWeightPerStep = XqvmWeightPerStep;
     type VmProgramLookupWeight = QuantumProgramLookupWeight;
     type VmProgramValidationWeight = QuantumProgramValidationWeight;
     type VM = pallet_quantum_compute_mempool::xqvm::XqvmAdapter<Runtime>;
+    type EscrowPalletId = QuantumEscrowPalletId;
     type WeightInfo = pallet_quantum_compute_mempool::weights::SubstrateWeight<Runtime>;
 }
 
@@ -794,7 +974,95 @@ impl pallet_miner_registry::Config for Runtime {
     type MaxDockerImageBytes = MinerRegistryMaxDockerImageBytes;
     type DescriptorDepositBase = MinerRegistryDescriptorDepositBase;
     type DescriptorDepositPerByte = MinerRegistryDescriptorDepositPerByte;
+    type ParticipationRetention = MinerRegistryParticipationRetention;
+    type MaxParticipationPrunePerBlock = MinerRegistryMaxParticipationPrunePerBlock;
     type WeightInfo = pallet_miner_registry::weights::SubstrateWeight<Runtime>;
+}
+
+/// The importer-heap budget's allowance for the L-independent fixed per-run
+/// term (see [`MaxVmMemory`]). Shared by the budget test and the census.
+/// 1 MiB: covers the measured worst run (474,784 B) plus the mempool's
+/// retained transform (164,520 B). It was 1.25 MiB under xqvm 0.5.0, whose
+/// `ITER` loop-frame pile-up measured 933,504 B; 0.6.0 (W1-011) makes that
+/// unstorable. Holds only while every stored program passes the 0.6.0
+/// verifier: see the precondition in [`MaxVmMemory`]'s docs. No runtime
+/// parameter derives from it.
+#[doc(hidden)]
+pub const VM_FIXED_RUN_ALLOWANCE: u64 = 1_048_576;
+
+/// The measured worst case of that term: census test `i_worst_case_fixed_run`,
+/// the larger of its two programs (the jump chain filling `MaxProgramBlocks`,
+/// under xqvm 0.6.0), importer heap net of an empty block. The census
+/// asserts it measures no more than this, and the budget test builds on it.
+///
+/// Like the allowance, it holds only while every stored program passes the
+/// xqvm 0.6.0 verifier (the precondition in [`MaxVmMemory`]'s docs; `execute`
+/// does not re-verify).
+///
+/// Raise only with a measured census `i` run; a raise above
+/// `VM_FIXED_RUN_ALLOWANCE - vm_transform_retained_heap()` requires
+/// re-budgeting.
+#[doc(hidden)]
+pub const VM_FIXED_RUN_MEASURED: u64 = 474_784;
+
+/// Whole-block VM growth across allocator orders, as a multiple of the per-run
+/// cap L, under xqvm 0.6.0. The mixed-family order sweep alone measured
+/// 17.32·L at the shipped 1 MiB (census `c_block_order_sweep_at_emulated_caps`,
+/// with the worst-order `linear_anchored` model); with the register, `OUTPUT`
+/// and stack holders, 19.30·L (census `k`, 19.3038; census
+/// `j_sigma_at_emulated_caps` 19.30 at 1 MiB). Pinned at 20, the ceiling of
+/// the measurement, 0.70·L above it. Under xqvm 0.5.0 the `ITER` loop-frame
+/// pile-ups and the `ENERGY` clone made it 28.64·L, pinned at 29; W1-011 and
+/// W1-013 remove both. Derived for a power-of-two cap, and for a chain whose
+/// every stored program passes the 0.6.0 verifier (the precondition in
+/// [`MaxVmMemory`]'s docs: `execute` and the mempool transform do not
+/// re-verify, so a program stored under 0.5.0 still piles up, about 26.7·L of Σ
+/// measured at 1 MiB with the 0.5.0 pile-up runs under this runtime; 28.64·L
+/// under 0.5.0).
+#[doc(hidden)]
+pub const VM_SIGMA_ORDERS_PER_L: u64 = 20;
+
+/// Worst-case block residency in the importer heap: the encoded block plus the
+/// largest signed extrinsic and its verification copies, measured 44.0 MiB
+/// (census `d_encoded_block_residency_and_largest_extrinsic`), pinned at 45.
+#[doc(hidden)]
+pub const VM_BLOCK_RESIDENCY: u64 = 45 * 1024 * 1024;
+
+/// Maximal non-VM dispatch, pinned at 4 MiB. The two largest measured: a
+/// `submit_proof` decoding the full topology meta plus the packed proof,
+/// 3.27 MiB (census `f_non_vm_baseline_submit_proof`); and a `store_program`
+/// decoding and verifying a `MaxProgramSize` program at `MaxProgramBlocks`,
+/// 3.76 MiB (census `l_store_program_verify_peak`, the same for the nested,
+/// flat and jump-chain shapes).
+#[doc(hidden)]
+pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
+
+/// The importer-heap budget from the pinned terms: Σ_orders(k·L) + the
+/// fixed-run allowance + block residency + the non-VM baseline. The budget
+/// test checks it against the heap; census `g` checks a real block against it.
+#[doc(hidden)]
+pub fn vm_importer_budget() -> u64 {
+    VM_SIGMA_ORDERS_PER_L
+        .saturating_mul(MaxVmMemory::get().max(MaxTransformVmMemory::get()))
+        .saturating_add(VM_FIXED_RUN_ALLOWANCE)
+        .saturating_add(VM_BLOCK_RESIDENCY)
+        .saturating_add(VM_NON_VM_BASELINE)
+}
+
+/// Heap footprint of the compute mempool's per-extrinsic retained
+/// `transformed: Vec<Vec<i8>>` (kimi W1-002 follow-up): it lives across the
+/// per-solution VMs of one `submit_solution`, so it is retained for the
+/// extrinsic, not a run, and is covered by the fixed-run allowance's slack.
+/// Counted with the census `chunk_bytes` rule (freeing-bump chunk =
+/// next_pow2(max(len, 8)) + 8): each inner `Vec<i8>` of `QuantumMaxNodes`
+/// bytes, plus the outer Vec of `QuantumMaxSolutions` 24-byte headers.
+#[doc(hidden)]
+pub fn vm_transform_retained_heap() -> u64 {
+    let chunk = |len: u64| len.max(8).next_power_of_two().saturating_add(8);
+    let solutions = u64::from(QuantumMaxSolutions::get());
+    solutions
+        .saturating_mul(chunk(u64::from(QuantumMaxNodes::get())))
+        .saturating_add(chunk(solutions.saturating_mul(24)))
 }
 
 #[cfg(test)]
@@ -802,13 +1070,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimum_compute_reward_covers_worst_ranked_tail_share() {
+        let winners = pallet_quantum_compute_mempool::types::MAX_REWARD_WINNERS as u128;
+        let tail = QuantumMinReward::get() / (winners * (winners + 1) / 2);
+        assert_eq!(tail, 1_893_939_393);
+        assert!(tail >= EXISTENTIAL_DEPOSIT);
+    }
+
+    /// W1-006: the escrow funding transfer creates the order's escrow account,
+    /// so the smallest possible reward must reach the existential deposit; and
+    /// distinct orders must get distinct escrow accounts.
+    #[test]
+    fn compute_reward_escrow_accounts_are_creatable_and_distinct() {
+        assert!(QuantumMinReward::get() >= EXISTENTIAL_DEPOSIT);
+        let escrow = pallet_quantum_compute_mempool::Pallet::<Runtime>::escrow_account;
+        assert_ne!(escrow(0), escrow(1));
+        assert_ne!(escrow(1), escrow(u64::MAX));
+    }
+
+    #[test]
     fn network_clock_and_lifecycle_use_the_approved_durations() {
         use frame_support::traits::Get;
 
         let (session_hours, era_hours, slack, longevity) =
             match crate::network_params::EPOCH_DURATION_SLOTS {
-                2_400 => (4, 24, 1_200, 403_200),
-                600 => (1, 6, 300, 100_800),
+                2_400 => (4, 24, 1_200, 432_000),
+                600 => (1, 6, 300, 108_000),
                 other => panic!("unapproved epoch duration: {other}"),
             };
         assert_eq!(crate::SLOT_DURATION, 6_000);
@@ -816,7 +1103,7 @@ mod tests {
         assert_eq!(validator_onboarding::SessionsPerEra::get(), 6);
         assert_eq!(6 * EpochDuration::get(), era_hours * crate::HOURS as u64);
         assert_eq!(election::MinimumElectionSlack::get(), slack);
-        assert_eq!(validator_onboarding::BondingDuration::get(), 28);
+        assert_eq!(validator_onboarding::BondingDuration::get(), 30);
         assert_eq!(
             <<Runtime as pallet_staking::Config>::SlashDeferDuration as Get<u32>>::get(),
             27
@@ -825,7 +1112,7 @@ mod tests {
             <<Runtime as pallet_staking::Config>::HistoryDepth as Get<u32>>::get(),
             84
         );
-        assert_eq!(validator_onboarding::SetIdSessionEntries::get(), 168);
+        assert_eq!(validator_onboarding::SetIdSessionEntries::get(), 181);
         assert_eq!(slashing::ReportLongevity::get(), longevity);
     }
 
@@ -880,47 +1167,205 @@ mod tests {
             .validate()
             .expect("runtime block weights must be internally consistent");
     }
-
-    /// Catches typos and silent address drift in the hardcoded SS58 string.
-    /// Without this, a malformed constant would only surface as a panic inside
-    /// `on_runtime_upgrade` on a live chain — a chain-bricking failure mode.
-    #[test]
-    fn default_job_spec_builder_ss58_decodes() {
-        let parsed = AccountId::from_ss58check(QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58)
-            .expect("hardcoded SS58 must decode");
-        assert_eq!(parsed, QuantumDefaultJobSpecBuilder::get());
-    }
 }
 
 #[cfg(test)]
 mod xqvm_weights {
     use super::*;
 
-    /// The VM's allocation budget must stay well under the Wasm runtime's
-    /// heap.
+    /// The whole-block importer heap, derived from the per-run VM caps
+    /// (W1-002), must stay under the executor's heap with margin.
     ///
-    /// `MaxVmMemory` is hand-set rather than derived, so nothing else would
-    /// notice it being raised past the heap it is sized against. The failure
-    /// it guards is not a rejected extrinsic: an allocation the heap cannot
-    /// satisfy traps the whole runtime execution, which no dispatch error can
-    /// report.
+    /// This pins the full V-A step-0 derivation, not just a per-run share. The
+    /// failure it guards is not a rejected extrinsic: an allocation the heap
+    /// cannot satisfy traps the whole `Core_execute_block`, which no dispatch
+    /// error can report, so the bound has to hold for the *block*, not one run.
+    /// Every term below is measured through `sc_executor::WasmExecutor` with the
+    /// node's default heap by `runtime/tests/vm_heap_census.rs`; the values are
+    /// restated here as the contract the constants must satisfy, and raising a
+    /// cap past it fails this test rather than silently permitting an
+    /// unimportable block.
     #[test]
     fn vm_memory_budget_stays_under_the_runtime_heap() {
         /// `sc_executor::DEFAULT_HEAP_ALLOC_PAGES`, in bytes: 2048 64 KiB
         /// pages. Restated rather than imported -- it is a client-side
         /// constant and the runtime does not depend on the executor.
-        const RUNTIME_HEAP_BYTES: u64 = 2048 * 64 * 1024;
-        /// The VM may claim at most this share of the heap at its bound, so
-        /// the storage overlay and every other pallet in the block keep room.
-        /// An eighth, as the `MaxVmMemory` doc promises: 16 MiB of 128 MiB.
-        const MAX_HEAP_SHARE: u64 = 8;
+        const RUNTIME_HEAP_BYTES: u64 = 2048 * 64 * 1024; // 128 MiB
+
+        // Whole-block VM growth across allocator orders, measured as a ratio of
+        // the per-run cap L, under xqvm 0.6.0: the mixed-family order sweep
+        // and the register, OUTPUT and stack holders reached 19.30 x L at the
+        // shipped 1 MiB (census k; the sweep alone 17.32), pinned at 20 -- for
+        // power-of-two caps, asserted below. Rounding and the uncharged
+        // EQUALITY clones are folded in; LVAL is excluded by the calldata
+        // invariant (see `on_chain_calldata_cannot_carry_a_model`).
+        const SIGMA_ORDERS_PER_L: u64 = VM_SIGMA_ORDERS_PER_L;
+        // L-independent fixed per-run overhead: every allocation the VM memory
+        // meter does not charge, at its worst case -- a maximal program loaded
+        // and decoded, the value stack at xqvm's STACK_LIMIT (8,192 i64
+        // entries; bounded by that count, not by the meter), the loop stack at
+        // MaxLoopDepth frames (since xqvm 0.6.0's jump-span phase, W1-011, no
+        // back-edge in a program stored under it can pile up more; a program
+        // stored before it is outside this budget, see the precondition in
+        // MaxVmMemory's docs), 256 registers and output slots, a jump
+        // table filling MaxProgramBlocks. The allowance, the measured worst case and the
+        // mempool's retained transform (164,520 B today) are the shared items
+        // above; census `i` asserts the measurement against the same constant.
+        // The assertion keeps the slack visible: if the measured worst case
+        // plus the retained transform outgrew the allowance, it would need its
+        // own budget line.
+        const FIXED_RUN: u64 = VM_FIXED_RUN_ALLOWANCE;
+        const FIXED_RUN_MEASURED: u64 = VM_FIXED_RUN_MEASURED;
+        let transform_retained = vm_transform_retained_heap();
+        assert!(
+            transform_retained.saturating_add(FIXED_RUN_MEASURED) <= FIXED_RUN,
+            "mempool retained transform {transform_retained} B + measured fixed run \
+             {FIXED_RUN_MEASURED} B (worst case) exceeds the {FIXED_RUN} B fixed-run term; give the \
+             retained Vec its own budget line",
+        );
+        // Worst-case decoded block the importer holds in the same heap: the
+        // encoded block plus the largest single signed extrinsic and its
+        // verification copies -- measured 44.0 MiB (test
+        // `d_encoded_block_residency_and_largest_extrinsic`, case (b)).
+        const BLOCK_RESIDENCY: u64 = VM_BLOCK_RESIDENCY;
+        // Maximal non-VM dispatch: `store_program` verifying a 64 KiB,
+        // 2,048-block program, measured 3.76 MiB (census
+        // `l_store_program_verify_peak`); a `submit_proof` decoding the full
+        // topology meta plus the packed proof, 3.27 MiB (census
+        // `f_non_vm_baseline_submit_proof`).
+        const NON_VM_BASELINE: u64 = VM_NON_VM_BASELINE;
+        // Keep at least a quarter of the heap free (owner/architect gate).
+        const MIN_FREE: u64 = RUNTIME_HEAP_BYTES / 4; // 32 MiB
+
+        let vm_term =
+            SIGMA_ORDERS_PER_L.saturating_mul(MaxVmMemory::get().max(MaxTransformVmMemory::get()));
+        let budget = vm_term
+            .saturating_add(FIXED_RUN)
+            .saturating_add(BLOCK_RESIDENCY)
+            .saturating_add(NON_VM_BASELINE);
+        assert_eq!(
+            budget,
+            vm_importer_budget(),
+            "the shared budget function sums the same terms"
+        );
+        // The Σ pin is derived for power-of-two caps. At a cap L that is not a
+        // power of two, the charged sample itself -- just over half a
+        // next_pow2(L) chunk, still <= L -- lands in the order above L's.
+        // Under xqvm 0.5.0 its uncharged ENERGY clone doubled it there
+        // (30.24·L at an emulated 768 KiB); 0.6.0 (W1-013) removes the clone,
+        // and the excess is now small (19.3303·L against 19.3038 at 1 MiB),
+        // but the guard stays until Σ is re-derived for such a cap. The guard itself rests on an
+        // assumption about xqvm: every buffer it allocates is no larger than
+        // its own charge, or than a charged source it copies, and is aligned
+        // to at most 8 bytes. A buffer bigger than what was charged for it
+        // would reach the next order at a power-of-two cap too.
+        for (name, cap) in [
+            ("MaxVmMemory", MaxVmMemory::get()),
+            ("MaxTransformVmMemory", MaxTransformVmMemory::get()),
+        ] {
+            assert!(
+                cap.is_power_of_two(),
+                "{name} = {cap} B is not a power of two: such a cap reaches the next_pow2(L) \
+                 allocator order, which the Σ pin was not derived for. Re-run census k (whose \
+                 sweeps cover the next order) and re-derive VM_SIGMA_ORDERS_PER_L before \
+                 changing the cap"
+            );
+        }
 
         assert!(
-            MaxVmMemory::get() <= RUNTIME_HEAP_BYTES / MAX_HEAP_SHARE,
-            "MaxVmMemory is {} bytes against a {} byte heap",
-            MaxVmMemory::get(),
-            RUNTIME_HEAP_BYTES,
+            budget.saturating_add(MIN_FREE) <= RUNTIME_HEAP_BYTES,
+            "importer budget {budget} bytes + {MIN_FREE} min-free exceeds the \
+             {RUNTIME_HEAP_BYTES} byte heap (VM term {vm_term}); lower MaxVmMemory/\
+             MaxTransformVmMemory or re-measure the terms",
         );
+    }
+
+    /// Tripwire for the `LVAL` exclusion above (W1-002 R8 F2): `LVAL` clones a
+    /// model without charging VM memory, and is unreachable on chain only
+    /// because no on-chain input can carry a model. If either calldata ABI ever
+    /// can, this fails -- the `execute` half at compile time, the transform half
+    /// at test time -- and `LVAL` has to be charged or re-bounded first.
+    #[test]
+    fn on_chain_calldata_cannot_carry_a_model() {
+        // `execute` calldata is integers only: a richer type does not compile.
+        fn execute_calldata(
+            call: pallet_xqvm::Call<Runtime>,
+        ) -> Option<frame_support::BoundedVec<i64, <Runtime as pallet_xqvm::Config>::MaxCallDataLen>>
+        {
+            match call {
+                pallet_xqvm::Call::execute { calldata, .. } => Some(calldata),
+                _ => None,
+            }
+        }
+        let _ = execute_calldata;
+        // Transform calldata is exactly one integer vector.
+        let calldata = pallet_quantum_compute_mempool::xqvm::transform_calldata(vec![1, -1, 1]);
+        assert!(
+            matches!(calldata.as_slice(), [xqvm::RegVal::VecInt(spins)] if spins == &vec![1, -1, 1]),
+            "transform calldata ABI changed: {calldata:?}"
+        );
+    }
+
+    /// The transform VM weight and the mempool adapter must agree on the
+    /// number of output slots a transform VM gets: the weight charges
+    /// `TRANSFORM_OUTPUT_SLOTS`, and the adapter must give the VM exactly that
+    /// many. The weight half is checked arithmetically; the adapter half by
+    /// running a transform that writes the last slot (accepted) and one that
+    /// writes one past it (rejected).
+    #[test]
+    fn transform_weight_charges_the_adapters_output_slots() {
+        use pallet_quantum_compute_mempool::xqvm::{
+            QuantumVm, XqvmAdapter, TRANSFORM_OUTPUT_SLOTS,
+        };
+        use sp_runtime::traits::{BlakeTwo256, Hash, TrailingZeroInput};
+
+        assert_eq!(
+            QuantumProgramLookupWeight::get(),
+            pallet_xqvm::SubstrateWeight::<Runtime>::execute(
+                MaxProgramSize::get(),
+                TRANSFORM_OUTPUT_SLOTS
+            )
+            .saturating_mul(u64::from(QuantumMaxSolutions::get())),
+        );
+
+        sp_io::TestExternalities::default().execute_with(|| {
+            let solver = <AccountId as codec::Decode>::decode(&mut TrailingZeroInput::zeroes())
+                .expect("zero account decodes");
+            for (slot, accepted) in [
+                (TRANSFORM_OUTPUT_SLOTS - 1, true),
+                (TRANSFORM_OUTPUT_SLOTS, false),
+            ] {
+                // r0 = calldata[0] (the spin VecInt); OUTPUT it to `slot`.
+                let mut b = xqvm::InstructionBuilder::new();
+                b.emit_push(0).emit(xqvm::Instruction::Input {
+                    reg: xqvm::Register(0),
+                });
+                b.emit_push(i64::from(slot))
+                    .emit(xqvm::Instruction::Output {
+                        reg: xqvm::Register(0),
+                    });
+                b.emit_halt();
+                let bytes = b.build().expect("builds").encode();
+                let hash = BlakeTwo256::hash(&bytes);
+                pallet_xqvm::Programs::<Runtime>::insert(
+                    hash,
+                    frame_support::BoundedVec::<u8, MaxProgramSize>::try_from(bytes).expect("fits"),
+                );
+                let outcome = XqvmAdapter::<Runtime>::transform_solutions(
+                    &BlakeTwo256::hash(b"slot-spec"),
+                    None,
+                    Some(&hash),
+                    &solver,
+                    vec![vec![1, -1]],
+                );
+                assert_eq!(
+                    outcome.result.is_ok(),
+                    accepted,
+                    "output slot {slot}: {:?}",
+                    outcome.result
+                );
+            }
+        });
     }
 
     /// A single `execute` at the maximum step limit must fit inside the budget
@@ -940,13 +1385,16 @@ mod xqvm_weights {
             .ref_time();
         let reserved = normal / 2;
 
-        let worst_case = pallet_xqvm::SubstrateWeight::<Runtime>::execute(MaxProgramSize::get())
-            .ref_time()
-            .saturating_add(
-                XqvmWeightPerStep::get()
-                    .ref_time()
-                    .saturating_mul(MaxStepLimit::get()),
-            );
+        let worst_case = pallet_xqvm::SubstrateWeight::<Runtime>::execute(
+            MaxProgramSize::get(),
+            MaxOutputSlots::get(),
+        )
+        .ref_time()
+        .saturating_add(
+            XqvmWeightPerStep::get()
+                .ref_time()
+                .saturating_mul(MaxStepLimit::get()),
+        );
 
         assert!(
             worst_case <= reserved,
@@ -975,8 +1423,10 @@ mod xqvm_weights {
 pub mod election;
 #[cfg(test)]
 mod governance_matrix;
+pub mod launch_time;
 pub mod staking_rewards;
 pub mod validator_onboarding;
 
+pub mod session_keys;
 pub mod slashing;
 pub mod vesting;
