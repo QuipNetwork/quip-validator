@@ -70,3 +70,50 @@ def test_invalid_mnemonic_raises() -> None:
 def test_verify_rejects_malformed_envelope() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.verify_envelope(b"payload", b"too-short", bytes(32))
+
+
+def test_verify_rejects_an_envelope_with_a_trailing_byte() -> None:
+    """A valid envelope plus one byte is refused, not verified (Hacken WP2 F-2026-20515)."""
+    seed = quip_signer.seed_from_mnemonic(HEX_SEED)
+    account = quip_signer.account_id_from_public(quip_signer.public_from_seed(seed))
+    envelope = quip_signer.sign_payload_from_seed(seed, b"quip-message")
+    assert quip_signer.verify_envelope(b"quip-message", envelope, account)
+    with pytest.raises(quip_signer.QuipSignerError):
+        quip_signer.verify_envelope(b"quip-message", envelope + b"\x00", account)
+
+
+def test_account_id_refuses_929_bytes_that_are_not_a_hybrid_key() -> None:
+    """929 bytes whose FN-DSA half does not decode get no account id (Hacken WP2 F-2026-20516)."""
+    public = bytearray(quip_signer.public_from_seed(bytes([7]) * 32))
+    public[32] = 0  # FN-DSA-512 header byte
+    with pytest.raises(quip_signer.QuipSignerError):
+        quip_signer.account_id_from_public(bytes(public))
+
+
+
+
+def test_extrinsic_signing_matches_the_runtime_fixture() -> None:
+    """A > 256-byte payload signed with the extrinsic API matches the runtime's own
+    signature (runtime-generated fixture) and verifies under its rule; <= 256 bytes equals raw
+    signing (Hacken WP2 F-2026-20584)."""
+    import json
+    import pathlib
+
+    fixture = json.loads(
+        (pathlib.Path(__file__).resolve().parents[3]
+         / "runtime" / "tests" / "fixtures" / "hybrid-signing.json").read_text()
+    )
+    seed = bytes.fromhex(fixture["seedHex"][2:])
+    account = bytes.fromhex(fixture["accountIdHex"][2:])
+    signer = quip_signer.HybridSigner.from_seed(seed)
+    for case in fixture["payloadBoundaryCases"]:
+        payload = bytes.fromhex(case["rawPayloadHex"][2:])
+        expected = bytes.fromhex(case["signatureEnvelopeHex"][2:])
+        envelope = quip_signer.sign_extrinsic_payload_from_seed(seed, payload)
+        assert envelope == expected, case["length"]
+        assert signer.sign_extrinsic_payload(payload) == expected
+        assert quip_signer.verify_extrinsic_envelope(payload, envelope, account)
+        if len(payload) <= 256:
+            assert envelope == quip_signer.sign_payload_from_seed(seed, payload)
+        else:
+            assert not quip_signer.verify_envelope(payload, envelope, account)

@@ -56,6 +56,20 @@ pub type Service = sc_service::PartialComponents<
     ),
 >;
 
+/// The `revert` command's consensus hook: reverts BABE's epoch changes and fork-choice weights,
+/// then GRANDPA's authority set, above the revert point (upstream order; Hacken WP2
+/// F-2026-20546). Without the BABE part, a node reverted across an epoch boundary keeps the
+/// reverted epoch announcements and cannot re-import or author above them.
+pub fn revert_consensus(
+    client: Arc<FullClient>,
+    backend: Arc<FullBackend>,
+    blocks: sp_runtime::traits::NumberFor<Block>,
+) -> sc_cli::Result<()> {
+    sc_consensus_babe::revert(client.clone(), backend, blocks)?;
+    sc_consensus_grandpa::revert(client, blocks)?;
+    Ok(())
+}
+
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     let telemetry = config
         .telemetry_endpoints
@@ -248,22 +262,19 @@ pub fn new_full<
     let enable_grandpa = !config.disable_grandpa;
     let prometheus_registry = config.prometheus_registry().cloned();
 
+    // No RPC uses the BABE worker handle any more (the BABE RPC is not served, Hacken WP2
+    // F-2026-20585), but the essential `babe-worker` task ends, and stops the node, once every
+    // handle is dropped. Keep it for the node's lifetime.
+    task_manager.keep_alive(babe_worker_handle);
+
     let rpc_extensions_builder = {
         let client = client.clone();
         let pool = transaction_pool.clone();
-        let select_chain = select_chain.clone();
-        let keystore = keystore_container.keystore();
-        let babe_worker_handle = babe_worker_handle.clone();
 
         Box::new(move |_| {
             let deps = crate::rpc::FullDeps {
                 client: client.clone(),
                 pool: pool.clone(),
-                select_chain: select_chain.clone(),
-                babe: crate::rpc::BabeDeps {
-                    babe_worker_handle: babe_worker_handle.clone(),
-                    keystore: keystore.clone(),
-                },
             };
             crate::rpc::create_full(deps).map_err(Into::into)
         })

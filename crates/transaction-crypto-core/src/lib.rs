@@ -35,6 +35,8 @@ use zeroize::Zeroize;
 
 const MASTER_SEED_LEN: usize = 32;
 const CLASSICAL_SIGNATURE_LEN: usize = 64;
+/// The sr25519 half at the front of an H4 public key.
+const CLASSICAL_PUBLIC_LEN: usize = 32;
 const DELTA_LEN: usize = 1;
 const MIN_HYBRID_SIGNATURE_LEN: usize = CLASSICAL_SIGNATURE_LEN + DELTA_LEN + MIN_FALCON512_SIG_LEN;
 
@@ -73,6 +75,9 @@ pub enum HybridTxCryptoError {
     /// The secret URI contained `/`-prefixed derivation junctions, which the
     /// browser signer intentionally does not support.
     UnsupportedDerivationPath,
+    /// The `///password` part of the secret URI contains a line feed (`\n`, so
+    /// also `\r\n`), which sp-core's `AddressUri` refuses.
+    InvalidPassword,
 }
 
 pub type HybridResult<T> = core::result::Result<T, HybridTxCryptoError>;
@@ -101,6 +106,22 @@ fn validate_signature_padding(signature: &[u8; HYBRID_SIGNATURE_LEN]) -> HybridR
     Ok(wire_len)
 }
 
+/// G-002 (GregoAI wp-2): the sr25519 half of an H4 public key must not be the
+/// Ristretto identity.
+///
+/// For `A = identity`, schnorrkel's check `R == s·B - k·A` becomes `R == s·B`,
+/// so `R = B, s = 1` verifies every message without a secret, and the
+/// post-quantum half signs a message that depends only on the suite label,
+/// context and payload. Such a key is post-quantum only while it claims to be
+/// hybrid. Ristretto is a prime-order group and its encoding is canonical, so
+/// the identity is the only degenerate point and `[0; 32]` its only encoding.
+/// Every other encoding schnorrkel rejects is refused by the suite's verify.
+/// This matches the SDK fork's `sr25519_public_is_valid` (quip crypto-core
+/// `suite/classical_key.rs`).
+fn classical_public_is_valid(public: &[u8; HYBRID_PUBLIC_LEN]) -> bool {
+    public[..CLASSICAL_PUBLIC_LEN] != [0u8; CLASSICAL_PUBLIC_LEN]
+}
+
 /// Bytes-level transaction signature envelope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Encode, Decode, DecodeWithMemTracking)]
 pub struct HybridTxSignatureBytes {
@@ -120,11 +141,17 @@ impl HybridTxSignatureBytes {
 
     /// Returns the derived compact account id for the embedded public key.
     pub fn derived_account_id(&self) -> [u8; ACCOUNT_ID_LEN] {
-        account_id_from_public_bytes(&self.public)
+        account_id_from_public_array(&self.public)
     }
 
     /// Verifies the embedded signature against the provided raw message bytes.
+    ///
+    /// A public key whose sr25519 half is the Ristretto identity is refused
+    /// (G-002), as the SDK fork's `Public::to_suite_public` refuses it.
     pub fn verify(&self, message: &[u8]) -> bool {
+        if !classical_public_is_valid(&self.public) {
+            return false;
+        }
         let Ok(wire_len) = validate_signature_padding(&self.signature) else {
             return false;
         };
@@ -143,6 +170,16 @@ impl HybridTxSignatureBytes {
 
     /// Decodes a SCALE-encoded bytes-level envelope.
     pub fn decode_envelope(bytes: &[u8]) -> HybridResult<Self> {
+        // The envelope is exactly a public key and a padded signature. SCALE decodes both from
+        // the front and would ignore trailing bytes, so an off-chain caller could treat a padded
+        // envelope as valid (Hacken WP2 F-2026-20515).
+        let expected = HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN;
+        if bytes.len() != expected {
+            return Err(HybridTxCryptoError::InvalidLength {
+                expected,
+                actual: bytes.len(),
+            });
+        }
         let decoded =
             Self::decode(&mut &bytes[..]).map_err(|_| HybridTxCryptoError::InvalidLength {
                 expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
@@ -152,8 +189,43 @@ impl HybridTxSignatureBytes {
     }
 }
 
-/// Derives the compact Quip account id from serialized H4 public bytes.
-pub fn account_id_from_public_bytes(public: &[u8]) -> [u8; ACCOUNT_ID_LEN] {
+/// Derives the compact Quip account id from serialized H4 public bytes, refusing bytes that
+/// are not an H4 public key (Hacken WP2 F-2026-20516): the input must be exactly
+/// `HYBRID_PUBLIC_LEN` (929) bytes, its sr25519 half must decode (and not be the identity,
+/// #11's rule) and its FN-DSA-512 half must decode. Before, any input was hashed into an
+/// account id that no key controls.
+pub fn account_id_from_public_bytes(public: &[u8]) -> HybridResult<[u8; ACCOUNT_ID_LEN]> {
+    let public: &[u8; HYBRID_PUBLIC_LEN] = exact_array_ref(public)?;
+    if !public_key_halves_decode(public) {
+        return Err(HybridTxCryptoError::InvalidPublicKey);
+    }
+    Ok(account_id_from_public_array(public))
+}
+
+fn exact_array_ref<const N: usize>(bytes: &[u8]) -> HybridResult<&[u8; N]> {
+    bytes
+        .try_into()
+        .map_err(|_| HybridTxCryptoError::InvalidLength {
+            expected: N,
+            actual: bytes.len(),
+        })
+}
+
+/// Whether both halves of an H4 public key decode, with the same crates and versions
+/// `pqhybridsign` links (`schnorrkel` 0.11.5, `fn-dsa` 0.4.0).
+fn public_key_halves_decode(public: &[u8; HYBRID_PUBLIC_LEN]) -> bool {
+    use fn_dsa::VerifyingKey as _;
+    let (classical, pq) = public.split_at(CLASSICAL_PUBLIC_LEN);
+    // The Ristretto identity has exactly one encoding, 32 zero bytes.
+    let identity = classical.iter().all(|byte| *byte == 0);
+    !identity
+        && schnorrkel::PublicKey::from_bytes(classical).is_ok()
+        && fn_dsa::VerifyingKey512::decode(pq).is_some()
+}
+
+/// The account id of an already-parsed H4 public key (the typed path: runtime signers,
+/// envelopes, signer handles). Infallible and byte-identical to the checked byte-level API.
+pub fn account_id_from_public_array(public: &[u8; HYBRID_PUBLIC_LEN]) -> [u8; ACCOUNT_ID_LEN] {
     let mut hasher = Blake2bVar::new(ACCOUNT_ID_LEN).expect("32-byte Blake2 output is valid");
     hasher.update(ACCOUNT_ID_DOMAIN);
     hasher.update(public);
@@ -193,13 +265,21 @@ pub fn master_seed_from_secret_uri(uri: &str) -> HybridResult<[u8; MASTER_SEED_L
         Some((phrase, password)) => (phrase, Some(password)),
         None => (uri, None),
     };
+    // The password follows sp-core's `AddressUri` (Hacken WP2 F-2026-20513): it runs to the end
+    // of the string and must not contain a line feed, so a trailing `\n` or `\r\n` is refused
+    // instead of silently deriving a different account. A lone `\r` is accepted, as upstream,
+    // so the node and the signers stay in parity. The phrase keeps its trimming.
+    if password.is_some_and(|password| password.contains('\n')) {
+        return Err(HybridTxCryptoError::InvalidPassword);
+    }
     let phrase = phrase.trim();
 
-    if let Some(hex) = phrase
-        .strip_prefix("0x")
-        .or_else(|| phrase.strip_prefix("0X"))
-    {
+    // A raw seed is `0x` (lower-case prefix, as `AddressUri`) and 64 hex digits of either case.
+    if let Some(hex) = phrase.strip_prefix("0x") {
         return decode_seed_hex(hex);
+    }
+    if phrase.starts_with("0X") {
+        return Err(HybridTxCryptoError::InvalidSeed);
     }
 
     if phrase.contains('/') {
@@ -284,8 +364,8 @@ fn hex_digit(ch: u8) -> HybridResult<u8> {
 ///   for the raw bytes whenever the SCALE-encoded payload exceeds 256 bytes.
 ///   That is an extrinsic convention, not part of H4, so this function does not
 ///   apply it. A caller that hands a >256-byte extrinsic payload here verbatim
-///   gets a signature the runtime silently rejects. Hash first, then sign the
-///   32-byte digest.
+///   gets a signature the runtime silently rejects. Use [`sign_extrinsic_payload`] for
+///   extrinsic payloads; this function is raw-message signing.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
     let seed = exact_array::<MASTER_SEED_LEN>(seed)?;
     let mut secret = [0u8; HYBRID_SECRET_LEN];
@@ -299,22 +379,36 @@ pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<Hybri
     result
 }
 
-/// Signs raw payload bytes with expanded H4 secret bytes and matching public bytes.
-///
-/// The payload contract is identical to [`sign_payload_from_seed`]: the bytes
-/// are signed verbatim (no hashing, no length check), the H4 domain separation
-/// is applied intrinsically by the scheme, and applying Substrate's >256-byte
-/// `blake2_256` rule is the caller's responsibility.
-pub fn sign_payload_from_secret(
-    secret: &[u8],
-    public: &[u8],
-    payload: &[u8],
-) -> HybridResult<HybridTxSignatureBytes> {
-    let mut secret = exact_array::<HYBRID_SECRET_LEN>(secret)?;
-    let public = exact_array::<HYBRID_PUBLIC_LEN>(public)?;
-    let result = sign_payload_with_arrays(&secret, &public, payload);
-    secret.zeroize();
-    result
+/// Substrate's `SignedPayload::using_encoded` threshold: an encoded payload longer than this is
+/// signed as its `blake2_256` hash.
+const MAX_UNHASHED_PAYLOAD_LEN: usize = 256;
+
+/// The bytes the runtime verifies a transaction signature over: the SCALE-encoded payload,
+/// or its `blake2_256` hash when it is longer than [`MAX_UNHASHED_PAYLOAD_LEN`].
+fn extrinsic_message(payload: &[u8]) -> Vec<u8> {
+    if payload.len() <= MAX_UNHASHED_PAYLOAD_LEN {
+        return payload.to_vec();
+    }
+    let mut hasher = Blake2bVar::new(32).expect("32-byte Blake2 output is valid");
+    hasher.update(payload);
+    let mut digest = [0u8; 32];
+    hasher
+        .finalize_variable(&mut digest)
+        .expect("output length matches buffer");
+    digest.to_vec()
+}
+
+/// Signs a SCALE-encoded extrinsic payload the way the runtime verifies it: `blake2_256` above
+/// 256 bytes, verbatim otherwise (Hacken WP2 F-2026-20584). The rule lives here, once, for the
+/// WASM signer, the Python signer and `quip-signer`'s provider.
+pub fn sign_extrinsic_payload(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
+    sign_payload_from_seed(seed, &extrinsic_message(payload))
+}
+
+/// Verifies an envelope over a SCALE-encoded extrinsic payload with the same rule as
+/// [`sign_extrinsic_payload`].
+pub fn verify_extrinsic_envelope(envelope: &HybridTxSignatureBytes, payload: &[u8]) -> bool {
+    envelope.verify(&extrinsic_message(payload))
 }
 
 fn sign_payload_with_arrays(
@@ -357,10 +451,42 @@ mod tests {
     #[test]
     fn same_public_key_derives_same_account_id() {
         let public = public_key_from_seed(&[1u8; 32]).unwrap();
-        let first = account_id_from_public_bytes(public.as_ref());
-        let second = account_id_from_public_bytes(public.as_ref());
+        let first = account_id_from_public_bytes(public.as_ref()).unwrap();
+        let second = account_id_from_public_bytes(public.as_ref()).unwrap();
 
         assert_eq!(first, second);
+    }
+
+    /// Bytes that are not an H4 public key get no account id (Hacken WP2 F-2026-20516).
+    #[test]
+    fn account_id_refuses_bytes_that_are_not_a_hybrid_key() {
+        let valid = public_key_from_seed(&[1u8; 32]).unwrap();
+        let mut bad_pq = valid;
+        bad_pq[CLASSICAL_PUBLIC_LEN] = 0; // FN-DSA-512 header byte
+        let mut identity = valid;
+        identity[..CLASSICAL_PUBLIC_LEN].fill(0);
+        let mut not_a_point = valid;
+        not_a_point[..CLASSICAL_PUBLIC_LEN].fill(0xff);
+        for (label, bytes) in [
+            ("empty", alloc::vec![]),
+            ("32 bytes", alloc::vec![7u8; 32]),
+            ("928 bytes", valid[..HYBRID_PUBLIC_LEN - 1].to_vec()),
+            ("929 bytes, FN-DSA half does not decode", bad_pq.to_vec()),
+            ("929 bytes, sr25519 identity", identity.to_vec()),
+            ("929 bytes, sr25519 half not a point", not_a_point.to_vec()),
+        ] {
+            assert!(account_id_from_public_bytes(&bytes).is_err(), "{label}");
+        }
+    }
+
+    /// The checked API and the typed path give the same account id (vector: seed [1; 32]).
+    #[test]
+    fn checked_and_typed_account_ids_are_byte_identical() {
+        let public = public_key_from_seed(&[1u8; 32]).unwrap();
+        assert_eq!(
+            account_id_from_public_bytes(&public).unwrap(),
+            account_id_from_public_array(&public)
+        );
     }
 
     #[test]
@@ -369,8 +495,8 @@ mod tests {
         let bob = public_key_from_seed(&[2u8; 32]).unwrap();
 
         assert_ne!(
-            account_id_from_public_bytes(alice.as_ref()),
-            account_id_from_public_bytes(bob.as_ref())
+            account_id_from_public_bytes(alice.as_ref()).unwrap(),
+            account_id_from_public_bytes(bob.as_ref()).unwrap()
         );
     }
 
@@ -410,6 +536,48 @@ mod tests {
         envelope.signature[envelope.signature.len() / 2] ^= 0xFF;
 
         assert!(!envelope.verify(b"quip-message"));
+    }
+
+    /// The compressed Ristretto basepoint `B`.
+    const RISTRETTO_BASEPOINT: &str =
+        "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76";
+
+    /// An honest envelope with its sr25519 half replaced by the identity and
+    /// the classical signature by the secret-free forgery `R = B, s = 1`
+    /// (schnorrkel's marker bit set).
+    fn identity_half_forgery(message: &[u8]) -> HybridTxSignatureBytes {
+        let mut forged = sign_payload_from_seed(&[7u8; 32], message).unwrap();
+        forged.public[..CLASSICAL_PUBLIC_LEN].fill(0);
+        for (index, byte) in forged.signature[..32].iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&RISTRETTO_BASEPOINT[2 * index..2 * index + 2], 16).unwrap();
+        }
+        forged.signature[32..CLASSICAL_SIGNATURE_LEN].fill(0);
+        forged.signature[32] = 1;
+        forged.signature[CLASSICAL_SIGNATURE_LEN - 1] |= 0x80;
+        forged
+    }
+
+    /// The forgery is real: the suite's own verify accepts it, so the G-002
+    /// check in `verify` is what refuses it.
+    #[test]
+    fn the_identity_half_forgery_passes_the_bare_suite_verify() {
+        let forged = identity_half_forgery(b"quip-message");
+        let wire_len = validate_signature_padding(&forged.signature).unwrap();
+        assert!(composite_delta::verify::<SrFn512>(
+            &forged.public,
+            b"quip-message",
+            SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
+            &forged.signature[..wire_len],
+        ));
+    }
+
+    #[test]
+    fn verify_refuses_the_sr25519_identity_half() {
+        let forged = identity_half_forgery(b"quip-message");
+        assert!(!forged.verify(b"quip-message"));
+        // Decoding the envelope does not bypass it.
+        let decoded = HybridTxSignatureBytes::decode_envelope(&forged.encode_envelope()).unwrap();
+        assert!(!decoded.verify(b"quip-message"));
     }
 
     #[test]
@@ -471,6 +639,53 @@ mod tests {
     }
 
     #[test]
+    fn secret_uri_refuses_a_line_feed_in_the_password() {
+        for suffix in ["\n", "\r\n", "\nmore"] {
+            assert_eq!(
+                master_seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}///hunter2{suffix}")),
+                Err(HybridTxCryptoError::InvalidPassword),
+                "{suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_uri_accepts_a_lone_carriage_return_in_the_password_as_upstream() {
+        let uri = alloc::format!("{TEST_PHRASE}///hunter2\r");
+        assert_eq!(
+            master_seed_from_secret_uri(&uri),
+            master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2\r"))
+        );
+    }
+
+    #[test]
+    fn secret_uri_refuses_an_upper_case_hex_prefix() {
+        assert_eq!(
+            master_seed_from_secret_uri(
+                "0X0707070707070707070707070707070707070707070707070707070707070707",
+            ),
+            Err(HybridTxCryptoError::InvalidSeed)
+        );
+    }
+
+    #[test]
+    fn secret_uri_accepts_upper_case_hex_digits() {
+        let seed = master_seed_from_secret_uri(
+            "0xABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        )
+        .unwrap();
+        assert_eq!(seed, [0xab; MASTER_SEED_LEN]);
+    }
+
+    #[test]
+    fn a_phrase_with_a_trailing_newline_and_no_password_still_derives_its_account() {
+        assert_eq!(
+            master_seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}\n")),
+            master_seed_from_secret_uri(TEST_PHRASE)
+        );
+    }
+
+    #[test]
     fn secret_uri_rejects_derivation_junctions() {
         assert_eq!(
             master_seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}//0")),
@@ -484,6 +699,57 @@ mod tests {
             master_seed_from_secret_uri("not a real mnemonic phrase at all"),
             Err(HybridTxCryptoError::InvalidMnemonic)
         );
+    }
+
+    #[test]
+    fn an_envelope_with_a_trailing_byte_is_refused() {
+        let seed = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        let envelope = sign_payload_from_seed(&seed, b"quip-message").unwrap();
+        let mut bytes = envelope.encode();
+        assert!(HybridTxSignatureBytes::decode_envelope(&bytes).is_ok());
+        bytes.push(0);
+        assert_eq!(
+            HybridTxSignatureBytes::decode_envelope(&bytes),
+            Err(HybridTxCryptoError::InvalidLength {
+                expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
+                actual: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN + 1,
+            })
+        );
+    }
+
+    /// The extrinsic rule: verbatim up to 256 bytes, `blake2_256` above (Hacken WP2
+    /// F-2026-20584).
+    #[test]
+    fn extrinsic_signing_applies_the_signed_payload_rule() {
+        let seed = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        for length in [1usize, 255, 256] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed, &payload).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed, &payload).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+        }
+        for length in [257usize, 4096] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed, &payload).unwrap();
+            let mut hasher = Blake2bVar::new(32).unwrap();
+            hasher.update(&payload);
+            let mut digest = [0u8; 32];
+            hasher.finalize_variable(&mut digest).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed, &digest).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+            assert!(
+                !extrinsic.verify(&payload),
+                "{length}: the raw bytes are not what is signed"
+            );
+        }
     }
 
     #[test]

@@ -194,7 +194,7 @@ workflow:
     - ./scripts/prune-ci-cache.sh
 
 # Single test job: pulls the toolchain image once, and runs fmt → clippy →
-# test → runtime release build sequentially so they share compile artifacts
+# test → runtime release build → host-import gate sequentially so they share compile artifacts
 # and registry state. The toolchain image already has clang/protoc/cmake +
 # the wasm32v1-none target.
 cargo-test:
@@ -211,6 +211,12 @@ cargo-test:
     - cargo build -p quip-network-node
     - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+    # Every host function the production runtimes import is upstream polkadot-stable2603 or
+    # in the documented Quip allowlist (Hacken WP2 F-2026-20586); fixtures first.
+    - python3 scripts/test-runtime-host-imports.py
+    - python3 scripts/check-runtime-host-imports.py
+        "$CARGO_TARGET_DIR/release/wbuild/quip-protocol-runtime/quip_protocol_runtime.compact.wasm"
+        "$CARGO_TARGET_DIR/release/wbuild/quip-testnet-runtime/quip_testnet_runtime.compact.wasm"
   artifacts:
     when: always
     paths:

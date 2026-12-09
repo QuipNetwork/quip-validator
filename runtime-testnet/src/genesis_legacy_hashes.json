@@ -1,16 +1,16 @@
 {
   "production": {
-    "development": "788363c319089abb258d59e887532fe99c115475120815081076d1750da16a24",
-    "local_testnet": "8a079dcf2fce58b487182ebe5362db09a43f8cd7fd1be7bf70d9c3f5525423e9",
-    "local_three_validator": "8c928df847b3b073516f9885a2652f54fea83ab8ee7ec07709a639033de5045c",
+    "development": "b653feb9dfd56e41f0b4cd54af085cdfe9e7b9daa36d71b94932d53ba9fe31ee",
+    "local_testnet": "ae57ee82b405857e07e597dc3d7ac45faaa31f316516c493c2159a90e2419ddb",
+    "local_three_validator": "8d21e81b5009c6dc01ae30196eacccd2d46648a08d600c4c3ca13ea878bd1954",
     "quip_testnet": "857e891381fda018736c26748ff45d07935735220832982b2c8d7eab1f767134",
-    "validator_rehearsal": "5487b688d47bee06464390cfcd9f951ce156d942225024893b7dffd21119d4d1"
+    "validator_rehearsal": "29f8f5227d356d1f3d9921a6dd8e7d06b8ed374cf7cbf536b478c4c5906a46ae"
   },
   "benchmark": {
-    "development": "8ed08d35ed3e47ce4a0bb6915a71cce7f251a29366c9b0a02edb141879a5e281",
-    "local_testnet": "ebb39026923dbdc930ae0084907643c71ef77138b71621e636edb3a651f61641",
-    "local_three_validator": "c495037711582f712fe54fca50a20f24278103902f1a0a448309e6cc98d83789",
+    "development": "fa129cd9bac6752c2bf19c4777350814fef0061446ad83228efd3a0628fed4e7",
+    "local_testnet": "14387298e13acfc23ad6caeca844474495857bb1251e0e5bfc890332d296bb0d",
+    "local_three_validator": "93138acc0247990ed56474a3a47550599f9081f17af8a9d5a07d7f1f1c9b5db0",
     "quip_testnet": "3477e112a9e17db80a8d4afebe9f45d095d2807d3da40030bf1c8765d5b93b45",
-    "validator_rehearsal": "cacea995d0a2d4642389866d01f902ebe4e906adc6e946170e214d635074596d"
+    "validator_rehearsal": "6b81addaf6e39e66f02b92df7b1845d5b44b82f0c08b359d6d00e28bc8d1b181"
   }
 }

@@ -14,6 +14,10 @@ blake2.workspace = true
 codec = { features = ["derive"], workspace = true }
 substrate-bip39 = { workspace = true }
 zeroize.workspace = true
+# Exactly the versions pqhybridsign 0.1.0 links, so the wasm build carries one copy of each
+# (Hacken WP2 F-2026-20516: the account API decodes both halves of a public key).
+schnorrkel = { version = "=0.11.5", default-features = false }
+fn-dsa = { version = "=0.4.0", default-features = false }
 
 [features]
 default = ["std"]

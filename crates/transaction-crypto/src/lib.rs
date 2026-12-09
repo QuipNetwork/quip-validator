@@ -33,9 +33,11 @@
 //! resistance. Do not change [`account_id_from_public`] without preserving
 //! the property that the full pubkey bytes feed the hash.
 
+pub mod secret_uri;
+
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
-use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};
+use quip_transaction_crypto_core::{account_id_from_public_array, HybridTxSignatureBytes};
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -74,7 +76,10 @@ pub fn account_id_from_public(public: &HybridPublic) -> DerivedAccountId {
     // implements both `AsRef<[u8]>` and `AsRef<InnerPublic>`, so the bare
     // `public.as_ref()` is ambiguous; we explicitly select the byte slice.
     let pub_bytes: &[u8] = public.as_ref();
-    DerivedAccountId::new(account_id_from_public_bytes(pub_bytes))
+    let pub_bytes: &[u8; quip_transaction_crypto_core::HYBRID_PUBLIC_LEN] = pub_bytes
+        .try_into()
+        .expect("an H4 public key is 929 bytes; qed");
+    DerivedAccountId::new(account_id_from_public_array(pub_bytes))
 }
 
 /// Signer identity wrapper for runtime transaction verification.
@@ -215,8 +220,8 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        master_seed_from_mnemonic, master_seed_from_secret_uri, public_key_from_seed,
-        sign_payload_from_seed,
+        account_id_from_public_bytes, master_seed_from_mnemonic, master_seed_from_secret_uri,
+        public_key_from_seed, sign_payload_from_seed, HybridTxSignatureBytes,
     };
 
     const TEST_PHRASE: &str =
@@ -268,6 +273,48 @@ mod tests {
         );
     }
 
+    /// G-002 parity: the identity-half forgery (sr25519 half `A = 0`,
+    /// classical signature `R = B, s = 1`) is refused by the core envelope's
+    /// `verify` and by the runtime `Verify`, which goes through the SDK fork's
+    /// `HybridPair::verify`; the honest envelope passes both.
+    #[test]
+    fn core_and_sdk_agree_on_the_sr25519_identity_half() {
+        const RISTRETTO_BASEPOINT: &str =
+            "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76";
+        let message = b"G-002 weak classical half";
+        let pair = HybridPair::from_seed(&[7u8; 32]);
+        let honest = sign_payload_from_seed(&[7u8; 32], message).unwrap();
+
+        let mut forged = honest.clone();
+        forged.public[..32].fill(0);
+        for (index, byte) in forged.signature[..32].iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&RISTRETTO_BASEPOINT[2 * index..2 * index + 2], 16).unwrap();
+        }
+        forged.signature[32..64].fill(0);
+        forged.signature[32] = 1;
+        forged.signature[63] |= 0x80;
+
+        let runtime = |bytes: &HybridTxSignatureBytes| {
+            HybridTxSignature::new(
+                HybridPublic::decode(&mut &bytes.public[..]).unwrap(),
+                HybridSignatureBytes::decode(&mut &bytes.signature[..]).unwrap(),
+            )
+        };
+        let honest_rt = runtime(&honest);
+        assert_eq!(honest_rt.public, pair.public());
+        assert!(honest.verify(message));
+        assert!(honest_rt.verify(&message[..], &honest_rt.derived_account_id()));
+        assert!(honest_rt.public.to_suite_public().is_ok());
+
+        let forged_rt = runtime(&forged);
+        assert!(!forged.verify(message), "core accepted the identity half");
+        assert!(
+            !forged_rt.verify(&message[..], &forged_rt.derived_account_id()),
+            "the SDK accepted the identity half"
+        );
+        assert!(forged_rt.public.to_suite_public().is_err());
+    }
+
     #[test]
     fn mnemonic_seed_matches_substrate_from_phrase() {
         let core_seed = master_seed_from_secret_uri(TEST_PHRASE).unwrap();
@@ -287,6 +334,17 @@ mod tests {
             HybridPair::from_phrase(TEST_PHRASE, Some("hunter2")).unwrap();
 
         assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+    }
+
+    /// An empty `///` password gives the same seed in core and in the SDK (Hacken WP2
+    /// F-2026-20513: core and node parse SURIs in parity).
+    #[test]
+    fn empty_secret_uri_password_matches_substrate_from_string() {
+        let uri = format!("{TEST_PHRASE}///");
+        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
+        assert_eq!(Some(core_seed), substrate_seed);
+        assert_eq!(core_seed, master_seed_from_secret_uri(TEST_PHRASE).unwrap());
     }
 
     #[test]
@@ -312,8 +370,40 @@ mod tests {
         assert_eq!(pair.public().encode(), public);
         assert_eq!(
             account_id_from_public(&pair.public()).as_ref(),
-            account_id_from_public_bytes(&public)
+            account_id_from_public_bytes(&public).unwrap()
         );
+    }
+
+    /// Core's accept/reject of public key bytes equals the SDK's `to_suite_public` on the same
+    /// inputs, so the two rules cannot drift (Hacken WP2 F-2026-20516). The sr25519 identity is
+    /// compared since SDK repin A, which refuses it (#11, F-2026-20494).
+    #[test]
+    fn core_account_check_matches_sdk_to_suite_public() {
+        let valid = HybridPair::from_string("//Alice", None)
+            .unwrap()
+            .public()
+            .encode();
+        let mut bad_pq = valid.clone();
+        bad_pq[32] = 0;
+        let mut not_a_point = valid.clone();
+        not_a_point[..32].fill(0xff);
+        let mut other_bad_pq = valid.clone();
+        other_bad_pq[32..].fill(0xff);
+        let mut identity = valid.clone();
+        identity[..32].fill(0);
+        for (label, bytes) in [
+            ("valid", valid),
+            ("sr25519 identity", identity),
+            ("FN-DSA header", bad_pq),
+            ("sr25519 not a point", not_a_point),
+            ("FN-DSA body", other_bad_pq),
+        ] {
+            let core = account_id_from_public_bytes(&bytes).is_ok();
+            let sdk = <HybridPublic as sp_core::crypto::ByteArray>::from_slice(&bytes)
+                .map(|public| public.to_suite_public().is_ok())
+                .unwrap_or(false);
+            assert_eq!(core, sdk, "{label}");
+        }
     }
 
     #[test]

@@ -178,6 +178,11 @@ capabilities:
 - RPC Server: A remote procedure call (RPC) server is used to interact with
   Substrate nodes.
 
+  The node does not serve the BABE RPC (`babe_epochAuthorship`, Hacken WP2
+  F-2026-20585): with hybrid keys it re-derives the key for every slot of the
+  epoch. Tools that call it get "method not found"; read the epoch's
+  authorities from runtime storage (`Babe.Authorities`) instead.
+
 There are several files in the `node` directory. Take special note of the
 following:
 
@@ -224,6 +229,37 @@ template and note the following:
   [#[runtime]](https://paritytech.github.io/polkadot-sdk/master/frame_support/attr.runtime.html)
   macro, which is part of the [core FRAME pallet
   library](https://docs.substrate.io/reference/frame-pallets/#system-pallets).
+
+### Required host functions
+
+The runtime imports Quip-specific host functions that stock polkadot-sdk hosts
+do not register (Hacken WP2 F-2026-20586):
+
+- `ext_crypto_crypto_generate_version_1` (session-key generation),
+- `ext_crypto_crypto_sign_with_version_1` (session-key proof of possession).
+
+They are required executor imports. Missing host functions stay forbidden, so
+an executor without them refuses to instantiate the runtime. Incompatible
+today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
+`try-runtime` (CLI) built against upstream host functions. Use
+`quip-network-node`, or a tool built with the Quip fork's
+`sp_io::SubstrateHostFunctions`.
+
+CI checks that every host function the release runtime Wasm imports is either
+an upstream `polkadot-stable2603` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2603.txt)) or in the
+documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
+
+```sh
+cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+python3 scripts/check-runtime-host-imports.py \
+  target/release/wbuild/quip-protocol-runtime/quip_protocol_runtime.compact.wasm \
+  target/release/wbuild/quip-testnet-runtime/quip_testnet_runtime.compact.wasm
+python3 scripts/test-runtime-host-imports.py   # the gate's negative fixtures
+```
+
+A new host function must be added to the allowlist with its reason; anything
+else fails the build.
 
 ### Custody vesting
 
@@ -401,6 +437,20 @@ compiled runtime does **not** reproduce the published live genesis.
 The unfinished `quip-mainnet` and `quip-testnet-relaunch` presets have no
 built-in node chain aliases.
 
+Relaunch release inputs: the operators' authorities
+(`TESTNET_RELAUNCH_OPERATORS_TBD`: stash, BABE and GRANDPA key per operator, all
+fresh; see "Fresh keys per network"), the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
+relaunch faucet authority (`TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD`) and Ising spec
+builder (`TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD`) are chosen at release and block
+export until set. The faucet authority and spec builder must be non-operator accounts: the preset refuses any
+privileged account that is the account of a genesis BABE key, because whoever holds
+that key's keystore controls the account. Mainnet applies the same rule to validator
+stashes as well; the testnet keeps stash = BABE-derived account by design. The
+relaunch genesis endows only the operators and the council: the council funds the
+faucet authority and the Ising spec builder right after launch, since both sign
+calls (Hacken WP2 F-2026-20487, decision 1). The relaunch release runbook (outside
+this repo) must copy this step (QUI-2563).
+
 ### Quickstart (built node)
 
 ```sh
@@ -451,3 +501,83 @@ Operator validator slots are committed in
 [`runtime/src/genesis_config_presets.rs`](runtime/src/genesis_config_presets.rs).
 The [`scripts/derive-operator-keys.sh`](scripts/derive-operator-keys.sh) helper
 derives operator keys.
+
+**Disabled validators stop authoring (release note).** A validator that session
+disables after an offence can no longer author blocks: BABE refuses its blocks in
+`on_finalize` until it is re-enabled or rotated out. Consensus-visible on any network
+that takes the upgrade; see
+[SLASHING_RUNBOOK.md](SLASHING_RUNBOOK.md#disabled-validators-stop-authoring-release-note)
+(Hacken WP2 F-2026-20545).
+
+**Keystore password.** If the validator's keystore has a password, the keystore
+stores the pair (phrase, password) and re-derives the key with that password on
+every load. The genesis bundle must be derived the same way: derive from
+`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example;
+`scripts/derive-operator-keys.sh` derives from the bare mnemonic only), insert the bare mnemonic with the node's
+`--password` option, and never give `insert-hybrid-key` a `///` password together
+with `--password` (it refuses that combination). Write a `--password-filename` with
+`printf '%s'` so it has no trailing newline (the file is read verbatim). The stash
+account needs `"<mnemonic>///<keystore password>"` in its signers as well. Without
+a keystore password none of this applies.
+
+Caution: a secret passed on the command line, such as
+`"<mnemonic>///<keystore password>"`, is written to your shell history and is
+visible to other users of the host in `ps` while the command runs.
+`insert-hybrid-key --suri` also accepts a file path: put the SURI in a file
+(mode 600) and pass the path. `derive_genesis_keys` (and
+`scripts/derive-operator-keys.sh`) take the SURI only as an argument; run them
+on an offline machine and clear the shell history afterwards.
+
+#### Fresh keys per network
+
+No BABE or GRANDPA key or stash used on an earlier network may be reused on a new
+one (key-ceremony rule; Hacken WP2 F-2026-20542). Consensus signatures do not bind
+themselves to a chain, so a reused key lets a signature from the old network be
+replayed on the new one. The relaunch and mainnet presets refuse the keys the repo
+holds: the live testnet's operators, the dev keyring, the bare development phrase,
+the pinned legacy dev keys and, for mainnet, the relaunch operators once set. Any
+other reuse is something only the operator can prevent: generate fresh keys for
+every network. The relaunch release runbook (outside this repo) must carry this
+rule (QUI-2563).
+
+#### Junction-derived hybrid keys changed (release note)
+
+Junction-derived hybrid keys change, in all suites (Hacken WP2 F-2026-20496).
+A hard junction (`//name`) is now applied to the parent's hybrid master seed
+with HKDF (`pqhybridsign::derive::derive_hard_junction`) for every suite,
+including the H2 GRANDPA suite. Before, H3/H4 ran sr25519 HDKD on the
+classical scalar alone and H1/H2 used ed25519 HDKD. Bare mnemonics and raw
+seeds derive the same keys as before; any key written as `phrase//junction`
+(including `//Alice`-style dev keys) is a different key now. The dev presets,
+fixtures and test seeds are regenerated; the pre-change dev keys stay
+forbidden at mainnet genesis (pinned legacy list). Insert keys with the new
+derivation; a keystore entry from before this change derives a different key
+and does not match its registered public key.
+
+#### BABE seals are domain-separated (release note, consensus-breaking)
+
+A BABE seal now signs `"quip/babe-seal/v1" ‖ pre_hash` (`sp_consensus_babe::seal_payload`),
+not the bare 32-byte pre-hash (Hacken WP2 F-2026-20525, part 2). Block
+authoring, import verification and `check_equivocation_proof` all use the same
+helper. A seal over the bare pre-hash is rejected, so a signature an operator
+was tricked into making over 32 bytes can no longer serve as a seal or as
+equivocation evidence.
+
+Consensus-breaking: nodes built before and after this change reject each
+other's blocks. It ships only with a fresh genesis (the testnet relaunch and
+mainnet), never as an upgrade of the live testnet. Until the relaunch the live
+testnet has neither part: its nodes keep the bare pre-hash seal, and the portal
+is not redeployed, so it does not get `quip-signer`'s refusal of short `payload`
+requests (part 1) either (accepted interim residual, decision 5).
+
+#### Reverting blocks
+
+`quip-network-node revert <N>` (node stopped) removes the last `N`
+unfinalized blocks together with their consensus data: BABE's epoch changes
+and fork-choice weights, then GRANDPA's authority set (Hacken WP2
+F-2026-20546). Finalized blocks are never reverted.
+
+After a revert, a validator must not sign a different block or vote for a
+range it already signed. Its keys may have sealed the reverted blocks, and a second,
+conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
+equivocation, which is reported and slashed.
