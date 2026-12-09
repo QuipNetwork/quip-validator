@@ -1,6 +1,7 @@
 //! Compare metadata graphs, not portable registry numbering. Approved deltas
 //! are Vesting at index 32 (including the three outer enums) and the explicitly
-//! enumerated regenerated-weight values and exact mempool VM delta below.
+//! enumerated regenerated-weight values, exact mempool changes, staking constants,
+//! appended staking commission error, and exact XQVM audit changes below.
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -14,6 +15,75 @@ pub const REGENERATED_WEIGHT_VALUES: &[(&str, &str)] = &[
     ("System", "BlockWeights"),
     ("Xqvm", "MaxStepLimit"),
     ("Xqvm", "WeightPerStep"),
+];
+
+// QUIP-09 / R13: pin BOTH the immutable baseline and reviewed SCALE bytes.
+// BudgetWindow is a storage default derived from BondingDuration, not a pallet
+// constant; keep its metadata location explicit so no other surface is waived.
+enum ConstantLocation {
+    PalletConstant,
+    StorageDefault,
+}
+
+pub struct ApprovedConstantDelta {
+    pallet: &'static str,
+    name: &'static str,
+    location: ConstantLocation,
+    pub baseline: &'static [u8],
+    pub candidate: &'static [u8],
+}
+
+impl ApprovedConstantDelta {
+    pub fn path(&self) -> String {
+        let field = match self.location {
+            ConstantLocation::PalletConstant => "value",
+            ConstantLocation::StorageDefault => "default",
+        };
+        format!("{}.{}.{field}", self.pallet, self.name)
+    }
+
+    pub fn value<'a>(&self, metadata: &'a mut Value) -> Result<&'a mut Value, String> {
+        match self.location {
+            ConstantLocation::PalletConstant => constant_value(metadata, self.pallet, self.name),
+            ConstantLocation::StorageDefault => metadata["pallets"]
+                .as_array_mut()
+                .and_then(|pallets| pallets.iter_mut().find(|p| p["name"] == self.pallet))
+                .and_then(|pallet| pallet.pointer_mut("/storage/entries"))
+                .and_then(Value::as_array_mut)
+                .and_then(|entries| entries.iter_mut().find(|e| e["name"] == self.name))
+                .and_then(|entry| entry.get_mut("default"))
+                .ok_or_else(|| {
+                    format!(
+                        "missing metadata storage default {}.{}",
+                        self.pallet, self.name
+                    )
+                }),
+        }
+    }
+}
+
+pub const APPROVED_CONSTANT_DELTAS: &[ApprovedConstantDelta] = &[
+    ApprovedConstantDelta {
+        pallet: "Staking",
+        name: "BondingDuration",
+        location: ConstantLocation::PalletConstant,
+        baseline: &[28, 0, 0, 0],
+        candidate: &[30, 0, 0, 0],
+    },
+    ApprovedConstantDelta {
+        pallet: "Grandpa",
+        name: "MaxSetIdSessionEntries",
+        location: ConstantLocation::PalletConstant,
+        baseline: &[168, 0, 0, 0, 0, 0, 0, 0],
+        candidate: &[181, 0, 0, 0, 0, 0, 0, 0],
+    },
+    ApprovedConstantDelta {
+        pallet: "SlashPolicy",
+        name: "BudgetWindow",
+        location: ConstantLocation::StorageDefault,
+        baseline: &[28, 0, 0, 0],
+        candidate: &[30, 0, 0, 0],
+    },
 ];
 
 pub fn constant_value<'a>(
@@ -133,6 +203,155 @@ fn register_program_docs(metadata: &mut Value) -> Result<&mut Value, String> {
         .ok_or_else(|| "missing register_job_spec docs".into())
 }
 
+fn mempool_storage_entries(metadata: &mut Value) -> Result<&mut Vec<Value>, String> {
+    metadata["pallets"]
+        .as_array_mut()
+        .ok_or("missing pallets")?
+        .iter_mut()
+        .find(|pallet| pallet["name"] == MEMPOOL)
+        .and_then(|pallet| pallet.get_mut("storage"))
+        .and_then(|storage| storage.get_mut("entries"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "missing mempool storage".into())
+}
+
+fn mempool_constants(metadata: &mut Value) -> Result<&mut Vec<Value>, String> {
+    metadata["pallets"]
+        .as_array_mut()
+        .ok_or("missing pallets")?
+        .iter_mut()
+        .find(|pallet| pallet["name"] == MEMPOOL)
+        .and_then(|pallet| pallet.get_mut("constants"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "missing mempool constants".into())
+}
+
+fn normalize_audit_retention(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let names = ["OrdersPrunableAt", "NextPruneBucket"];
+    if mempool_storage_entries(before)?
+        .iter()
+        .any(|entry| names.iter().any(|name| entry["name"] == *name))
+    {
+        return Err("unexpected baseline retention storage".into());
+    }
+    if mempool_constants(before)?
+        .iter()
+        .any(|constant| constant["name"] == "OrderRetentionBlocks")
+    {
+        return Err("unexpected baseline retention constant".into());
+    }
+    let epoch: Vec<u8> =
+        serde_json::from_value(constant_value(after, "Babe", "EpochDuration")?.clone())
+            .map_err(|_| "invalid epoch bytes")?;
+    let epoch = u64::from_le_bytes(epoch.try_into().map_err(|_| "invalid epoch length")?);
+    let retention = u32::try_from(epoch.checked_mul(28 * 6).ok_or("retention overflow")?)
+        .map_err(|_| "retention exceeds BlockNumber")?;
+    let entries = mempool_storage_entries(after)?;
+    for (name, template, docs) in [
+        (
+            "OrdersPrunableAt",
+            "OrdersExpiringAt",
+            " Closed orders indexed by the block when their retention window ends.",
+        ),
+        (
+            "NextPruneBucket",
+            "NextExpiryBucket",
+            " Earliest retention bucket to inspect, absent when no cleanup is queued.",
+        ),
+    ] {
+        let mut expected = entries
+            .iter()
+            .find(|entry| entry["name"] == template)
+            .ok_or("missing retention template")?
+            .clone();
+        expected["name"] = Value::from(name);
+        expected["docs"] = serde_json::json!([docs]);
+        if name == "NextPruneBucket" {
+            expected["modifier"] = Value::from("Optional");
+            expected["default"] = serde_json::json!([0]);
+        }
+        let found: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["name"] == name)
+            .collect();
+        if found.len() != 1 || *found[0] != expected {
+            return Err(format!("unexpected required retention storage {name}"));
+        }
+    }
+    entries.retain(|entry| !names.iter().any(|name| entry["name"] == *name));
+    let constants = mempool_constants(after)?;
+    let mut expected = constants
+        .iter()
+        .find(|constant| constant["name"] == "ResultTtlBlocks")
+        .ok_or("missing retention constant template")?
+        .clone();
+    expected["name"] = Value::from("OrderRetentionBlocks");
+    expected["value"] = serde_json::json!(retention.to_le_bytes());
+    expected["docs"] =
+        serde_json::json!([" Retention after closure before bounded automatic order cleanup."]);
+    let found: Vec<_> = constants
+        .iter()
+        .filter(|constant| constant["name"] == "OrderRetentionBlocks")
+        .collect();
+    if found.len() != 1 || *found[0] != expected {
+        return Err("unexpected required retention constant".into());
+    }
+    constants.retain(|constant| constant["name"] != "OrderRetentionBlocks");
+    Ok(())
+}
+
+fn normalize_audit_expiry_storage(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let old_entries = mempool_storage_entries(before)?;
+    if old_entries
+        .iter()
+        .any(|entry| entry["name"] == "OldestExpiryBucket")
+    {
+        return Err("unexpected baseline expiry anchor".into());
+    }
+    let old_docs = serde_json::json!([
+        " Earliest `OrdersExpiringAt` bucket that `on_initialize` has not yet",
+        " drained. It lags the current block only while a backlog carries over."
+    ]);
+    let old_cursor = old_entries
+        .iter()
+        .find(|entry| entry["name"] == "NextExpiryBucket")
+        .ok_or("missing baseline expiry cursor")?;
+    if old_cursor["docs"] != old_docs {
+        return Err("unexpected baseline expiry cursor docs".into());
+    }
+    let entries = mempool_storage_entries(after)?;
+    let cursor = entries
+        .iter()
+        .find(|entry| entry["name"] == "NextExpiryBucket")
+        .ok_or("missing candidate expiry cursor")?;
+    if cursor["docs"]
+        != serde_json::json!([
+            " Next bucket visited by the fairness scan, independently of the head."
+        ])
+    {
+        return Err("unexpected fairness cursor docs".into());
+    }
+    // Bind the new anchor to the existing cursor's exact type, default and
+    // modifier. The remaining graph comparison checks that cursor unchanged.
+    let mut expected = cursor.clone();
+    expected["name"] = Value::from("OldestExpiryBucket");
+    expected["docs"] =
+        serde_json::json!([" Oldest expiry bucket not yet drained; advanced with bounded work."]);
+    let anchors: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["name"] == "OldestExpiryBucket")
+        .collect();
+    if anchors.len() != 1 || *anchors[0] != expected {
+        return Err("unexpected required expiry anchor".into());
+    }
+    entries.retain(|entry| entry["name"] != "OldestExpiryBucket");
+    entries
+        .iter_mut()
+        .find(|entry| entry["name"] == "NextExpiryBucket")
+        .unwrap()["docs"] = old_docs;
+    Ok(())
+}
+
 fn normalize_mempool(before: &mut Value, after: &mut Value) -> Result<(), String> {
     let baseline_docs = register_program_docs(before)?
         .as_array()
@@ -217,6 +436,11 @@ fn normalize_mempool(before: &mut Value, after: &mut Value) -> Result<(), String
             "docs": [
                 "The transform exceeded the per-execution memory bound."
             ]
+        },
+        {
+            "name": "OrderSolverCapReached",
+            "index": 45,
+            "docs": ["An open order already holds the maximum number of distinct solvers."]
         }
     ]);
     let errors = error_variants(after)?;
@@ -422,15 +646,229 @@ impl Comparison {
     }
 }
 
+// QUIP-12 appends one error without changing any prior index or field.
+pub fn staking_error_variants(metadata: &mut Value) -> Result<&mut Vec<Value>, String> {
+    let id = metadata["pallets"]
+        .as_array()
+        .and_then(|pallets| pallets.iter().find(|p| p["name"] == "Staking"))
+        .and_then(|pallet| pallet["error"]["ty"].as_u64())
+        .ok_or("missing staking error type")?;
+    let id = usize::try_from(id).map_err(|_| "staking error id does not fit usize")?;
+    metadata
+        .get_mut("types")
+        .and_then(|types| types.get_mut("types"))
+        .and_then(|types| types.get_mut(id))
+        .and_then(|ty| ty.pointer_mut("/type/def/variant/variants"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "missing staking error variants".into())
+}
+
+fn normalize_commission_error(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let baseline = staking_error_variants(before)?;
+    if baseline.len() != 34
+        || baseline
+            .last()
+            .is_none_or(|v| v["name"] != "Restricted" || v["index"] != 33)
+    {
+        return Err("unexpected baseline staking error surface".into());
+    }
+    let candidate = staking_error_variants(after)?;
+    let expected = serde_json::json!({
+        "name": "CommissionChangeDuringElection",
+        "index": 34,
+        "docs": ["Commission cannot rise while an election is holding a voter snapshot."]
+    });
+    if candidate.len() != 35 || candidate.last() != Some(&expected) {
+        return Err("unexpected commission error delta".into());
+    }
+    candidate.pop();
+    Ok(())
+}
+
+// Reviewed XQVM repin delta: these strings are metadata, not a blanket
+// documentation exemption. Resolve by pallet/call name so registry renumbering
+// remains valid; every other field still undergoes the full graph comparison.
+const BASELINE_STORE_PROGRAM_DOCS: &[&str] = &[
+    "Store an XQVM program on-chain.",
+    "",
+    "The bytecode is decoded, which checks the XQBC container, and then",
+    "statically verified, which checks the instruction stream. Both must",
+    "pass before anything is written, so a program that is accepted here",
+    "cannot fail `execute` for a reason the verifier covers.",
+    "",
+    "Verifying at store time rather than at execute time puts the cost",
+    "on the account that introduced the program, once, instead of on",
+    "every account that runs it. It is also what lets `execute` skip",
+    "re-verification later (QUI-1057).",
+    "",
+    "The cost has two dimensions. Decoding is linear in the byte",
+    "length, which the call arguments give. Verification is linear in",
+    "the basic-block count (at a bounded nesting depth, which the",
+    "per-block price assumes at its maximum), and the count is only",
+    "known after decoding, so it is pre-charged at `MaxProgramBlocks`",
+    "and refunded to the actual count -- the shape `execute` uses for",
+    "its size.",
+    "",
+    "The program is stored keyed by its Blake2-256 hash for",
+    "deduplication.",
+];
+
+const BASELINE_MAX_LOOP_DEPTH_DOCS: &[&str] = &[
+    " Maximum static loop nesting depth of a stored program.",
+    "",
+    " The verifier walks every loop region's blocks once per enclosing",
+    " loop, so its work is the block count times the nesting depth, and",
+    " nested loops are cheap to write: one `RANGE` and one `NEXT` per",
+    " level. Without this cap a program under `MaxProgramBlocks` could",
+    " still make verification quadratic in its length. Measured",
+    " natively, 2,048 nested `RANGE`/`NEXT` pairs take 255 ms to",
+    " verify and 16,384 take 20 s -- and that cost is paid before the",
+    " verifier gets round to rejecting them.",
+];
+
+const CANDIDATE_STORE_PROGRAM_DOCS: &[&str] = &[
+    "Store an XQVM program on-chain.",
+    "",
+    "The bytecode is decoded, which checks the XQBC container, and then",
+    "statically verified, which checks the instruction stream. Both must",
+    "pass before anything is written, so a program that is accepted here",
+    "cannot fail `execute` for a reason the verifier covers.",
+    "",
+    "Verifying at store time rather than at execute time puts the cost",
+    "on the account that introduced the program, once, instead of on",
+    "every account that runs it. It is also what lets `execute` skip",
+    "re-verification later (QUI-1057).",
+    "",
+    "Decoding is linear in byte length. After graph indexing, exact",
+    "stack heights require at most N block transfers and E edge checks.",
+    "Sparse register analysis permits 1024*N constant-work events and",
+    "1024*E coordinate updates; must-init permits 256*N and 256*E.",
+    "Incoming meets are cached and block writes are summarised once.",
+    "These operation bounds do not replace reference-machine timing.",
+    "",
+    "The existing byte/block weight model pre-charges at",
+    "`MaxProgramBlocks` and refunds to the measured block count.",
+    "QUI-2353 must calibrate it against the bounded verifier on the",
+    "reference machine, especially register-heavy cyclic joins,",
+    "before this integration can restore program admission.",
+    "",
+    "The program is stored keyed by its Blake2-256 hash for",
+    "deduplication.",
+];
+
+const CANDIDATE_MAX_LOOP_DEPTH_DOCS: &[&str] = &[
+    " Maximum static loop nesting depth of a stored program.",
+    "",
+    " Retains the admission policy for structured nesting. The pinned",
+    " verifier checks exact heights in one traversal, without separate",
+    " loop-body walks. Register-heavy cyclic joins still require",
+    " reference-machine cost calibration (QUI-2353).",
+];
+
+fn xqvm_variants<'a>(metadata: &'a mut Value, kind: &str) -> Result<&'a mut Vec<Value>, String> {
+    let id = metadata["pallets"]
+        .as_array()
+        .and_then(|pallets| pallets.iter().find(|p| p["name"] == "Xqvm"))
+        .and_then(|pallet| pallet[kind]["ty"].as_u64())
+        .ok_or_else(|| format!("missing Xqvm.{kind} type"))?;
+    let id = usize::try_from(id).map_err(|_| "Xqvm type id does not fit usize")?;
+    metadata["types"]["types"]
+        .get_mut(id)
+        .and_then(|ty| ty.pointer_mut("/type/def/variant/variants"))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| format!("missing Xqvm.{kind} variants"))
+}
+
+fn xqvm_docs<'a>(metadata: &'a mut Value, name: &str) -> Result<&'a mut Value, String> {
+    if name == "store_program" {
+        return xqvm_variants(metadata, "calls")?
+            .iter_mut()
+            .find(|call| call["name"] == name)
+            .and_then(|call| call.get_mut("docs"))
+            .ok_or_else(|| "missing Xqvm.store_program docs".into());
+    }
+    metadata["pallets"]
+        .as_array_mut()
+        .and_then(|pallets| pallets.iter_mut().find(|p| p["name"] == "Xqvm"))
+        .and_then(|pallet| pallet["constants"].as_array_mut())
+        .and_then(|constants| {
+            constants
+                .iter_mut()
+                .find(|constant| constant["name"] == name)
+        })
+        .and_then(|constant| constant.get_mut("docs"))
+        .ok_or_else(|| format!("missing Xqvm.{name} docs"))
+}
+
+fn normalize_xqvm(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    for (name, baseline, candidate) in [
+        (
+            "store_program",
+            BASELINE_STORE_PROGRAM_DOCS,
+            CANDIDATE_STORE_PROGRAM_DOCS,
+        ),
+        (
+            "MaxLoopDepth",
+            BASELINE_MAX_LOOP_DEPTH_DOCS,
+            CANDIDATE_MAX_LOOP_DEPTH_DOCS,
+        ),
+    ] {
+        if *xqvm_docs(before, name)? != serde_json::json!(baseline) {
+            return Err(format!("unexpected baseline Xqvm.{name} docs"));
+        }
+        let docs = xqvm_docs(after, name)?;
+        if *docs != serde_json::json!(candidate) {
+            return Err(format!(
+                "unexpected required Xqvm.{name} documentation delta"
+            ));
+        }
+        *docs = serde_json::json!(baseline);
+    }
+    let baseline = xqvm_variants(before, "error")?;
+    if baseline.len() != 37
+        || baseline
+            .last()
+            .is_none_or(|v| v["name"] != "VmSampleOutOfDomain" || v["index"] != 36)
+    {
+        return Err("unexpected baseline Xqvm error surface".into());
+    }
+    let candidate = xqvm_variants(after, "error")?;
+    let expected = serde_json::json!({
+        "name": "VerifierAnalysisBudgetExceeded",
+        "index": 37,
+        "docs": [
+            "The verifier exhausted a derived analysis work bound.",
+            "Indicates an analysis defect, not a normal bytecode fault.",
+            "Appended to preserve every existing pallet error index."
+        ]
+    });
+    if candidate.len() != 38 || candidate.last() != Some(&expected) {
+        return Err("unexpected Xqvm analysis-budget error delta".into());
+    }
+    candidate.pop();
+    Ok(())
+}
+
 pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     // A stale outer clone must not satisfy the graph comparison after only
     // the pallet target was normalized (codex_rigorous_reviewer's P2 finding).
-    for pallet in [MEMPOOL, "Xqvm"] {
+    for pallet in [MEMPOOL, "Xqvm", "Staking"] {
         check_pallet_references(before, pallet).map_err(|error| format!("baseline: {error}"))?;
         check_pallet_references(after, pallet).map_err(|error| format!("candidate: {error}"))?;
     }
     let mut left = before.clone();
     let mut right = after.clone();
+    for delta in APPROVED_CONSTANT_DELTAS {
+        if *delta.value(&mut left)? != serde_json::json!(delta.baseline) {
+            return Err(format!("unexpected baseline constant: {}", delta.path()));
+        }
+        if *delta.value(&mut right)? != serde_json::json!(delta.candidate) {
+            return Err(format!(
+                "missing or incorrect approved constant delta: {}",
+                delta.path()
+            ));
+        }
+    }
     // Before normalize_mempool: restoring an Xqvm value would otherwise surface
     // as a mempool mismatch, because the mempool values are compared to Xqvm's.
     for &(pallet, constant) in REGENERATED_WEIGHT_VALUES {
@@ -442,7 +880,11 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
             ));
         }
     }
+    normalize_audit_retention(&mut left, &mut right)?;
+    normalize_audit_expiry_storage(&mut left, &mut right)?;
     normalize_mempool(&mut left, &mut right)?;
+    normalize_commission_error(&mut left, &mut right)?;
+    normalize_xqvm(&mut left, &mut right)?;
     let before_types = left["types"]["types"]
         .as_array()
         .ok_or("missing baseline registry")?
@@ -507,6 +949,9 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
         // pallet and reachable type graph still undergo the strict comparison.
         *candidate = baseline.clone();
     }
+    for delta in APPROVED_CONSTANT_DELTAS {
+        *delta.value(&mut right)? = delta.value(&mut left)?.clone();
+    }
     left.as_object_mut().unwrap().remove("types");
     right.as_object_mut().unwrap().remove("types");
     let mut comparison = Comparison {
@@ -536,6 +981,84 @@ mod tests {
             serde_json::to_value(super::super::before_vesting_metadata()).unwrap(),
             serde_json::to_value(super::super::metadata_v16()).unwrap(),
         )
+    }
+
+    #[test]
+    fn requires_exact_xqvm_documentation_on_both_sides() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        for name in ["store_program", "MaxLoopDepth"] {
+            // Changed, missing, extra and restored old text must all fail.
+            for candidate in [true, false] {
+                for mutation in 0..4 {
+                    let mut old = before.clone();
+                    let mut new = after.clone();
+                    let docs = xqvm_docs(if candidate { &mut new } else { &mut old }, name)
+                        .unwrap()
+                        .as_array_mut()
+                        .unwrap();
+                    match mutation {
+                        0 => docs[0] = Value::from("unreviewed documentation"),
+                        1 => {
+                            docs.pop();
+                        }
+                        2 => docs.push(Value::from("unreviewed addition")),
+                        _ => docs.clear(),
+                    }
+                    assert!(check(&old, &new).is_err(), "accepted {name} docs mutation");
+                }
+            }
+            let mut old = before.clone();
+            let mut restored = after.clone();
+            *xqvm_docs(&mut restored, name).unwrap() = xqvm_docs(&mut old, name).unwrap().clone();
+            assert!(
+                check(&before, &restored).is_err(),
+                "accepted missing {name} delta"
+            );
+        }
+        let mut changed_call = after.clone();
+        xqvm_variants(&mut changed_call, "calls").unwrap()[0]["index"] = Value::from(99);
+        assert!(check(&before, &changed_call).is_err());
+        let mut changed_constant = after.clone();
+        *constant_value(&mut changed_constant, "Xqvm", "MaxLoopDepth").unwrap() =
+            serde_json::json!([31, 0, 0, 0]);
+        assert!(check(&before, &changed_constant).is_err());
+    }
+
+    #[test]
+    fn requires_exact_appended_xqvm_error_and_preserves_existing_errors() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        for field in ["name", "index", "docs", "fields", "deprecation_info"] {
+            let mut wrong = after.clone();
+            xqvm_variants(&mut wrong, "error").unwrap()[37][field] = Value::from("mutated");
+            assert!(
+                check(&before, &wrong).is_err(),
+                "accepted budget error {field}"
+            );
+        }
+        for mutation in 0..4 {
+            let mut wrong = after.clone();
+            let errors = xqvm_variants(&mut wrong, "error").unwrap();
+            match mutation {
+                0 => {
+                    errors.pop();
+                }
+                1 => errors.push(serde_json::json!({"name":"extra", "index":38})),
+                2 => errors.swap(36, 37),
+                _ => errors[0]["docs"] = serde_json::json!(["unreviewed existing error"]),
+            }
+            assert!(
+                check(&before, &wrong).is_err(),
+                "accepted Xqvm error mutation"
+            );
+        }
+        let mut wrong_baseline = before.clone();
+        let appended = xqvm_variants(&mut after.clone(), "error").unwrap()[37].clone();
+        xqvm_variants(&mut wrong_baseline, "error")
+            .unwrap()
+            .push(appended);
+        assert!(check(&wrong_baseline, &after).is_err());
     }
 
     // Clone the pallet target at the next canonical id and redirect only the
@@ -638,7 +1161,7 @@ mod tests {
     fn requires_exact_errors_and_constants_on_both_sides() {
         let (before, after) = metadata_pair();
         check(&before, &after).unwrap();
-        for index in 36..45 {
+        for index in 36..46 {
             for field in ["name", "index", "docs", "fields"] {
                 let mut wrong = after.clone();
                 error_variants(&mut wrong).unwrap()[index][field] = serde_json::json!("mutated");
@@ -778,5 +1301,71 @@ mod tests {
         check(&before, &renumbered_after).unwrap();
         check(&renumbered_before, &after).unwrap();
         check(&renumbered_before, &renumbered_after).unwrap();
+    }
+
+    #[test]
+    fn requires_exact_expiry_anchor_and_cursor_delta() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        for field in ["name", "modifier", "type", "default", "docs"] {
+            let mut wrong = after.clone();
+            mempool_storage_entries(&mut wrong)
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["name"] == "OldestExpiryBucket")
+                .unwrap()[field] = Value::from("mutated");
+            assert!(check(&before, &wrong).is_err(), "accepted anchor {field}");
+        }
+        let mut missing = after.clone();
+        mempool_storage_entries(&mut missing)
+            .unwrap()
+            .retain(|entry| entry["name"] != "OldestExpiryBucket");
+        assert!(check(&before, &missing).is_err());
+        let mut wrong_before = before.clone();
+        mempool_storage_entries(&mut wrong_before)
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == "NextExpiryBucket")
+            .unwrap()["docs"] = Value::from("mutated");
+        assert!(check(&wrong_before, &after).is_err());
+    }
+
+    #[test]
+    fn requires_exact_retention_storage_and_constant() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        for name in ["OrdersPrunableAt", "NextPruneBucket"] {
+            for field in ["name", "modifier", "type", "default", "docs"] {
+                let mut wrong = after.clone();
+                mempool_storage_entries(&mut wrong)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|entry| entry["name"] == name)
+                    .unwrap()[field] = Value::from("mutated");
+                assert!(check(&before, &wrong).is_err(), "accepted {name}.{field}");
+            }
+            let mut missing = after.clone();
+            mempool_storage_entries(&mut missing)
+                .unwrap()
+                .retain(|entry| entry["name"] != name);
+            assert!(check(&before, &missing).is_err());
+        }
+        for field in ["name", "type", "value", "docs"] {
+            let mut wrong = after.clone();
+            mempool_constants(&mut wrong)
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["name"] == "OrderRetentionBlocks")
+                .unwrap()[field] = Value::from("mutated");
+            assert!(
+                check(&before, &wrong).is_err(),
+                "accepted retention {field}"
+            );
+        }
+        let mut missing = after.clone();
+        mempool_constants(&mut missing)
+            .unwrap()
+            .retain(|constant| constant["name"] != "OrderRetentionBlocks");
+        assert!(check(&before, &missing).is_err());
     }
 }

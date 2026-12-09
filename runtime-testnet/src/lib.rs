@@ -13,7 +13,6 @@ pub mod weights;
 
 extern crate alloc;
 use alloc::vec::Vec;
-use frame_support::traits::{fungible::Mutate, OnRuntimeUpgrade};
 use pallet_revive::evm::runtime::EthExtra;
 use quip_transaction_crypto::HybridTxSignature;
 use sp_runtime::{
@@ -429,51 +428,16 @@ pub type UncheckedExtrinsic =
 /// The payload being signed in transactions.
 pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
 
-/// Runtime storage migrations, run on upgrade before every pallet's
-/// `on_runtime_upgrade`.
-pub type Migrations = (
-    pallet_miner_registry::migrations::v2::MigrateToV2<Runtime>,
-    InitializeReviveAccount,
-    configs::slashing::InitializeOffences,
-);
-
-/// Reproduces Revive's genesis-time pallet-account initialization when the
-/// pallet is introduced to an already-running chain by runtime upgrade.
-///
-/// The account-existence guard makes this safe and idempotent on later
-/// upgrades and on chains whose genesis already included Revive.
-pub struct InitializeReviveAccount;
-
-impl OnRuntimeUpgrade for InitializeReviveAccount {
-    fn on_runtime_upgrade() -> frame_support::weights::Weight {
-        let account = Revive::account_id();
-        let db_weight = <Runtime as frame_system::Config>::DbWeight::get();
-
-        if System::account_exists(&account) {
-            return db_weight.reads(1);
-        }
-
-        let minimum_balance =
-            <Balances as frame_support::traits::fungible::Inspect<AccountId>>::minimum_balance();
-        assert!(
-            <Balances as Mutate<AccountId>>::mint_into(&account, minimum_balance).is_ok(),
-            "Revive pallet account must be initialized during runtime upgrade",
-        );
-
-        // Account-existence check plus balance-account and total-issuance
-        // reads; minting writes the latter two storage entries.
-        db_weight.reads_writes(3, 2)
-    }
-}
-
 /// Executive: handles dispatch to the various modules.
+///
+/// Runtime 120 launches from fresh genesis, so legacy migrations are removed.
+/// Future in-place upgrades add migrations normally; storage versions remain.
 pub type Executive = frame_executive::Executive<
     Runtime,
     Block,
     frame_system::ChainContext<Runtime>,
     Runtime,
     AllPalletsWithSystem,
-    Migrations,
 >;
 
 #[cfg(test)]
@@ -655,7 +619,7 @@ mod tests {
             assert!(expected_fee > 0);
             assert_ok!(Executive::apply_extrinsic(xt).unwrap());
             assert_eq!(Balances::free_balance(&caller), initial - expected_fee);
-            assert_eq!(Balances::free_balance(&winner), initial + reward);
+            assert_eq!(Balances::free_balance(&winner), initial - EXISTENTIAL_DEPOSIT + reward);
             assert_eq!(Balances::free_balance(&proposer), initial - reward);
             assert_eq!(Balances::reserved_balance(&proposer), 0);
             assert!(!Solvers::<Runtime>::contains_key(&caller));
@@ -787,7 +751,7 @@ mod tests {
             assert_eq!(Balances::free_balance(&proposer), initial - reward);
             assert_eq!(Balances::reserved_balance(&proposer), reward);
             for (winner, solver_before) in winners.iter().zip(&solvers_before) {
-                assert_eq!(Balances::free_balance(winner), initial);
+                assert_eq!(Balances::free_balance(winner), initial - EXISTENTIAL_DEPOSIT);
                 assert_eq!(Solvers::<Runtime>::get(winner).unwrap(), *solver_before);
             }
             assert_eq!(JobOrders::<Runtime>::get(0).unwrap().encode(), order_before);
@@ -821,7 +785,7 @@ mod tests {
             assert_eq!(Balances::reserved_balance(&proposer), 0);
             assert_eq!(Balances::free_balance(&proposer), initial - reward);
             for (winner, payout) in winners.iter().zip([UNIT + 1, UNIT]) {
-                assert_eq!(Balances::free_balance(winner), initial + payout);
+                assert_eq!(Balances::free_balance(winner), initial - EXISTENTIAL_DEPOSIT + payout);
                 assert_eq!(Solvers::<Runtime>::get(winner).unwrap().rewards_earned, payout);
             }
             assert_eq!(JobSpecs::<Runtime>::get(spec_id).unwrap().successful_orders, 1);
@@ -836,8 +800,8 @@ mod tests {
             assert_eq!(Executive::apply_extrinsic(repeat).unwrap(),
                 Err(pallet_quantum_compute_mempool::Error::<Runtime>::AlreadyClaimed.into()));
             assert_eq!(JobSpecs::<Runtime>::get(spec_id).unwrap().successful_orders, 1);
-            assert_eq!(Balances::free_balance(&winners[0]), initial + UNIT + 1);
-            assert_eq!(Balances::free_balance(&winners[1]), initial + UNIT);
+            assert_eq!(Balances::free_balance(&winners[0]), initial - EXISTENTIAL_DEPOSIT + UNIT + 1);
+            assert_eq!(Balances::free_balance(&winners[1]), initial - EXISTENTIAL_DEPOSIT + UNIT);
         });
     }
 
@@ -860,6 +824,12 @@ mod tests {
             let dust = <Balances as Currency<AccountId>>::minimum_balance() - 1;
             assert!(dust > 0, "production ED must exercise nonzero dust removal");
             <Balances as Currency<AccountId>>::make_free_balance_be(&proposer, 100 * UNIT);
+            for winner in &winners {
+                <Balances as Currency<AccountId>>::make_free_balance_be(
+                    winner,
+                    2 * EXISTENTIAL_DEPOSIT,
+                );
+            }
             let spec_id = prepare_two_winner_settlement(&proposer, &winners, reward);
             // Reserving creates a consumer, which forbids losing the last
             // provider. A legitimate independent provider permits sub-ED free
@@ -886,7 +856,8 @@ mod tests {
             assert_eq!(Balances::reserved_balance(&proposer), 0);
             assert_eq!(Balances::total_issuance(), issuance_before - dust);
             for winner in &winners {
-                assert_eq!(Balances::free_balance(winner), UNIT);
+                assert_eq!(Balances::free_balance(winner), EXISTENTIAL_DEPOSIT + UNIT);
+                assert_eq!(Balances::reserved_balance(winner), EXISTENTIAL_DEPOSIT);
                 assert_eq!(
                     Solvers::<Runtime>::get(winner).unwrap().rewards_earned,
                     UNIT
@@ -1007,7 +978,7 @@ mod tests {
                         pallet_quantum_compute_mempool::Error::<Runtime>::PayeeChainMismatch.into()
                     );
                     assert_eq!(NextOrderId::<Runtime>::get(), 0);
-                    assert_eq!(Balances::reserved_balance(&caller), 0);
+                    assert_eq!(Balances::reserved_balance(&caller), EXISTENTIAL_DEPOSIT);
                     assert!(OrderPayeeRequirements::<Runtime>::get(0).is_none());
                     assert!(OrderPayees::<Runtime>::get(0, &caller).is_none());
                     assert!(!System::events().iter().any(|event| matches!(
@@ -1017,7 +988,10 @@ mod tests {
                 } else {
                     assert_ok!(result);
                     assert_eq!(NextOrderId::<Runtime>::get(), 1);
-                    assert_eq!(Balances::reserved_balance(&caller), UNIT);
+                    assert_eq!(
+                        Balances::reserved_balance(&caller),
+                        EXISTENTIAL_DEPOSIT + UNIT
+                    );
                     assert_eq!(OrderPayees::<Runtime>::get(0, &caller), Some(destination));
                     assert_eq!(OrderPayees::<Runtime>::iter_prefix(0).count(), 1);
                     assert_eq!(OrderPayeeRequirements::<Runtime>::get(0), Some(20033));
@@ -1620,7 +1594,7 @@ mod tests {
     }
 
     #[test]
-    fn revive_upgrade_initialization_is_idempotent() {
+    fn genesis_initializes_revive_account() {
         let mut ext =
             sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap());
 
@@ -1628,17 +1602,6 @@ mod tests {
             let account = Revive::account_id();
             assert!(System::account_exists(&account));
 
-            frame_system::Account::<Runtime>::remove(&account);
-            assert!(!System::account_exists(&account));
-
-            InitializeReviveAccount::on_runtime_upgrade();
-            assert!(System::account_exists(&account));
-            assert_eq!(
-                frame_system::Account::<Runtime>::get(&account).data.free,
-                EXISTENTIAL_DEPOSIT
-            );
-
-            InitializeReviveAccount::on_runtime_upgrade();
             assert_eq!(
                 frame_system::Account::<Runtime>::get(&account).data.free,
                 EXISTENTIAL_DEPOSIT

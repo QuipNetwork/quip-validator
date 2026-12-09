@@ -533,7 +533,7 @@ fn before_vesting_metadata() -> RuntimeMetadataV16 {
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn vesting_weights_and_mempool_vm_are_the_only_semantic_metadata_deltas() {
+fn reviewed_audit_changes_are_only_semantic_metadata_deltas() {
     let before = serde_json::to_value(before_vesting_metadata()).unwrap();
     let after = serde_json::to_value(metadata_v16()).unwrap();
     vesting_metadata_delta::check(&before, &after).unwrap();
@@ -551,6 +551,46 @@ fn vesting_weights_and_mempool_vm_are_the_only_semantic_metadata_deltas() {
             Err(format!(
                 "missing required regenerated-weight delta: {pallet}.{constant}.value"
             ))
+        );
+    }
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn approved_staking_constant_deltas_require_exact_values_on_both_sides() {
+    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
+    let after = serde_json::to_value(metadata_v16()).unwrap();
+    vesting_metadata_delta::check(&before, &after).unwrap();
+    for delta in vesting_metadata_delta::APPROVED_CONSTANT_DELTAS {
+        let mut wrong = after.clone();
+        *delta.value(&mut wrong).unwrap() = serde_json::json!(delta.baseline);
+        assert_eq!(
+            vesting_metadata_delta::check(&before, &wrong),
+            Err(format!(
+                "missing or incorrect approved constant delta: {}",
+                delta.path()
+            ))
+        );
+
+        // Neither an adjacent value nor a shorter policy window is approved.
+        for first_byte in [delta.candidate[0] + 1, 1] {
+            let mut unexpected = delta.candidate.to_vec();
+            unexpected[0] = first_byte;
+            *delta.value(&mut wrong).unwrap() = serde_json::json!(unexpected);
+            assert_eq!(
+                vesting_metadata_delta::check(&before, &wrong),
+                Err(format!(
+                    "missing or incorrect approved constant delta: {}",
+                    delta.path()
+                ))
+            );
+        }
+
+        let mut wrong_baseline = before.clone();
+        *delta.value(&mut wrong_baseline).unwrap() = serde_json::json!(delta.candidate);
+        assert_eq!(
+            vesting_metadata_delta::check(&wrong_baseline, &after),
+            Err(format!("unexpected baseline constant: {}", delta.path()))
         );
     }
 }
@@ -622,14 +662,14 @@ fn vesting_metadata_comparison_rejects_out_of_bounds_call_type() {
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn empty_vesting_genesis_adds_only_its_version_keys() {
+fn empty_vesting_and_removed_legacy_genesis_charge_are_only_deltas() {
     use sp_runtime::BuildStorage;
     let baseline = if quip_testnet_runtime::VERSION.spec_name.as_ref() == "quip" {
         include_str!("../../tests/fixtures/pre-vesting/quip-storage.json")
     } else {
         include_str!("../../tests/fixtures/pre-vesting/quip-testnet-storage.json")
     };
-    let before: Vec<(String, String)> = serde_json::from_str(baseline).unwrap();
+    let mut before: Vec<(String, String)> = serde_json::from_str(baseline).unwrap();
     let mut after = quip_testnet_runtime::RuntimeGenesisConfig::default()
         .build_storage()
         .unwrap()
@@ -649,9 +689,60 @@ fn empty_vesting_genesis_adds_only_its_version_keys() {
         after.remove(frame_version.as_slice()).unwrap(),
         0u16.encode()
     );
+    // The old fixture includes the pre-existing genesis election charge.
+    // Production genesis now removes all off-chain election weight.
+    // Require deletion of exactly that legacy key; recapture no fixture.
+    let weight_key = frame_support::storage::storage_prefix(b"System", b"BlockWeight");
+    let old_weight = "0000000007407fac630d02701700";
+    assert_eq!(
+        before
+            .iter()
+            .find(|(key, _)| *key == hex::encode(weight_key))
+            .map(|(_, value)| value.as_str()),
+        Some(old_weight)
+    );
+    assert!(!after.contains_key(weight_key.as_slice()));
+    before.retain(|(key, _)| *key != hex::encode(weight_key));
     let after: Vec<_> = after
         .iter()
         .map(|(k, v)| (hex::encode(k), hex::encode(v)))
         .collect();
     assert_eq!(after, before);
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn commission_error_delta_is_exact_on_both_sides() {
+    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
+    let after = serde_json::to_value(metadata_v16()).unwrap();
+    vesting_metadata_delta::check(&before, &after).unwrap();
+    for (field, value) in [
+        ("name", serde_json::json!("Unexpected")),
+        ("index", serde_json::json!(35)),
+        ("fields", serde_json::json!([{"type": 0}])),
+        ("docs", serde_json::json!([])),
+    ] {
+        let mut wrong = after.clone();
+        vesting_metadata_delta::staking_error_variants(&mut wrong)
+            .unwrap()
+            .last_mut()
+            .unwrap()[field] = value;
+        assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
+    }
+    let mut missing = after.clone();
+    vesting_metadata_delta::staking_error_variants(&mut missing)
+        .unwrap()
+        .pop();
+    assert!(vesting_metadata_delta::check(&before, &missing).is_err());
+    let mut wrong_baseline = before.clone();
+    let mut candidate = after.clone();
+    let extra = vesting_metadata_delta::staking_error_variants(&mut candidate)
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    vesting_metadata_delta::staking_error_variants(&mut wrong_baseline)
+        .unwrap()
+        .push(extra);
+    assert!(vesting_metadata_delta::check(&wrong_baseline, &after).is_err());
 }
