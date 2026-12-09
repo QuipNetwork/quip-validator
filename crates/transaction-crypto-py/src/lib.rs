@@ -62,7 +62,9 @@ fn account_id_from_public<'py>(py: Python<'py>, public: &[u8]) -> PyResult<Bound
 #[pyfunction]
 fn seed_from_mnemonic<'py>(py: Python<'py>, secret_uri: &str) -> PyResult<Bound<'py, PyBytes>> {
     PyBytes::new_with(py, COMPONENT_SEEDS_LEN, |out| {
-        let out = out.try_into().expect("PyBytes::new_with allocates the requested length");
+        let out = out
+            .try_into()
+            .expect("PyBytes::new_with allocates the requested length");
         seed_from_secret_uri_into(secret_uri, out).map_err(map_err)
     })
 }
@@ -137,7 +139,9 @@ impl HybridSigner {
     #[staticmethod]
     fn from_mnemonic(py: Python<'_>, secret_uri: &str) -> PyResult<Self> {
         let mut seed = Zeroizing::new(vec![0; COMPONENT_SEEDS_LEN]);
-        let out = (&mut seed[..]).try_into().expect("the buffer has the component seed length");
+        let out = (&mut seed[..])
+            .try_into()
+            .expect("the buffer has the component seed length");
         seed_from_secret_uri_into(secret_uri, out).map_err(map_err)?;
         Self::with_seed(py, seed)
     }
