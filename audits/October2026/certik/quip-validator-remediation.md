@@ -6,7 +6,7 @@ repository the users are the node, the two runtimes, and the transaction
 signers for Rust, wasm, Python, and TypeScript.
 
 The remediation moves the validator to `pqhybridsign` 0.2.0 at `85ba585` and to
-the Quip `polkadot-sdk` fork at `ca0eba5`. Both revisions carry the CertiK
+the Quip `polkadot-sdk` fork at `8334e32`. Both revisions carry the CertiK
 fixes.
 
 In 0.2.0, every signature and every VRF output binds the full hybrid public
@@ -18,10 +18,10 @@ key. A hybrid seed is now 64 bytes of component seeds.
 |---|---|
 | Remediation base | `6e433dc`, the head of `aeon-audit-October2026-remediation` |
 | Remediation branch | `certik-audit-October2026-remediation` |
-| Remediation merge | `6a4d346`, which merges `certik/audit/fixes-validator-port` at head `d3e8e3b` |
+| Remediation merge | `6a4d346` and `3ea7633`, which merge `certik/audit/fixes-validator-port` up to head `99e35ba` |
 | Original fixes | !160 to !173, on the `audit/certik/01-weak-ed25519-pubkeys` to `audit/certik/12-verifier-msg-length-disagreement` branches |
 | Library pin | `pqhybridsign` `85ba585` (0.2.0) |
-| SDK fork pin | `polkadot-sdk` `ca0eba5`, the head of the CertiK fixes in the fork |
+| SDK fork pin | `polkadot-sdk` `8334e32`, the head of the CertiK fixes in the fork |
 
 The original fix branches sit on top of the `grego/audit-wp2/hybrid-keys`
 work. That work changes the key derivation to QUIP HD v1, which 0.2.0
@@ -78,6 +78,11 @@ Commit `8b8e780` gives `HybridTxCryptoError` an input-free `Display`, which
 the QPA-02 signer code needs. Commit `bdd0bb9` records `pqhybridsign` 0.2.0 in
 the lockfile of the standalone Python workspace.
 
+Commit `99e35ba` moves the SDK pin to `8334e32`. That SDK commit lets the
+wasm runtime derive `//Alice`-style keys, so the development genesis presets
+build in wasm as they do in native tests. Commit `ff8ed41` applies `rustfmt` to
+the standalone Python crate.
+
 ## Effect on keys
 
 The sr25519 half of every key stays the same. The post-quantum half of every
@@ -103,6 +108,9 @@ Each check ran on the fix branch with Rust 1.95.0, the CI toolchain.
 - `cargo test` on `transaction-crypto-core`, `transaction-crypto` and
   `transaction-crypto-wasm` passes.
 - `bash scripts/check-runtime-parity.sh` passes.
+- `quip-network-node build-spec` builds the `dev` and `local` chain specs,
+  which run the genesis presets in the wasm runtime.
+- `bash scripts/test-browser-signer-integration.sh` passes.
 - The browser signer job steps pass: `make wasm-signer`, then the JS
   typecheck, tests, and build.
 - The Python signer tests pass: 17 tests through `maturin develop`.
