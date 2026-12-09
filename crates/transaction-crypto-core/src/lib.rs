@@ -81,6 +81,34 @@ pub enum HybridTxCryptoError {
     UnsupportedDerivationPath,
 }
 
+/// Messages carry no part of the input, so a rejected secret URI is never
+/// echoed into a log or an exception.
+impl core::fmt::Display for HybridTxCryptoError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidLength { expected, actual } => {
+                write!(f, "expected {expected} bytes, got {actual}")
+            }
+            Self::InvalidPublicKey => f.write_str("invalid hybrid public key"),
+            Self::InvalidSecretKey => f.write_str("invalid hybrid secret key"),
+            Self::InvalidSeed => f.write_str(
+                "invalid seed: expected 0x followed by 64 hex digits (a 32-byte root seed) \
+                 or 128 hex digits (64 bytes of component seeds)",
+            ),
+            Self::SigningFailed => f.write_str("signing failed"),
+            Self::InvalidMnemonic => f.write_str(
+                "invalid secret phrase: expected an English BIP-39 mnemonic, optionally \
+                 followed by ///password",
+            ),
+            Self::UnsupportedDerivationPath => f.write_str(
+                "derivation paths (/ or //) are not supported here: derive the account \
+                 elsewhere (for example with the node's `key inspect`) and import its 0x \
+                 secret seed instead",
+            ),
+        }
+    }
+}
+
 pub type HybridResult<T> = core::result::Result<T, HybridTxCryptoError>;
 
 fn exact_array<const N: usize>(bytes: &[u8]) -> HybridResult<&[u8; N]> {
@@ -644,6 +672,21 @@ mod tests {
             seed_from_secret_uri("not a real mnemonic phrase at all").map(|seed| *seed),
             Err(HybridTxCryptoError::InvalidMnemonic)
         );
+    }
+
+    #[test]
+    fn error_messages_do_not_echo_the_secret_uri() {
+        let bad_phrase = "zebra quartz plinth mango";
+        let with_path = alloc::format!("{TEST_PHRASE}//hunter2");
+        let bad_hex = alloc::format!("0x{}", "5e".repeat(33));
+        for uri in [bad_phrase, with_path.as_str(), bad_hex.as_str()] {
+            let message = alloc::string::ToString::to_string(
+                &seed_from_secret_uri(uri).map(|_| ()).unwrap_err(),
+            );
+            for word in uri.split(['/', ' ']).filter(|word| word.len() > 3) {
+                assert!(!message.contains(word), "{message:?} echoes {word:?}");
+            }
+        }
     }
 
     #[test]
