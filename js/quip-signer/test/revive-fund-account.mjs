@@ -26,14 +26,14 @@ import initWasm, * as wasm from '../../quip-transaction-crypto-wasm/quip_transac
 
 export const DEV_ETH_ADDRESS = '0x75e480db528101a381ce68544611c169ad7eb342'
 export const ALICE_ACCOUNT_ID =
-  '0x504c921d4b618d2cbb53ebebfbc98db585b325c355259545739daafb3146cdb4'
-export const ALICE_REVIVE_ADDRESS = '0x065e461ede034a4014d9bd5d6c8fa64a2a314ab3'
+  '0xef4418c711610edc7d40fdaf369add6766083f326204aed80d4304b0c2c81c56'
+export const ALICE_REVIVE_ADDRESS = '0x4b472b35172b2d0dad86b74c2cc17275c89c3c13'
 export const NATIVE_TO_ETH_RATIO = 1_000_000n
 export const ED_FLOOR_MULTIPLIER = 100n
 
 const EXPECTED_CHAIN_ID = 1_337n
 const EXPECTED_SPEC_NAME = 'quip'
-const EXPECTED_SPEC_VERSION = 115
+const EXPECTED_SPEC_VERSION = 120
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
 const CALL_WEIGHT_LIMIT = {
   refTime: 1_000_000_000n,
@@ -44,7 +44,7 @@ const CALL_WEIGHT_LIMIT = {
 const DEV_ETH_SEED_HEX =
   '0xa872f6cbd25a0e04a08b1e21098017a9e6194d101d75e13111f71410c59cd57f'
 const ALICE_SEED_HEX =
-  '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a'
+  '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a8feec431652456f16039edbfd929d3a3fa45d5ee4a7810d03b34d2cf8206f622'
 
 function assert (condition, message) {
   if (!condition) {

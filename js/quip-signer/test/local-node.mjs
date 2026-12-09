@@ -28,11 +28,11 @@ const WS_URL = process.env.QUIP_WS_URL || 'ws://127.0.0.1:9944';
 const DEV_SEEDS = [
   {
     name: 'Quip Alice',
-    seedHex: '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a'
+    seedHex: '0xe5be9a5092b81bca64be81d212e7f2f9eba183bb7a90954f7b76361f6edb5c0a8feec431652456f16039edbfd929d3a3fa45d5ee4a7810d03b34d2cf8206f622'
   },
   {
     name: 'Quip Bob',
-    seedHex: '0x398f0c28f98885e046333d4a41c19cee4c37368a9832c6502f6cfd182e2aef89'
+    seedHex: '0x398f0c28f98885e046333d4a41c19cee4c37368a9832c6502f6cfd182e2aef89758e16628584bb0d9622de8de092820289aa824cbaa6987b07b378340591ae8d'
   }
 ];
 
