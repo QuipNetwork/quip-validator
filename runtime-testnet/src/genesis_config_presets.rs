@@ -470,7 +470,73 @@ fn resolved_launch_at(value: Option<u64>, name: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+fn babe_public_is_valid(babe: &BabeId) -> bool {
+    AsRef::<HybridBabePublic>::as_ref(babe)
+        .to_suite_public()
+        .is_ok()
+}
+
+/// Custom chain specs may supply active or future authorities without going
+/// through a preset or submitting a session ownership proof (QPA-02).
+pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
+    use frame_support::traits::BuildGenesisConfig;
+
+    let config: RuntimeGenesisConfig =
+        serde_json::from_slice(json).map_err(|e| format!("Invalid JSON blob: {e}"))?;
+    for (field, entries) in [
+        ("session.keys", &config.session.keys),
+        (
+            "session.nonAuthorityKeys",
+            &config.session.non_authority_keys,
+        ),
+    ] {
+        if let Some(index) = entries
+            .iter()
+            .position(|(_, _, keys)| !babe_public_is_valid(&keys.0.babe))
+        {
+            return Err(format!("Invalid BABE public key in {field}[{index}]"));
+        }
+    }
+    if let Some(index) = config
+        .babe
+        .authorities
+        .iter()
+        .position(|(key, _)| !babe_public_is_valid(key))
+    {
+        return Err(format!(
+            "Invalid BABE public key in babe.authorities[{index}]"
+        ));
+    }
+    config.build();
+    Ok(())
+}
+
+/// G-002 (GregoAI wp-2): a session key whose classical half is a degenerate
+/// point (the sr25519 identity, a small-order ed25519 point) signs for anyone,
+/// so the SDK fork's `Public::to_suite_public` refuses it, and every
+/// verification surface with it. Genesis must not commit to such a key.
+fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
+    if !babe_public_is_valid(babe) {
+        return Err("BABE key");
+    }
+    if AsRef::<HybridGrandpaPublic>::as_ref(grandpa)
+        .to_suite_public()
+        .is_err()
+    {
+        return Err("GRANDPA key");
+    }
+    Ok(())
+}
+
 fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Result<(), String> {
+    for (index, (_, babe, grandpa)) in authorities.iter().enumerate() {
+        session_keys_are_valid(babe, grandpa).map_err(|kind| {
+            format!(
+                "genesis blocked: Validator {} {kind} has a degenerate classical half (G-002)",
+                index + 1
+            )
+        })?;
+    }
     let babe: BTreeSet<_> = authorities.iter().map(|(_, key, _)| key.encode()).collect();
     let grandpa: BTreeSet<_> = authorities.iter().map(|(_, _, key)| key.encode()).collect();
     if babe.len() != authorities.len() || grandpa.len() != authorities.len() {
@@ -858,7 +924,20 @@ fn quip_testnet_authorities() -> Vec<(AccountId, BabeId, GrandpaId)> {
 /// council reaches Root through `ValidatorAdmission::dispatch_as_root` behind a
 /// 2/3 collective motion instead of a single-key escape hatch.
 pub fn quip_testnet_config_genesis() -> Value {
-    let authorities = quip_testnet_authorities();
+    quip_testnet_genesis_from(quip_testnet_authorities())
+}
+
+/// The live testnet preset over the given operator authorities. The operator
+/// keys are committed as raw public bytes, so they go through the same
+/// [`validate_session_keys`] guard as the mainnet and relaunch inputs; valid
+/// keys pass through unchanged.
+fn quip_testnet_genesis_from(authorities: Vec<(AccountId, BabeId, GrandpaId)>) -> Value {
+    if validate_session_keys(&authorities).is_err() {
+        panic!(
+            "live testnet genesis blocked: an operator session key is duplicated or has \
+             a degenerate classical half (G-002)"
+        );
+    }
     let accounts: Vec<_> = authorities
         .iter()
         .map(|(account, _, _)| account.clone())
@@ -1044,7 +1123,6 @@ pub fn preset_names() -> Vec<PresetId> {
 mod tests {
     use super::*;
     use codec::Encode;
-    use frame_support::genesis_builder_helper::build_state;
 
     /// Pinned hex of `tx_account_from_seed("//Alice")`. Acts as a canary for
     /// silent changes to `quip_transaction_crypto::ACCOUNT_ID_DOMAIN` or the
@@ -1052,7 +1130,7 @@ mod tests {
     /// genesis, and this constant is the cheapest grep target for catching
     /// that regression.
     const ALICE_PINNED_ACCOUNT_HEX: &str =
-        "4de1b06b817f61f830d5b046e4fed5c124aa52ea97ba077817c225e56e757ac9";
+        "ef4418c711610edc7d40fdaf369add6766083f326204aed80d4304b0c2c81c56";
 
     fn hex_encode(bytes: &[u8]) -> alloc::string::String {
         const TABLE: &[u8; 16] = b"0123456789abcdef";
@@ -1111,8 +1189,7 @@ mod tests {
         merge_json(&mut full, patch);
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(bytes)
-                .expect("genesis preset builds storage without panic");
+            build_state(&bytes).expect("genesis preset builds storage without panic");
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1296,9 +1373,14 @@ mod tests {
              ALICE_PINNED_ACCOUNT_HEX above with the new value: {hex}",
         );
     }
-    // Captured by running get_preset on unmodified 59a095c in both feature
-    // configurations. Comparing serialized bytes catches drift the parity gate
+    // Captured by running get_preset in both feature configurations: first on
+    // unmodified 59a095c, then again when QUIP HD v1 changed the dev keys
+    // (WP2 batch 1). Comparing serialized bytes catches drift the parity gate
     // cannot: the same accidental change in both runtime trees.
+    //
+    // To regenerate, run the ignored `print_legacy_preset_hashes` below, once
+    // per profile; `scripts/regenerate-quip-hd-fixtures.sh` does this and
+    // writes the file. This test has no switch that turns its check off.
     #[test]
     fn legacy_preset_bytes_match_pre_launch_base() {
         let fixture: Value =
@@ -1317,6 +1399,27 @@ mod tests {
                 hash.as_str().unwrap(),
                 "legacy preset changed: {name}"
             );
+        }
+    }
+
+    /// Prints `legacy_hash <profile> <preset> <hash>` for every preset in
+    /// genesis_legacy_hashes.json, from this build's `get_preset`. It checks
+    /// nothing, so it is ignored by default; the regeneration script runs it
+    /// with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "prints the preset hashes for scripts/regenerate-quip-hd-fixtures.sh"]
+    fn print_legacy_preset_hashes() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("genesis_legacy_hashes.json")).unwrap();
+        let profile = if cfg!(feature = "runtime-benchmarks") {
+            "benchmark"
+        } else {
+            "production"
+        };
+        for name in fixture[profile].as_object().unwrap().keys() {
+            let bytes = get_preset(&PresetId::from(name.clone())).unwrap();
+            let hash = hex_encode(&sp_core::blake2_256(&bytes));
+            println!("legacy_hash {profile} {name} {hash}");
         }
     }
 
@@ -1391,7 +1494,7 @@ mod tests {
         assert_eq!(keys.len(), validator_count as usize);
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id
@@ -1766,6 +1869,135 @@ mod tests {
     #[test]
     fn mainnet_rejects_cross_network_stash() {
         assert_mainnet_network_key_collisions_rejected(0);
+    }
+
+    #[test]
+    fn qpa02_genesis_checks_babe_authorities_before_writing_storage() {
+        use codec::Decode;
+
+        let (account, babe, grandpa) = quip_testnet_authorities().remove(0);
+        let mut public = babe.to_raw_vec();
+        for prefix in [[0; 32], [0xff; 32]] {
+            public[..32].copy_from_slice(&prefix);
+            let invalid_babe: BabeId = HybridBabePublic::from_slice(&public).unwrap().into();
+            let session = serde_json::json!([[account, account, { "babe": invalid_babe, "grandpa": grandpa }]]);
+            for (pallet, field, entries) in [
+                ("session", "keys", session.clone()),
+                ("session", "nonAuthorityKeys", session),
+                (
+                    "babe",
+                    "authorities",
+                    serde_json::json!([[invalid_babe, 1]]),
+                ),
+            ] {
+                let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+                config[pallet][field] = entries;
+                // Call the runtime API without storage. Rejection must precede any pallet writes.
+                let json = serde_json::to_vec(&config).unwrap();
+                let output =
+                    crate::apis::api::dispatch("GenesisBuilder_build_state", &json.encode())
+                        .unwrap();
+                assert_eq!(
+                    sp_genesis_builder::Result::decode(&mut output.as_slice()).unwrap(),
+                    Err(format!("Invalid BABE public key in {pallet}.{field}[0]")),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qpa01_grandpa_key_admission_agrees_with_the_pinned_library() {
+        use pqhybridsign::{classical::Ed25519, component::ClassicalScheme};
+
+        let authorities = quip_testnet_authorities();
+        for (_, babe, grandpa) in &authorities {
+            assert!(Ed25519::public_key_is_valid(&grandpa.to_raw_vec()[..32]));
+            assert_eq!(session_keys_are_valid(babe, grandpa), Ok(()));
+        }
+
+        let (_, babe, grandpa) = &authorities[0];
+        let mut public = grandpa.to_raw_vec();
+        // The order-four point with y = 0, encoded as both 0 and p under ZIP-215.
+        let mut noncanonical_zero = [0xff; 32];
+        noncanonical_zero[0] = 0xed;
+        noncanonical_zero[31] = 0x7f;
+        for prefix in [[0; 32], noncanonical_zero] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert!(!Ed25519::public_key_is_valid(&prefix));
+            assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
+        }
+    }
+
+    /// G-002: a session key with a degenerate classical half is refused, by
+    /// the same SDK check every verification surface uses.
+    #[test]
+    fn genesis_refuses_session_keys_with_a_degenerate_classical_half() {
+        let authority = |seed: &str| {
+            (
+                tx_account_from_seed(seed),
+                babe_authority_from_seed(seed),
+                grandpa_authority_from_seed(seed),
+            )
+        };
+        let honest = vec![authority("//Alice"), authority("//Bob")];
+        assert_eq!(validate_session_keys(&honest), Ok(()));
+        // Every testnet operator key passes the check too.
+        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
+
+        // The sr25519 identity, and the ed25519 identity (`y = 1`), which is
+        // small-order.
+        let sr25519_identity = [0u8; 32];
+        let mut ed25519_identity = [0u8; 32];
+        ed25519_identity[0] = 1;
+        for (component, classical) in [(1, sr25519_identity), (2, ed25519_identity)] {
+            let mut authorities = honest.clone();
+            let (_, babe, grandpa) = authorities.last_mut().unwrap();
+            let kind = if component == 1 {
+                let mut bytes = babe.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+                "BABE key"
+            } else {
+                let mut bytes = grandpa.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *grandpa = HybridGrandpaPublic::from_slice(&bytes).unwrap().into();
+                "GRANDPA key"
+            };
+            assert_eq!(
+                validate_session_keys(&authorities),
+                Err(format!(
+                    "genesis blocked: Validator 2 {kind} has a degenerate classical half (G-002)"
+                ))
+            );
+        }
+    }
+
+    /// The live testnet preset runs the same guard over its operator keys:
+    /// the real keys build exactly the preset, and an operator key with a
+    /// degenerate classical half stops it.
+    #[test]
+    fn live_testnet_preset_guards_its_operator_keys() {
+        assert_eq!(
+            quip_testnet_genesis_from(quip_testnet_authorities()),
+            quip_testnet_config_genesis()
+        );
+
+        let mut authorities = quip_testnet_authorities();
+        let (_, babe, _) = authorities.last_mut().unwrap();
+        let mut bytes = babe.to_raw_vec();
+        bytes[..32].fill(0);
+        *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+        let Err(panic) = std::panic::catch_unwind(|| quip_testnet_genesis_from(authorities)) else {
+            panic!("a degenerate operator key must stop the preset");
+        };
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some(
+                "live testnet genesis blocked: an operator session key is duplicated or has \
+                 a degenerate classical half (G-002)"
+            )
+        );
     }
 
     #[test]

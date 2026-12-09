@@ -32,7 +32,7 @@ only expose the injected accounts plus the signer.
 
 ## Mnemonic Import
 
-`DevSeedProvider.fromMnemonics` derives master seeds from BIP39 phrases using
+`DevSeedProvider.fromMnemonics` derives component seeds from BIP39 phrases using
 the WASM module, matching substrate's `Pair::from_phrase`, so imported accounts
 resolve to the same addresses the runtime recognizes:
 
@@ -45,12 +45,17 @@ const { accounts, provider } = await DevSeedProvider.fromMnemonics(wasm, [
 ]);
 ```
 
-Each `mnemonic` may be an English BIP39 phrase, optionally followed by
-`///<password>`, or a `0x`-prefixed 64-digit hex seed. Derivation junctions
-(`//hard`, `/soft`) are intentionally not supported and are rejected.
+Each `mnemonic` takes one of these forms:
 
-The underlying `wasm.seedFromMnemonic(secretUri)` export returns the master seed
-hex, which can also be passed to `publicFromSeed` / `signPayloadFromSeed`.
+- An English BIP39 phrase, optionally followed by `///<password>`.
+- A `0x`-prefixed hex root seed of 64 digits.
+- `0x`-prefixed hex component seeds of 128 digits.
+
+The provider rejects derivation junctions (`//hard`, `/soft`).
+
+The underlying `wasm.seedFromMnemonic(secretUri)` export returns the 64-byte
+component seeds as hex. You can pass that value to `publicFromSeed` and
+`signPayloadFromSeed`.
 
 ## Signer Contract
 

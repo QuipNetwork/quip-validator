@@ -6,12 +6,12 @@
 //! can never silently drift apart.
 //!
 //! Vectors cover `seed -> public_key` and `(seed, msg) -> signature envelope`
-//! for several fixed seeds plus a BIP39-derived seed.
+//! for several fixed root seeds plus the component seeds of a BIP39 phrase.
 
 use pqhybridsign::SrFn512;
 use pqhybridsign::{composite_delta, suite::DeltaSuite};
 use quip_transaction_crypto_core::{
-    master_seed_from_mnemonic, public_key_from_seed, sign_payload_from_seed, HYBRID_SIGNATURE_LEN,
+    public_key_from_seed, seed_from_mnemonic, sign_payload_from_seed, HYBRID_SIGNATURE_LEN,
     SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
 };
 
@@ -73,11 +73,11 @@ fn public_keys_match_h4_golden_vectors() {
     assert_public("seed_09", &[9u8; 32]);
     assert_public("seed_11", &[11u8; 32]);
 
-    let bip39 = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
-    assert_public("bip39", &bip39);
+    let bip39 = seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+    assert_public("bip39", &bip39[..]);
 
-    let bip39_pw = master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
-    assert_public("bip39_pw", &bip39_pw);
+    let bip39_pw = seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
+    assert_public("bip39_pw", &bip39_pw[..]);
 }
 
 #[test]
@@ -88,10 +88,10 @@ fn signature_envelopes_match_h4_golden_vectors() {
         ("msg_fixture", b"quip-signer-fixture"),
     ];
 
-    let bip39 = master_seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+    let bip39 = seed_from_mnemonic(TEST_PHRASE, None).unwrap();
     for (mname, msg) in &messages {
         assert_envelope("seed_07", &[7u8; 32], mname, msg);
-        assert_envelope("bip39", &bip39, mname, msg);
+        assert_envelope("bip39", &bip39[..], mname, msg);
     }
 }
 
@@ -109,9 +109,12 @@ fn transaction_core_matches_pqhybridsign_h4() {
         direct_public
     );
 
+    let mut scratch = vec![0u8; SrFn512::PUBLIC_KEY_LEN];
+    let key = composite_delta::signing_key_from_secret::<SrFn512>(&direct_secret, &mut scratch)
+        .expect("direct H4 signing key");
     let mut direct_signature = [0u8; HYBRID_SIGNATURE_LEN];
     let wire_len = composite_delta::sign_deterministic::<SrFn512>(
-        &direct_secret,
+        &key,
         message,
         SUBSTRATE_PAIR_SIGNATURE_CONTEXT,
         b"",
