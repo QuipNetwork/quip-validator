@@ -614,6 +614,100 @@ mod over_bound_log {
     }
 }
 
+/// The total-bytes guard: its predicate at the exact boundary
+/// (claude_reviewer's `reviewer_total_bound_is_exact`, adopted), and both
+/// proof systems applying it before any storage read. A rejected result alone
+/// cannot show the guard ran: `Historical` also rejects every over-total proof,
+/// after rebuilding the trie and hashing every node.
+#[cfg(test)]
+mod total_guard {
+    use super::*;
+    use crate::configs::slashing::{ActiveBabeKeyOwner, GrandpaKeyOwner};
+
+    /// A decodable proof whose nodes total `total` bytes: full-size nodes,
+    /// then the remainder.
+    fn proof_of(total: usize) -> BoundedMembershipProof {
+        let full = MAX_PROOF_NODE_BYTES as usize;
+        let mut nodes = Vec::new();
+        let mut left = total;
+        while left > 0 {
+            let len = left.min(full);
+            nodes.push(BoundedVec::try_from(vec![0u8; len]).unwrap());
+            left -= len;
+        }
+        BoundedMembershipProof {
+            session: 0,
+            trie_nodes: BoundedVec::try_from(nodes).unwrap(),
+            validator_count: MAX_SESSION_VALIDATORS,
+        }
+    }
+
+    #[test]
+    fn the_total_bound_is_exact() {
+        let at = proof_of(MAX_PROOF_BYTES as usize);
+        assert_eq!(at.node_bytes(), MAX_PROOF_BYTES as usize);
+        assert!(
+            at.within_total_bound(),
+            "a proof at MAX_PROOF_BYTES is in bound"
+        );
+        assert!(!proof_of(MAX_PROOF_BYTES as usize + 1).within_total_bound());
+        // mythos's case: 137 full-size nodes, 207,007 B.
+        let full_137 = proof_of(137 * MAX_PROOF_NODE_BYTES as usize);
+        assert_eq!(
+            (full_137.trie_nodes.len(), full_137.node_bytes()),
+            (137, 207_007)
+        );
+        assert!(!full_137.within_total_bound());
+        let largest = proof_of((MAX_PROOF_NODES * MAX_PROOF_NODE_BYTES) as usize);
+        assert_eq!(largest.trie_nodes.len(), MAX_PROOF_NODES as usize);
+        assert!(
+            !largest.within_total_bound(),
+            "the largest decodable proof is rejected"
+        );
+        sp_io::TestExternalities::new_empty().execute_with(|| {
+            let key = (sp_consensus_babe::KEY_TYPE, vec![0u8; 1]);
+            assert!(ActiveBabeKeyOwner::check_proof(key, largest.clone()).is_none());
+            let key = (sp_consensus_grandpa::KEY_TYPE, vec![0u8; 1]);
+            assert!(GrandpaKeyOwner::check_proof(key, largest).is_none());
+        });
+    }
+
+    /// Both systems reject an over-total proof before reading any storage, so
+    /// `Historical` never runs for it. The reads go through a recording
+    /// backend: the guard's rejection records nothing, while a bogus in-bound
+    /// proof, the control, reads state on its way to being rejected.
+    #[test]
+    fn over_total_proofs_are_rejected_before_any_read() {
+        let mut ext = super::super::validator_onboarding::tests::ext();
+        ext.commit_all().unwrap();
+        let over = proof_of(MAX_PROOF_BYTES as usize + 1);
+        let within = proof_of(MAX_PROOF_BYTES as usize);
+        let babe = (sp_consensus_babe::KEY_TYPE, vec![0u8; 1]);
+        let grandpa = (sp_consensus_grandpa::KEY_TYPE, vec![0u8; 1]);
+        let checks: [(&str, Box<dyn Fn(BoundedMembershipProof) -> bool>); 2] = [
+            (
+                "BABE",
+                Box::new(|proof| ActiveBabeKeyOwner::check_proof(babe.clone(), proof).is_some()),
+            ),
+            (
+                "GRANDPA",
+                Box::new(|proof| GrandpaKeyOwner::check_proof(grandpa.clone(), proof).is_some()),
+            ),
+        ];
+        for (system, check) in checks {
+            let (accepted, reads) = ext.execute_and_prove(|| check(over.clone()));
+            assert!(!accepted);
+            assert!(reads.is_empty(), "{system}: an over-total proof read state");
+            let (accepted, reads) = ext.execute_and_prove(|| check(within.clone()));
+            assert!(!accepted);
+            assert!(
+                !reads.is_empty(),
+                "{system}: the in-bound control read nothing"
+            );
+        }
+    }
+}
+
 /// Real proofs at the 64-validator cap with hybrid-size keys, generated and
 /// checked through the configured proof systems (claude_reviewer's probe,
 /// adopted in E2b). Each shape pins its worst proof exactly, so a change in
