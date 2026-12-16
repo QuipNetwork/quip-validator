@@ -196,11 +196,73 @@ impl BoundedMembershipProof {
     }
 }
 
+const LOG_TARGET: &str = "runtime::key_owner_proof";
+
+/// The bound a proof is over, with the proof's size against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverBound {
+    /// More nodes than `MAX_PROOF_NODES`.
+    NodeCount(usize),
+    /// A node larger than `MAX_PROOF_NODE_BYTES`.
+    NodeBytes(usize),
+    /// Nodes larger than `MAX_PROOF_BYTES` in total.
+    TotalBytes(usize),
+}
+
+impl core::fmt::Display for OverBound {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            Self::NodeCount(n) => write!(f, "node count: {n} nodes, bound {MAX_PROOF_NODES}"),
+            Self::NodeBytes(n) => {
+                write!(f, "node size: a {n} B node, bound {MAX_PROOF_NODE_BYTES} B")
+            }
+            Self::TotalBytes(n) => write!(f, "total size: {n} B, bound {MAX_PROOF_BYTES} B"),
+        }
+    }
+}
+
+/// Converts a generated proof, or names the bound it is over.
+pub fn bound(proof: MembershipProof) -> Result<BoundedMembershipProof, OverBound> {
+    let nodes = proof.trie_nodes.len();
+    let largest = proof.trie_nodes.iter().map(Vec::len).max().unwrap_or(0);
+    let bounded = BoundedMembershipProof::try_from(proof).map_err(|_| {
+        if nodes > MAX_PROOF_NODES as usize {
+            OverBound::NodeCount(nodes)
+        } else {
+            OverBound::NodeBytes(largest)
+        }
+    })?;
+    if !bounded.within_total_bound() {
+        return Err(OverBound::TotalBytes(bounded.node_bytes()));
+    }
+    Ok(bounded)
+}
+
 /// `Historical::prove` on the bounded type: `None` when the generated proof is
 /// over any bound, the node count, a node's size or the total.
 pub fn prove<D: AsRef<[u8]>>(key: (KeyTypeId, D)) -> Option<BoundedMembershipProof> {
-    let proof = BoundedMembershipProof::try_from(crate::Historical::prove(key)?).ok()?;
-    proof.within_total_bound().then_some(proof)
+    let key_type = key.0;
+    prove_or_warn(key_type, crate::Historical::prove(key))
+}
+
+/// The bounded proof, or `None`. A real proof over a bound is a bound
+/// regression, not a missing authority, so it is logged at `warn`: the BABE
+/// and GRANDPA clients log a `None` only at debug, as "offender is not part of
+/// the authority set".
+fn prove_or_warn(
+    key_type: KeyTypeId,
+    proof: Option<MembershipProof>,
+) -> Option<BoundedMembershipProof> {
+    match bound(proof?) {
+        Ok(proof) => Some(proof),
+        Err(over) => {
+            log::warn!(
+                target: LOG_TARGET,
+                "dropping a generated {key_type:?} key-ownership proof over its {over}",
+            );
+            None
+        }
+    }
 }
 
 impl GetSessionNumber for BoundedMembershipProof {
@@ -435,6 +497,120 @@ mod tests {
             err.to_string().contains("BoundedVec exceeds its limit"),
             "{err}"
         );
+    }
+}
+
+/// `prove` names the bound a generated proof is over, in a `warn` log line.
+#[cfg(test)]
+mod over_bound_log {
+    use super::*;
+    use core::cell::RefCell;
+
+    std::thread_local! {
+        static LINES: RefCell<Vec<(log::Level, String, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Collects this module's log records per thread, so parallel tests don't
+    /// mix and other tests' logging is not kept.
+    struct Collector;
+    impl log::Log for Collector {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.target() == LOG_TARGET
+        }
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            LINES.with(|lines| {
+                lines.borrow_mut().push((
+                    record.level(),
+                    record.target().into(),
+                    record.args().to_string(),
+                ))
+            });
+        }
+        fn flush(&self) {}
+    }
+    static COLLECTOR: Collector = Collector;
+
+    fn proof(nodes: Vec<Vec<u8>>) -> MembershipProof {
+        MembershipProof {
+            session: 3,
+            trie_nodes: nodes,
+            validator_count: MAX_SESSION_VALIDATORS,
+        }
+    }
+
+    fn warnings_for(proof: MembershipProof) -> (bool, Vec<String>) {
+        // Another test may have installed it already; either way it is ours.
+        let _ = log::set_logger(&COLLECTOR);
+        log::set_max_level(log::LevelFilter::Warn);
+        LINES.with(|lines| lines.borrow_mut().clear());
+        let kept = prove_or_warn(sp_consensus_grandpa::KEY_TYPE, Some(proof)).is_some();
+        let lines = LINES.with(|lines| lines.borrow_mut().drain(..).collect::<Vec<_>>());
+        let warnings = lines
+            .into_iter()
+            .filter(|(level, target, _)| *level == log::Level::Warn && target == LOG_TARGET)
+            .map(|(_, _, line)| line)
+            .collect();
+        (kept, warnings)
+    }
+
+    #[test]
+    fn each_bound_is_named_in_a_warning() {
+        let node = MAX_PROOF_NODE_BYTES as usize;
+        // 137 full-size nodes: in bounds for decode, 1,291 B over the total.
+        let over_total = vec![vec![0u8; node]; 137];
+        let cases = [
+            (
+                vec![vec![1u8]; MAX_PROOF_NODES as usize + 1],
+                OverBound::NodeCount(384),
+                "node count: 384 nodes, bound 383",
+            ),
+            (
+                vec![vec![1u8], vec![2u8; node + 1]],
+                OverBound::NodeBytes(1_512),
+                "node size: a 1512 B node, bound 1511 B",
+            ),
+            (
+                over_total,
+                OverBound::TotalBytes(207_007),
+                "total size: 207007 B, bound 205716 B",
+            ),
+        ];
+        for (nodes, over, text) in cases {
+            assert_eq!(bound(proof(nodes.clone())), Err(over));
+            let (kept, warnings) = warnings_for(proof(nodes));
+            assert!(!kept);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(text), "{}", warnings[0]);
+            assert!(
+                warnings[0].contains("dropping a generated"),
+                "{}",
+                warnings[0]
+            );
+        }
+    }
+
+    /// In-bound proofs, and no proof at all (an unknown key), log nothing.
+    #[test]
+    fn kept_proofs_and_unknown_keys_do_not_warn() {
+        let at_total = {
+            let node = MAX_PROOF_NODE_BYTES as usize;
+            let mut nodes = vec![vec![0u8; node]; MAX_PROOF_BYTES as usize / node];
+            nodes.push(vec![0u8; MAX_PROOF_BYTES as usize % node]);
+            nodes
+        };
+        for nodes in [vec![vec![1u8, 2, 3]], at_total] {
+            let (kept, warnings) = warnings_for(proof(nodes));
+            assert!(kept);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        let _ = log::set_logger(&COLLECTOR);
+        log::set_max_level(log::LevelFilter::Warn);
+        LINES.with(|lines| lines.borrow_mut().clear());
+        assert!(prove_or_warn(sp_consensus_grandpa::KEY_TYPE, None).is_none());
+        assert!(LINES.with(|lines| lines.borrow().is_empty()));
     }
 }
 

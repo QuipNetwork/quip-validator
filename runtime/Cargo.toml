@@ -28,6 +28,7 @@ sp-npos-elections = { workspace = true, features = ["serde"] }
 sp-staking.workspace = true
 pallet-emission-controller.workspace = true
 codec = { features = ["derive"], workspace = true }
+log.workspace = true
 frame-benchmarking = { optional = true, workspace = true }
 frame-executive.workspace = true
 frame-metadata-hash-extension.workspace = true
@@ -110,6 +111,7 @@ std = [
 
   "pallet-emission-controller/std",
   "codec/std",
+  "log/std",
   "frame-benchmarking?/std",
   "frame-executive/std",
   "frame-metadata-hash-extension/std",
