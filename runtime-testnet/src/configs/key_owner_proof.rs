@@ -1,0 +1,339 @@
+//! A session key-ownership proof bounded by type (GregoAI 006).
+//!
+//! `sp_session::MembershipProof` carries an unbounded `Vec<Vec<u8>>` of trie
+//! nodes, and `Historical::check_proof` builds a duplicate-check set and a
+//! memory database over every node before it queries any. One signed
+//! equivocation report with hundreds of thousands of junk nodes exhausts the
+//! runtime heap. [`BoundedMembershipProof`] has the same fields in the same
+//! order, so an in-bound proof encodes byte-for-byte as a `MembershipProof`,
+//! but its node list and each node are `BoundedVec`s: an oversized proof fails
+//! at decode, before any node is allocated.
+//!
+//! The bounds are structural, from the shape of the trie `historical` builds
+//! for a session (`ProvingTrie::generate_for`, `LayoutV0`, no extension
+//! nodes): one leaf per validator per session key type, `(key type, raw key)
+//! -> validator index`, plus one leaf per validator, `index -> (account,
+//! identification)`. A proof covers the two lookup paths. They are deliberately
+//! loose: a bound that made a real equivocation unreportable would be worse.
+
+use super::validator_onboarding::{MaxAdmittedAuthorities, MaxValidatorSetCap};
+use crate::{AccountId, Runtime};
+use alloc::vec::Vec;
+use codec::{Decode, DecodeWithMemTracking, Encode};
+use frame_support::{traits::ConstU32, BoundedVec};
+use scale_info::TypeInfo;
+use sp_core::crypto::ByteArray;
+use sp_session::{GetSessionNumber, GetValidatorCount, MembershipProof};
+use sp_staking::SessionIndex;
+
+/// The most validators a session can hold. Every session set comes from
+/// staking's election, which elects at most `MaxValidatorSetCap` (50) from at
+/// most `MaxAdmittedAuthorities` (64) admitted candidates; both consensus
+/// pallets bound their authority lists at the same 64 (asserted below).
+pub const MAX_SESSION_VALIDATORS: u32 = 64;
+
+/// Session key types in `SessionKeys`: BABE and GRANDPA (a test checks
+/// `SessionKeys::key_ids()`, which is not `const`).
+pub const SESSION_KEY_TYPES: u32 = 2;
+
+/// The largest raw session public key: both are hybrids, BABE sr25519 +
+/// FN-DSA-512 and GRANDPA ed25519 + FN-DSA-512.
+pub const MAX_RAW_SESSION_KEY: u32 = max(
+    <sp_consensus_babe::AuthorityId as ByteArray>::LEN as u32,
+    <sp_consensus_grandpa::AuthorityId as ByteArray>::LEN as u32,
+);
+
+/// The encoded size of `pallet_staking::DefaultExposureOf`'s identification,
+/// a default `Exposure`: compact `total` 0, compact `own` 0 and an empty
+/// `others` (one byte each). `Exposure` has no `MaxEncodedLen`; the value is
+/// small only because the default is used, which a test pins.
+pub const DEFAULT_EXPOSURE_BYTES: u32 = 3;
+
+/// The largest trie key: `(KeyTypeId, &[u8]).encode()`, four bytes of key
+/// type, the compact length and the raw key. The index leaves' keys (a `u32`,
+/// four bytes) are shorter.
+pub const MAX_TRIE_KEY: u32 = 4 + compact_len(MAX_RAW_SESSION_KEY) + MAX_RAW_SESSION_KEY;
+
+/// The largest trie value: the identification tuple `(AccountId,
+/// Exposure)`; the key leaves hold a four-byte `u32` index.
+pub const MAX_TRIE_VALUE: u32 = max(
+    4,
+    <AccountId as ByteArray>::LEN as u32 + DEFAULT_EXPOSURE_BYTES,
+);
+
+/// Leaves in a session trie at the cap: one per validator per key type, and
+/// one identification leaf per validator.
+pub const MAX_TRIE_LEAVES: u32 = MAX_SESSION_VALIDATORS * (SESSION_KEY_TYPES + 1);
+
+/// The most nodes a proof can carry: every node of the whole trie. With no
+/// extension nodes, each branch has at least two children, so a trie with `L`
+/// leaves has at most `L - 1` branches. A valid proof carries only the two
+/// lookup paths, far fewer.
+pub const MAX_PROOF_NODES: u32 = 2 * MAX_TRIE_LEAVES - 1;
+
+/// Child references in a branch: sixteen, each a compact length and a 32-byte
+/// hash (an inline child is shorter than a hash by definition).
+const BRANCH_CHILDREN_BYTES: u32 = 16 * (1 + 32);
+
+/// A node header's nibble-count bytes for a partial key of `nibbles`: the
+/// first byte holds up to 62, then one byte per 255 more (`node_header.rs`'s
+/// `size_and_prefix_iterator`); rounded up by one.
+const fn header_bytes(nibbles: u32) -> u32 {
+    2 + nibbles / 255
+}
+
+/// The largest node: a header for the longest partial key, the partial key
+/// itself (plus a padding byte for an odd nibble count), the two-byte child
+/// bitmap, a value with its compact length, and sixteen child hashes. No node
+/// has all of these at once; the bound adds them anyway.
+pub const MAX_PROOF_NODE_BYTES: u32 = header_bytes(2 * MAX_TRIE_KEY)
+    + (MAX_TRIE_KEY + 1)
+    + 2
+    + (compact_len(MAX_TRIE_VALUE) + MAX_TRIE_VALUE)
+    + BRANCH_CHILDREN_BYTES;
+
+/// The most bytes a valid proof's nodes can hold (the second guard, applied by
+/// the proof systems). Along one lookup path the partial keys add up to at
+/// most the full key, and only the leaf holds a value, so the two paths carry
+/// at most two keys and two values with their headers' nibble-count bytes;
+/// each node adds at most a header byte, a padding byte, the bitmap and
+/// sixteen child hashes. About 206 KB, against about 580 KB for
+/// `MAX_PROOF_NODES` nodes of `MAX_PROOF_NODE_BYTES`.
+pub const MAX_PROOF_BYTES: u32 = 2
+    * (MAX_TRIE_KEY
+        + header_bytes(2 * MAX_TRIE_KEY)
+        + compact_len(MAX_TRIE_VALUE)
+        + MAX_TRIE_VALUE)
+    + MAX_PROOF_NODES * (1 + 1 + 2 + BRANCH_CHILDREN_BYTES);
+
+pub type MaxProofNodes = ConstU32<MAX_PROOF_NODES>;
+pub type MaxProofNodeBytes = ConstU32<MAX_PROOF_NODE_BYTES>;
+
+const fn max(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The SCALE compact length prefix's size for `n`.
+const fn compact_len(n: u32) -> u32 {
+    if n < 1 << 6 {
+        1
+    } else if n < 1 << 14 {
+        2
+    } else if n < 1 << 30 {
+        4
+    } else {
+        5
+    }
+}
+
+/// A configured `ConstU32` bound, read at compile time.
+trait ConstBound {
+    const VALUE: u32;
+}
+impl<const N: u32> ConstBound for ConstU32<N> {
+    const VALUE: u32 = N;
+}
+
+// The bounds hold only while the session set fits the consensus pallets'
+// authority bounds, and those agree with `MAX_SESSION_VALIDATORS`.
+const _: () = {
+    assert!(
+        <<Runtime as pallet_babe::Config>::MaxAuthorities as ConstBound>::VALUE
+            == MAX_SESSION_VALIDATORS
+    );
+    assert!(
+        <<Runtime as pallet_grandpa::Config>::MaxAuthorities as ConstBound>::VALUE
+            == MAX_SESSION_VALIDATORS
+    );
+    assert!(MaxValidatorSetCap::get() <= MAX_SESSION_VALIDATORS);
+    assert!(MaxAdmittedAuthorities::get() <= MAX_SESSION_VALIDATORS);
+    assert!(MAX_PROOF_BYTES <= MAX_PROOF_NODES * MAX_PROOF_NODE_BYTES);
+};
+
+/// `sp_session::MembershipProof` with its trie nodes bounded by type: the same
+/// fields in the same order, so an in-bound proof has the same encoding.
+#[derive(Encode, Decode, DecodeWithMemTracking, Clone, Eq, PartialEq, Default, Debug, TypeInfo)]
+pub struct BoundedMembershipProof {
+    /// The session index on which the specific key is a member.
+    pub session: SessionIndex,
+    /// Trie nodes of a merkle proof of session membership.
+    pub trie_nodes: BoundedVec<BoundedVec<u8, MaxProofNodeBytes>, MaxProofNodes>,
+    /// The validator count of the session on which the specific key is a member.
+    pub validator_count: sp_session::ValidatorCount,
+}
+
+impl BoundedMembershipProof {
+    /// The total size of the proof's nodes.
+    pub fn node_bytes(&self) -> usize {
+        self.trie_nodes.iter().map(|node| node.len()).sum()
+    }
+}
+
+impl GetSessionNumber for BoundedMembershipProof {
+    fn session(&self) -> SessionIndex {
+        self.session
+    }
+}
+
+impl GetValidatorCount for BoundedMembershipProof {
+    fn validator_count(&self) -> sp_session::ValidatorCount {
+        self.validator_count
+    }
+}
+
+impl From<BoundedMembershipProof> for MembershipProof {
+    fn from(proof: BoundedMembershipProof) -> Self {
+        MembershipProof {
+            session: proof.session,
+            trie_nodes: proof
+                .trie_nodes
+                .into_iter()
+                .map(BoundedVec::into_inner)
+                .collect(),
+            validator_count: proof.validator_count,
+        }
+    }
+}
+
+impl TryFrom<MembershipProof> for BoundedMembershipProof {
+    /// The proof is returned unchanged when a node, or the node count, is over
+    /// its bound.
+    type Error = MembershipProof;
+
+    fn try_from(proof: MembershipProof) -> Result<Self, MembershipProof> {
+        let fits = proof.trie_nodes.len() <= MAX_PROOF_NODES as usize
+            && proof
+                .trie_nodes
+                .iter()
+                .all(|node| node.len() <= MAX_PROOF_NODE_BYTES as usize);
+        if !fits {
+            return Err(proof);
+        }
+        let MembershipProof {
+            session,
+            trie_nodes,
+            validator_count,
+        } = proof;
+        let nodes: Vec<BoundedVec<u8, MaxProofNodeBytes>> = trie_nodes
+            .into_iter()
+            .map(|node| BoundedVec::truncate_from(node))
+            .collect();
+        Ok(Self {
+            session,
+            trie_nodes: BoundedVec::truncate_from(nodes),
+            validator_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sp_runtime::traits::OpaqueKeys;
+
+    fn proof(nodes: Vec<Vec<u8>>) -> MembershipProof {
+        MembershipProof {
+            session: 7,
+            trie_nodes: nodes,
+            validator_count: 50,
+        }
+    }
+
+    /// The figures the bounds come to today: a change in a key type's size,
+    /// the account type or the authority cap moves them, and this test names
+    /// the new figures for review.
+    #[test]
+    fn bounds_come_from_the_session_keys() {
+        assert_eq!(
+            [
+                MAX_RAW_SESSION_KEY,
+                MAX_TRIE_KEY,
+                MAX_TRIE_VALUE,
+                MAX_TRIE_LEAVES,
+                MAX_PROOF_NODES,
+                MAX_PROOF_NODE_BYTES,
+                MAX_PROOF_BYTES
+            ],
+            [929, 935, 35, 192, 383, 1_511, 205_716]
+        );
+        println!(
+            "raw key {MAX_RAW_SESSION_KEY} B, trie key {MAX_TRIE_KEY} B, value \
+             {MAX_TRIE_VALUE} B; {MAX_PROOF_NODES} nodes of at most {MAX_PROOF_NODE_BYTES} B, \
+             {MAX_PROOF_BYTES} B in all"
+        );
+    }
+
+    /// The trie's key types are the ones the bounds count, and every raw key
+    /// fits `MAX_RAW_SESSION_KEY`.
+    #[test]
+    fn session_key_types_are_counted() {
+        let ids = crate::SessionKeys::key_ids();
+        assert_eq!(ids.len() as u32, SESSION_KEY_TYPES);
+        assert_eq!(
+            ids,
+            [sp_consensus_babe::KEY_TYPE, sp_consensus_grandpa::KEY_TYPE]
+        );
+        assert_eq!(<AccountId as ByteArray>::LEN, 32);
+    }
+
+    /// An in-bound proof encodes byte-for-byte as a `MembershipProof`, decodes
+    /// as either, and converts both ways unchanged.
+    #[test]
+    fn in_bound_proofs_encode_as_membership_proofs() {
+        let cases = [
+            proof(vec![]),
+            proof(vec![vec![1, 2, 3], vec![0xff; 600]]),
+            proof(vec![vec![9; MAX_PROOF_NODE_BYTES as usize]]),
+            proof(
+                (0..MAX_PROOF_NODES)
+                    .map(|i| i.to_le_bytes().to_vec())
+                    .collect(),
+            ),
+        ];
+        for plain in cases {
+            let bounded = BoundedMembershipProof::try_from(plain.clone()).unwrap();
+            assert_eq!(bounded.encode(), plain.encode());
+            assert_eq!(
+                BoundedMembershipProof::decode(&mut &plain.encode()[..]).unwrap(),
+                bounded
+            );
+            assert_eq!(MembershipProof::from(bounded.clone()), plain);
+            assert_eq!(bounded.session(), 7);
+            assert_eq!(bounded.validator_count(), 50);
+        }
+    }
+
+    /// One node over the count, or one byte over the node size, fails both
+    /// decode and conversion.
+    #[test]
+    fn out_of_bound_proofs_fail_to_decode() {
+        let too_many = proof(
+            (0..=MAX_PROOF_NODES)
+                .map(|i| i.to_le_bytes().to_vec())
+                .collect(),
+        );
+        let too_big = proof(vec![vec![1], vec![9; MAX_PROOF_NODE_BYTES as usize + 1]]);
+        for plain in [too_many, too_big] {
+            assert!(BoundedMembershipProof::decode(&mut &plain.encode()[..]).is_err());
+            assert_eq!(BoundedMembershipProof::try_from(plain.clone()), Err(plain));
+        }
+    }
+
+    /// The count is rejected from the length prefix alone: a proof claiming
+    /// 458,753 nodes with none present fails without reading any.
+    #[test]
+    fn an_oversized_count_fails_before_any_node() {
+        let mut bytes = 7u32.encode();
+        bytes.extend(codec::Compact(458_753u32).encode());
+        bytes.extend(50u32.encode());
+        let err = BoundedMembershipProof::decode(&mut &bytes[..]).unwrap_err();
+        assert!(
+            err.to_string().contains("BoundedVec exceeds its limit"),
+            "{err}"
+        );
+    }
+}

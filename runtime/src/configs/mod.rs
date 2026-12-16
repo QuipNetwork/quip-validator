@@ -2172,6 +2172,7 @@ pub mod launch_time;
 pub mod staking_rewards;
 pub mod validator_onboarding;
 
+pub mod key_owner_proof;
 pub mod session_keys;
 pub mod slashing;
 pub mod vesting;
