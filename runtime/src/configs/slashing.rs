@@ -1,6 +1,7 @@
 //! Equivocation reporting and the council's bounded discretionary slash route.
 use super::{
     election::MaxBackersPerWinnerFinal,
+    key_owner_proof::{self, BoundedMembershipProof},
     validator_onboarding::{BondingDuration, SessionsPerEra},
     EpochDuration,
 };
@@ -31,16 +32,21 @@ type Identification = pallet_session::historical::IdentificationTuple<Runtime>;
 /// Historical's current-session trie uses mutable NextKeys, which can already
 /// assign a released signing key to a different validator. Past sessions keep
 /// using their stored historical roots without this active-set cross-check.
+/// Proofs are `BoundedMembershipProof`s (GregoAI 006): bounded at decode, and
+/// over `MAX_PROOF_BYTES` in total rejected before any node is touched.
 pub struct ActiveBabeKeyOwner;
 impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveBabeKeyOwner {
-    type Proof = sp_session::MembershipProof;
+    type Proof = BoundedMembershipProof;
     type IdentificationTuple = Identification;
 
     fn prove(key: (sp_runtime::KeyTypeId, D)) -> Option<Self::Proof> {
-        Historical::prove(key)
+        key_owner_proof::prove(key)
     }
 
     fn check_proof(key: (sp_runtime::KeyTypeId, D), proof: Self::Proof) -> Option<Identification> {
+        if !proof.within_total_bound() {
+            return None;
+        }
         let active_index =
             if proof.session == pallet_session::CurrentIndex::<Runtime>::get() {
                 if key.0 != sp_consensus_babe::KEY_TYPE {
@@ -52,7 +58,7 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveB
             } else {
                 None
             };
-        let owner = Historical::check_proof(key, proof)?;
+        let owner = Historical::check_proof(key, proof.into())?;
         if let Some(index) = active_index {
             // Session supplies BABE authorities in the same order as Validators.
             if pallet_session::Validators::<Runtime>::get().get(index) != Some(&owner.0) {
@@ -60,6 +66,27 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveB
             }
         }
         Some(owner)
+    }
+}
+
+/// GRANDPA's key-owner proof system: `Historical` on `BoundedMembershipProof`,
+/// with the same total-bytes guard before any node is touched. Unlike BABE's,
+/// it has no active-owner cross-check: the GRANDPA current-session
+/// key-reassignment analogue remains accepted.
+pub struct GrandpaKeyOwner;
+impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for GrandpaKeyOwner {
+    type Proof = BoundedMembershipProof;
+    type IdentificationTuple = Identification;
+
+    fn prove(key: (sp_runtime::KeyTypeId, D)) -> Option<Self::Proof> {
+        key_owner_proof::prove(key)
+    }
+
+    fn check_proof(key: (sp_runtime::KeyTypeId, D), proof: Self::Proof) -> Option<Identification> {
+        if !proof.within_total_bound() {
+            return None;
+        }
+        Historical::check_proof(key, proof.into())
     }
 }
 

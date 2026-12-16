@@ -30,6 +30,11 @@ fn ext() -> sp_io::TestExternalities {
     ext
 }
 
+/// `Historical`'s proof as the consensus pallets take it, on the bounded type.
+fn bounded(proof: sp_session::MembershipProof) -> BoundedMembershipProof {
+    proof.try_into().expect("a real proof is within the bounds")
+}
+
 fn api<T: Decode>(method: &str, args: impl Encode) -> T {
     let result = crate::apis::api::dispatch(method, &args.encode()).expect("runtime API exists");
     T::decode(&mut &result[..]).expect("runtime API result decodes")
@@ -268,7 +273,7 @@ fn deferred_consensus_slash_is_applied_at_scheduled_era_and_burns_issuance() {
         assert_ok!(Babe::report_equivocation_unsigned(
             RuntimeOrigin::none(),
             Box::new(proof),
-            owner
+            bounded(owner)
         ));
         let apply_era = 29;
         assert_eq!(
@@ -383,7 +388,7 @@ fn processed_slash_bucket_report_is_rejected_before_any_slash_accounting() {
             Babe::report_equivocation_unsigned(
                 RuntimeOrigin::none(),
                 Box::new(babe.clone()),
-                babe_owner.clone()
+                bounded(babe_owner.clone())
             ),
             pallet_babe::Error::<Runtime>::DuplicateOffenceReport
         );
@@ -391,7 +396,7 @@ fn processed_slash_bucket_report_is_rejected_before_any_slash_accounting() {
             Babe::report_equivocation(
                 RuntimeOrigin::signed(crate::AccountId::new([9; 32])),
                 Box::new(babe),
-                babe_owner
+                bounded(babe_owner)
             ),
             pallet_babe::Error::<Runtime>::DuplicateOffenceReport
         );
@@ -399,7 +404,7 @@ fn processed_slash_bucket_report_is_rejected_before_any_slash_accounting() {
             crate::Grandpa::report_equivocation_unsigned(
                 RuntimeOrigin::none(),
                 Box::new(grandpa.clone()),
-                grandpa_owner.clone()
+                bounded(grandpa_owner.clone())
             ),
             pallet_grandpa::Error::<Runtime>::DuplicateOffenceReport
         );
@@ -407,7 +412,7 @@ fn processed_slash_bucket_report_is_rejected_before_any_slash_accounting() {
             crate::Grandpa::report_equivocation(
                 RuntimeOrigin::signed(crate::AccountId::new([9; 32])),
                 Box::new(grandpa),
-                grandpa_owner
+                bounded(grandpa_owner)
             ),
             pallet_grandpa::Error::<Runtime>::DuplicateOffenceReport
         );
@@ -1162,7 +1167,7 @@ fn vv_poc_post_snapshot_unbond_outlives_deferred_slash() {
         assert_ok!(Babe::report_equivocation_unsigned(
             RuntimeOrigin::none(),
             Box::new(evidence),
-            owner,
+            bounded(owner),
         ));
         assert_eq!(
             pallet_staking::UnappliedSlashes::<Runtime>::get(30).len(),
@@ -1356,7 +1361,7 @@ fn vv_poc_era_offset_after_snapshot() {
         assert_ok!(Babe::report_equivocation_unsigned(
             RuntimeOrigin::none(),
             Box::new(evidence),
-            owner,
+            bounded(owner),
         ));
         let pending = pallet_staking::UnappliedSlashes::<Runtime>::get(30);
         assert_eq!(pending.len(), 1);
@@ -1548,7 +1553,7 @@ fn vv_poc_grandpa_retention() {
                     check_proof();
                     sp_io::storage::start_transaction();
                     assert_ok!(crate::Grandpa::report_equivocation_unsigned(
-                        RuntimeOrigin::none(), Box::new(evidence.clone()), proof.clone(),
+                        RuntimeOrigin::none(), Box::new(evidence.clone()), bounded(proof.clone()),
                     ));
                     assert_eq!(pallet_staking::UnappliedSlashes::<Runtime>::get(offence_era + 28).len(), 1);
                     sp_io::storage::rollback_transaction();
@@ -1570,7 +1575,7 @@ fn vv_poc_grandpa_retention() {
         // Security expectation: any historically valid equivocation within a pending bucket
         // reaches offence accounting despite ordinary validator-owned rotations.
         let result = crate::Grandpa::report_equivocation_unsigned(
-            RuntimeOrigin::none(), Box::new(evidence), proof,
+            RuntimeOrigin::none(), Box::new(evidence), bounded(proof),
         );
         if let Err(error) = &result {
             assert_eq!(error.error, pallet_grandpa::Error::<Runtime>::InvalidEquivocationProof.into());
@@ -1695,11 +1700,14 @@ fn vv_poc_equivocation_offender_misbind() {
         let alice_bond = Staking::slashable_balance_of(&alice);
         let call = pallet_babe::Call::<Runtime>::report_equivocation_unsigned {
             equivocation_proof: Box::new(evidence.clone()),
-            key_owner_proof: proof.clone(),
+            key_owner_proof: bounded(proof.clone()),
         };
         assert!(Babe::validate_unsigned(TransactionSource::Local, &call).is_err());
-        let result =
-            Babe::report_equivocation_unsigned(RuntimeOrigin::none(), Box::new(evidence), proof);
+        let result = Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence),
+            bounded(proof),
+        );
         assert_eq!(
             result,
             Err(pallet_babe::Error::<Runtime>::InvalidKeyOwnershipProof.into())
@@ -1800,7 +1808,7 @@ fn vv_poc_same_slot_two_offender_slashes() {
             Some(proof) => Babe::report_equivocation_unsigned(
                 RuntimeOrigin::none(),
                 Box::new(evidence.clone()),
-                proof,
+                bounded(proof),
             )
             .is_ok(),
             None => false,
@@ -1819,7 +1827,7 @@ fn vv_poc_same_slot_two_offender_slashes() {
         let second_accepted = Babe::report_equivocation_unsigned(
             RuntimeOrigin::none(),
             Box::new(evidence.clone()),
-            alice_proof.clone(),
+            bounded(alice_proof.clone()),
         )
         .is_ok();
         let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
@@ -1831,7 +1839,7 @@ fn vv_poc_same_slot_two_offender_slashes() {
         assert!(!bob_queued);
         assert_eq!(report_count, 1);
         assert!(Babe::report_equivocation_unsigned(
-            RuntimeOrigin::none(), Box::new(evidence), alice_proof,
+            RuntimeOrigin::none(), Box::new(evidence), bounded(alice_proof),
         ).is_err());
         assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 1);
         println!(
@@ -1927,7 +1935,7 @@ fn accepted_grandpa_current_session_key_reassignment_remains_unwrapped() {
         assert_ok!(crate::Grandpa::report_equivocation_unsigned(
             RuntimeOrigin::none(),
             Box::new(evidence),
-            proof,
+            bounded(proof),
         ));
         let era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
         let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
@@ -1948,7 +1956,7 @@ fn active_babe_proof_rejects_shorter_session_list_even_when_historical_accepts()
         let key = (sp_consensus_babe::KEY_TYPE, authorities[index].0.clone());
         let original = Historical::prove(key.clone()).unwrap();
         assert_eq!(
-            ActiveBabeKeyOwner::check_proof(key.clone(), original.clone())
+            ActiveBabeKeyOwner::check_proof(key.clone(), bounded(original.clone()))
                 .unwrap()
                 .0,
             validators[index]
@@ -1966,12 +1974,14 @@ fn active_babe_proof_rejects_shorter_session_list_even_when_historical_accepts()
                 .0,
             validators[index]
         );
-        assert!(ActiveBabeKeyOwner::check_proof(key.clone(), skewed).is_none());
+        assert!(ActiveBabeKeyOwner::check_proof(key.clone(), bounded(skewed)).is_none());
         assert_eq!(pallet_babe::Authorities::<Runtime>::get(), authorities);
 
         pallet_session::Validators::<Runtime>::put(validators.clone());
         assert_eq!(
-            ActiveBabeKeyOwner::check_proof(key, original).unwrap().0,
+            ActiveBabeKeyOwner::check_proof(key, bounded(original))
+                .unwrap()
+                .0,
             validators[index]
         );
     });

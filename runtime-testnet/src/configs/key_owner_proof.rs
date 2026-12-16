@@ -20,10 +20,13 @@ use super::validator_onboarding::{MaxAdmittedAuthorities, MaxValidatorSetCap};
 use crate::{AccountId, Runtime};
 use alloc::vec::Vec;
 use codec::{Decode, DecodeWithMemTracking, Encode};
-use frame_support::{traits::ConstU32, BoundedVec};
+use frame_support::{
+    traits::{ConstU32, KeyOwnerProofSystem},
+    BoundedVec,
+};
 use scale_info::TypeInfo;
-use sp_core::crypto::ByteArray;
-use sp_session::{GetSessionNumber, GetValidatorCount, MembershipProof};
+use sp_core::crypto::{ByteArray, KeyTypeId};
+use sp_session::{GetSessionNumber, GetValidatorCount, MembershipProof, ValidatorCount};
 use sp_staking::SessionIndex;
 
 /// The most validators a session can hold. Every session set comes from
@@ -176,7 +179,7 @@ pub struct BoundedMembershipProof {
     /// Trie nodes of a merkle proof of session membership.
     pub trie_nodes: BoundedVec<BoundedVec<u8, MaxProofNodeBytes>, MaxProofNodes>,
     /// The validator count of the session on which the specific key is a member.
-    pub validator_count: sp_session::ValidatorCount,
+    pub validator_count: ValidatorCount,
 }
 
 impl BoundedMembershipProof {
@@ -184,6 +187,20 @@ impl BoundedMembershipProof {
     pub fn node_bytes(&self) -> usize {
         self.trie_nodes.iter().map(|node| node.len()).sum()
     }
+
+    /// The second guard, after the decode bounds: the nodes' total size is
+    /// within `MAX_PROOF_BYTES`. The proof systems check it before
+    /// `Historical::check_proof` touches any node.
+    pub fn within_total_bound(&self) -> bool {
+        self.node_bytes() <= MAX_PROOF_BYTES as usize
+    }
+}
+
+/// `Historical::prove` on the bounded type: `None` when the generated proof is
+/// over any bound, the node count, a node's size or the total.
+pub fn prove<D: AsRef<[u8]>>(key: (KeyTypeId, D)) -> Option<BoundedMembershipProof> {
+    let proof = BoundedMembershipProof::try_from(crate::Historical::prove(key)?).ok()?;
+    proof.within_total_bound().then_some(proof)
 }
 
 impl GetSessionNumber for BoundedMembershipProof {
@@ -193,7 +210,7 @@ impl GetSessionNumber for BoundedMembershipProof {
 }
 
 impl GetValidatorCount for BoundedMembershipProof {
-    fn validator_count(&self) -> sp_session::ValidatorCount {
+    fn validator_count(&self) -> ValidatorCount {
         self.validator_count
     }
 }

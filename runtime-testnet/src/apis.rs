@@ -44,8 +44,8 @@ use sp_version::RuntimeVersion;
 
 // Local module imports
 use super::{
-    AccountId, Babe, Balance, Block, BlockNumber, Executive, Grandpa, Hash, Historical,
-    InherentDataExt, MinerRegistry, Nonce, QuantumComputeMempool, QuantumPow, Runtime, RuntimeCall,
+    AccountId, Babe, Balance, Block, BlockNumber, Executive, Grandpa, Hash, InherentDataExt,
+    MinerRegistry, Nonce, QuantumComputeMempool, QuantumPow, Runtime, RuntimeCall,
     RuntimeGenesisConfig, SessionKeys, System, TransactionPayment, BABE_GENESIS_EPOCH_CONFIG,
     VERSION,
 };
@@ -186,15 +186,19 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             {
                 return None;
             }
-            Historical::prove((sp_consensus_babe::KEY_TYPE, authority_id))
-                .map(|proof| sp_consensus_babe::OpaqueKeyOwnershipProof::new(proof.encode()))
+            <crate::configs::slashing::ActiveBabeKeyOwner as KeyOwnerProofSystem<_>>::prove((
+                sp_consensus_babe::KEY_TYPE,
+                authority_id,
+            ))
+            .map(|proof| sp_consensus_babe::OpaqueKeyOwnershipProof::new(proof.encode()))
         }
 
         fn submit_report_equivocation_unsigned_extrinsic(
             equivocation_proof: sp_consensus_babe::EquivocationProof<<Block as BlockT>::Header>,
             key_owner_proof: sp_consensus_babe::OpaqueKeyOwnershipProof,
         ) -> Option<()> {
-            let key_owner_proof: sp_session::MembershipProof = key_owner_proof.decode()?;
+            let key_owner_proof: crate::configs::key_owner_proof::BoundedMembershipProof =
+                key_owner_proof.decode()?;
             // Share has_pending_slash_bucket with the authoritative reporter; this is preflight only.
             if !crate::configs::slashing::has_pending_slash_bucket(key_owner_proof.session) {
                 return None;
@@ -231,7 +235,8 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             >,
             key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
         ) -> Option<()> {
-            let key_owner_proof: sp_session::MembershipProof = key_owner_proof.decode()?;
+            let key_owner_proof: crate::configs::key_owner_proof::BoundedMembershipProof =
+                key_owner_proof.decode()?;
             // Share has_pending_slash_bucket with the authoritative reporter; this is preflight only.
             if !crate::configs::slashing::has_pending_slash_bucket(key_owner_proof.session) {
                 return None;
@@ -243,8 +248,11 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             _set_id: sp_consensus_grandpa::SetId,
             authority_id: GrandpaId,
         ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
-            Historical::prove((sp_consensus_grandpa::KEY_TYPE, authority_id))
-                .map(|proof| sp_consensus_grandpa::OpaqueKeyOwnershipProof::new(proof.encode()))
+            <crate::configs::slashing::GrandpaKeyOwner as KeyOwnerProofSystem<_>>::prove((
+                sp_consensus_grandpa::KEY_TYPE,
+                authority_id,
+            ))
+            .map(|proof| sp_consensus_grandpa::OpaqueKeyOwnershipProof::new(proof.encode()))
         }
     }
 

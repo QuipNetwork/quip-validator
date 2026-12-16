@@ -184,7 +184,7 @@ impl pallet_babe::Config for Runtime {
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;
-    type KeyOwnerProof = sp_session::MembershipProof;
+    type KeyOwnerProof = key_owner_proof::BoundedMembershipProof;
     type EquivocationReportSystem = pallet_babe::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
@@ -201,12 +201,12 @@ impl pallet_grandpa::Config for Runtime {
     type MaxNominators = election::MaxBackersPerWinnerFinal;
     type MaxSetIdSessionEntries = validator_onboarding::SetIdSessionEntries;
 
-    type KeyOwnerProof = sp_session::MembershipProof;
+    type KeyOwnerProof = key_owner_proof::BoundedMembershipProof;
     type EquivocationReportSystem = pallet_grandpa::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
         // The GRANDPA current-session key-reassignment analogue remains accepted.
-        crate::Historical,
+        slashing::GrandpaKeyOwner,
         slashing::ReportLongevity,
     >;
 }
