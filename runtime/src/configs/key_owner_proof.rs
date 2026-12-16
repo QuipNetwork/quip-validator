@@ -46,7 +46,8 @@ pub const MAX_RAW_SESSION_KEY: u32 = max(
 /// The encoded size of `pallet_staking::DefaultExposureOf`'s identification,
 /// a default `Exposure`: compact `total` 0, compact `own` 0 and an empty
 /// `others` (one byte each). `Exposure` has no `MaxEncodedLen`; the value is
-/// small only because the default is used, which a test pins.
+/// small only because the default is used, which
+/// `identification_is_a_default_exposure` pins.
 pub const DEFAULT_EXPOSURE_BYTES: u32 = 3;
 
 /// The largest trie key: `(KeyTypeId, &[u8]).encode()`, four bytes of key
@@ -278,6 +279,52 @@ mod tests {
             [sp_consensus_babe::KEY_TYPE, sp_consensus_grandpa::KEY_TYPE]
         );
         assert_eq!(<AccountId as ByteArray>::LEN, 32);
+    }
+
+    /// The identification leaf's value, `(account, identification)`, fits
+    /// `MAX_TRIE_VALUE` only because the configured converter,
+    /// `DefaultExposureOf`, gives every current validator a default `Exposure`.
+    /// A converter returning a real exposure (stakes, nominators) would
+    /// outgrow it, and this test fails: the state records each validator's
+    /// bonded stake as its exposure in the active era, as staking does after
+    /// an election, so only a default-exposure converter passes.
+    #[test]
+    fn identification_is_a_default_exposure() {
+        use sp_runtime::traits::Convert;
+        type FullIdentificationOf =
+            <Runtime as pallet_session::historical::Config>::FullIdentificationOf;
+
+        super::super::validator_onboarding::tests::ext().execute_with(|| {
+            let validators = pallet_session::Validators::<Runtime>::get();
+            assert!(!validators.is_empty());
+            pallet_staking::ActiveEra::<Runtime>::put(pallet_staking::ActiveEraInfo {
+                index: 0,
+                start: None,
+            });
+            for who in &validators {
+                let stake = pallet_staking::Ledger::<Runtime>::get(who)
+                    .expect("a genesis validator is bonded")
+                    .active;
+                assert!(stake > 0);
+                pallet_staking::ErasStakersOverview::<Runtime>::insert(
+                    0,
+                    who,
+                    sp_staking::PagedExposureMetadata {
+                        total: stake,
+                        own: stake,
+                        nominator_count: 0,
+                        page_count: 0,
+                    },
+                );
+            }
+            for who in validators {
+                let identification = FullIdentificationOf::convert(who.clone())
+                    .expect("a current validator is identified");
+                assert_eq!(identification, sp_staking::Exposure::default());
+                assert_eq!(identification.encode().len() as u32, DEFAULT_EXPOSURE_BYTES);
+                assert_eq!((who, identification).encode().len() as u32, MAX_TRIE_VALUE);
+            }
+        });
     }
 
     /// An in-bound proof encodes byte-for-byte as a `MembershipProof`, decodes
