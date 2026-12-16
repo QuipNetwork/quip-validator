@@ -35,8 +35,8 @@ use sp_staking::SessionIndex;
 /// pallets bound their authority lists at the same 64 (asserted below).
 pub const MAX_SESSION_VALIDATORS: u32 = 64;
 
-/// Session key types in `SessionKeys`: BABE and GRANDPA (a test checks
-/// `SessionKeys::key_ids()`, which is not `const`).
+/// Session key types in the session pallet's `Keys`: BABE and GRANDPA (a test
+/// checks `key_ids()`, which is not `const`).
 pub const SESSION_KEY_TYPES: u32 = 2;
 
 /// The largest raw session public key: both are hybrids, BABE sr25519 +
@@ -318,7 +318,8 @@ mod tests {
     /// fits `MAX_RAW_SESSION_KEY`.
     #[test]
     fn session_key_types_are_counted() {
-        let ids = crate::SessionKeys::key_ids();
+        // The type `historical` builds the trie from, not `SessionKeys` itself.
+        let ids = <Runtime as pallet_session::Config>::Keys::key_ids();
         assert_eq!(ids.len() as u32, SESSION_KEY_TYPES);
         assert_eq!(
             ids,
