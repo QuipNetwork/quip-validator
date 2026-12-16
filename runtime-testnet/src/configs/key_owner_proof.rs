@@ -218,28 +218,45 @@ impl TryFrom<MembershipProof> for BoundedMembershipProof {
     type Error = MembershipProof;
 
     fn try_from(proof: MembershipProof) -> Result<Self, MembershipProof> {
-        let fits = proof.trie_nodes.len() <= MAX_PROOF_NODES as usize
-            && proof
-                .trie_nodes
-                .iter()
-                .all(|node| node.len() <= MAX_PROOF_NODE_BYTES as usize);
-        if !fits {
-            return Err(proof);
-        }
         let MembershipProof {
             session,
             trie_nodes,
             validator_count,
         } = proof;
-        let nodes: Vec<BoundedVec<u8, MaxProofNodeBytes>> = trie_nodes
-            .into_iter()
-            .map(|node| BoundedVec::truncate_from(node))
-            .collect();
-        Ok(Self {
+        let unchanged = |trie_nodes| MembershipProof {
             session,
-            trie_nodes: BoundedVec::truncate_from(nodes),
+            trie_nodes,
             validator_count,
-        })
+        };
+        // Each node goes through `BoundedVec::try_from`, which hands an
+        // oversized node back whole, so the proof can be rebuilt in order.
+        let mut nodes = trie_nodes.into_iter();
+        let mut bounded: Vec<BoundedVec<u8, MaxProofNodeBytes>> =
+            Vec::with_capacity(nodes.len().min(MAX_PROOF_NODES as usize));
+        while let Some(node) = nodes.next() {
+            match BoundedVec::try_from(node) {
+                Ok(node) => bounded.push(node),
+                Err(node) => {
+                    let trie_nodes = bounded
+                        .into_iter()
+                        .map(BoundedVec::into_inner)
+                        .chain(core::iter::once(node))
+                        .chain(nodes)
+                        .collect();
+                    return Err(unchanged(trie_nodes));
+                }
+            }
+        }
+        match BoundedVec::try_from(bounded) {
+            Ok(trie_nodes) => Ok(Self {
+                session,
+                trie_nodes,
+                validator_count,
+            }),
+            Err(bounded) => Err(unchanged(
+                bounded.into_iter().map(BoundedVec::into_inner).collect(),
+            )),
+        }
     }
 }
 
@@ -375,7 +392,13 @@ mod tests {
                 .map(|i| i.to_le_bytes().to_vec())
                 .collect(),
         );
-        let too_big = proof(vec![vec![1], vec![9; MAX_PROOF_NODE_BYTES as usize + 1]]);
+        // The oversized node sits between in-bound ones, so a conversion that
+        // dropped or reordered nodes on the way back would show.
+        let too_big = proof(vec![
+            vec![1],
+            vec![9; MAX_PROOF_NODE_BYTES as usize + 1],
+            vec![2, 3],
+        ]);
         for plain in [too_many, too_big] {
             assert!(BoundedMembershipProof::decode(&mut &plain.encode()[..]).is_err());
             assert_eq!(BoundedMembershipProof::try_from(plain.clone()), Err(plain));
