@@ -6,8 +6,12 @@
 //! equivocation report with hundreds of thousands of junk nodes exhausts the
 //! runtime heap. [`BoundedMembershipProof`] has the same fields in the same
 //! order, so an in-bound proof encodes byte-for-byte as a `MembershipProof`,
-//! but its node list and each node are `BoundedVec`s: an oversized proof fails
-//! at decode, before any node is allocated.
+//! but its node list and each node are `BoundedVec`s. A proof with too many
+//! nodes, or with a node too large, fails at decode before any node is
+//! allocated, wherever it arrives: the pool, the author or a block import. A
+//! proof within both but over `MAX_PROOF_BYTES` in total decodes, and the
+//! proof systems' total-bytes guard rejects it before `Historical` reads any
+//! state or touches a node.
 //!
 //! The bounds are structural, from the shape of the trie `historical` builds
 //! for a session (`ProvingTrie::generate_for`, `LayoutV0`, no extension
