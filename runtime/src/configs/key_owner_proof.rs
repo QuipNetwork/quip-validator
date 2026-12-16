@@ -436,3 +436,211 @@ mod tests {
         );
     }
 }
+
+/// Real proofs at the 64-validator cap with hybrid-size keys, generated and
+/// checked through the configured proof systems (claude_reviewer's probe,
+/// adopted in E2b). Each shape pins its worst proof exactly, so a change in
+/// the SDK's trie format shows up here, and prints its margins to the bounds.
+#[cfg(test)]
+mod real_proofs {
+    use super::*;
+    use crate::configs::slashing::{ActiveBabeKeyOwner, GrandpaKeyOwner};
+    use frame_support::WeakBoundedVec;
+    use pallet_session::historical::IdentificationTuple;
+
+    /// The most nodes, the largest node and the largest total over a set of
+    /// proofs.
+    type Worst = (usize, usize, usize);
+
+    fn bytes(seed: u32, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len + 32);
+        let mut counter = 0u32;
+        while out.len() < len {
+            out.extend(sp_core::hashing::blake2_256(&(seed, counter).encode()));
+            counter += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn babe_len() -> usize {
+        <sp_consensus_babe::AuthorityId as ByteArray>::LEN
+    }
+
+    fn grandpa_len() -> usize {
+        <sp_consensus_grandpa::AuthorityId as ByteArray>::LEN
+    }
+
+    /// Proves `key` through `S` and checks the proof: it converts (`prove`
+    /// would return `None` otherwise), encodes as `Historical`'s own proof,
+    /// decodes back as the bounded type, is within the total bound, and `S`
+    /// accepts it for `owner`.
+    fn check_through<S>(key: (KeyTypeId, Vec<u8>), owner: &AccountId) -> Worst
+    where
+        S: KeyOwnerProofSystem<
+            (KeyTypeId, Vec<u8>),
+            Proof = BoundedMembershipProof,
+            IdentificationTuple = IdentificationTuple<Runtime>,
+        >,
+    {
+        let plain = crate::Historical::prove(key.clone()).expect("every session key is provable");
+        let bounded = S::prove(key.clone()).expect("a real proof is within the bounds");
+        assert_eq!(bounded.encode(), plain.encode());
+        assert_eq!(
+            BoundedMembershipProof::decode(&mut &plain.encode()[..]).unwrap(),
+            bounded
+        );
+        assert_eq!(bounded.validator_count, MAX_SESSION_VALIDATORS);
+        assert!(bounded.within_total_bound());
+        let worst = (
+            bounded.trie_nodes.len(),
+            bounded
+                .trie_nodes
+                .iter()
+                .map(|node| node.len())
+                .max()
+                .unwrap_or(0),
+            bounded.node_bytes(),
+        );
+        let (identified, _) = S::check_proof(key, bounded).expect("the proof system accepts it");
+        assert_eq!(&identified, owner);
+        worst
+    }
+
+    /// Seats 64 validators with these raw keys in the current session (BABE
+    /// authorities in session order) and proves every key of both types.
+    fn prove_all(name: &str, babe: Vec<Vec<u8>>, grandpa: Vec<Vec<u8>>) -> Worst {
+        sp_io::TestExternalities::new_empty().execute_with(|| {
+            assert_eq!(babe.len() as u32, MAX_SESSION_VALIDATORS);
+            let validators: Vec<AccountId> = (0..MAX_SESSION_VALIDATORS)
+                .map(|i| AccountId::from(sp_core::hashing::blake2_256(&(7u8, i).encode())))
+                .collect();
+            let mut authorities = Vec::new();
+            for (i, who) in validators.iter().enumerate() {
+                let keys = crate::SessionKeys {
+                    babe: sp_consensus_babe::AuthorityId::from_slice(&babe[i]).unwrap(),
+                    grandpa: sp_consensus_grandpa::AuthorityId::from_slice(&grandpa[i]).unwrap(),
+                };
+                authorities.push((keys.babe.clone(), 1));
+                pallet_session::NextKeys::<Runtime>::insert(
+                    who,
+                    crate::BoxedSessionKeys::from(keys),
+                );
+            }
+            pallet_session::Validators::<Runtime>::put(validators.clone());
+            pallet_babe::Authorities::<Runtime>::put(
+                WeakBoundedVec::try_from(authorities).unwrap(),
+            );
+            let mut worst = (0, 0, 0);
+            for (i, who) in validators.iter().enumerate() {
+                for proof in [
+                    check_through::<ActiveBabeKeyOwner>(
+                        (sp_consensus_babe::KEY_TYPE, babe[i].clone()),
+                        who,
+                    ),
+                    check_through::<GrandpaKeyOwner>(
+                        (sp_consensus_grandpa::KEY_TYPE, grandpa[i].clone()),
+                        who,
+                    ),
+                ] {
+                    worst = (
+                        worst.0.max(proof.0),
+                        worst.1.max(proof.1),
+                        worst.2.max(proof.2),
+                    );
+                }
+            }
+            let (nodes, node, total) = worst;
+            println!(
+                "{name}: {nodes} nodes ({} under {MAX_PROOF_NODES}), largest node {node} B \
+                 ({} under {MAX_PROOF_NODE_BYTES}), largest proof {total} B ({} under \
+                 {MAX_PROOF_BYTES})",
+                MAX_PROOF_NODES as usize - nodes,
+                MAX_PROOF_NODE_BYTES as usize - node,
+                MAX_PROOF_BYTES as usize - total,
+            );
+            worst
+        })
+    }
+
+    #[test]
+    fn random_hybrid_keys_at_the_cap() {
+        let n = MAX_SESSION_VALIDATORS;
+        let worst = prove_all(
+            "random keys",
+            (0..n).map(|i| bytes(i, babe_len())).collect(),
+            (0..n).map(|i| bytes(10_000 + i, grandpa_len())).collect(),
+        );
+        assert_eq!(worst, (8, 943, 2_622));
+    }
+
+    /// Every key of a type shares all but its last two bytes, then fans out
+    /// 16 ways (high nibble), then 4 ways (low nibble), then a two-nibble leaf:
+    /// a branch with the longest partial key and 16 hashed children, the
+    /// largest node a 64-validator trie can hold. It sits 40 B under
+    /// `MAX_PROOF_NODE_BYTES`.
+    #[test]
+    fn long_shared_prefix_then_full_fanout() {
+        let shape = |seed: u32, len: usize| -> Vec<Vec<u8>> {
+            let prefix = bytes(seed, len - 2);
+            (0..MAX_SESSION_VALIDATORS)
+                .map(|i| {
+                    let mut key = prefix.clone();
+                    key.push((((i % 16) as u8) << 4) | (i / 16) as u8);
+                    key.push(bytes(seed + 1 + i, 1)[0]);
+                    key
+                })
+                .collect()
+        };
+        let worst = prove_all(
+            "long prefix, fan-out",
+            shape(1, babe_len()),
+            shape(500, grandpa_len()),
+        );
+        assert_eq!(worst, (6, 1_471, 2_314));
+    }
+
+    /// A comb: key `i` differs from a base key only at raw nibble 29 × `i`, so
+    /// the trie is a chain of 63 branches, the deepest path 64 keys can make.
+    #[test]
+    fn comb_of_63_branches() {
+        let shape = |seed: u32, len: usize| -> Vec<Vec<u8>> {
+            let base = bytes(seed, len);
+            (0..MAX_SESSION_VALIDATORS as usize)
+                .map(|i| {
+                    let mut key = base.clone();
+                    let nibble = 29 * i;
+                    key[nibble / 2] ^= if nibble % 2 == 0 { 0x80 } else { 0x08 };
+                    key
+                })
+                .collect()
+        };
+        let worst = prove_all("comb", shape(3, babe_len()), shape(700, grandpa_len()));
+        assert_eq!(worst, (68, 943, 6_064));
+    }
+
+    /// A comb whose branches also fan out: 15 keys leave the chain at each of
+    /// four depths and 4 at a fifth, with long partial keys between them.
+    #[test]
+    fn fanout_comb() {
+        let shape = |seed: u32, len: usize| -> Vec<Vec<u8>> {
+            let base = bytes(seed, len);
+            (0..MAX_SESSION_VALIDATORS as usize)
+                .map(|i| {
+                    let mut key = base.clone();
+                    let level = i / 15;
+                    let nibble = 400 * level + 10;
+                    let value = (i % 15 + 1) as u8;
+                    key[nibble / 2] ^= if nibble % 2 == 0 { value << 4 } else { value };
+                    key
+                })
+                .collect()
+        };
+        let worst = prove_all(
+            "fan-out comb",
+            shape(5, babe_len()),
+            shape(900, grandpa_len()),
+        );
+        assert_eq!(worst, (10, 937, 4_016));
+    }
+}
