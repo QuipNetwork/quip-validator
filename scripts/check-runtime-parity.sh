@@ -10,6 +10,7 @@ import sys
 
 root = Path(sys.argv[1])
 import_paths = {
+    "tests/equivocation_proof_poc.rs",
     "tests/metadata_v16.rs",
     "tests/signing_fixture.rs",
     "tests/support/signing_fixture.rs",
