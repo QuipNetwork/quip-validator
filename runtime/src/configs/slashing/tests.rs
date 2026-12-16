@@ -2136,3 +2136,211 @@ fn real_babe_slash_excludes_zero_weight_and_rebond_restores_eras() {
         );
     });
 }
+
+/// `proof` padded with distinct full-size junk nodes until its nodes total
+/// more than `MAX_PROOF_BYTES`: still within both decode bounds, so the
+/// total-bytes guard, not decode, is what must reject it. (Without the guard,
+/// `Historical`'s unused-node check would also reject it, after rebuilding the
+/// trie and hashing every node; `key_owner_proof::total_guard` pins that the
+/// guard runs first.)
+fn over_total(proof: &BoundedMembershipProof) -> BoundedMembershipProof {
+    use super::key_owner_proof::{MAX_PROOF_BYTES, MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES};
+    let mut padded = proof.clone();
+    let mut junk = 0u32;
+    while padded.within_total_bound() {
+        let mut node = junk.encode();
+        node.resize(MAX_PROOF_NODE_BYTES as usize, 0xee);
+        padded
+            .trie_nodes
+            .try_push(node.try_into().unwrap())
+            .expect("within the node count");
+        junk += 1;
+    }
+    assert!(padded.trie_nodes.len() < MAX_PROOF_NODES as usize);
+    assert!(padded.node_bytes() > MAX_PROOF_BYTES as usize);
+    padded
+}
+
+/// A report call whose proof is `proof`'s, encoded by hand: the proof is the
+/// call's last field, so the in-bound proof's bytes are swapped for those of
+/// an unbounded `MembershipProof` the bounded type could never hold.
+fn with_raw_proof(
+    call: &RuntimeCall,
+    proof: &BoundedMembershipProof,
+    raw: &sp_session::MembershipProof,
+) -> Vec<u8> {
+    let encoded = call.encode();
+    let tail = proof.encode();
+    assert!(
+        encoded.ends_with(&tail),
+        "the proof is the call's last field"
+    );
+    let mut bytes = encoded[..encoded.len() - tail.len()].to_vec();
+    bytes.extend(raw.encode());
+    bytes
+}
+
+/// Every report call (BABE and GRANDPA, signed and unsigned) carrying a proof
+/// over the node count, or with one node over the node size, fails to decode,
+/// so it reaches neither the pool nor a block. The same call with its real
+/// proof decodes.
+#[test]
+fn oversized_proofs_fail_to_decode_in_every_report_call() {
+    use super::key_owner_proof::{MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES};
+    ext().execute_with(|| {
+        let babe = babe_evidence();
+        let babe_proof =
+            ActiveBabeKeyOwner::prove((sp_consensus_babe::KEY_TYPE, babe.offender.clone()))
+                .unwrap();
+        let grandpa = grandpa_evidence();
+        let grandpa_proof =
+            GrandpaKeyOwner::prove((sp_consensus_grandpa::KEY_TYPE, grandpa.offender().clone()))
+                .unwrap();
+        let calls: [(RuntimeCall, &BoundedMembershipProof); 4] = [
+            (
+                pallet_babe::Call::report_equivocation {
+                    equivocation_proof: Box::new(babe.clone()),
+                    key_owner_proof: babe_proof.clone(),
+                }
+                .into(),
+                &babe_proof,
+            ),
+            (
+                pallet_babe::Call::report_equivocation_unsigned {
+                    equivocation_proof: Box::new(babe),
+                    key_owner_proof: babe_proof.clone(),
+                }
+                .into(),
+                &babe_proof,
+            ),
+            (
+                pallet_grandpa::Call::report_equivocation {
+                    equivocation_proof: Box::new(grandpa.clone()),
+                    key_owner_proof: grandpa_proof.clone(),
+                }
+                .into(),
+                &grandpa_proof,
+            ),
+            (
+                pallet_grandpa::Call::report_equivocation_unsigned {
+                    equivocation_proof: Box::new(grandpa),
+                    key_owner_proof: grandpa_proof.clone(),
+                }
+                .into(),
+                &grandpa_proof,
+            ),
+        ];
+        for (call, proof) in &calls {
+            let plain = sp_session::MembershipProof::from((*proof).clone());
+            let same = with_raw_proof(call, proof, &plain);
+            assert_eq!(RuntimeCall::decode(&mut &same[..]).unwrap(), *call);
+            let mut too_many = plain.clone();
+            too_many
+                .trie_nodes
+                .resize(MAX_PROOF_NODES as usize + 1, vec![1]);
+            let mut too_big = plain.clone();
+            too_big.trie_nodes[0].resize(MAX_PROOF_NODE_BYTES as usize + 1, 0);
+            for raw in [too_many, too_big] {
+                let bytes = with_raw_proof(call, proof, &raw);
+                assert!(RuntimeCall::decode(&mut &bytes[..]).is_err());
+            }
+        }
+    });
+}
+
+/// A real GRANDPA proof padded over the total is rejected on the signed path
+/// and on the unsigned path from a block (`validate_unsigned` with `InBlock`,
+/// and `pre_dispatch`), with no offence recorded. The unpadded proof is
+/// accepted on each path, so the padding is the only difference.
+#[test]
+fn over_total_grandpa_proofs_are_rejected_signed_and_unsigned() {
+    use frame_support::assert_noop;
+    ext().execute_with(|| {
+        let evidence = grandpa_evidence();
+        let proof =
+            GrandpaKeyOwner::prove((sp_consensus_grandpa::KEY_TYPE, evidence.offender().clone()))
+                .unwrap();
+        let padded = over_total(&proof);
+        let reporter = RuntimeOrigin::signed(crate::AccountId::new([9; 32]));
+        let unsigned = |key_owner_proof| pallet_grandpa::Call::report_equivocation_unsigned {
+            equivocation_proof: Box::new(evidence.clone()),
+            key_owner_proof,
+        };
+
+        sp_io::storage::start_transaction();
+        assert_ok!(crate::Grandpa::report_equivocation(
+            reporter.clone(),
+            Box::new(evidence.clone()),
+            proof.clone()
+        ));
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 1);
+        sp_io::storage::rollback_transaction();
+        assert_ok!(crate::Grandpa::validate_unsigned(
+            TransactionSource::InBlock,
+            &unsigned(proof.clone())
+        ));
+        assert_ok!(crate::Grandpa::pre_dispatch(&unsigned(proof)));
+
+        assert_noop!(
+            crate::Grandpa::report_equivocation(
+                reporter,
+                Box::new(evidence.clone()),
+                padded.clone()
+            ),
+            pallet_grandpa::Error::<Runtime>::InvalidKeyOwnershipProof
+        );
+        assert!(crate::Grandpa::validate_unsigned(
+            TransactionSource::InBlock,
+            &unsigned(padded.clone())
+        )
+        .is_err());
+        assert!(crate::Grandpa::pre_dispatch(&unsigned(padded)).is_err());
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 0);
+    });
+}
+
+/// The same for BABE with a proof of a past session, which skips
+/// `ActiveBabeKeyOwner`'s current-session cross-check and goes straight to
+/// `Historical`'s stored root.
+#[test]
+fn over_total_past_session_babe_proofs_are_rejected_signed_and_unsigned() {
+    use frame_support::assert_noop;
+    ext().execute_with(|| {
+        let evidence = babe_evidence();
+        let proof =
+            ActiveBabeKeyOwner::prove((sp_consensus_babe::KEY_TYPE, evidence.offender.clone()))
+                .unwrap();
+        next_session();
+        assert!(proof.session < pallet_session::CurrentIndex::<Runtime>::get());
+        let padded = over_total(&proof);
+        let reporter = RuntimeOrigin::signed(crate::AccountId::new([9; 32]));
+        let unsigned = |key_owner_proof| pallet_babe::Call::report_equivocation_unsigned {
+            equivocation_proof: Box::new(evidence.clone()),
+            key_owner_proof,
+        };
+
+        sp_io::storage::start_transaction();
+        assert_ok!(Babe::report_equivocation(
+            reporter.clone(),
+            Box::new(evidence.clone()),
+            proof.clone()
+        ));
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 1);
+        sp_io::storage::rollback_transaction();
+        assert_ok!(Babe::validate_unsigned(
+            TransactionSource::InBlock,
+            &unsigned(proof.clone())
+        ));
+        assert_ok!(Babe::pre_dispatch(&unsigned(proof)));
+
+        assert_noop!(
+            Babe::report_equivocation(reporter, Box::new(evidence.clone()), padded.clone()),
+            pallet_babe::Error::<Runtime>::InvalidKeyOwnershipProof
+        );
+        assert!(
+            Babe::validate_unsigned(TransactionSource::InBlock, &unsigned(padded.clone())).is_err()
+        );
+        assert!(Babe::pre_dispatch(&unsigned(padded)).is_err());
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 0);
+    });
+}
