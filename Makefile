@@ -33,12 +33,16 @@ quantum-validation-fixtures:
 # Build the browser signer WASM (requires `wasm-pack`). Outputs are generated
 # and git-ignored; this regenerates them in place. Staged under target/ first so
 # the curated package.json in the package dir is preserved.
+# The lock is checked before wasm-pack: wasm-pack runs its own `cargo metadata`
+# without --locked, which rewrites a stale Cargo.lock before the build, so the
+# `-- --locked` it passes to `cargo build` alone would let a stale lock through.
 wasm-signer:
 	@test "$$($(WASM_PACK) --version)" = "wasm-pack $(WASM_PACK_VERSION)" || { \
 		echo "wasm-pack $(WASM_PACK_VERSION) is required" >&2; exit 1; \
 	}
+	cargo metadata --locked --format-version 1 --manifest-path $(WASM_SIGNER_CRATE)/Cargo.toml >/dev/null
 	$(WASM_PACK) build $(WASM_SIGNER_CRATE) --target web --release \
-		--out-dir $(abspath $(WASM_SIGNER_STAGE)) --out-name $(WASM_SIGNER_NAME)
+		--out-dir $(abspath $(WASM_SIGNER_STAGE)) --out-name $(WASM_SIGNER_NAME) -- --locked
 	cp $(WASM_SIGNER_STAGE)/$(WASM_SIGNER_NAME).js \
 		$(WASM_SIGNER_STAGE)/$(WASM_SIGNER_NAME).d.ts \
 		$(WASM_SIGNER_STAGE)/$(WASM_SIGNER_NAME)_bg.wasm \
@@ -56,7 +60,7 @@ $(PY_SIGNER_PY):
 # crates/transaction-crypto-py/README.md). Like wasm-signer, the compiled artifact is small
 # because the crate links only the sp-free transaction-crypto-core.
 py-signer: $(PY_SIGNER_PY)
-	$(PY_SIGNER_ENV) $(PY_SIGNER_VENV)/bin/maturin build --release \
+	$(PY_SIGNER_ENV) $(PY_SIGNER_VENV)/bin/maturin build --locked --release \
 		-m $(PY_SIGNER_CRATE)/Cargo.toml --out $(PY_SIGNER_WHEELS)
 	@$(PY_SIGNER_PY) -c "import glob, zipfile; \
 w = sorted(glob.glob('$(PY_SIGNER_WHEELS)/quip_signer-*.whl'))[-1]; \
@@ -69,7 +73,7 @@ print(f'Built {ext.filename} ({ext.file_size} bytes) in {w}')"
 # staging location).
 py-signer-develop: $(PY_SIGNER_PY)
 	$(PY_SIGNER_ENV) VIRTUAL_ENV=$(abspath $(PY_SIGNER_VENV)) \
-		$(PY_SIGNER_VENV)/bin/maturin develop --release \
+		$(PY_SIGNER_VENV)/bin/maturin develop --locked --release \
 		-m $(PY_SIGNER_CRATE)/Cargo.toml
 
 # Build the extension and run the Python test suite (parity + API).
