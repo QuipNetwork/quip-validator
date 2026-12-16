@@ -94,12 +94,24 @@ pub const MAX_PROOF_NODE_BYTES: u32 = header_bytes(2 * MAX_TRIE_KEY)
     + BRANCH_CHILDREN_BYTES;
 
 /// The most bytes a valid proof's nodes can hold (the second guard, applied by
-/// the proof systems). Along one lookup path the partial keys add up to at
-/// most the full key, and only the leaf holds a value, so the two paths carry
-/// at most two keys and two values with their headers' nibble-count bytes;
-/// each node adds at most a header byte, a padding byte, the bitmap and
-/// sixteen child hashes. About 206 KB, against about 580 KB for
-/// `MAX_PROOF_NODES` nodes of `MAX_PROOF_NODE_BYTES`.
+/// the proof systems). A valid proof carries the two lookup paths, and only
+/// the leaf of each holds a value.
+///
+/// Along a path of `k` nodes, the `k - 1` branch steps each consume one key
+/// nibble as the child index, so the partial keys, odd-nibble padding
+/// included, take at most the full key's bytes. A node's header takes one
+/// byte, one more once its partial key reaches 63 nibbles, and one more per
+/// further 255 nibbles: up to `k + 2 × key / 255` bytes beyond the first,
+/// which can exceed `header_bytes(2 × key)` (29 nodes of 63 nibbles carry 29).
+/// The total still holds because each node's allowance below includes a
+/// padding byte the partial keys never use, which absorbs one extra header
+/// byte per node, and `header_bytes(2 × key)` covers the per-255 rest. Each
+/// node also carries at most the bitmap and sixteen child hashes, and the
+/// per-node allowance is counted for `MAX_PROOF_NODES` nodes, far more than
+/// two paths hold.
+///
+/// About 206 KB, against about 580 KB for `MAX_PROOF_NODES` nodes of
+/// `MAX_PROOF_NODE_BYTES`.
 pub const MAX_PROOF_BYTES: u32 = 2
     * (MAX_TRIE_KEY
         + header_bytes(2 * MAX_TRIE_KEY)
