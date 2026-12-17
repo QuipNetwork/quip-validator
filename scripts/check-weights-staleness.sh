@@ -176,10 +176,25 @@ printf '%s\n' "$kop_reasons" | sed -n 's/^\(.*\) (impl_opaque_keys! block not fo
     echo
   done
 
-placeholder_stale="$(scan_placeholders)"
+# On merge requests into the default branch the blocking
+# benchmark-placeholder-gate scans for placeholders itself, so the advisory job
+# sets WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 there and the scan runs once
+# per pipeline (GregoAI 006, MR !186). `--placeholders-only`, the gate's mode,
+# returns above and never reads it.
+if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ]; then
+  placeholder_stale=""
+  echo "Placeholder scan: left to benchmark-placeholder-gate in this pipeline."
+  echo
+else
+  placeholder_stale="$(scan_placeholders)"
+fi
 
 if [ -z "$stale" ] && [ -z "$placeholder_stale" ]; then
-  echo "OK: no pallet changed its benchmarkable surface without refreshed weights, and none ships a placeholder weight."
+  if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ]; then
+    echo "OK: no pallet changed its benchmarkable surface without refreshed weights (placeholder weights: see benchmark-placeholder-gate)."
+  else
+    echo "OK: no pallet changed its benchmarkable surface without refreshed weights, and none ships a placeholder weight."
+  fi
   exit 0
 fi
 

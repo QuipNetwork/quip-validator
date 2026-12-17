@@ -112,6 +112,15 @@ CI (`.gitlab-ci.yml`) gates merge requests with more than a build. `cargo-test` 
 
 Two further merge-request jobs run automatically and cover benchmarks. `benchmark-preflight` exercises every benchmark against the production runtime constants at low resolution, without touching tracked weights; it fails closed if the runtime stops registering the nine `pallet_vesting` benchmarks, and it currently takes a large fraction of its 90-minute timeout (see QUI-2102). `weights-staleness-check` warns (yellow, never blocking) when a pallet's `lib.rs`/`benchmarking.rs` changed but its `weights.rs`/`benchmark_weights.rs` did not. Regenerating weights is the separate `benchmark-weights` job — **manual by design**, because it runs on the single serialized reference machine and pushes the regenerated files back to the MR branch. Play it when your change can affect weights; it mirrors runtime-level weights into `runtime-testnet`, which the parity gate requires.
 
+**Weights staleness checks in CI** (changed for GregoAI 006 / MR !186, owner review pending). Each check runs at most once per pipeline. On an MR into the default branch the blocking `benchmark-placeholder-gate` owns the placeholder self-test and scan, so `weights-staleness-check` skips them (`WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1`, which `--placeholders-only` ignores). The gate is unchanged.
+
+| Check | MR into another branch | MR into default branch | `v*` tag |
+|-------|------------------------|------------------------|----------|
+| Placeholder-scan self-test (`test-weights-staleness-placeholder.sh`) | `weights-staleness-check` | `benchmark-placeholder-gate` | `benchmark-placeholder-gate` |
+| Key-owner-proof fixture (`test-weights-staleness-key-owner-proof.sh`) | `weights-staleness-check` | `weights-staleness-check` | — |
+| Advisory scan (`check-weights-staleness.sh`, yellow) | `weights-staleness-check` | `weights-staleness-check` | — |
+| Placeholder scan | `weights-staleness-check` (yellow) | `benchmark-placeholder-gate` (`--placeholders-only`, red) | `benchmark-placeholder-gate` (red) |
+
 Gates that exist as scripts and are worth running before a push, because a gate nobody has watched fail is not a gate:
 
 ```bash
@@ -119,6 +128,8 @@ bash scripts/check-runtime-parity.sh        # the two runtime trees differ only 
 python3 scripts/check-live-testnet-spec.py  # vendored raw spec matches its pinned SHA-256
 python3 scripts/test-live-testnet-spec.py   # negative fixtures for that gate
 python3 scripts/test-vesting-benchmark-inventory.py  # benchmark inventory guard fixtures
+bash scripts/test-weights-staleness-placeholder.sh   # placeholder scan self-test
+bash scripts/test-weights-staleness-key-owner-proof.sh  # pallet_key_owner_proof staleness fixture
 ```
 
 Some runtime tests run only in release builds. They compile the Wasm runtime in a native executor, which is too slow in debug, so CI's debug `cargo test` skips them. CI's `cargo-test` job runs them in release after its release runtime build (GregoAI 006, MR !186); run them locally before a push that touches the runtime:

@@ -403,6 +403,24 @@ benchmark-preflight:
     - python3 scripts/test-vesting-benchmark-inventory.py
     - ./scripts/check-benchmark-preflight.sh
 
+# Weights staleness checks: which job runs which, and when. Changed for
+# GregoAI 006 / MR !186; owner review pending. Each check runs at most once per
+# pipeline, and every pipeline that needs one gets it.
+#
+#   check                           MR into other branch  MR into default   v* tag
+#   placeholder-scan self-test      weights-staleness     placeholder-gate  placeholder-gate
+#   key-owner-proof fixture         weights-staleness     weights-staleness  -
+#   advisory scan (lib.rs/bench)    weights-staleness     weights-staleness  -
+#   placeholder scan                weights-staleness     placeholder-gate  placeholder-gate
+#                                   (advisory, yellow)    (blocking, red)   (blocking, red)
+#
+# On an MR into the default branch the blocking benchmark-placeholder-gate runs
+# the self-test and the placeholder scan, so weights-staleness-check skips
+# both: its rule sets WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1, which the
+# advisory scan reads and `--placeholders-only` (the gate's mode) ignores. The
+# gate itself is unchanged. Neither job runs on branch pushes; tags get no
+# advisory scan, as before.
+#
 # Warns when a merge request changes a pallet's benchmarkable surface without
 # regenerating that pallet's weights. benchmark-weights is manual by design (it
 # costs a serialized run on the reference machine), so forgetting it is silent
@@ -443,13 +461,28 @@ weights-staleness-check:
   allow_failure:
     exit_codes: [1]
   rules:
+    # Into the default branch, benchmark-placeholder-gate owns the placeholder
+    # self-test and scan (see the table above).
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
+      variables:
+        WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE: "1"
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     # Prove the placeholder scan can still see a placeholder before trusting
-    # its verdict; a scan that always passes would otherwise stay green.
+    # its verdict; a scan that always passes would otherwise stay green. Skipped
+    # where the gate runs the same self-test.
     - |
-      if ! bash scripts/test-weights-staleness-placeholder.sh; then
+      if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" != "1" ] && ! bash scripts/test-weights-staleness-placeholder.sh; then
         echo "weights-staleness-check: the placeholder-scan self-test FAILED, so the scanner is broken and its verdict below cannot be trusted" >&2
+        exit 3
+      fi
+    # GregoAI 006's key-owner-proof fixture: the advisory scan flags
+    # pallet_key_owner_proof's runtime weights when its inputs change, and
+    # fails closed with a printed reason. A failure is a broken check (red),
+    # not a stale weight (yellow).
+    - |
+      if ! bash scripts/test-weights-staleness-key-owner-proof.sh; then
+        echo "weights-staleness-check: the key-owner-proof fixture FAILED, so the advisory scan is broken and its verdict below cannot be trusted" >&2
         exit 3
       fi
     - ./scripts/check-weights-staleness.sh

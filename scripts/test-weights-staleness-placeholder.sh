@@ -12,6 +12,10 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$repo_root/scripts/check-weights-staleness.sh"
+# The fixture sets the advisory skip itself where it tests it: on a merge
+# request into the default branch, CI puts WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1
+# in this job's environment, and an inherited value would change the cases.
+unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -82,5 +86,17 @@ RS
   set -e
   [ "$code" -eq 0 ] || fail "no sentinel in $runtime/src/weights: expected exit 0, got $code (output: $out)"
 done
+
+# The gate cannot be switched off: `--placeholders-only` ignores the
+# advisory job's WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE.
+cat > "$tmp/rt/runtime/src/weights/demo_table.rs" <<'RS'
+// BENCHMARK-PLACEHOLDER: not measured yet.
+pub fn z() {}
+RS
+set +e
+out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 run)"; code=$?
+set -e
+[ "$code" -eq 1 ] || fail "the gate's scan obeyed the advisory skip: expected exit 1, got $code (output: $out)"
+rm "$tmp/rt/runtime/src/weights/demo_table.rs"
 
 echo "OK: placeholder scan reports stale with the sentinel (weights.rs, benchmark_weights.rs or runtime*/src/weights/*.rs) and clean without it."

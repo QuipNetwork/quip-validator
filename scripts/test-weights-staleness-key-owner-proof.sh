@@ -8,6 +8,10 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$repo_root/scripts/check-weights-staleness.sh"
+# The fixture sets the advisory skip itself where it tests it: on a merge
+# request into the default branch, CI puts WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1
+# in this job's environment, and an inherited value would change the cases.
+unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -148,6 +152,23 @@ fn other() { let _ = 1; }
 RS
 git commit -qam lib-other
 expect 0 "unrelated lib.rs change"
+
+# The advisory scan reports a placeholder weight -- unless the pipeline's
+# blocking gate scans for it (WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1, set on
+# merge requests into the default branch), so it runs once per pipeline.
+printf '// BENCHMARK-PLACEHOLDER\npub fn w() {}\n' > runtime/src/weights/demo_table.rs
+git add -A && git commit -qm placeholder
+set +e
+out="$(run)"; code=$?
+set -e
+[ "$code" -eq 1 ] && printf '%s\n' "$out" | grep 'demo_table.rs' >/dev/null \
+  || fail "placeholder in an MR: not reported (exit $code, output: $out)"
+set +e
+out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 run)"; code=$?
+set -e
+[ "$code" -eq 0 ] && printf '%s\n' "$out" | grep 'left to benchmark-placeholder-gate' >/dev/null \
+  || fail "placeholder left to the gate: expected exit 0 and the note (exit $code, output: $out)"
+reset
 
 # The benchmarks.rs NOTE survives a long changed-file list: the file sorts
 # before thousands of others, so a reader that stops at the match would break
