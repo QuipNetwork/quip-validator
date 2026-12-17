@@ -4086,6 +4086,21 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
     }
 }
 
+/// `call` inside `Multisig::as_multi` with threshold 2, a real co-signatory and
+/// `max_weight` 0. `as_multi` declares its own weight plus `max_weight`, not
+/// the inner call's, so a large inner call is paid for by its length alone
+/// (mythos, D1b). The first approval only records the call; it never runs.
+fn as_multi_wrapping(call: RuntimeCall) -> RuntimeCall {
+    pallet_multisig::Call::<Runtime>::as_multi {
+        threshold: 2,
+        other_signatories: vec![quip_protocol_runtime::AccountId::new([1; 32])],
+        maybe_timepoint: None,
+        call: Box::new(call),
+        max_weight: frame_support::weights::Weight::zero(),
+    }
+    .into()
+}
+
 /// A signed `MultiBlockElectionSigned::submit_page` whose compact solution
 /// carries `n` single-target votes: 2 B each encoded, `(u32, u16)` each in
 /// memory, with no voter bound at decode (`MaxVoters` is checked only later).
@@ -4272,6 +4287,28 @@ fn m_decode_expansion_family() {
             Box::new(kill_storage_in_batch),
         ),
         ("signed election page", Box::new(election_page)),
+        (
+            "kill_storage in as_multi (max_weight 0)",
+            Box::new(|n| {
+                as_multi_wrapping(
+                    frame_system::Call::<Runtime>::kill_storage {
+                        keys: vec![vec![]; n as usize],
+                    }
+                    .into(),
+                )
+            }),
+        ),
+        (
+            "set_storage in as_multi (max_weight 0)",
+            Box::new(|n| {
+                as_multi_wrapping(
+                    frame_system::Call::<Runtime>::set_storage {
+                        items: vec![(vec![], vec![]); n as usize],
+                    }
+                    .into(),
+                )
+            }),
+        ),
     ];
 
     let mut failures: Vec<String> = Vec::new();
