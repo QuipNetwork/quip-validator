@@ -21,6 +21,15 @@ mkdir -p runtime/src/configs runtime/src/weights pallets
 printf 'pub fn bench() {}\n' > runtime/src/configs/key_owner_proof_benchmarking.rs
 printf 'pub fn weight() {}\n' > runtime/src/weights/pallet_key_owner_proof.rs
 printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = ();\n' > runtime/src/configs/mod.rs
+cat > runtime/src/lib.rs <<'RS'
+impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub babe: Babe,
+        pub grandpa: Grandpa,
+    }
+}
+fn other() {}
+RS
 git add -A && git commit -qm base
 base="$(git rev-parse HEAD)"
 
@@ -66,9 +75,39 @@ git commit -qam large
 expect 1 "MaxAuthorities changed in a large diff"
 reset
 
+# A session key type added inside `impl_opaque_keys!`: warn, though the
+# added line itself does not name SessionKeys.
+cat > runtime/src/lib.rs <<'RS'
+impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub babe: Babe,
+        pub grandpa: Grandpa,
+        pub beefy: Beefy,
+    }
+}
+fn other() {}
+RS
+git commit -qam keys
+expect 1 "SessionKeys changed"
+reset
+
 # Negative control: another line of configs/mod.rs changed: quiet.
 printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = u8;\n' > runtime/src/configs/mod.rs
 git commit -qam other
 expect 0 "unrelated configs/mod.rs change"
+reset
+
+# Negative control: another line of lib.rs changed: quiet.
+cat > runtime/src/lib.rs <<'RS'
+impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub babe: Babe,
+        pub grandpa: Grandpa,
+    }
+}
+fn other() { let _ = 1; }
+RS
+git commit -qam lib-other
+expect 0 "unrelated lib.rs change"
 
 echo "OK: pallet_key_owner_proof's inputs flag its runtime weights as stale, and only those."

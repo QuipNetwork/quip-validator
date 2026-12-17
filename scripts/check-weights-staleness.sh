@@ -115,7 +115,8 @@ stale="$(comm -23 \
 # GregoAI 006's runtime-local benchmark, pallet_key_owner_proof: its weights
 # (runtime*/src/weights/pallet_key_owner_proof.rs) depend on runtime files, not
 # a pallet crate -- the benchmark module, the proof bounds, the proof systems'
-# wrappers, and BABE/GRANDPA `MaxAuthorities` (a changed line in configs/mod.rs).
+# wrappers, BABE/GRANDPA `MaxAuthorities` (a changed line in configs/mod.rs),
+# and the session key types (the `impl_opaque_keys!` block in lib.rs).
 kop_inputs="$(printf '%s\n' "$changed" \
   | grep -E '^runtime(-testnet)?/src/configs/(key_owner_proof|key_owner_proof_benchmarking|slashing)\.rs$' \
   || true)"
@@ -125,6 +126,17 @@ if git diff "$base"...HEAD -- runtime/src/configs/mod.rs runtime-testnet/src/con
   | grep -E '^[-+][^-+].*MaxAuthorities' >/dev/null; then
   kop_inputs+=$'\n'"configs/mod.rs (MaxAuthorities)"
 fi
+# The key types set the trie the benchmarks rebuild. A diff line inside the
+# macro need not mention it, so compare the whole block at the merge base and
+# at HEAD.
+merge_base="$(git merge-base "$base" HEAD)"
+opaque_keys() { git show "$1:$2" 2>/dev/null | sed -n '/^impl_opaque_keys! {/,/^}/p'; }
+for runtime_dir in runtime runtime-testnet; do
+  if [ "$(opaque_keys "$merge_base" "$runtime_dir/src/lib.rs")" != \
+    "$(opaque_keys HEAD "$runtime_dir/src/lib.rs")" ]; then
+    kop_inputs+=$'\n'"$runtime_dir/src/lib.rs (SessionKeys)"
+  fi
+done
 kop_refreshed="$(printf '%s\n' "$changed" \
   | grep -E '^runtime(-testnet)?/src/weights/pallet_key_owner_proof\.rs$' || true)"
 if [ -n "$(printf '%s' "$kop_inputs" | sed '/^$/d')" ] && [ -z "$kop_refreshed" ]; then
