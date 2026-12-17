@@ -846,7 +846,14 @@ parameter_types! {
     /// measures it up to the cap, under the remark family's 61.97 MiB. The other extrinsic classes are small or already
     /// in a measured family: Mandatory is the timestamp inherent only;
     /// unsigned election pages are bounded by `MinerMaxLength` (128 KiB);
-    /// equivocation reports carry fixed-size proofs; signed Normal calls with
+    /// equivocation reports carry key-ownership proofs bounded by type
+    /// ([`key_owner_proof`], GregoAI 006): a proof over
+    /// [`key_owner_proof::MAX_PROOF_NODES`] nodes, or with a node over
+    /// [`key_owner_proof::MAX_PROOF_NODE_BYTES`], fails at decode, so a
+    /// decoded proof holds at most 383 × 1,511 B of nodes (about 579 KB);
+    /// one over [`key_owner_proof::MAX_PROOF_BYTES`] (205,716 B) in total is
+    /// rejected by the proof systems' total-bytes guard before any node is
+    /// touched; signed Normal calls with
     /// a free-length argument (`set_keys`'s proof, signed election pages) are
     /// the remark family. So the pinned sum is an upper bound on the importer
     /// heap for those classes -- VM runs (Σ and the fixed run), the largest
