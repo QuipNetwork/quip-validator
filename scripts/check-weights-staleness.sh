@@ -42,6 +42,9 @@ set -euo pipefail
 # `benchmark-weights` job overwrites the file and removes the sentinel, so this
 # clears automatically once real weights land.
 PALLETS_ROOT="${WEIGHTS_STALENESS_PALLETS_ROOT:-pallets}"
+# Runtime-owned weight tables live in runtime*/src/weights/ (pallet_vesting,
+# and GregoAI 006's runtime-local pallet_key_owner_proof), outside pallets/.
+RUNTIMES_ROOT="${WEIGHTS_STALENESS_RUNTIMES_ROOT:-.}"
 SENTINEL='BENCHMARK-PLACEHOLDER'
 
 scan_placeholders() {
@@ -54,6 +57,13 @@ scan_placeholders() {
       found+="$(basename "$(dirname "$(dirname "$w")")")"$'\n'
     fi
   done
+  # Runtime weight files are named by their path: both runtimes carry a copy.
+  for w in "$RUNTIMES_ROOT"/runtime*/src/weights/*.rs; do
+    [ -f "$w" ] || continue
+    if grep -q "$SENTINEL" "$w"; then
+      found+="${w#"$RUNTIMES_ROOT"/}"$'\n'
+    fi
+  done
   printf '%s' "$found" | sed '/^$/d' | sort -u
 }
 
@@ -64,7 +74,7 @@ scan_placeholders() {
 if [ "${1:-}" = "--placeholders-only" ]; then
   placeholder_stale="$(scan_placeholders)"
   if [ -n "$placeholder_stale" ]; then
-    echo "STALE (placeholder weights): these pallets ship an unmeasured ${SENTINEL}:"
+    echo "STALE (placeholder weights): these pallets or runtime weight files ship an unmeasured ${SENTINEL}:"
     printf '%s\n' "$placeholder_stale" | sed 's/^/  - /'
     echo
     echo "Play the manual 'benchmark-weights' job to regenerate real weights and drop the sentinel."
@@ -127,7 +137,7 @@ if [ -n "$stale" ]; then
 fi
 
 if [ -n "$placeholder_stale" ]; then
-  echo "WARNING: these pallets ship an unmeasured ${SENTINEL} weight (W1-008):"
+  echo "WARNING: these pallets or runtime weight files ship an unmeasured ${SENTINEL} weight (W1-008):"
   printf '%s\n' "$placeholder_stale" | sed 's/^/  - /'
   echo
 fi

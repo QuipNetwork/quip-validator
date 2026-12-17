@@ -19,7 +19,10 @@ set -euo pipefail
 #      crate directory (pallet_foo_bar -> pallets/foo-bar). Pallets without
 #      one (frame_system, pallet_balances, ...) use upstream SubstrateWeight
 #      and are skipped, except pallet_vesting: its runtime-owned table is
-#      generated with the CLI runtime template and mirrored into both runtimes.
+#      generated with the CLI runtime template and mirrored into both runtimes,
+#      and pallet_key_owner_proof (GregoAI 006): a runtime-local benchmark
+#      with no crate, generated with the repo template into
+#      runtime/src/weights/ and mirrored the same way.
 #   4. Measures the runtime-specific empty-block and System::remark overhead
 #      into runtime/src/weights/ using compiled Wasm, then mirrors those
 #      measurements into runtime-testnet/src/weights/ for runtime parity.
@@ -217,6 +220,21 @@ for pallet in "${pallets[@]}"; do
     continue
   fi
 
+  if [ "$pallet" = "pallet_key_owner_proof" ]; then
+    # Runtime-local benchmark (configs/key_owner_proof_benchmarking.rs). The
+    # CLI's runtime template would emit `pallet_key_owner_proof::WeightInfo`,
+    # a crate path that does not exist; the repo template defines the trait
+    # in the generated file. Overwriting the file drops its placeholder.
+    output="runtime/src/weights/pallet_key_owner_proof.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" \
+      --template .maintain/frame-weight-template.hbs --output "$output"
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/pallet_key_owner_proof.rs
+    continue
+  fi
+
   dir="pallets/$(echo "${pallet#pallet_}" | tr '_' '-')"
   if [ ! -d "$dir" ]; then
     echo "-- $pallet: no in-repo crate at $dir, skipping (upstream weights)"
@@ -279,4 +297,6 @@ git diff --stat -- \
   'runtime-testnet/src/weights/block_weights.rs' \
   'runtime-testnet/src/weights/extrinsic_weights.rs' \
   'runtime/src/weights/pallet_vesting.rs' \
-  'runtime-testnet/src/weights/pallet_vesting.rs' || true
+  'runtime-testnet/src/weights/pallet_vesting.rs' \
+  'runtime/src/weights/pallet_key_owner_proof.rs' \
+  'runtime-testnet/src/weights/pallet_key_owner_proof.rs' || true
