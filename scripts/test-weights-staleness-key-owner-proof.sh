@@ -91,6 +91,36 @@ git commit -qam keys
 expect 1 "SessionKeys changed"
 reset
 
+# The macro's header in a form the extraction does not match (path-qualified),
+# already on the base: a later key change must still warn. Without failing
+# closed both sides extract nothing, compare equal, and stay quiet for good.
+cat > runtime/src/lib.rs <<'RS'
+sp_runtime::impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub babe: Babe,
+        pub grandpa: Grandpa,
+    }
+}
+fn other() {}
+RS
+git commit -qam qualified
+qualified_base="$(git rev-parse HEAD)"
+cat > runtime/src/lib.rs <<'RS'
+sp_runtime::impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub babe: Babe,
+        pub grandpa: Grandpa,
+        pub beefy: Beefy,
+    }
+}
+fn other() {}
+RS
+git commit -qam qualified-keys
+base_saved="$base"; base="$qualified_base"
+expect 1 "SessionKeys changed under an unmatched impl_opaque_keys! header"
+base="$base_saved"
+reset
+
 # Negative control: another line of configs/mod.rs changed: quiet.
 printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = u8;\n' > runtime/src/configs/mod.rs
 git commit -qam other

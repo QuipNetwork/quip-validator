@@ -132,9 +132,15 @@ fi
 merge_base="$(git merge-base "$base" HEAD)"
 opaque_keys() { git show "$1:$2" 2>/dev/null | sed -n '/^impl_opaque_keys! {/,/^}/p'; }
 for runtime_dir in runtime runtime-testnet; do
-  if [ "$(opaque_keys "$merge_base" "$runtime_dir/src/lib.rs")" != \
-    "$(opaque_keys HEAD "$runtime_dir/src/lib.rs")" ]; then
-    kop_inputs+=$'\n'"$runtime_dir/src/lib.rs (SessionKeys)"
+  lib="$runtime_dir/src/lib.rs"
+  head_keys="$(opaque_keys HEAD "$lib" || true)"
+  if git cat-file -e "HEAD:$lib" 2>/dev/null && [ -z "$head_keys" ]; then
+    # Fail closed: a header this pattern no longer matches (path-qualified,
+    # no space before the brace, indented) would otherwise hide every later
+    # change to the key types.
+    kop_inputs+=$'\n'"$lib (impl_opaque_keys! block not found)"
+  elif [ "$(opaque_keys "$merge_base" "$lib")" != "$head_keys" ]; then
+    kop_inputs+=$'\n'"$lib (SessionKeys)"
   fi
 done
 kop_refreshed="$(printf '%s\n' "$changed" \
