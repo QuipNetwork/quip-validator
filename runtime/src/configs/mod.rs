@@ -861,17 +861,18 @@ parameter_types! {
     /// 61.97 MiB. A BABE report is not covered by that bound: its two headers
     /// each carry an unbounded `Vec<DigestItem>`, which expands on decode up
     /// to the 16 MiB call-decode limit (QUI-2790); signed Normal calls with a
-    /// free-length argument (`set_keys`'s proof, signed election pages) are
-    /// the remark family, by encoded length. So the pinned sum is an upper
-    /// bound on the importer heap for those classes -- VM runs (Σ and the
-    /// fixed run), the largest non-VM dispatch, and the residency of every
-    /// block the builder admits, Normal, Operational and `eth_transact` --
-    /// under the structural-gate precondition below, **except** for arguments
-    /// that expand on decode (BABE report headers' digests, nested calls such
-    /// as `utility::batch`'s): for those it is not an upper bound until
-    /// QUI-2790. It has no revive term: pallet-revive contract
-    /// execution is closed by origin instead (QUI-2549, see
-    /// [`VM_BLOCK_RESIDENCY`]).
+    /// free-length argument (`set_keys`'s proof) are the remark family, by
+    /// encoded length. So the pinned sum is an upper bound on the importer
+    /// heap for those classes -- VM runs (Σ and the fixed run), the largest
+    /// non-VM dispatch, and the residency of every block the builder admits,
+    /// Normal, Operational and `eth_transact` -- under the structural-gate
+    /// precondition below, **except** for arguments that expand on decode
+    /// (BABE report headers' digests, nested calls such as `utility::batch`'s,
+    /// signed election pages, whose compact solution decodes a
+    /// `Vec<(Compact<u32>, Compact<u16>)>` with no voter bound): for those it
+    /// is not an upper bound until QUI-2790. It has no revive term:
+    /// pallet-revive contract execution is closed by origin instead
+    /// (QUI-2549, see [`VM_BLOCK_RESIDENCY`]).
     ///
     /// 16 MiB (the
     /// original value) put the budget past 128 MiB: five `execute` calls built
