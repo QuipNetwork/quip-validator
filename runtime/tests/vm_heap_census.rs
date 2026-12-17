@@ -4162,6 +4162,25 @@ impl Chain {
         .is_ok()
     }
 
+    /// The builder's verdict on `call`, signed, alone in block 1 after the
+    /// timestamp: `Ok` with the `ApplyExtrinsicResult`, or `Err` with the
+    /// executor's error if the apply traps (including an undecodable
+    /// extrinsic). It tells a weight (`ExhaustsResources`), a length or a
+    /// trap apart, where `included_alone` only says whether it fit (D1g).
+    fn apply_alone(&self, call: RuntimeCall) -> Result<ApplyExtrinsicResult, String> {
+        let mut state = self.state();
+        self.call(
+            &mut state,
+            "Core_initialize_block",
+            &self.header(1).encode(),
+        );
+        let (ts, _) = self.apply_in_transaction(&mut state, &Self::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let xt = self.sign(call, 0);
+        self.try_call(&mut state, "BlockBuilder_apply_extrinsic", &xt.encode())
+            .map(|out| ApplyExtrinsicResult::decode(&mut &out[..]).expect("decodes"))
+    }
+
     /// Whether the block builder includes `call`, signed, alone in a block.
     fn included_alone(&self, call: RuntimeCall) -> bool {
         let (block, _) = self.author_fast(vec![call]);
@@ -4355,13 +4374,14 @@ fn m_decode_expansion_family() {
         let decodable = chain.largest_pool_decodable(build.as_ref());
         // The largest the builder also includes: the decode limit binds, or
         // the shape's weight or length binds first.
-        let (n, binds) = if chain.included_alone(build(decodable)) {
-            (decodable, "the decode limit")
-        } else {
+        let builder_bound = !chain.included_alone(build(decodable));
+        let (n, binds) = if builder_bound {
             (
                 chain.largest_included_alone(build.as_ref(), decodable),
                 "the builder (weight or length)",
             )
+        } else {
+            (decodable, "the decode limit")
         };
         let xt = chain.sign(build(n), 0);
         println!(
@@ -4369,9 +4389,23 @@ fn m_decode_expansion_family() {
              (bound by {binds}), extrinsic {} B",
             xt.encode().len()
         );
+        // What stops n + 1 (D1g): a decode-limit shape traps on decode, a
+        // builder-bound one is refused for weight or length.
+        let next = match chain.apply_alone(build(n + 1)) {
+            Ok(r) => format!("{r:?}"),
+            Err(e) => format!("trap: {}", e.lines().next().unwrap_or("")),
+        };
+        println!("(m) {name}: builder on n + 1 = {}: {next}", n + 1);
         limits.push(n);
+        // A builder-bound shape's larger n costs block weight or length, so
+        // fewer fillers fit beside it and its net can fall as n grows.
+        let note = if builder_bound {
+            "; fewer fillers fit"
+        } else {
+            ""
+        };
         for (order, k) in [("limit", 1u32), ("limit/2", 2), ("limit/4", 4)] {
-            let label = format!("{name} at the {order} (n = {})", n / k);
+            let label = format!("{name} at the {order} (n = {}){note}", n / k);
             let (_, net) = measure(&label, vec![build(n / k)], &mut failures);
             if u64::from(net) > residency {
                 failures.push(format!(
