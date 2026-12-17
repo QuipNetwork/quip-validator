@@ -2344,3 +2344,103 @@ fn over_total_past_session_babe_proofs_are_rejected_signed_and_unsigned() {
         assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 0);
     });
 }
+
+/// The `check_proof` charge's placeholder (E5b) covers its derivation: the
+/// proof's bound plus 64 `NextKeys` reads at their largest. Until the
+/// reference machine measures it, neither shape may charge less.
+#[test]
+fn the_proof_check_placeholder_covers_its_derivation() {
+    use super::key_owner_proof::{MAX_PROOF_BYTES, MAX_SESSION_VALIDATORS};
+    let storage_key =
+        pallet_session::NextKeys::<Runtime>::hashed_key_for(crate::AccountId::new([0; 32])).len();
+    let keys = crate::BoxedSessionKeys::from(crate::SessionKeys {
+        babe: sp_core::crypto::ByteArray::from_slice(&[0u8; 929]).unwrap(),
+        grandpa: sp_core::crypto::ByteArray::from_slice(&[0u8; 929]).unwrap(),
+    })
+    .encode()
+    .len();
+    let floor = u64::from(MAX_PROOF_BYTES)
+        + u64::from(MAX_SESSION_VALIDATORS) * (storage_key + keys) as u64;
+    assert_eq!((storage_key, keys, floor), (72, 1_858, 329_236));
+    for weight in [babe_check_proof_weight(), grandpa_check_proof_weight()] {
+        assert!(weight.proof_size() >= floor, "{weight:?}");
+        assert!(weight.ref_time() >= 25_000_000_000, "{weight:?}");
+    }
+}
+
+/// A report's composed weight -- the SDK's, the bucket guard, BABE's
+/// active-owner check and the `check_proof` charge -- still fits one Normal
+/// extrinsic with the transaction extensions and the base extrinsic weight,
+/// so an honest report stays includable. Read from real signed extrinsics
+/// with a 64-validator proof, as `CheckWeight` counts them.
+#[test]
+fn equivocation_reports_charge_the_proof_check_and_fit_a_normal_block() {
+    use super::key_owner_proof::MAX_SESSION_VALIDATORS;
+    use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+    use sp_runtime::BuildStorage;
+    let genesis = crate::RuntimeGenesisConfig::default()
+        .build_storage()
+        .unwrap();
+    sp_io::TestExternalities::new(genesis).execute_with(|| {
+        let sender = quip_transaction_crypto::HybridPair::from_string("//Alice", None).unwrap();
+        let who = quip_transaction_crypto::account_id_from_public(&sender.public());
+        let proof = BoundedMembershipProof {
+            session: 0,
+            trie_nodes: Default::default(),
+            validator_count: MAX_SESSION_VALIDATORS,
+        };
+        let header = Header::new(
+            1,
+            H256::zero(),
+            H256::zero(),
+            H256::zero(),
+            Digest::default(),
+        );
+        let babe: RuntimeCall = pallet_babe::Call::report_equivocation {
+            equivocation_proof: Box::new(EquivocationProof {
+                slot: Slot::from(1),
+                offender: AuthorityPair::from_string("//Alice", None)
+                    .unwrap()
+                    .public(),
+                first_header: header.clone(),
+                second_header: header,
+            }),
+            key_owner_proof: proof.clone(),
+        }
+        .into();
+        let grandpa: RuntimeCall = pallet_grandpa::Call::report_equivocation {
+            equivocation_proof: Box::new(grandpa_evidence()),
+            key_owner_proof: proof,
+        }
+        .into();
+        let limits = <Runtime as frame_system::Config>::BlockWeights::get();
+        let normal = limits.get(DispatchClass::Normal);
+        let max = normal
+            .max_extrinsic
+            .expect("Normal has a per-extrinsic maximum");
+        for (name, call, check) in [
+            ("BABE", babe, babe_check_proof_weight()),
+            ("GRANDPA", grandpa, grandpa_check_proof_weight()),
+        ] {
+            let ext = crate::native_tx_extension(sp_runtime::generic::Era::Immortal, 0, 0);
+            let payload = crate::SignedPayload::new(call.clone(), ext.clone()).unwrap();
+            let signature = payload
+                .using_encoded(|b| quip_transaction_crypto::HybridTxSignature::sign(&sender, b));
+            let xt: UncheckedExtrinsic = sp_runtime::generic::UncheckedExtrinsic::new_signed(
+                call,
+                crate::Address::Id(who.clone()),
+                signature,
+                ext,
+            )
+            .into();
+            let info = xt.get_dispatch_info();
+            assert!(
+                info.call_weight.all_gte(check),
+                "{name}: the charge includes check_proof"
+            );
+            let total = info.total_weight().saturating_add(normal.base_extrinsic);
+            println!("{name}: report {:?} of Normal max_extrinsic {max:?}", total);
+            assert!(total.all_lte(max), "{name}: {total:?} exceeds {max:?}");
+        }
+    });
+}

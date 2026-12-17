@@ -134,7 +134,11 @@ impl<O: Offence<Identification>> ReportOffence<AccountId, Identification, O> for
     }
 }
 
-/// SDK weights plus the report-age guard and BABE's active-owner cross-check.
+/// SDK weights plus the report-age guard, BABE's active-owner cross-check,
+/// and `check_proof` at the bound: the larger of the key shapes benchmarked
+/// in `key_owner_proof_benchmarking` (GregoAI 006). The SDK's own charge
+/// covers a proof check too, and BABE's benchmark includes the active-owner
+/// scan charged above; both overlaps overcharge, never under.
 pub struct EquivocationWeights;
 fn bucket_guard_weight() -> Weight {
     Weight::from_parts(10_000_000, 10_000)
@@ -161,6 +165,20 @@ fn active_babe_owner_weight() -> Weight {
     )
     .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(3))
 }
+/// `ActiveBabeKeyOwner::check_proof` at the bound, the worse shape.
+pub fn babe_check_proof_weight() -> Weight {
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight, WeightInfo};
+    SubstrateWeight::<Runtime>::check_proof_babe_random()
+        .max(SubstrateWeight::<Runtime>::check_proof_babe_comb())
+}
+
+/// `GrandpaKeyOwner::check_proof` at the bound, the worse shape.
+pub fn grandpa_check_proof_weight() -> Weight {
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight, WeightInfo};
+    SubstrateWeight::<Runtime>::check_proof_grandpa_random()
+        .max(SubstrateWeight::<Runtime>::check_proof_grandpa_comb())
+}
+
 impl pallet_babe::WeightInfo for EquivocationWeights {
     fn plan_config_change() -> Weight {
         <() as pallet_babe::WeightInfo>::plan_config_change()
@@ -169,6 +187,7 @@ impl pallet_babe::WeightInfo for EquivocationWeights {
         <() as pallet_babe::WeightInfo>::report_equivocation(validators, nominators)
             .saturating_add(bucket_guard_weight())
             .saturating_add(active_babe_owner_weight())
+            .saturating_add(babe_check_proof_weight())
     }
 }
 impl pallet_grandpa::WeightInfo for EquivocationWeights {
@@ -178,6 +197,7 @@ impl pallet_grandpa::WeightInfo for EquivocationWeights {
     fn report_equivocation(validators: u32, nominators: u32) -> Weight {
         <() as pallet_grandpa::WeightInfo>::report_equivocation(validators, nominators)
             .saturating_add(bucket_guard_weight())
+            .saturating_add(grandpa_check_proof_weight())
     }
 }
 
