@@ -28,6 +28,10 @@
 use codec::{Decode, Encode};
 use frame_support::{dispatch::DispatchClass, traits::Get, BoundedVec};
 use quip_testnet_runtime::{
+    configs::key_owner_proof::{
+        BoundedMembershipProof, MAX_PROOF_BYTES, MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES,
+        MAX_SESSION_VALIDATORS,
+    },
     native_tx_extension, Address, Block, Header, Nonce, Runtime, RuntimeCall, RuntimeGenesisConfig,
     Signature, SignedPayload, TxExtension, UncheckedExtrinsic, ETH_TRANSACT_PAYLOAD_TOO_LARGE,
     MAX_ETH_TRANSACT_PAYLOAD, REVIVE_BLOB_BYTES, REVIVE_CALLDATA_BYTES, SLOT_DURATION, UNIT,
@@ -2659,6 +2663,68 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
         "an eth_transact shape holds {:.3} MiB, above 62 MiB -- report before committing",
         mib(eth_worst.0)
     );
+    // GregoAI 006: equivocation reports. A signed report is a signed Normal
+    // call with a free-length argument, its key-ownership proof, bounded by
+    // type (`key_owner_proof`): over `MAX_PROOF_NODES` nodes or a node over
+    // `MAX_PROOF_NODE_BYTES` fails at decode. So it is in the remark family,
+    // and a block full of the largest reports must stay under its worst. Two
+    // shapes, each as many as the builder admits: the decode maximum (over
+    // `MAX_PROOF_BYTES`, so the total-bytes guard rejects each at dispatch),
+    // and the largest within the total, which reaches `Historical`'s trie
+    // build. Both are included with a failed dispatch.
+    let mut report_worst = (0u32, String::new());
+    for (label, nodes) in [
+        ("decode maximum, over the total", MAX_PROOF_NODES),
+        (
+            "within the total, reaching Historical",
+            MAX_PROOF_BYTES / MAX_PROOF_NODE_BYTES,
+        ),
+    ] {
+        let calls: Vec<RuntimeCall> = (0..max_len as u32 / (nodes * MAX_PROOF_NODE_BYTES) + 4)
+            .map(|i| equivocation_report(i, nodes))
+            .collect();
+        let (block, results) = chain.author_fast(calls);
+        let included = block.extrinsics.len() - 1;
+        assert!(
+            included >= 2
+                && results.iter().all(|r| matches!(
+                    r,
+                    Ok(Err(sp_runtime::DispatchError::Module(e))) if e.index == 3
+                )),
+            "(d) equivocation reports, {label}: included with a failed GRANDPA dispatch: \
+             {results:?}"
+        );
+        let (ok, heap) = chain.import(&block);
+        assert!(
+            ok.is_ok(),
+            "(d) equivocation reports, {label}: the block imports: {ok:?}"
+        );
+        let net = heap.saturating_sub(empty_import);
+        println!(
+            "(d) equivocation reports, {label}: {included} x {nodes} nodes of \
+             {MAX_PROOF_NODE_BYTES} B, extrinsic {} B, encoded {:.3} MiB | VALID net {:.3} MiB",
+            block.extrinsics[1].encode().len(),
+            block.encode().len() as f64 / MIB as f64,
+            mib(net),
+        );
+        if net > report_worst.0 {
+            report_worst = (net, label.to_string());
+        }
+    }
+    println!(
+        "(d) equivocation reports worst {:.3} MiB ({}); remark family worst {:.3} MiB",
+        mib(report_worst.0),
+        report_worst.1,
+        mib(worst_net)
+    );
+    assert!(
+        report_worst.0 < worst_net,
+        "a block of equivocation reports ({}) holds {:.3} MiB, not below the remark family's \
+         {:.3} MiB",
+        report_worst.1,
+        mib(report_worst.0),
+        mib(worst_net)
+    );
     let pinned = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY;
     println!(
         "RESIDENCY (valid blocks, through finalize): worst {:.3} MiB ({worst_label}); \
@@ -2674,6 +2740,50 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
         mib(worst_net),
         pinned as f64 / MIB as f64,
     );
+}
+
+/// A signed `Grandpa::report_equivocation` whose key-ownership proof has
+/// `nodes` distinct full-size nodes. The equivocation is two conflicting
+/// prevotes signed by a key that belongs to no validator; the proof is junk,
+/// so the report is included with a failed dispatch.
+fn equivocation_report(i: u32, nodes: u32) -> RuntimeCall {
+    use sp_consensus_grandpa::{localized_payload, AuthorityPair, EquivocationProof};
+    let key = AuthorityPair::from_string("//NotAValidator", None).expect("valid seed");
+    let (set_id, round) = (0u64, 1u64);
+    let mut bytes = set_id.encode();
+    bytes.push(0); // Equivocation::Prevote
+    bytes.extend(round.encode());
+    bytes.extend(key.public().encode());
+    for t in [1u8, 2] {
+        let target = (H256::repeat_byte(t), 1u32);
+        bytes.extend(target.encode());
+        bytes.extend(
+            key.sign(&localized_payload(
+                round,
+                set_id,
+                &(0u8, target.0, target.1),
+            ))
+            .encode(),
+        );
+    }
+    let trie_nodes: Vec<BoundedVec<u8, _>> = (0..nodes)
+        .map(|n| {
+            let mut node = (i, n).encode();
+            node.resize(MAX_PROOF_NODE_BYTES as usize, 0xab);
+            node.try_into().expect("a full-size node")
+        })
+        .collect();
+    pallet_grandpa::Call::<Runtime>::report_equivocation {
+        equivocation_proof: Box::new(
+            EquivocationProof::decode(&mut &bytes[..]).expect("an equivocation"),
+        ),
+        key_owner_proof: BoundedMembershipProof {
+            session: 0,
+            trie_nodes: trie_nodes.try_into().expect("within the node count"),
+            validator_count: MAX_SESSION_VALIDATORS,
+        },
+    }
+    .into()
 }
 
 // ---------------------------------------------------------------------------
