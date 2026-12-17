@@ -853,18 +853,23 @@ parameter_types! {
     /// report carries at most 383 × 1,511 B of nodes (about 584 KB signed);
     /// one over [`key_owner_proof::MAX_PROOF_BYTES`] (205,716 B) in total is
     /// rejected by the proof systems' total-bytes guard before `Historical`
-    /// builds a trie from its nodes. A signed report is a free-length signed
-    /// Normal call, so it is in the remark family: census d measures a block
-    /// of six decode-max reports (all that `BlockLength` admits) at 33.52 MiB
-    /// of importer heap, and one of 17 reports just within the total, which
-    /// reach `Historical`, at 29.04 MiB, under the family's 61.97 MiB; signed
-    /// Normal calls with
-    /// a free-length argument (`set_keys`'s proof, signed election pages) are
-    /// the remark family. So the pinned sum is an upper bound on the importer
-    /// heap for those classes -- VM runs (Σ and the fixed run), the largest
-    /// non-VM dispatch, and the residency of every block the builder admits,
-    /// Normal, Operational and `eth_transact` -- under the structural-gate
-    /// precondition below. It has no revive term: pallet-revive contract
+    /// builds a trie from its nodes. A signed GRANDPA report is a free-length
+    /// signed Normal call, so it is in the remark family: census d measures a
+    /// block of six decode-max reports (all that `BlockLength` admits) at
+    /// 33.52 MiB of importer heap, and one of 17 reports just within the
+    /// total, which reach `Historical`, at 29.31 MiB, under the family's
+    /// 61.97 MiB. A BABE report is not covered by that bound: its two headers
+    /// each carry an unbounded `Vec<DigestItem>`, which expands on decode up
+    /// to the 16 MiB call-decode limit (QUI-2790); signed Normal calls with a
+    /// free-length argument (`set_keys`'s proof, signed election pages) are
+    /// the remark family, by encoded length. So the pinned sum is an upper
+    /// bound on the importer heap for those classes -- VM runs (Σ and the
+    /// fixed run), the largest non-VM dispatch, and the residency of every
+    /// block the builder admits, Normal, Operational and `eth_transact` --
+    /// under the structural-gate precondition below, **except** for arguments
+    /// that expand on decode (BABE report headers' digests, nested calls such
+    /// as `utility::batch`'s): for those it is not an upper bound until
+    /// QUI-2790. It has no revive term: pallet-revive contract
     /// execution is closed by origin instead (QUI-2549, see
     /// [`VM_BLOCK_RESIDENCY`]).
     ///
