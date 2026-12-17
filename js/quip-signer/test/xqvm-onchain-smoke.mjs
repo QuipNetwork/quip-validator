@@ -1,5 +1,5 @@
 // @ts-nocheck
-// On-chain smoke test for the pallet-xqvm / XQuad 0.4.0 integration.
+// On-chain smoke test for the pallet-xqvm / locked XQuad integration.
 //
 // Replays XQuad conformance vectors through the running node and asserts the
 // chain reproduces the toolchain's normative expectations exactly: the same
@@ -11,17 +11,18 @@
 //   make wasm-signer && npm run build --prefix js/quip-signer
 //   cargo build -p quip-network-node
 //   target/debug/quip-network-node --dev
-//   vectors assembled with `xquad asm` into VECTORS_DIR
+//   vectors assembled with the locked xqasm library into VECTORS_DIR
 //
 // `scripts/test-xqvm-onchain.sh` does all of this, including the node.
 // To run this file on its own against a node that is already up:
-//   QUIP_WS_URL=ws://127.0.0.1:9944 VECTORS_DIR=... node <this file>
+//   QUIP_WS_URL=ws://127.0.0.1:9944 VECTORS_DIR=... XQVM_REFERENCE_BINARY=... node <this file>
 
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { GenericExtrinsicSignatureV4 } from '@polkadot/types';
 import { u8aToHex } from '@polkadot/util';
 import { addressEq, blake2AsHex } from '@polkadot/util-crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -42,6 +43,8 @@ const ALICE = {
 
 let failures = 0;
 let checks = 0;
+let replayedVectors = 0;
+const unsupportedCalldataVectors = [];
 
 function check (condition, message) {
   checks += 1;
@@ -191,6 +194,15 @@ try {
     const bytecode = readFileSync(join(VECTORS_DIR, `${name}.xqb`));
     const expected = JSON.parse(readFileSync(join(VECTORS_DIR, `${name}.expected.json`), 'utf8'));
     const inputs = JSON.parse(readFileSync(join(VECTORS_DIR, `${name}.inputs.json`), 'utf8'));
+    // XQVM's host API can represent RegVal::Unset calldata, but this pallet's
+    // Vec<i64> call cannot. Report that coverage boundary explicitly instead
+    // of letting polkadot-js coerce null to integer zero.
+    if (inputs.calldata.some((value) => value === null)) {
+      unsupportedCalldataVectors.push(name);
+      console.log('    OUT OF DOMAIN: unset calldata slots cannot be encoded by the pallet');
+      continue;
+    }
+    replayedVectors += 1;
     const hash = blake2AsHex(bytecode, 256);
 
     // ---- store_program
@@ -236,12 +248,32 @@ try {
 
     // ---- execute
     const stepLimit = BigInt(expected.steps) + 100n;
+    const outputSlots = inputs.output_slots ?? 16;
+    // The chain's fixed memory budget is smaller than some upstream vectors'
+    // declared budget. Ask the same pinned VM to classify that exact run;
+    // never assume that a large declared budget requires a memory rejection.
+    const referenceOutcome = execFileSync(process.env.XQVM_REFERENCE_BINARY, [
+      'check-memory', join(VECTORS_DIR, `${name}.xqb`),
+      join(VECTORS_DIR, `${name}.inputs.json`), String(maxVmMemory), String(stepLimit)
+    ], { encoding: 'utf8' }).trim();
+    if (!['ok', 'memory-limit'].includes(referenceOutcome)) {
+      throw new Error(`unexpected native reference outcome: ${referenceOutcome}`);
+    }
     const executed = await submit(
       api,
-      api.tx.xqvm.execute(hash, inputs.calldata, inputs.output_slots, stepLimit),
+      api.tx.xqvm.execute(hash, inputs.calldata, outputSlots, stepLimit),
       alice,
       signer
     );
+
+    if (referenceOutcome === 'memory-limit') {
+      check(
+        !executed.ok &&
+          describeFailure(api, executed.failed.event ?? executed.failed) === 'xqvm.VmMemoryLimitExceeded',
+        'memory rejection matches the pinned native VM at the chain allocation limit'
+      );
+      continue;
+    }
 
     if (!executed.ok) {
       check(false, `execute failed: ${describeFailure(api, executed.failed.event ?? executed.failed)}`);
@@ -258,15 +290,23 @@ try {
     const outputs = event.data[3].toJSON().map((v) => Number(v));
     const stepsUsed = event.data[2].toBigInt();
 
+    // Vectors omit trailing unset slots and use null for holes. The pallet's
+    // i64 event retains every slot and maps unset values to zero.
+    if (expected.outputs.length > outputSlots) throw new Error('vector outputs exceed its slots');
+    const expectedOutputs = Array.from({ length: outputSlots }, (_, i) => expected.outputs[i] ?? 0);
     check(
-      JSON.stringify(outputs) === JSON.stringify(expected.outputs),
-      `outputs ${JSON.stringify(outputs)} match the vector`
+      JSON.stringify(outputs) === JSON.stringify(expectedOutputs),
+      `outputs ${JSON.stringify(outputs)} match the vector in the pallet event format`
     );
     check(
       stepsUsed === BigInt(expected.steps),
       `steps_used ${stepsUsed} matches the vector's ${expected.steps}`
     );
   }
+
+  check(replayedVectors > 0, 'at least one conformance vector was replayed');
+  console.log(`== replayed ${replayedVectors}/${names.length} vectors; ${unsupportedCalldataVectors.length} outside the integer calldata API ==`);
+  for (const name of unsupportedCalldataVectors) console.log(`    unsupported calldata: ${name}`);
 
   // -------------------------------------------------- negative controls ----
   console.log('== negative controls ==');

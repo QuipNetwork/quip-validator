@@ -14,7 +14,7 @@ its stored exposure for the offence era; the zero exposure carried by
 `DefaultExposureOf` in a membership proof is an identification compatibility
 value, not the amount at risk.
 
-`ReportLongevity = 403200` is transaction-pool validity/revalidation in blocks.
+`ReportLongevity = 432000` is transaction-pool validity/revalidation in blocks.
 It does not guarantee that a proof remains actionable for that period. Historical
 roots, bonded-era retention, and the report acceptance policy determine that.
 
@@ -41,6 +41,25 @@ Dispatch of a late report fails with the SDK consensus pallet's generic
 `DuplicateOffenceReport` error, which also covers reporter rejection; it does not
 prove an earlier report exists. No slash state is written on rejection.
 
+## Current-session key ownership
+
+BABE reports for the current session must bind the signing key to its active
+validator. `ActiveBabeKeyOwner` checks the key's position in BABE's authority list
+against the corresponding session validator after verifying the membership
+proof. Changing `NextKeys` cannot redirect that report to the new key holder.
+A replacement key that is not yet active is also rejected. The check runs during
+unsigned-pool validation and dispatch; past-session proofs still use the stored
+historical root unchanged.
+
+The analogous GRANDPA current-session exposure remains open and is explicitly
+accepted for this launch: GRANDPA still uses `Historical` without this wrapper.
+If an active GRANDPA key is released and registered by another validator before
+rotation, a current-session proof can identify the new holder and queue the slash
+against that holder. The test
+`accepted_grandpa_current_session_key_reassignment_remains_unwrapped` records this
+scope limit. The BABE fix does not close QUIP-05/20's historical-key limitations
+or extend the report-age window described above.
+
 ## Council discretionary slash
 
 `SlashPolicy::discretionary_slash(stash, era, fraction)` checks active-era
@@ -59,7 +78,10 @@ runtime code upgrade.
 
 The per-dispatch limit (`MaxDiscretionarySlashPerMotion`) defaults to 1% and can be set within 0.1%–5%. The
 cumulative limit defaults to 4% and can be set within 1%–10%; it must be at least
-the per-dispatch limit. The window defaults to 28 eras and may be increased to 84.
+the per-dispatch limit. The window defaults to 30 eras and may be increased to 84.
+The default follows `BondingDuration`: the pallet requires `window >= BondingDuration`.
+This is a storage default, so the change from 28 to 30 adds no genesis write and
+does not rewrite an explicitly stored window; runtime 120 uses fresh genesis.
 History is retained for 84 eras even when the selected window is shorter.
 Each stash has a bounded vector with at most one entry per era. Entries outside
 the configured window stop counting toward the budget; entries older than 84
@@ -155,11 +177,28 @@ and emergency-use requirements are governance policy.
    `force_unstake` is separate: it removes staking state immediately, not a
    monetary penalty, and can affect a pending slash's ability to collect funds.
 
-BABE's `DisabledValidators = ()` remains unchanged (QUI-2068). Do not rely on W3
-for immediate BABE authoring exclusion. The offence penalty is the deferred
-slash; removal from admission affects subsequent elections.
+BABE uses the session's disabled-validator set. When offence handling disables
+an author, BABE rejects that author's later blocks for the rest of the session;
+its assigned slots remain empty. The session's bounded disabling policy still
+applies (a two-validator set has no disabling budget), so inspect
+`Session::DisabledValidators` rather than assuming every report disables its
+offender. Removal from admission affects subsequent elections.
 
 ## Launch operations
+
+Before exporting either new network, provision `MAINNET_LAUNCH_AT` or
+`TESTNET_RELAUNCH_LAUNCH_AT` in the runtime source with its intended launch
+instant in Unix seconds. Both constants remain unset until the owner supplies
+them, and the corresponding presets refuse export with a named reason. This
+does not add a runnable mainnet or relaunch chain alias.
+
+The instant must match the intended launch: an earlier value backfills the
+emission pots and overpays era one by the elapsed span; a later value prevents
+authoring until that time. The timestamp inherent enforces
+`now_ms / 1000 >= start_at` before staking anchors its first era. A launch slip
+requires rebuilding the Wasm, regenerating the raw spec, and updating its hash
+pin. The epoch is not a node CLI input. Dev, local, local3, rehearsal and the
+existing live-testnet preset retain `start_at = None`.
 
 A payout bot is required from launch (QUI-2065). Staking rewards are entitlements
 until claimed, not immediate issuance. Claims expire after `HistoryDepth = 84`
@@ -178,12 +217,85 @@ own pallet; they are not moved into this ledger.
 
 ## Release checks
 
-Use the in-place migration to initialize Offences' on-chain storage version to
-1. It is idempotent and preserves existing reports. Existing pallet/call indices
-and signing versions remain unchanged in this work.
+Runtime 120 starts from fresh genesis. The genesis builder initializes
+Offences' on-chain storage version to 1; the genesis tests also check the other
+pallet versions and staking limits. Legacy upgrade migrations are removed for
+this reset. Future in-place upgrades add migrations normally. Existing
+pallet/call indices and signing versions remain unchanged by this reset.
 
 Regenerate the new pallet's conservative initial weights and the admission
-filter overhead on the serialized reference runner before release. Run the
+filter overhead on the serialized reference runner before release. Include the
+handwritten `EquivocationWeights` delta for `ActiveBabeKeyOwner` explicitly:
+`weights-staleness-check` cannot detect it, and the registered allowance is not
+a measurement. Measure the extra current-session authority/validator reads and
+comparison in both unsigned-pool validation and dispatch. Run the
 runtime API evidence tests, deferred application/burn test, boundary regression,
 council bypass tests, pallet budget tests, benchmark preflight, no_std build,
 try-runtime checks, clippy, and workspace tests against the final design.
+
+### Fully slashed validators and the election minimum (QUIP-10)
+
+Only approved validators with staking intent, session keys and positive vote
+weight count as election targets. A fully slashed validator is excluded from
+both the target count and self-votes. The solver and fallback therefore agree.
+If this leaves fewer winners than `MinimumValidatorCount`, staking keeps the
+current era and emits `StakingElectionFailed`: the minimum is a safety floor.
+Rebond the validator, or remove it from admission and admit a funded replacement.
+This fix does not promise uninterrupted era progression at the minimum count.
+
+### Stake changes between election snapshots (QUIP-03)
+
+Voters use the round's saved target page. Chilling an intent between target and
+voter collection does not silently remove its self-vote. If a saved target loses
+all voting weight in that interval, `System::PostInherents` restarts the round
+before the next `on_poll`; the replacement page excludes zero-weight targets.
+The bounded checks and round cleanup register mandatory weight explicitly.
+Their conservative allowance must be measured on the reference runner.
+
+The `InvalidateAdmissionRound` success assertion follows the SDK control flow:
+the Root `ForceRotateRound` operation succeeds and leaves the phase `Off`, so
+`start()` succeeds; `ForceNone` skips the restart.
+
+### Accepted key-purge limitation (QUIP-04)
+
+QUIP-04 remains an Accepted Low. A validator may purge its session keys after
+its election snapshot, and the saved solution can still export that winner.
+There is no new purge-key call filter or export-time key check.
+
+Reports against a validator for offences in the session in which it purged its
+own keys fail until that session ends: `Historical` rebuilds the current-session
+trie from `NextKeys`, which `purge_keys` deletes. A late resubmission using a proof
+built before the purge succeeds after the session ends, but the stock client
+builds proofs at detection time and does not resubmit. Late reports for later
+sessions in the era may also fail while the copied historical root persists.
+No funds move to an attacker; the slashing and disabling are avoided unless
+someone resubmits. The accepted regression deliberately preserves this behavior.
+
+
+### Genesis election accounting
+
+The production session genesis builder runs staking's initial election through
+`AdmissionElection`. Its provider and SDK solver register block weight even
+though this work creates genesis off chain. The genesis adapter removes that
+weight key after success or error, so genesis has a defined zero weight
+independent of the candidate set or solver path. Block elections retain their
+charges. The storage gate requires the exact legacy charge to disappear and
+compares every other genesis key unchanged; it never recaptures the fixture.
+The vendored live-testnet raw spec is not regenerated by this correction.
+
+`Executive::initialize_block` enters `System::initialize`, which removes the
+previous block-weight key. The three-seed block-one import control proves this
+makes genesis weight inert: absent, exact legacy and arbitrary larger seed
+weights produce the same imported state root and subsequent election charges.
+This proves inertness during block execution, not that the genesis cleanup is
+needed. The evidence for key absence is the storage gate's `!contains_key`
+assertion and
+`production_genesis_election_has_zero_weight_but_block_elections_charge`, which
+checks empty and funded production genesis plus success and error paths. The
+genesis fixture specifically requires key absence, rather than encoded zero
+bytes, because those are different storage states.
+
+The audit admission read bounds and the zero-weight snapshot guard are
+conservative, unmeasured allowances. Measure the 64-candidate provider reads,
+target-page check and restart cleanup on the reference runner before release;
+these handwritten weights are not covered by the automatic staleness warning.

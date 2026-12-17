@@ -105,14 +105,10 @@ pub mod pallet {
 
         /// Maximum static loop nesting depth of a stored program.
         ///
-        /// The verifier walks every loop region's blocks once per enclosing
-        /// loop, so its work is the block count times the nesting depth, and
-        /// nested loops are cheap to write: one `RANGE` and one `NEXT` per
-        /// level. Without this cap a program under `MaxProgramBlocks` could
-        /// still make verification quadratic in its length. Measured
-        /// natively, 2,048 nested `RANGE`/`NEXT` pairs take 255 ms to
-        /// verify and 16,384 take 20 s -- and that cost is paid before the
-        /// verifier gets round to rejecting them.
+        /// Retains the admission policy for structured nesting. The pinned
+        /// verifier checks exact heights in one traversal, without separate
+        /// loop-body walks. Register-heavy cyclic joins still require
+        /// reference-machine cost calibration (QUI-2353).
         #[pallet::constant]
         type MaxLoopDepth: Get<u32>;
 
@@ -329,6 +325,10 @@ pub mod pallet {
         /// Appended rather than placed beside the other sample faults so
         /// that the indices of the existing variants do not move.
         VmSampleOutOfDomain,
+        /// The verifier exhausted a derived analysis work bound.
+        /// Indicates an analysis defect, not a normal bytecode fault.
+        /// Appended to preserve every existing pallet error index.
+        VerifierAnalysisBudgetExceeded,
     }
 
     /// Map a static-verification failure onto a dispatch error.
@@ -339,6 +339,7 @@ pub mod pallet {
     fn map_verifier_error<T: Config>(e: &xqvm::VerifierError) -> Error<T> {
         use xqvm::VerifierError as V;
         match e {
+            V::AnalysisBudgetExceeded => Error::<T>::VerifierAnalysisBudgetExceeded,
             V::TruncatedInstruction { .. } | V::BadOpcode { .. } => {
                 Error::<T>::VerifierBadInstruction
             }
@@ -350,6 +351,47 @@ pub mod pallet {
             | V::StackOverflowRisk { .. }
             | V::LoopStackImbalance { .. }
             | V::StackDepthMismatch { .. } => Error::<T>::VerifierStackFault,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn analysis_budget_failure_has_a_distinct_dispatch_error() {
+        assert!(matches!(
+            map_verifier_error::<crate::mock::Test>(&xqvm::VerifierError::AnalysisBudgetExceeded),
+            Error::<crate::mock::Test>::VerifierAnalysisBudgetExceeded
+        ));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn first_witness_stack_diagnostics_preserve_the_dispatch_error() {
+        use xqvm::VerifierError as V;
+
+        // The upstream FIFO policy can change which stack fault is reported.
+        // Offsets and depths remain upstream details; the dispatch ABI groups
+        // all four variants under the existing VerifierStackFault index.
+        for error in [
+            V::StackUnderflow { offset: 0 },
+            V::StackOverflowRisk {
+                offset: 1,
+                depth: 8193,
+            },
+            V::LoopStackImbalance {
+                opener: 2,
+                entry: 1,
+                exit: 0,
+            },
+            V::StackDepthMismatch {
+                target_offset: 3,
+                depth_a: 1,
+                depth_b: 0,
+            },
+        ] {
+            assert!(matches!(
+                map_verifier_error::<crate::mock::Test>(&error),
+                Error::<crate::mock::Test>::VerifierStackFault
+            ));
         }
     }
 
@@ -489,13 +531,18 @@ pub mod pallet {
         /// every account that runs it. It is also what lets `execute` skip
         /// re-verification later (QUI-1057).
         ///
-        /// The cost has two dimensions. Decoding is linear in the byte
-        /// length, which the call arguments give. Verification is linear in
-        /// the basic-block count (at a bounded nesting depth, which the
-        /// per-block price assumes at its maximum), and the count is only
-        /// known after decoding, so it is pre-charged at `MaxProgramBlocks`
-        /// and refunded to the actual count -- the shape `execute` uses for
-        /// its size.
+        /// Decoding is linear in byte length. After graph indexing, exact
+        /// stack heights require at most N block transfers and E edge checks.
+        /// Sparse register analysis permits 1024*N constant-work events and
+        /// 1024*E coordinate updates; must-init permits 256*N and 256*E.
+        /// Incoming meets are cached and block writes are summarised once.
+        /// These operation bounds do not replace reference-machine timing.
+        ///
+        /// The existing byte/block weight model pre-charges at
+        /// `MaxProgramBlocks` and refunds to the measured block count.
+        /// QUI-2353 must calibrate it against the bounded verifier on the
+        /// reference machine, especially register-heavy cyclic joins,
+        /// before this integration can restore program admission.
         ///
         /// The program is stored keyed by its Blake2-256 hash for
         /// deduplication.

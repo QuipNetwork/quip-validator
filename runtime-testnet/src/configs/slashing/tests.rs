@@ -1,10 +1,7 @@
 use super::*;
 use crate::{Babe, Header, RuntimeCall, RuntimeOrigin, UncheckedExtrinsic};
 use codec::{Decode, Encode};
-use frame_support::{
-    assert_ok,
-    traits::{KeyOwnerProofSystem, OnRuntimeUpgrade},
-};
+use frame_support::{assert_ok, traits::KeyOwnerProofSystem};
 use sp_consensus_babe::{
     digests::{CompatibleDigestItem, PreDigest, SecondaryPlainPreDigest},
     AuthorityPair, EquivocationProof, Slot,
@@ -146,26 +143,6 @@ fn runtime_api_rejects_malformed_membership_proof() {
     });
 }
 
-#[test]
-fn offences_upgrade_initializes_version_once_without_clearing_reports() {
-    ext().execute_with(|| {
-        let id = H256::repeat_byte(7);
-        let report = sp_staking::offence::OffenceDetails {
-            offender: (crate::AccountId::new([7; 32]), Default::default()),
-            reporters: vec![],
-        };
-        pallet_offences::Reports::<Runtime>::insert(id, report.clone());
-        StorageVersion::new(0).put::<Offences>();
-        InitializeOffences::on_runtime_upgrade();
-        assert_eq!(pallet_offences::Reports::<Runtime>::get(id), Some(report));
-        assert_eq!(StorageVersion::get::<Offences>(), StorageVersion::new(1));
-        assert_eq!(
-            InitializeOffences::on_runtime_upgrade(),
-            <Runtime as frame_system::Config>::DbWeight::get().reads(1)
-        );
-    });
-}
-
 fn grandpa_evidence() -> sp_consensus_grandpa::EquivocationProof<H256, u32> {
     use sp_consensus_grandpa::{AuthorityPair, Equivocation, EquivocationProof};
     let pair = AuthorityPair::from_string("//Alice", None).unwrap();
@@ -258,6 +235,7 @@ fn next_session() {
     for offset in 1..=3 {
         System::set_block_number(block + offset);
         let mut meter = WeightMeter::with_limit(super::super::RuntimeBlockWeights::get().max_block);
+        <<Runtime as frame_system::Config>::PostInherents as frame_support::traits::PostInherents>::post_inherents();
         <crate::MultiBlockElection as Hooks<BlockNumber>>::on_poll(block + offset, &mut meter);
     }
 }
@@ -311,7 +289,7 @@ fn deferred_consensus_slash_is_applied_at_scheduled_era_and_burns_issuance() {
 }
 
 #[test]
-fn oldest_bonded_report_is_rejected_before_any_slash_accounting() {
+fn processed_slash_bucket_report_is_rejected_before_any_slash_accounting() {
     use frame_support::assert_noop;
     let (pool, state) = sp_core::offchain::testing::TestTransactionPoolExt::new();
     let mut ext = ext();
@@ -351,7 +329,7 @@ fn oldest_bonded_report_is_rejected_before_any_slash_accounting() {
                 .first()
                 .unwrap()
                 .0,
-            1
+            29u32.saturating_sub(BondingDuration::get())
         );
         assert!(!has_pending_slash_bucket(babe_owner.session));
         let result: Option<()> = api(
@@ -660,6 +638,7 @@ fn council_wrapper_defaults_schedule_and_root_path_can_cancel_then_force_unstake
             pallet_slash_policy::BudgetWindow::<Runtime>::get(),
             BondingDuration::get()
         );
+        assert_eq!(pallet_slash_policy::BudgetWindow::<Runtime>::get(), 30);
         let minority: RuntimeOrigin = pallet_collective::RawOrigin::<
             crate::AccountId,
             pallet_collective::Instance1,
@@ -832,6 +811,1314 @@ fn root_upgrade_and_heap_paths_remain_allowed() {
         ));
         crate::System::assert_last_event(
             pallet_validator_admission::Event::RootDispatched { result: Ok(()) }.into(),
+        );
+    });
+}
+
+// Ported from the QUIP-22 audit handover; exercises the real BABE hooks.
+// Append this test to quip-validator/runtime/src/configs/slashing/tests.rs.
+// It reuses that module's pinned runtime genesis and genuine BABE equivocation helpers.
+fn vv_rehearsal_ext() -> sp_io::TestExternalities {
+    use crate::{RuntimeGenesisConfig, System};
+    use sp_runtime::BuildStorage;
+
+    fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
+        match (target, patch) {
+            (serde_json::Value::Object(t), serde_json::Value::Object(p)) => {
+                for (k, v) in p {
+                    merge(t.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+            (t, p) => *t = p,
+        }
+    }
+    let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+    merge(
+        &mut config,
+        crate::genesis_config_presets::rehearsal_config_genesis(),
+    );
+    let config: RuntimeGenesisConfig = serde_json::from_value(config).unwrap();
+    let mut ext = sp_io::TestExternalities::new(config.build_storage().unwrap());
+    ext.execute_with(|| {
+        System::set_block_number(1);
+        for _ in 0..12 {
+            next_session();
+            if pallet_staking::ActiveEra::<Runtime>::get().is_some_and(|e| e.index >= 1) {
+                break;
+            }
+        }
+        assert_eq!(
+            pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+            1
+        );
+    });
+    ext
+}
+
+fn vv_assigned_secondary_slot(authority_index: u32, after: Slot) -> Slot {
+    let authorities = pallet_babe::Authorities::<Runtime>::get();
+    let randomness = pallet_babe::Randomness::<Runtime>::get();
+    (1..=super::super::EpochDuration::get())
+        .map(|delta| after + Slot::from(delta))
+        .find(|slot| {
+            let hash = (randomness, *slot).using_encoded(sp_core::hashing::blake2_256);
+            let assigned =
+                sp_core::U256::from_big_endian(&hash) % sp_core::U256::from(authorities.len());
+            assigned == sp_core::U256::from(authority_index)
+        })
+        .expect("offender has a later secondary slot in this epoch")
+}
+
+#[test]
+fn vv_poc_offence_disable_bypass() {
+    use crate::{Session, System};
+    use frame_support::traits::Hooks;
+
+    let (pool, state) = sp_core::offchain::testing::TestTransactionPoolExt::new();
+    let mut ext = vv_rehearsal_ext();
+    ext.register_extension(sp_core::offchain::TransactionPoolExt::new(pool));
+    ext.execute_with(|| {
+        assert!(
+            Session::validators().len() >= 4,
+            "disable limit needs four validators"
+        );
+        let evidence = babe_evidence();
+        let offender_index = pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .position(|(key, _)| *key == evidence.offender)
+            .unwrap() as u32;
+        let later_slot = vv_assigned_secondary_slot(offender_index, evidence.slot);
+        let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (evidence.slot, evidence.offender.clone()),
+        );
+        let submitted: Option<()> = api(
+            "BabeApi_submit_report_equivocation_unsigned_extrinsic",
+            (evidence, proof.expect("ownership proof")),
+        );
+        assert_eq!(submitted, Some(()));
+        let transactions = &state.read().transactions;
+        assert_eq!(transactions.len(), 1);
+        let extrinsic = UncheckedExtrinsic::decode(&mut &transactions[0][..]).unwrap();
+        assert_ok!(extrinsic.0.function.dispatch(RuntimeOrigin::none()));
+        assert!(Session::disabled_validators().contains(&offender_index));
+
+        // Initialize a later block through the real System and BABE hooks with
+        // the offender's BABE pre-digest. The session helper skips the prior
+        // BABE finalizer, so clear its temporary state first.
+        pallet_babe::Initialized::<Runtime>::kill();
+        let next_block = System::block_number() + 1;
+        let digest = Digest {
+            logs: vec![DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(
+                SecondaryPlainPreDigest {
+                    authority_index: offender_index,
+                    slot: later_slot,
+                },
+            ))],
+        };
+        System::initialize(&next_block, &H256::zero(), &digest);
+        <Babe as Hooks<crate::BlockNumber>>::on_initialize(next_block);
+        assert!(pallet_babe::Initialized::<Runtime>::get().is_some());
+        let finalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            <Babe as Hooks<crate::BlockNumber>>::on_finalize(next_block);
+        }));
+        if finalized.is_ok() {
+            println!("VV-BUG-REPRODUCED: disabled offender authored a later BABE block");
+            panic!("BABE accepted a disabled author");
+        }
+    });
+}
+
+// Adversarial boundary: the two-validator local preset has a zero disable
+// budget, so a reported validator must remain an eligible BABE author.
+#[test]
+fn vv_control_offence_disable_limit() {
+    use crate::{Session, System};
+    use frame_support::traits::Hooks;
+
+    let (pool, state) = sp_core::offchain::testing::TestTransactionPoolExt::new();
+    let mut ext = ext();
+    ext.register_extension(sp_core::offchain::TransactionPoolExt::new(pool));
+    ext.execute_with(|| {
+        assert_eq!(Session::validators().len(), 2);
+        let evidence = babe_evidence();
+        let offender_index = pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .position(|(key, _)| *key == evidence.offender)
+            .unwrap() as u32;
+        let later_slot = vv_assigned_secondary_slot(offender_index, evidence.slot);
+        let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (evidence.slot, evidence.offender.clone()),
+        );
+        let submitted: Option<()> = api(
+            "BabeApi_submit_report_equivocation_unsigned_extrinsic",
+            (evidence, proof.expect("ownership proof")),
+        );
+        assert_eq!(submitted, Some(()));
+        let transactions = &state.read().transactions;
+        assert_eq!(transactions.len(), 1);
+        let extrinsic = UncheckedExtrinsic::decode(&mut &transactions[0][..]).unwrap();
+        assert_ok!(extrinsic.0.function.dispatch(RuntimeOrigin::none()));
+        assert!(Session::disabled_validators().is_empty());
+
+        pallet_babe::Initialized::<Runtime>::kill();
+        let next_block = System::block_number() + 1;
+        let digest = Digest {
+            logs: vec![DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(
+                SecondaryPlainPreDigest {
+                    authority_index: offender_index,
+                    slot: later_slot,
+                },
+            ))],
+        };
+        System::initialize(&next_block, &H256::zero(), &digest);
+        <Babe as Hooks<crate::BlockNumber>>::on_initialize(next_block);
+        assert!(pallet_babe::Initialized::<Runtime>::get().is_some());
+        let finalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            <Babe as Hooks<crate::BlockNumber>>::on_finalize(next_block);
+        }));
+        assert!(
+            finalized.is_ok(),
+            "a validator never disabled by Session must still author"
+        );
+    });
+}
+
+// Ported from the QUIP-21 audit handover.
+#[test]
+fn vv_poc_parent_session_proof_rejects_boundary_equivocation() {
+    let (pool, state) = sp_core::offchain::testing::TestTransactionPoolExt::new();
+    let mut ext = ext();
+    ext.register_extension(sp_core::offchain::TransactionPoolExt::new(pool));
+    ext.execute_with(|| {
+        let pair = AuthorityPair::from_string("//Alice", None).unwrap();
+        let old_session = pallet_session::CurrentIndex::<Runtime>::get();
+        let next_epoch_slot = pallet_babe::GenesisSlot::<Runtime>::get()
+            + Slot::from(
+                (pallet_babe::EpochIndex::<Runtime>::get() + 1)
+                    * super::super::EpochDuration::get(),
+            );
+        let parent_proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (next_epoch_slot, pair.public()),
+        );
+        let parent_proof = parent_proof.map(|proof| {
+            let decoded: sp_session::MembershipProof = proof.decode().unwrap();
+            assert_eq!(decoded.session, old_session);
+            sp_consensus_babe::OpaqueKeyOwnershipProof::new(decoded.encode())
+        });
+        let used_parent = parent_proof.is_some();
+
+        next_session();
+        assert_eq!(pallet_session::CurrentIndex::<Runtime>::get(), old_session + 1);
+        let make_header = |root: u8| {
+            let pre_digest = PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
+                authority_index: pallet_babe::Authorities::<Runtime>::get()
+                    .iter()
+                    .position(|(key, _)| *key == pair.public())
+                    .unwrap() as u32,
+                slot: next_epoch_slot,
+            });
+            let mut header = Header::new(
+                1,
+                H256::repeat_byte(root),
+                H256::zero(),
+                H256::zero(),
+                Digest {
+                    logs: vec![DigestItem::babe_pre_digest(pre_digest)],
+                },
+            );
+            let signature = pair.sign(header.hash().as_ref());
+            header.digest_mut().push(DigestItem::babe_seal(signature));
+            header
+        };
+        let evidence = EquivocationProof {
+            slot: next_epoch_slot,
+            offender: pair.public(),
+            first_header: make_header(1),
+            second_header: make_header(2),
+        };
+        assert!(sp_consensus_babe::check_equivocation_proof(evidence.clone()));
+        let selected_proof = parent_proof.or_else(|| {
+            api::<Option<sp_consensus_babe::OpaqueKeyOwnershipProof>>(
+                "BabeApi_generate_key_ownership_proof",
+                (evidence.slot, evidence.offender.clone()),
+            )
+        }).expect("continuing authority is provable");
+        let submitted: Option<()> = api(
+            "BabeApi_submit_report_equivocation_unsigned_extrinsic",
+            (evidence, selected_proof),
+        );
+        assert_eq!(submitted, Some(()));
+        let transactions = &state.read().transactions;
+        assert_eq!(transactions.len(), 1);
+        let extrinsic = UncheckedExtrinsic::decode(&mut &transactions[0][..]).unwrap();
+        let _dispatch = extrinsic.0.function.dispatch(RuntimeOrigin::none());
+        let reports = pallet_offences::Reports::<Runtime>::iter().count();
+        if reports == 0 {
+            println!(
+                "VV-BUG-REPRODUCED: boundary slot old_session={} current={} used_parent={} reports=0",
+                old_session,
+                pallet_session::CurrentIndex::<Runtime>::get(),
+                used_parent
+            );
+        }
+        assert_eq!(reports, 1, "stock client selection must report boundary equivocation");
+    });
+}
+
+#[test]
+fn babe_key_ownership_proof_excludes_next_epoch_slots() {
+    ext().execute_with(|| {
+        let authority = AuthorityPair::from_string("//Alice", None)
+            .unwrap()
+            .public();
+        let boundary =
+            Babe::current_epoch_start().saturating_add(super::super::EpochDuration::get());
+        let last_current: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (boundary - Slot::from(1), authority.clone()),
+        );
+        assert!(last_current.is_some());
+        for slot in [boundary, boundary + Slot::from(1), Slot::from(u64::MAX)] {
+            let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+                "BabeApi_generate_key_ownership_proof",
+                (slot, authority.clone()),
+            );
+            assert!(
+                proof.is_none(),
+                "future epoch slot must retry against newer state"
+            );
+        }
+    });
+}
+
+// Ported from the QUIP-09/part-a audit handover.
+#[test]
+fn vv_poc_post_snapshot_unbond_outlives_deferred_slash() {
+    use frame_support::traits::KeyOwnerProofSystem;
+
+    ext().execute_with(|| {
+        let current_evidence = babe_evidence();
+        let current_owner = crate::Historical::prove((
+            sp_consensus_babe::KEY_TYPE,
+            current_evidence.offender.clone(),
+        ))
+        .unwrap();
+        let (stash, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, current_evidence.offender),
+            current_owner,
+        )
+        .unwrap();
+        assert_ok!(Staking::bond_extra(
+            RuntimeOrigin::signed(stash.clone()),
+            1_000 * crate::UNIT,
+        ));
+        // Staking announces era 2 while era 1 remains active. The next-era
+        // election has already taken its voter snapshot at this point.
+        for _ in 0..8 {
+            if pallet_staking::CurrentEra::<Runtime>::get() == Some(2)
+                && pallet_staking::ActiveEra::<Runtime>::get().unwrap().index == 1
+            {
+                break;
+            }
+            next_session();
+        }
+        assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), Some(2));
+        assert_eq!(
+            pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+            1
+        );
+
+        let before = pallet_staking::Ledger::<Runtime>::get(&stash).unwrap();
+        assert_eq!(before.active, 3_000 * crate::UNIT);
+        assert_ok!(Staking::unbond(
+            RuntimeOrigin::signed(stash.clone()),
+            1_000 * crate::UNIT,
+        ));
+        let after_unbond = pallet_staking::Ledger::<Runtime>::get(&stash).unwrap();
+        assert_eq!(after_unbond.active, 2_000 * crate::UNIT);
+        assert_eq!(after_unbond.unlocking.len(), 1);
+        assert_eq!(
+            after_unbond.unlocking[0].era,
+            pallet_staking::CurrentEra::<Runtime>::get().unwrap() + BondingDuration::get()
+        );
+
+        advance_to_era(2);
+        let exposure = pallet_staking::ErasStakersOverview::<Runtime>::get(2, &stash).unwrap();
+        assert_eq!(exposure.total, 3_000 * crate::UNIT);
+
+        let evidence = babe_evidence();
+        let owner =
+            crate::Historical::prove((sp_consensus_babe::KEY_TYPE, evidence.offender.clone()))
+                .unwrap();
+        let (offender_stash, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, evidence.offender.clone()),
+            owner.clone(),
+        )
+        .unwrap();
+        assert_eq!(offender_stash, stash);
+        assert_ok!(Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence),
+            owner,
+        ));
+        assert_eq!(
+            pallet_staking::UnappliedSlashes::<Runtime>::get(30).len(),
+            1
+        );
+
+        advance_to_era(29);
+        for _ in 0..8 {
+            if pallet_staking::CurrentEra::<Runtime>::get() == Some(30) {
+                break;
+            }
+            next_session();
+        }
+        assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), Some(30));
+        assert_eq!(
+            pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+            29
+        );
+        assert_eq!(
+            pallet_staking::UnappliedSlashes::<Runtime>::get(30).len(),
+            1
+        );
+
+        let total_before_withdrawal = pallet_staking::Ledger::<Runtime>::get(&stash)
+            .unwrap()
+            .total;
+        assert_ok!(Staking::withdraw_unbonded(
+            RuntimeOrigin::signed(stash.clone()),
+            0,
+        ));
+        let total_after_withdrawal = pallet_staking::Ledger::<Runtime>::get(&stash)
+            .unwrap()
+            .total;
+        let escaped = total_before_withdrawal - total_after_withdrawal;
+        assert_eq!(
+            escaped, 0,
+            "snapshotted validator stake must remain slashable"
+        );
+        let issuance_before_slash = crate::Balances::total_issuance();
+        advance_to_era(30);
+        let burned = issuance_before_slash - crate::Balances::total_issuance();
+        assert_eq!(burned, exposure.total);
+    });
+}
+
+// Ported from the QUIP-09/part-b audit handover.
+// The nominator case needs 30 eras: 29 closes only the validator variant.
+
+fn vv_poll_election_block() {
+    use frame_support::{traits::Hooks, weights::WeightMeter};
+    let now = crate::System::block_number() + 1;
+    crate::System::set_block_number(now);
+    let mut meter = WeightMeter::with_limit(super::super::RuntimeBlockWeights::get().max_block);
+    <crate::MultiBlockElection as Hooks<crate::BlockNumber>>::on_poll(now, &mut meter);
+}
+
+fn vv_next_session_blockwise() {
+    use frame_support::traits::Hooks;
+    let index = pallet_session::CurrentIndex::<Runtime>::get() + 1;
+    let block = index * super::super::EpochDuration::get() as u32;
+    while crate::System::block_number() < block - 1 {
+        vv_poll_election_block();
+    }
+    crate::System::set_block_number(block);
+    pallet_babe::CurrentSlot::<Runtime>::put(Slot::from(u64::from(block)));
+    pallet_babe::Initialized::<Runtime>::put(None::<PreDigest>);
+    crate::Timestamp::set_timestamp(1 + u64::from(block) * 6_000);
+    crate::Session::rotate_session();
+    <crate::Grandpa as Hooks<crate::BlockNumber>>::on_finalize(block);
+    <Staking as Hooks<crate::BlockNumber>>::on_finalize(block);
+}
+
+fn vv_finish_election_round() {
+    for _ in
+        0..super::super::election::Pages::get() + 1 + super::super::election::UnsignedPhase::get()
+    {
+        vv_poll_election_block();
+    }
+    assert_eq!(
+        pallet_election_provider_multi_block::CurrentPhase::<Runtime>::get(),
+        pallet_election_provider_multi_block::Phase::Done,
+    );
+}
+
+fn vv_advance_active_era_blockwise(target: u32) {
+    for _ in 0..200 {
+        if pallet_staking::ActiveEra::<Runtime>::get().is_some_and(|e| e.index >= target) {
+            break;
+        }
+        vv_next_session_blockwise();
+    }
+    assert_eq!(
+        pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+        target,
+    );
+}
+
+fn vv_setup_era_offset_nominator() -> (crate::AccountId, crate::AccountId) {
+    use frame_support::traits::Currency;
+    vv_advance_active_era_blockwise(1);
+    let validator = quip_transaction_crypto::account_id_from_public(
+        &quip_transaction_crypto::HybridPair::from_string("//Alice", None)
+            .unwrap()
+            .public(),
+    );
+    assert!(crate::Session::validators().contains(&validator));
+    let nominator = crate::AccountId::new([181; 32]);
+    let stake = 3_000 * crate::UNIT;
+    let _ = crate::Balances::make_free_balance_be(&nominator, stake + 2 * crate::UNIT);
+    assert_ok!(Staking::bond(
+        RuntimeOrigin::signed(nominator.clone()),
+        stake,
+        pallet_staking::RewardDestination::Staked,
+    ));
+    assert_ok!(Staking::nominate(
+        RuntimeOrigin::signed(nominator.clone()),
+        vec![crate::Address::Id(validator.clone())],
+    ));
+    while pallet_session::CurrentIndex::<Runtime>::get() < 9 {
+        vv_next_session_blockwise();
+    }
+    assert_eq!(
+        pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+        1,
+    );
+    assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), Some(1));
+    (validator, nominator)
+}
+
+#[test]
+fn vv_poc_era_offset_after_snapshot() {
+    use frame_support::traits::KeyOwnerProofSystem;
+    super::super::validator_onboarding::tests::ext().execute_with(|| {
+        let (validator, nominator) = vv_setup_era_offset_nominator();
+        let stake = 3_000 * crate::UNIT;
+        vv_finish_election_round();
+        let round = pallet_election_provider_multi_block::Round::<Runtime>::get();
+        let snapshot =
+            pallet_election_provider_multi_block::PagedVoterSnapshot::<Runtime>::get(round, 0)
+                .expect("voter page exists after the election round");
+        assert!(snapshot.iter().any(|(who, weight, _)| {
+            *who == nominator && *weight == Staking::weight_of(&nominator)
+        }));
+        assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), Some(1));
+        assert_eq!(
+            pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+            1
+        );
+
+        // Keep a small active ledger alongside the snapshotted unlocking stake.
+        assert_ok!(Staking::bond_extra(
+            RuntimeOrigin::signed(nominator.clone()),
+            crate::UNIT,
+        ));
+        assert_ok!(Staking::chill(RuntimeOrigin::signed(nominator.clone())));
+        assert_ok!(Staking::unbond(
+            RuntimeOrigin::signed(nominator.clone()),
+            stake
+        ));
+        let chunk = pallet_staking::Ledger::<Runtime>::get(&nominator)
+            .unwrap()
+            .unlocking[0]
+            .clone();
+        assert_eq!(chunk.value, stake);
+        assert_eq!(
+            chunk.era,
+            pallet_staking::CurrentEra::<Runtime>::get().unwrap() + BondingDuration::get()
+        );
+
+        vv_advance_active_era_blockwise(2);
+        let overview = pallet_staking::ErasStakersOverview::<Runtime>::get(2, &validator).unwrap();
+        let page = pallet_staking::ErasStakersPaged::<Runtime>::get((2, &validator, 0)).unwrap();
+        assert_eq!(overview.total, 5_000 * crate::UNIT);
+        assert!(page
+            .others
+            .iter()
+            .any(|other| other.who == nominator && other.value == stake));
+
+        let evidence = babe_evidence();
+        let owner =
+            crate::Historical::prove((sp_consensus_babe::KEY_TYPE, evidence.offender.clone()))
+                .unwrap();
+        let (offender, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, evidence.offender.clone()),
+            owner.clone(),
+        )
+        .unwrap();
+        assert_eq!(offender, validator);
+        assert_ok!(Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence),
+            owner,
+        ));
+        let pending = pallet_staking::UnappliedSlashes::<Runtime>::get(30);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0]
+            .others
+            .iter()
+            .any(|(who, amount)| *who == nominator && *amount == stake));
+
+        let queued = pending[0].own
+            + pending[0]
+                .others
+                .iter()
+                .map(|(_, amount)| *amount)
+                .sum::<crate::Balance>();
+        vv_advance_active_era_blockwise(29);
+        for _ in 0..8 {
+            if pallet_staking::CurrentEra::<Runtime>::get() == Some(30) {
+                break;
+            }
+            vv_next_session_blockwise();
+        }
+        assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), Some(30));
+        assert_eq!(
+            pallet_staking::ActiveEra::<Runtime>::get().unwrap().index,
+            29
+        );
+        assert_eq!(
+            pallet_staking::UnappliedSlashes::<Runtime>::get(30).len(),
+            1
+        );
+        let total_before = pallet_staking::Ledger::<Runtime>::get(&nominator)
+            .unwrap()
+            .total;
+        let spans = pallet_staking::SlashingSpans::<Runtime>::get(&nominator)
+            .map_or(0, |spans| spans.prior.len() as u32 + 1);
+        assert_ok!(Staking::withdraw_unbonded(
+            RuntimeOrigin::signed(nominator.clone()),
+            spans,
+        ));
+        let total_after =
+            pallet_staking::Ledger::<Runtime>::get(&nominator).map_or(0, |ledger| ledger.total);
+        let released = total_before - total_after;
+        assert_eq!(
+            released, 0,
+            "snapshotted stake must remain slashable until era 30"
+        );
+        let issuance_before = crate::Balances::total_issuance();
+        vv_advance_active_era_blockwise(30);
+        let burned = issuance_before - crate::Balances::total_issuance();
+        assert_eq!(
+            burned, queued,
+            "the full queued validator and nominator slash must burn"
+        );
+        assert!(pallet_staking::UnappliedSlashes::<Runtime>::get(30).is_empty());
+        assert_eq!(
+            pallet_staking::Ledger::<Runtime>::get(&nominator)
+                .unwrap()
+                .total,
+            total_before - stake,
+            "the full snapshotted nominator stake must be slashed before withdrawal"
+        );
+    });
+}
+
+#[test]
+fn vv_poc_era_offset_control_before_snapshot() {
+    super::super::validator_onboarding::tests::ext().execute_with(|| {
+        let (validator, nominator) = vv_setup_era_offset_nominator();
+        assert_ok!(Staking::chill(RuntimeOrigin::signed(nominator.clone())));
+        assert_ok!(Staking::unbond(
+            RuntimeOrigin::signed(nominator.clone()),
+            3_000 * crate::UNIT,
+        ));
+        vv_finish_election_round();
+        let round = pallet_election_provider_multi_block::Round::<Runtime>::get();
+        let snapshot =
+            pallet_election_provider_multi_block::PagedVoterSnapshot::<Runtime>::get(round, 0)
+                .expect("voter page exists after the election round");
+        assert!(snapshot.iter().all(|(who, _, _)| *who != nominator));
+        vv_advance_active_era_blockwise(2);
+        let overview = pallet_staking::ErasStakersOverview::<Runtime>::get(2, &validator).unwrap();
+        assert_eq!(overview.total, 2_000 * crate::UNIT);
+        let page = pallet_staking::ErasStakersPaged::<Runtime>::get((2, &validator, 0));
+        assert!(page.is_none_or(|page| page.others.iter().all(|other| other.who != nominator)));
+    });
+}
+
+// Ported from the R13 audit handover.
+
+#[test]
+fn vv_poc_grandpa_retention() {
+    use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
+    use sp_consensus_grandpa::{AuthorityPair, Equivocation, EquivocationProof};
+    use sp_core::proof_of_possession::ProofOfPossessionGenerator;
+
+    fn change_keys(owner: &str, seed: &str) {
+        let who = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string(owner, None)
+                .unwrap()
+                .public(),
+        );
+        let mut babe = sr25519_fndsa512::Pair::from_string(seed, None).unwrap();
+        let mut grandpa = ed25519_fndsa512::Pair::from_string(seed, None).unwrap();
+        let keys = crate::SessionKeys {
+            babe: babe.public().into(),
+            grandpa: grandpa.public().into(),
+        }
+        .into();
+        let proof = (
+            babe.generate_proof_of_possession(&who.encode()),
+            grandpa.generate_proof_of_possession(&who.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(who),
+            keys,
+            proof
+        ));
+    }
+
+    let mut ext = ext();
+    ext.execute_with(|| {
+        // A queued change becomes effective one session after it is first queued.
+        change_keys("//Alice", "//Charlie");
+        while pallet_staking::ActiveEra::<Runtime>::get().unwrap().index < 2 {
+            if pallet_session::CurrentIndex::<Runtime>::get() ==
+                pallet_staking::ErasStartSessionIndex::<Runtime>::get(1).unwrap() + 5 {
+                change_keys("//Bob", "//Eve");
+            }
+            next_session();
+        }
+        // Restore Bob NextKeys to the keys used when session 12 historical root
+        // was planned; its already-queued Eve keys still activate next session.
+        change_keys("//Bob", "//Bob");
+        let offence_era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
+        let pair = AuthorityPair::from_string("//Charlie", None).unwrap();
+        assert!(pallet_grandpa::Authorities::<Runtime>::get()
+            .iter().any(|(key, _)| key == &pair.public()));
+        let set_id = pallet_grandpa::CurrentSetId::<Runtime>::get();
+        assert!(set_id > 0);
+        let round = 7;
+        let vote = |root| {
+            let prevote = finality_grandpa::Prevote {
+                target_hash: H256::repeat_byte(root), target_number: 1u32,
+            };
+            let payload = sp_consensus_grandpa::localized_payload(
+                round, set_id, &finality_grandpa::Message::Prevote(prevote.clone()),
+            );
+            (prevote, pair.sign(&payload))
+        };
+        let evidence = EquivocationProof::new(set_id, Equivocation::Prevote(
+            finality_grandpa::Equivocation {
+                round_number: round, identity: pair.public(),
+                first: vote(1), second: vote(2),
+            },
+        ));
+        assert!(sp_consensus_grandpa::check_equivocation_proof(evidence.clone()));
+        let proof: sp_session::MembershipProof =
+            crate::Historical::prove((sp_consensus_grandpa::KEY_TYPE, pair.public())).unwrap();
+        let offence_session = proof.session;
+        assert!(pallet_grandpa::SetIdSession::<Runtime>::get(set_id - 1).is_some());
+        let check_proof = || {
+            assert!(crate::Historical::check_proof(
+                (sp_consensus_grandpa::KEY_TYPE, pair.public()), proof.clone(),
+            ).is_some());
+            assert!(has_pending_slash_bucket(offence_session));
+        };
+        check_proof();
+        let mut changes = 0u64;
+        let mut alternate = false;
+        let mut before_boundary = None;
+        let mut control_accepted = false;
+        while pallet_staking::ActiveEra::<Runtime>::get().unwrap().index < offence_era + 27
+            || pallet_session::CurrentIndex::<Runtime>::get()
+                < pallet_staking::ErasStartSessionIndex::<Runtime>::get(offence_era + 27).unwrap() + 5
+        {
+            change_keys("//Alice", if alternate { "//Charlie" } else { "//Dave" });
+            alternate = !alternate;
+            let old = pallet_grandpa::CurrentSetId::<Runtime>::get();
+            next_session();
+            let new = pallet_grandpa::CurrentSetId::<Runtime>::get();
+            if new != old {
+                assert_eq!(new, old + 1);
+                changes += 1;
+            }
+            if pallet_grandpa::SetIdSession::<Runtime>::get(set_id - 1).is_some() {
+                before_boundary = Some((pallet_session::CurrentIndex::<Runtime>::get(), changes));
+                if !control_accepted && pallet_staking::ActiveEra::<Runtime>::get().unwrap().index == offence_era + 27 {
+                    check_proof();
+                    sp_io::storage::start_transaction();
+                    assert_ok!(crate::Grandpa::report_equivocation_unsigned(
+                        RuntimeOrigin::none(), Box::new(evidence.clone()), proof.clone(),
+                    ));
+                    assert_eq!(pallet_staking::UnappliedSlashes::<Runtime>::get(offence_era + 28).len(), 1);
+                    sp_io::storage::rollback_transaction();
+                    control_accepted = true;
+                }
+            }
+        }
+        check_proof();
+        assert!(control_accepted, "valid report before pruning must queue slash");
+        let last_kept = before_boundary.expect("pre-pruning boundary");
+        assert!(changes > 0, "ordinary key rotations must change sets");
+        assert_eq!(changes, 167, "each eligible session should change sets");
+        if pallet_grandpa::SetIdSession::<Runtime>::get(set_id - 1).is_none() {
+            assert!(last_kept.1 < changes);
+        }
+        assert_eq!(pallet_staking::ActiveEra::<Runtime>::get().unwrap().index, offence_era + 27);
+        let apply_era = offence_era + 28;
+        assert_eq!(pallet_staking::UnappliedSlashes::<Runtime>::get(apply_era).len(), 0);
+        // Security expectation: any historically valid equivocation within a pending bucket
+        // reaches offence accounting despite ordinary validator-owned rotations.
+        let result = crate::Grandpa::report_equivocation_unsigned(
+            RuntimeOrigin::none(), Box::new(evidence), proof,
+        );
+        if let Err(error) = &result {
+            assert_eq!(error.error, pallet_grandpa::Error::<Runtime>::InvalidEquivocationProof.into());
+            assert_eq!(pallet_staking::UnappliedSlashes::<Runtime>::get(apply_era).len(), 0);
+            println!("VV-BUG-REPRODUCED: era={offence_era} current_era={} set={set_id} changes={changes} prior_boundary={last_kept:?}",
+                pallet_staking::ActiveEra::<Runtime>::get().unwrap().index);
+        }
+        assert_ok!(result);
+        assert_eq!(pallet_staking::UnappliedSlashes::<Runtime>::get(apply_era).len(), 1);
+    });
+}
+
+// Ported from QUIP-11 part-a: reject the reassigned current-session owner.
+#[test]
+fn vv_poc_equivocation_offender_misbind() {
+    use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
+    use sp_core::proof_of_possession::ProofOfPossessionGenerator;
+
+    ext().execute_with(|| {
+        let alice = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Alice", None)
+                .unwrap()
+                .public(),
+        );
+        let bob = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Bob", None)
+                .unwrap()
+                .public(),
+        );
+        let mut alice_babe = sr25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut alice_new_babe = sr25519_fndsa512::Pair::from_string("//Dave", None).unwrap();
+        let mut alice_grandpa = ed25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut bob_grandpa = ed25519_fndsa512::Pair::from_string("//Bob", None).unwrap();
+        let old_key = alice_babe.public();
+
+        assert!(pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .any(|(key, _)| *key == old_key.clone().into()));
+        let control = crate::Historical::prove((sp_consensus_babe::KEY_TYPE, old_key.clone()));
+        let (control_owner, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, old_key.clone()),
+            control.expect("Alice owns the active key before rekeying"),
+        )
+        .expect("control proof verifies");
+        assert_eq!(control_owner, alice, "control: active key belongs to Alice");
+
+        let alice_keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: alice_new_babe.public().into(),
+            grandpa: alice_grandpa.public().into(),
+        }
+        .into();
+        let alice_pop = (
+            alice_new_babe.generate_proof_of_possession(&alice.encode()),
+            alice_grandpa.generate_proof_of_possession(&alice.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(alice.clone()),
+            alice_keys,
+            alice_pop,
+        ));
+        assert_eq!(
+            crate::Session::key_owner(sp_consensus_babe::KEY_TYPE, old_key.as_ref()),
+            None
+        );
+        let future_key = alice_new_babe.public();
+        let future_proof =
+            ActiveBabeKeyOwner::prove((sp_consensus_babe::KEY_TYPE, future_key.clone()))
+                .expect("the replacement exists in NextKeys");
+        assert!(
+            ActiveBabeKeyOwner::check_proof(
+                (sp_consensus_babe::KEY_TYPE, future_key),
+                future_proof,
+            )
+            .is_none(),
+            "a replacement key is not active in the current session"
+        );
+
+        let bob_keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: old_key.clone().into(),
+            grandpa: bob_grandpa.public().into(),
+        }
+        .into();
+        let bob_pop = (
+            alice_babe.generate_proof_of_possession(&bob.encode()),
+            bob_grandpa.generate_proof_of_possession(&bob.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(bob.clone()),
+            bob_keys,
+            bob_pop,
+        ));
+
+        assert!(pallet_babe::Authorities::<Runtime>::get()
+            .iter()
+            .any(|(key, _)| *key == old_key.clone().into()));
+        assert_eq!(
+            crate::Session::key_owner(sp_consensus_babe::KEY_TYPE, old_key.as_ref()),
+            Some(bob.clone()),
+        );
+        let evidence = babe_evidence();
+        assert_eq!(evidence.offender, old_key.clone().into());
+        assert!(sp_consensus_babe::check_equivocation_proof(
+            evidence.clone()
+        ));
+        let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (evidence.slot, evidence.offender.clone()),
+        );
+        let proof: sp_session::MembershipProof =
+            proof.expect("claimed key is provable").decode().unwrap();
+        let (claimed_owner, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, evidence.offender.clone()),
+            proof.clone(),
+        )
+        .expect("claimant proof verifies");
+        assert_eq!(claimed_owner, bob);
+        assert_ne!(claimed_owner, alice);
+
+        let era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
+        let alice_bond = Staking::slashable_balance_of(&alice);
+        let call = pallet_babe::Call::<Runtime>::report_equivocation_unsigned {
+            equivocation_proof: Box::new(evidence.clone()),
+            key_owner_proof: proof.clone(),
+        };
+        assert!(Babe::validate_unsigned(TransactionSource::Local, &call).is_err());
+        let result =
+            Babe::report_equivocation_unsigned(RuntimeOrigin::none(), Box::new(evidence), proof);
+        assert_eq!(
+            result,
+            Err(pallet_babe::Error::<Runtime>::InvalidKeyOwnershipProof.into())
+        );
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 0);
+        let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
+        if slashes.iter().any(|slash| slash.validator == bob) {
+            assert!(result.is_ok());
+            assert!(slashes.iter().all(|slash| slash.validator != alice));
+            assert_eq!(Staking::slashable_balance_of(&alice), alice_bond);
+            println!("VV-BUG-REPRODUCED: Alice's BABE equivocation queued a slash for Bob");
+            panic!("active key signer and queued slash offender differ");
+        }
+        assert!(result.is_err() || slashes.iter().any(|slash| slash.validator == alice));
+        assert!(slashes.iter().all(|slash| slash.validator != bob));
+    });
+}
+
+// Ported from QUIP-11 part-b: only the original historical owner is slashable.
+#[test]
+fn vv_poc_same_slot_two_offender_slashes() {
+    use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
+    use sp_core::proof_of_possession::ProofOfPossessionGenerator;
+
+    ext().execute_with(|| {
+        let alice = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Alice", None)
+                .unwrap()
+                .public(),
+        );
+        let bob = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Bob", None)
+                .unwrap()
+                .public(),
+        );
+        let mut alice_babe = sr25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut alice_replacement = sr25519_fndsa512::Pair::from_string("//Dave", None).unwrap();
+        let mut alice_grandpa = ed25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut bob_grandpa = ed25519_fndsa512::Pair::from_string("//Bob", None).unwrap();
+        let old_key = alice_babe.public();
+        let evidence = babe_evidence();
+        assert_eq!(evidence.offender, old_key.clone().into());
+        assert!(sp_consensus_babe::check_equivocation_proof(evidence.clone()));
+
+        let alice_proof = crate::Historical::prove((
+            sp_consensus_babe::KEY_TYPE,
+            evidence.offender.clone(),
+        ))
+        .expect("Alice has the original key ownership proof");
+        let (old_owner, _) = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, evidence.offender.clone()),
+            alice_proof.clone(),
+        )
+        .expect("original proof verifies");
+        assert_eq!(old_owner, alice);
+
+        let alice_keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: alice_replacement.public().into(),
+            grandpa: alice_grandpa.public().into(),
+        }
+        .into();
+        let alice_pop = (
+            alice_replacement.generate_proof_of_possession(&alice.encode()),
+            alice_grandpa.generate_proof_of_possession(&alice.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(alice.clone()),
+            alice_keys,
+            alice_pop,
+        ));
+        let bob_keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: old_key.clone().into(),
+            grandpa: bob_grandpa.public().into(),
+        }
+        .into();
+        let bob_pop = (
+            alice_babe.generate_proof_of_possession(&bob.encode()),
+            bob_grandpa.generate_proof_of_possession(&bob.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(bob.clone()),
+            bob_keys,
+            bob_pop,
+        ));
+        assert_eq!(
+            crate::Session::key_owner(sp_consensus_babe::KEY_TYPE, old_key.as_ref()),
+            Some(bob.clone()),
+        );
+
+        let era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
+        let bob_proof = crate::Historical::prove((
+            sp_consensus_babe::KEY_TYPE,
+            evidence.offender.clone(),
+        ));
+        let first_accepted = match bob_proof {
+            Some(proof) => Babe::report_equivocation_unsigned(
+                RuntimeOrigin::none(),
+                Box::new(evidence.clone()),
+                proof,
+            )
+            .is_ok(),
+            None => false,
+        };
+        let after_first = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
+        let first_bob = after_first.iter().any(|slash| slash.validator == bob);
+        assert!(!first_accepted);
+        assert!(after_first.is_empty());
+
+        next_session();
+        let historical_owner = crate::Historical::check_proof(
+            (sp_consensus_babe::KEY_TYPE, evidence.offender.clone()),
+            alice_proof.clone(),
+        );
+        assert_eq!(historical_owner.as_ref().map(|owner| &owner.0), Some(&alice));
+        let second_accepted = Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence.clone()),
+            alice_proof.clone(),
+        )
+        .is_ok();
+        let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
+        let alice_queued = slashes.iter().any(|slash| slash.validator == alice);
+        let bob_queued = slashes.iter().any(|slash| slash.validator == bob);
+        let report_count = pallet_offences::Reports::<Runtime>::iter().count();
+        assert!(second_accepted);
+        assert!(alice_queued);
+        assert!(!bob_queued);
+        assert_eq!(report_count, 1);
+        assert!(Babe::report_equivocation_unsigned(
+            RuntimeOrigin::none(), Box::new(evidence), alice_proof,
+        ).is_err());
+        assert_eq!(pallet_offences::Reports::<Runtime>::iter().count(), 1);
+        println!(
+            "first_accepted={first_accepted} first_bob={first_bob} second_accepted={second_accepted} historical_owner={historical_owner:?} alice_queued={alice_queued} bob_queued={bob_queued} report_count={report_count} slash_count={}",
+            slashes.len(),
+        );
+        if first_accepted
+            && first_bob
+            && second_accepted
+            && alice_queued
+            && bob_queued
+            && report_count >= 2
+        {
+            println!("VV-BUG-REPRODUCED: one BABE header pair queued Alice and Bob slashes");
+            panic!("one equivocation pair caused two offender slashes");
+        }
+        assert!(report_count <= 1 || !(alice_queued && bob_queued));
+    });
+}
+
+/// QUIP-11 scope control: the analogous GRANDPA exposure is explicitly accepted.
+#[test]
+fn accepted_grandpa_current_session_key_reassignment_remains_unwrapped() {
+    use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
+    use sp_core::proof_of_possession::ProofOfPossessionGenerator;
+
+    ext().execute_with(|| {
+        let account = |seed| {
+            quip_transaction_crypto::account_id_from_public(
+                &quip_transaction_crypto::HybridPair::from_string(seed, None)
+                    .unwrap()
+                    .public(),
+            )
+        };
+        let alice = account("//Alice");
+        let bob = account("//Bob");
+        let mut alice_babe = sr25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut bob_babe = sr25519_fndsa512::Pair::from_string("//Bob", None).unwrap();
+        let mut old_grandpa = ed25519_fndsa512::Pair::from_string("//Alice", None).unwrap();
+        let mut replacement = ed25519_fndsa512::Pair::from_string("//Dave", None).unwrap();
+        let evidence = grandpa_evidence();
+        assert_eq!(evidence.offender(), &old_grandpa.public().into());
+        assert!(sp_consensus_grandpa::check_equivocation_proof(
+            evidence.clone()
+        ));
+
+        let keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: alice_babe.public().into(),
+            grandpa: replacement.public().into(),
+        }
+        .into();
+        let pop = (
+            alice_babe.generate_proof_of_possession(&alice.encode()),
+            replacement.generate_proof_of_possession(&alice.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(alice.clone()),
+            keys,
+            pop
+        ));
+        let keys: crate::BoxedSessionKeys = crate::SessionKeys {
+            babe: bob_babe.public().into(),
+            grandpa: old_grandpa.public().into(),
+        }
+        .into();
+        let pop = (
+            bob_babe.generate_proof_of_possession(&bob.encode()),
+            old_grandpa.generate_proof_of_possession(&bob.encode()),
+        )
+            .encode();
+        assert_ok!(crate::Session::set_keys(
+            RuntimeOrigin::signed(bob.clone()),
+            keys,
+            pop
+        ));
+
+        assert!(pallet_grandpa::Authorities::<Runtime>::get()
+            .iter()
+            .any(|(authority, _)| authority == evidence.offender()));
+        let proof =
+            Historical::prove((sp_consensus_grandpa::KEY_TYPE, evidence.offender().clone()))
+                .expect("the reassigned GRANDPA key has a current-session proof");
+        assert_eq!(
+            Historical::check_proof(
+                (sp_consensus_grandpa::KEY_TYPE, evidence.offender().clone()),
+                proof.clone(),
+            )
+            .unwrap()
+            .0,
+            bob,
+        );
+        assert_ok!(crate::Grandpa::report_equivocation_unsigned(
+            RuntimeOrigin::none(),
+            Box::new(evidence),
+            proof,
+        ));
+        let era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
+        let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(era + 28);
+        assert_eq!(slashes.len(), 1);
+        assert_eq!(slashes[0].validator, bob);
+        assert_ne!(slashes[0].validator, alice);
+    });
+}
+
+#[test]
+fn active_babe_proof_rejects_shorter_session_list_even_when_historical_accepts() {
+    ext().execute_with(|| {
+        let validators = pallet_session::Validators::<Runtime>::get();
+        let authorities = pallet_babe::Authorities::<Runtime>::get();
+        assert!(validators.len() > 1);
+        assert_eq!(validators.len(), authorities.len());
+        let index = authorities.len() - 1;
+        let key = (sp_consensus_babe::KEY_TYPE, authorities[index].0.clone());
+        let original = Historical::prove(key.clone()).unwrap();
+        assert_eq!(
+            ActiveBabeKeyOwner::check_proof(key.clone(), original.clone())
+                .unwrap()
+                .0,
+            validators[index]
+        );
+
+        // Model a partially replaced session list: the authority is still at
+        // the old BABE index, but its owner is now the sole Session validator.
+        // Prove against the short list so Historical itself genuinely accepts;
+        // an old proof would fail its count check before reaching our guard.
+        pallet_session::Validators::<Runtime>::put(vec![validators[index].clone()]);
+        let skewed = Historical::prove(key.clone()).unwrap();
+        assert_eq!(
+            Historical::check_proof(key.clone(), skewed.clone())
+                .unwrap()
+                .0,
+            validators[index]
+        );
+        assert!(ActiveBabeKeyOwner::check_proof(key.clone(), skewed).is_none());
+        assert_eq!(pallet_babe::Authorities::<Runtime>::get(), authorities);
+
+        pallet_session::Validators::<Runtime>::put(validators.clone());
+        assert_eq!(
+            ActiveBabeKeyOwner::check_proof(key, original).unwrap().0,
+            validators[index]
+        );
+    });
+}
+
+#[test]
+fn real_babe_slash_excludes_zero_weight_and_rebond_restores_eras() {
+    use frame_election_provider_support::{ElectionDataProvider, ElectionProvider};
+    use sp_runtime::BuildStorage;
+
+    fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
+        match (target, patch) {
+            (serde_json::Value::Object(t), serde_json::Value::Object(p)) => {
+                for (key, value) in p {
+                    merge(t.entry(key).or_insert(serde_json::Value::Null), value);
+                }
+            }
+            (t, p) => *t = p,
+        }
+    }
+
+    let mut config = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+    merge(
+        &mut config,
+        crate::genesis_config_presets::local_three_validator_config_genesis(),
+    );
+    config["staking"]["minimumValidatorCount"] = serde_json::json!(3);
+    let config: crate::RuntimeGenesisConfig = serde_json::from_value(config).unwrap();
+    let mut ext = sp_io::TestExternalities::new(config.build_storage().unwrap());
+    let (pool, state) = sp_core::offchain::testing::TestTransactionPoolExt::new();
+    ext.register_extension(sp_core::offchain::TransactionPoolExt::new(pool));
+    ext.execute_with(|| {
+        crate::System::set_block_number(1);
+        assert_eq!(pallet_session::Validators::<Runtime>::get().len(), 3);
+        assert_eq!(pallet_staking::MinimumValidatorCount::<Runtime>::get(), 3);
+        for _ in 0..12 {
+            next_session();
+            if pallet_staking::ActiveEra::<Runtime>::get().is_some_and(|e| e.index >= 1) {
+                break;
+            }
+        }
+        let offence_era = pallet_staking::ActiveEra::<Runtime>::get().unwrap().index;
+        assert_eq!(offence_era, 1);
+        let evidence = babe_evidence();
+        assert!(sp_consensus_babe::check_equivocation_proof(
+            evidence.clone()
+        ));
+        let proof: Option<sp_consensus_babe::OpaqueKeyOwnershipProof> = api(
+            "BabeApi_generate_key_ownership_proof",
+            (evidence.slot, evidence.offender.clone()),
+        );
+        let proof = proof.expect("key ownership proof");
+        let submitted: Option<()> = api(
+            "BabeApi_submit_report_equivocation_unsigned_extrinsic",
+            (evidence, proof),
+        );
+        assert_eq!(submitted, Some(()));
+        let transactions = &state.read().transactions;
+        assert_eq!(transactions.len(), 1);
+        let extrinsic = UncheckedExtrinsic::decode(&mut &transactions[0][..]).unwrap();
+        let RuntimeCall::Babe(call) = &extrinsic.0.function else {
+            panic!("expected BABE report");
+        };
+        assert_ok!(Babe::validate_unsigned(TransactionSource::Local, call));
+        assert_ok!(extrinsic.0.function.clone().dispatch(RuntimeOrigin::none()));
+        let who = quip_transaction_crypto::account_id_from_public(
+            &quip_transaction_crypto::HybridPair::from_string("//Alice", None)
+                .unwrap()
+                .public(),
+        );
+        let apply_era = offence_era + 28;
+        let slashes = pallet_staking::UnappliedSlashes::<Runtime>::get(apply_era);
+        assert_eq!(slashes.len(), 1);
+        assert_eq!(slashes[0].validator, who);
+        assert_eq!(slashes[0].own, Staking::slashable_balance_of(&who));
+        println!(
+            "C3-QUEUED era={offence_era} apply_era={apply_era} own={}",
+            slashes[0].own
+        );
+
+        let mut applied = false;
+        for _ in 0..180 {
+            next_session();
+            if Staking::weight_of(&who) == 0 {
+                applied = true;
+                break;
+            }
+        }
+        assert!(applied, "deferred full slash must apply");
+        assert!(pallet_staking::ActiveEra::<Runtime>::get().unwrap().index >= apply_era);
+        assert!(pallet_staking::UnappliedSlashes::<Runtime>::get(apply_era).is_empty());
+        assert!(pallet_validator_admission::Approved::<Runtime>::get().contains(&who));
+        assert!(pallet_staking::Validators::<Runtime>::contains_key(&who));
+        assert!(pallet_session::NextKeys::<Runtime>::contains_key(&who));
+
+        let targets = super::super::validator_onboarding::AdmissionData::electable_targets(
+            Default::default(),
+            0,
+        )
+        .unwrap();
+        let voters = super::super::validator_onboarding::AdmissionData::electing_voters(
+            Default::default(),
+            0,
+        )
+        .unwrap();
+        let desired = super::super::validator_onboarding::AdmissionData::desired_targets().unwrap();
+        let elected = super::super::validator_onboarding::AdmissionElection::elect(0)
+            .map(|supports| supports.len());
+        assert!(!targets.contains(&who));
+        assert_eq!(targets.len(), 2);
+        assert_eq!(desired, 2);
+        assert_eq!(voters.len(), 2);
+        assert!(voters.iter().all(|(voter, weight, votes)| voter != &who
+            && *weight > 0
+            && votes.as_slice() == [voter.clone()]));
+        assert_eq!(elected.unwrap(), 2);
+
+        // The consistent two-winner election must still respect the configured
+        // safety floor. Do not invent a vote for a validator with no stake.
+        let era_before = pallet_staking::CurrentEra::<Runtime>::get();
+        crate::System::reset_events();
+        for _ in 0..8 {
+            next_session();
+        }
+        assert_eq!(pallet_staking::CurrentEra::<Runtime>::get(), era_before);
+        assert_eq!(pallet_staking::MinimumValidatorCount::<Runtime>::get(), 3);
+        assert!(crate::System::events().iter().any(|record| matches!(
+            &record.event,
+            RuntimeEvent::Staking(pallet_staking::Event::StakingElectionFailed)
+        )));
+
+        assert_ok!(Staking::bond_extra(
+            RuntimeOrigin::signed(who.clone()),
+            1_000 * crate::UNIT
+        ));
+        assert!(Staking::weight_of(&who) > 0);
+        assert_eq!(
+            super::super::validator_onboarding::AdmissionData::desired_targets().unwrap(),
+            3
+        );
+        for _ in 0..12 {
+            next_session();
+            if pallet_staking::CurrentEra::<Runtime>::get() > era_before {
+                break;
+            }
+        }
+        assert!(
+            pallet_staking::CurrentEra::<Runtime>::get() > era_before,
+            "funding the third eligible validator restores era progression"
         );
     });
 }

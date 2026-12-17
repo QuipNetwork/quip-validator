@@ -30,9 +30,7 @@ use frame_support::{
     derive_impl,
     dispatch::DispatchClass,
     parameter_types,
-    traits::{
-        ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, Get, InstanceFilter, VariantCountOf,
-    },
+    traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, InstanceFilter, VariantCountOf},
     weights::{
         constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
         IdentityFee, Weight,
@@ -40,7 +38,6 @@ use frame_support::{
 };
 use frame_system::limits::{BlockLength, BlockWeights};
 use pallet_transaction_payment::{ConstFeeMultiplier, FungibleAdapter, Multiplier};
-use sp_core::crypto::Ss58Codec;
 use sp_runtime::{
     traits::{BlakeTwo256, ConvertInto, One, OpaqueKeys},
     FixedU128, Perbill,
@@ -97,12 +94,6 @@ parameter_types! {
     pub const SS58Prefix: u8 = 42;
 }
 
-/// All migrations of the runtime, aside from the ones declared in the pallets.
-///
-/// This can be a tuple of types, each implementing `OnRuntimeUpgrade`.
-#[allow(unused_parens)]
-type SingleBlockMigrations = (validator_onboarding::InitializeStakingLimits,);
-
 /// Stable error shared by all runtime-upgrade entry points.
 pub const RUNTIME_IDENTITY_MISMATCH: &str = "Runtime spec_name does not match this network";
 
@@ -131,6 +122,7 @@ impl frame_system::SetCode<Runtime> for NetworkIdentityGuard {
 impl frame_system::Config for Runtime {
     /// The block type for the runtime.
     type Block = Block;
+    type BaseCallFilter = session_keys::SessionKeyCallFilter;
     /// Block & extrinsics weights: base values and limits.
     type BlockWeights = RuntimeBlockWeights;
     /// The maximum length of a block (in bytes).
@@ -152,8 +144,8 @@ impl frame_system::Config for Runtime {
     /// This is used as an identifier of the chain. 42 is the generic substrate prefix.
     type SS58Prefix = SS58Prefix;
     type MaxConsumers = frame_support::traits::ConstU32<16>;
-    type SingleBlockMigrations = SingleBlockMigrations;
     type OnSetCode = NetworkIdentityGuard;
+    type PostInherents = election::RestartZeroWeightSnapshot;
 }
 
 parameter_types! {
@@ -167,7 +159,7 @@ impl pallet_babe::Config for Runtime {
     type EpochDuration = EpochDuration;
     type ExpectedBlockTime = ExpectedBlockTime;
     type EpochChangeTrigger = pallet_babe::ExternalTrigger;
-    type DisabledValidators = ();
+    type DisabledValidators = crate::Session;
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;
@@ -175,7 +167,7 @@ impl pallet_babe::Config for Runtime {
     type EquivocationReportSystem = pallet_babe::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
-        crate::Historical,
+        slashing::ActiveBabeKeyOwner,
         slashing::ReportLongevity,
     >;
 }
@@ -192,6 +184,7 @@ impl pallet_grandpa::Config for Runtime {
     type EquivocationReportSystem = pallet_grandpa::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
+        // The GRANDPA current-session key-reassignment analogue remains accepted.
         crate::Historical,
         slashing::ReportLongevity,
     >;
@@ -208,7 +201,7 @@ impl pallet_session::Config for Runtime {
     type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
     type Keys = BoxedSessionKeys;
     type DisablingStrategy = pallet_session::disabling::UpToLimitWithReEnablingDisablingStrategy;
-    type WeightInfo = pallet_session::weights::SubstrateWeight<Runtime>;
+    type WeightInfo = session_keys::SessionWeights;
     type Currency = Balances;
     type KeyDeposit = ();
 }
@@ -216,7 +209,7 @@ impl pallet_session::Config for Runtime {
 impl pallet_timestamp::Config for Runtime {
     /// A timestamp: milliseconds since the unix epoch.
     type Moment = u64;
-    type OnTimestampSet = Babe;
+    type OnTimestampSet = (launch_time::TimestampFloor, Babe);
     type MinimumPeriod = ConstU64<{ SLOT_DURATION / 2 }>;
     type WeightInfo = ();
 }
@@ -480,17 +473,10 @@ parameter_types! {
     pub const MaxProgramBlocks: u32 = 2_048;
     /// Maximum static loop nesting in a stored program.
     ///
-    /// The verifier's loop check walks each region's blocks once per
-    /// enclosing loop, so its time is blocks times depth; without a depth
-    /// bound the block bound alone leaves verification quadratic in program
-    /// length, and the cost is spent before the verifier reports anything.
-    /// Measured natively: 2,048 bare nested `RANGE`/`NEXT` pairs take
-    /// 255 ms, 16,384 take 20 s.
-    ///
-    /// At 2,048 blocks, 32 levels cost ~2.7 ms native over the flat case
-    /// (~40 ns per block visit), which the per-block weight is measured
-    /// with. Real programs nest two or three deep; the VM's own dynamic
-    /// loop-stack limit is 8,192, which is a different resource.
+    /// This retains the structured-nesting admission policy. The pinned
+    /// verifier checks exact heights without separate loop-body walks.
+    /// QUI-2353 must calibrate register-heavy cyclic joins at the byte/block
+    /// caps on the reference machine before restoring program admission.
     pub const MaxLoopDepth: u32 = 32;
     pub const MaxCallDataLen: u32 = 256;
     pub const MaxOutputSlots: u32 = 256;
@@ -605,6 +591,8 @@ parameter_types! {
     pub const QuantumMaxBlockWait: BlockNumber = 100;
     pub const QuantumMinReward: Balance = UNIT;
     pub const QuantumResultTtlBlocks: BlockNumber = 10_000;
+    // Audit retention policy is 28 eras, independent of the unbonding period.
+    pub const QuantumOrderRetentionBlocks: BlockNumber = 28 * 6 * crate::network_params::EPOCH_DURATION_SLOTS as u32;
     pub const QuantumPowMaxNodes: u32 = 5_000;
     pub const QuantumPowMaxEdges: u32 = 50_000;
     pub const QuantumPowMaxSolutions: u32 = 32;
@@ -670,24 +658,6 @@ parameter_types! {
     pub const MinerRegistryDescriptorDepositPerByte: Balance = MICRO_UNIT;
 }
 
-/// Account attributed as the builder for migration-inserted default job specs.
-///
-/// Genesis presets can record each preset's actual root account directly, but
-/// runtime migrations need one chain-independent account baked into the
-/// runtime. This is operator 1's account on quip-testnet; note that spec 120
-/// removed `pallet-sudo`, so the attribution no longer implies any sudo key.
-pub const QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58: &str =
-    "5GZMoWFMoNGLZKT1tduLMQQQC7dBQo4MHkYqriCdDATXqaYi";
-
-pub struct QuantumDefaultJobSpecBuilder;
-
-impl Get<AccountId> for QuantumDefaultJobSpecBuilder {
-    fn get() -> AccountId {
-        AccountId::from_ss58check(QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58)
-            .expect("default job spec builder SS58 address is valid")
-    }
-}
-
 /// The source owns bounded, content-addressed bytes admitted by pallet-xqvm's
 /// size, basic-block and loop-depth guards. No program storage is duplicated.
 pub struct QuantumProgramSource;
@@ -709,6 +679,16 @@ parameter_types! {
         pallet_xqvm::SubstrateWeight::<Runtime>::store_program(MaxProgramSize::get(), MaxProgramBlocks::get());
 }
 
+// QUIP-26: rank-weighted TopN has the smallest tail share. Keep the
+// production constants above ED, independently of the defensive payout skip.
+const _: () = {
+    let winners = pallet_quantum_compute_mempool::types::MAX_REWARD_WINNERS as u128;
+    assert!(
+        QuantumMinReward::get() / (winners * (winners + 1) / 2) >= EXISTENTIAL_DEPOSIT,
+        "minimum compute reward permits a sub-ED winner share"
+    );
+};
+
 impl pallet_quantum_compute_mempool::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type Currency = Balances;
@@ -721,8 +701,8 @@ impl pallet_quantum_compute_mempool::Config for Runtime {
     type MaxBlockWait = QuantumMaxBlockWait;
     type MinReward = QuantumMinReward;
     type ResultTtlBlocks = QuantumResultTtlBlocks;
+    type OrderRetentionBlocks = QuantumOrderRetentionBlocks;
     type DefaultIsingSpecId = pallet_quantum_compute_mempool::CanonicalDefaultIsingSpecId<Runtime>;
-    type DefaultJobSpecBuilder = QuantumDefaultJobSpecBuilder;
     type ProgramSource = QuantumProgramSource;
     type MaxTransformStepsPerSubmission = QuantumMaxTransformSteps;
     type MaxVmMemory = MaxVmMemory;
@@ -802,13 +782,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimum_compute_reward_covers_worst_ranked_tail_share() {
+        let winners = pallet_quantum_compute_mempool::types::MAX_REWARD_WINNERS as u128;
+        let tail = QuantumMinReward::get() / (winners * (winners + 1) / 2);
+        assert_eq!(tail, 1_893_939_393);
+        assert!(tail >= EXISTENTIAL_DEPOSIT);
+    }
+
+    #[test]
     fn network_clock_and_lifecycle_use_the_approved_durations() {
         use frame_support::traits::Get;
 
         let (session_hours, era_hours, slack, longevity) =
             match crate::network_params::EPOCH_DURATION_SLOTS {
-                2_400 => (4, 24, 1_200, 403_200),
-                600 => (1, 6, 300, 100_800),
+                2_400 => (4, 24, 1_200, 432_000),
+                600 => (1, 6, 300, 108_000),
                 other => panic!("unapproved epoch duration: {other}"),
             };
         assert_eq!(crate::SLOT_DURATION, 6_000);
@@ -816,7 +804,7 @@ mod tests {
         assert_eq!(validator_onboarding::SessionsPerEra::get(), 6);
         assert_eq!(6 * EpochDuration::get(), era_hours * crate::HOURS as u64);
         assert_eq!(election::MinimumElectionSlack::get(), slack);
-        assert_eq!(validator_onboarding::BondingDuration::get(), 28);
+        assert_eq!(validator_onboarding::BondingDuration::get(), 30);
         assert_eq!(
             <<Runtime as pallet_staking::Config>::SlashDeferDuration as Get<u32>>::get(),
             27
@@ -825,7 +813,7 @@ mod tests {
             <<Runtime as pallet_staking::Config>::HistoryDepth as Get<u32>>::get(),
             84
         );
-        assert_eq!(validator_onboarding::SetIdSessionEntries::get(), 168);
+        assert_eq!(validator_onboarding::SetIdSessionEntries::get(), 181);
         assert_eq!(slashing::ReportLongevity::get(), longevity);
     }
 
@@ -879,16 +867,6 @@ mod tests {
         RuntimeBlockWeights::get()
             .validate()
             .expect("runtime block weights must be internally consistent");
-    }
-
-    /// Catches typos and silent address drift in the hardcoded SS58 string.
-    /// Without this, a malformed constant would only surface as a panic inside
-    /// `on_runtime_upgrade` on a live chain — a chain-bricking failure mode.
-    #[test]
-    fn default_job_spec_builder_ss58_decodes() {
-        let parsed = AccountId::from_ss58check(QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58)
-            .expect("hardcoded SS58 must decode");
-        assert_eq!(parsed, QuantumDefaultJobSpecBuilder::get());
     }
 }
 
@@ -975,8 +953,10 @@ mod xqvm_weights {
 pub mod election;
 #[cfg(test)]
 mod governance_matrix;
+pub mod launch_time;
 pub mod staking_rewards;
 pub mod validator_onboarding;
 
+pub mod session_keys;
 pub mod slashing;
 pub mod vesting;

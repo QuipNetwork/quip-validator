@@ -4,11 +4,11 @@ use super::{
     validator_onboarding::{BondingDuration, SessionsPerEra},
     EpochDuration,
 };
-use crate::{AccountId, Offences, Runtime, RuntimeEvent, Staking};
+use crate::{AccountId, Historical, Offences, Runtime, RuntimeEvent, Staking};
 use alloc::vec::Vec;
 use frame_support::{
     parameter_types,
-    traits::{OnRuntimeUpgrade, StorageVersion},
+    traits::{Get, KeyOwnerProofSystem},
     weights::Weight,
 };
 use sp_staking::offence::{Offence, OffenceError, ReportOffence};
@@ -26,6 +26,42 @@ const _: () = assert!(SLASH_DEFER_ERAS < BondingDuration::get());
 pub type ReportOffences = GuardedReports;
 type HistoricalReports = pallet_staking::FilterHistoricalOffences<Staking, Offences>;
 type Identification = pallet_session::historical::IdentificationTuple<Runtime>;
+
+/// Bind a current-session BABE proof to the active authority's stash.
+/// Historical's current-session trie uses mutable NextKeys, which can already
+/// assign a released signing key to a different validator. Past sessions keep
+/// using their stored historical roots without this active-set cross-check.
+pub struct ActiveBabeKeyOwner;
+impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveBabeKeyOwner {
+    type Proof = sp_session::MembershipProof;
+    type IdentificationTuple = Identification;
+
+    fn prove(key: (sp_runtime::KeyTypeId, D)) -> Option<Self::Proof> {
+        Historical::prove(key)
+    }
+
+    fn check_proof(key: (sp_runtime::KeyTypeId, D), proof: Self::Proof) -> Option<Identification> {
+        let active_index =
+            if proof.session == pallet_session::CurrentIndex::<Runtime>::get() {
+                if key.0 != sp_consensus_babe::KEY_TYPE {
+                    return None;
+                }
+                Some(pallet_babe::Authorities::<Runtime>::get().iter().position(
+                    |(authority, _)| AsRef::<[u8]>::as_ref(authority) == key.1.as_ref(),
+                )?)
+            } else {
+                None
+            };
+        let owner = Historical::check_proof(key, proof)?;
+        if let Some(index) = active_index {
+            // Session supplies BABE authorities in the same order as Validators.
+            if pallet_session::Validators::<Runtime>::get().get(index) != Some(&owner.0) {
+                return None;
+            }
+        }
+        Some(owner)
+    }
+}
 
 /// Match staking's session-to-era lookup, then require a bucket that has not been processed.
 /// Shared by API preflight and the authoritative reporter check at dispatch.
@@ -70,11 +106,32 @@ impl<O: Offence<Identification>> ReportOffence<AccountId, Identification, O> for
     }
 }
 
-/// SDK weights plus the bounded report-age guard's three reads and era-list scan.
+/// SDK weights plus the report-age guard and BABE's active-owner cross-check.
 pub struct EquivocationWeights;
 fn bucket_guard_weight() -> Weight {
     Weight::from_parts(10_000_000, 10_000)
         .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(3))
+}
+
+fn active_babe_owner_weight() -> Weight {
+    // Charge the current session index and BOTH full bounded lists: 64 hybrid
+    // BABE keys with weights, and the corresponding 64 validator account IDs.
+    // Include compact-length/trie overhead and conservative CPU headroom. This
+    // same check also runs during unsigned-pool validation, outside block weight.
+    let max_authorities: u32 = <Runtime as pallet_babe::Config>::MaxAuthorities::get();
+    let authorities = u64::from(max_authorities);
+    let authority_bytes = <(
+        sp_consensus_babe::AuthorityId,
+        sp_consensus_babe::BabeAuthorityWeight,
+    ) as codec::MaxEncodedLen>::max_encoded_len() as u64;
+    let account_bytes = <AccountId as codec::MaxEncodedLen>::max_encoded_len() as u64;
+    Weight::from_parts(
+        50_000_000,
+        authorities
+            .saturating_mul(authority_bytes + account_bytes)
+            .saturating_add(10_000),
+    )
+    .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(3))
 }
 impl pallet_babe::WeightInfo for EquivocationWeights {
     fn plan_config_change() -> Weight {
@@ -83,6 +140,7 @@ impl pallet_babe::WeightInfo for EquivocationWeights {
     fn report_equivocation(validators: u32, nominators: u32) -> Weight {
         <() as pallet_babe::WeightInfo>::report_equivocation(validators, nominators)
             .saturating_add(bucket_guard_weight())
+            .saturating_add(active_babe_owner_weight())
     }
 }
 impl pallet_grandpa::WeightInfo for EquivocationWeights {
@@ -111,35 +169,15 @@ const _: () = {
     );
 };
 
-/// Adding Offences to an existing chain must install its version even without genesis.
-pub struct InitializeOffences;
-impl OnRuntimeUpgrade for InitializeOffences {
-    fn on_runtime_upgrade() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        if StorageVersion::get::<Offences>() == StorageVersion::new(0) {
-            StorageVersion::new(1).put::<Offences>();
-            db.reads_writes(1, 1)
-        } else {
-            db.reads(1)
-        }
-    }
-
-    #[cfg(feature = "try-runtime")]
-    fn post_upgrade(_: alloc::vec::Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-        frame_support::ensure!(
-            StorageVersion::get::<Offences>() == StorageVersion::new(1),
-            "Offences storage version not initialized"
-        );
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 parameter_types! {
-    /// Conservative bounded-tree inspection overhead; include in reference weight regeneration.
-    pub RootFilterWeight: Weight = Weight::from_parts(50_000_000, 0);
+    /// UNMEASURED: bounded-tree overhead plus the session-key filter allowance (QUI-2353).
+    /// Charged on every council Root dispatch; BABE reads occur only if a key call is found,
+    /// at most once per tree. Include both allowances in reference-machine measurement.
+    pub RootFilterWeight: Weight = Weight::from_parts(50_000_000, 0)
+        .saturating_add(super::session_keys::filter_weight());
 }
 
 /// Check nested dispatch calls because Root dispatch bypasses BaseCallFilter.
@@ -158,6 +196,7 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
             call: &crate::RuntimeCall,
             depth: u8,
             remaining: &mut u32,
+            key_changes_allowed: &mut Option<bool>,
         ) -> Result<(), RootCallError> {
             use crate::RuntimeCall;
             if depth > 8 {
@@ -168,12 +207,24 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
             }
             *remaining = remaining.saturating_sub(1);
             match call {
+                // Root bypasses BaseCallFilter. Apply the same time window
+                // to council motions, including nested re-originating calls.
+                RuntimeCall::Session(
+                    pallet_session::Call::set_keys { .. } | pallet_session::Call::purge_keys { .. },
+                ) if !*key_changes_allowed
+                    .get_or_insert_with(super::session_keys::key_changes_allowed) =>
+                {
+                    Err(RootCallError::Denied)
+                }
                 // Grant administration is signed custody only. Root must not
                 // bypass a recipient curve or issue from an arbitrary source.
                 RuntimeCall::Vesting(
                     pallet_vesting::Call::force_vested_transfer { .. }
                     | pallet_vesting::Call::force_remove_vesting_schedule { .. },
                 )
+                // Changing the cutoff probability assumptions requires a
+                // reviewed runtime upgrade, not an epoch-config motion.
+                | RuntimeCall::Babe(pallet_babe::Call::plan_config_change { .. })
                 | RuntimeCall::Staking(pallet_staking::Call::manual_slash { .. })
                 | RuntimeCall::System(
                     frame_system::Call::set_storage { .. }
@@ -189,43 +240,78 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
                 | RuntimeCall::Multisig(
                     pallet_multisig::Call::as_multi { call, .. }
                     | pallet_multisig::Call::as_multi_threshold_1 { call, .. },
-                ) => allowed(call, depth.saturating_add(1), remaining),
+                ) => allowed(
+                    call,
+                    depth.saturating_add(1),
+                    remaining,
+                    key_changes_allowed,
+                ),
                 RuntimeCall::ValidatorAdmission(
                     pallet_validator_admission::Call::dispatch_as_root { call },
                 )
                 | RuntimeCall::Revive(
                     pallet_revive::Call::eth_substrate_call { call, .. }
                     | pallet_revive::Call::dispatch_as_fallback_account { call },
-                ) => allowed(call, depth.saturating_add(1), remaining),
+                ) => allowed(
+                    call,
+                    depth.saturating_add(1),
+                    remaining,
+                    key_changes_allowed,
+                ),
                 RuntimeCall::Foundation(
                     pallet_collective::Call::execute { proposal, .. }
                     | pallet_collective::Call::propose { proposal, .. },
-                ) => allowed(proposal, depth.saturating_add(1), remaining),
+                ) => allowed(
+                    proposal,
+                    depth.saturating_add(1),
+                    remaining,
+                    key_changes_allowed,
+                ),
                 RuntimeCall::Utility(call) => match call {
                     pallet_utility::Call::batch { calls }
                     | pallet_utility::Call::batch_all { calls }
                     | pallet_utility::Call::force_batch { calls } => {
                         for inner in calls {
-                            allowed(inner, depth.saturating_add(1), remaining)?;
+                            allowed(
+                                inner,
+                                depth.saturating_add(1),
+                                remaining,
+                                key_changes_allowed,
+                            )?;
                         }
                         Ok(())
                     }
                     pallet_utility::Call::as_derivative { call, .. }
                     | pallet_utility::Call::dispatch_as { call, .. }
                     | pallet_utility::Call::dispatch_as_fallible { call, .. }
-                    | pallet_utility::Call::with_weight { call, .. } => {
-                        allowed(call, depth.saturating_add(1), remaining)
-                    }
+                    | pallet_utility::Call::with_weight { call, .. } => allowed(
+                        call,
+                        depth.saturating_add(1),
+                        remaining,
+                        key_changes_allowed,
+                    ),
                     pallet_utility::Call::if_else { main, fallback } => {
-                        allowed(main, depth.saturating_add(1), remaining)?;
-                        allowed(fallback, depth.saturating_add(1), remaining)
+                        allowed(
+                            main,
+                            depth.saturating_add(1),
+                            remaining,
+                            key_changes_allowed,
+                        )?;
+                        allowed(
+                            fallback,
+                            depth.saturating_add(1),
+                            remaining,
+                            key_changes_allowed,
+                        )
                     }
                     _ => Err(RootCallError::Denied),
                 },
                 _ => Ok(()),
             }
         }
-        allowed(call, 0, &mut 256)
+        // Read the block's window at most once, only if the tree actually
+        // contains a key call. Unrelated structural checks remain storage-free.
+        allowed(call, 0, &mut 256, &mut None)
     }
 }
 
