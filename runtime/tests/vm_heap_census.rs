@@ -4035,31 +4035,42 @@ fn h_submit_solution_with_transform_imports() {
 /// `DigestItem` in memory). The proof is a small `MembershipProof`, so the
 /// headers are what is measured; the report fails at dispatch.
 fn babe_digest_report(n1: u32, n2: u32) -> RuntimeCall {
+    let logs = |n: u32| vec![DigestItem::RuntimeEnvironmentUpdated; n as usize];
+    babe_report(logs(n1), logs(n2), vec![vec![0u8; 3]])
+}
+
+/// A signed BABE equivocation report with explicit header logs and explicit
+/// key-owner-proof trie nodes (claude_reviewer R13's `r13_babe2`). At this
+/// base the proof is a plain `MembershipProof`, so its nodes decode unbounded
+/// except by the decode limit.
+fn babe_report(
+    logs1: Vec<DigestItem>,
+    logs2: Vec<DigestItem>,
+    trie_nodes: Vec<Vec<u8>>,
+) -> RuntimeCall {
     use sp_consensus_babe::{AuthorityPair, EquivocationProof};
     let offender = AuthorityPair::from_string("//NotAValidator", None)
         .expect("valid seed")
         .public();
-    let header = |n: u32, t: u8| {
+    let header = |logs: Vec<DigestItem>, t: u8| {
         Header::new(
             1,
             H256::repeat_byte(t),
             H256::zero(),
             H256::zero(),
-            Digest {
-                logs: vec![DigestItem::RuntimeEnvironmentUpdated; n as usize],
-            },
+            Digest { logs },
         )
     };
     pallet_babe::Call::<Runtime>::report_equivocation {
         equivocation_proof: Box::new(EquivocationProof {
             offender,
             slot: Slot::from(1u64),
-            first_header: header(n1, 1),
-            second_header: header(n2, 2),
+            first_header: header(logs1, 1),
+            second_header: header(logs2, 2),
         }),
         key_owner_proof: sp_session::MembershipProof {
             session: 0,
-            trie_nodes: vec![vec![0u8; 3]],
+            trie_nodes,
             validator_count: 64,
         },
     }
@@ -4312,7 +4323,9 @@ impl Chain {
 /// The assertions are the budget's: every block imports; a block's non-VM net
 /// heap is at most `VM_BLOCK_RESIDENCY`; with the VM runs, the high-water
 /// leaves a quarter of the 128 MiB heap free. They fail today (claude_reviewer
-/// R9's figures at 01b1cfa), so the test collects every failure and expects
+/// R9's figures at 01b1cfa), and not only at the limit: the decode limit does
+/// not count the allocator's header or rounding, so small-allocation shapes
+/// are over the line at /2 as well (claude_reviewer F16), so the test collects every failure and expects
 /// the one panic that lists them; D4 removes the expectation once the decode
 /// limit lands. Heap measurement only, no timing.
 #[test]
@@ -4345,6 +4358,23 @@ fn m_decode_expansion_family() {
         (
             "BABE report, both headers",
             Box::new(|n| babe_digest_report(n, n)),
+        ),
+        // Small allocations (claude_reviewer F16): the decode limit counts a
+        // Vec<u8>'s length, not the allocator's 8 B header and power-of-two
+        // rounding, so a 1-byte vector holds 16 B of heap for 1 B counted.
+        (
+            "BABE report, one header of 1-byte Other digests",
+            Box::new(|n| {
+                babe_report(
+                    vec![DigestItem::Other(vec![0u8]); n as usize],
+                    vec![],
+                    vec![vec![0u8; 3]],
+                )
+            }),
+        ),
+        (
+            "BABE report, key_owner_proof of 1-byte trie nodes",
+            Box::new(|n| babe_report(vec![], vec![], vec![vec![0u8]; n as usize])),
         ),
         (
             "utility::batch",
@@ -4380,12 +4410,12 @@ fn m_decode_expansion_family() {
             }),
         ),
         (
-            // An outer batch holding one inner batch of n empty remarks: the
-            // inner call decodes inside the outer one's decode budget.
-            "batch in batch",
+            // n inner batches of 37 empty remarks each (claude_reviewer R13c):
+            // each inner Vec<RuntimeCall> is a separate, rounded allocation.
+            "batch of inner batches (37 remarks each)",
             Box::new(|n| {
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, n)],
+                    calls: vec![remark_batch(BatchKind::Batch, 37); n as usize],
                 }
                 .into()
             }),
@@ -4401,6 +4431,19 @@ fn m_decode_expansion_family() {
                 as_multi_wrapping(
                     frame_system::Call::<Runtime>::kill_storage {
                         keys: vec![vec![]; n as usize],
+                    }
+                    .into(),
+                )
+            }),
+        ),
+        (
+            // The class's small-allocation variant: 1-byte keys, 13 B counted
+            // (12 B Vec + 1 B) against about 28 B of heap each.
+            "kill_storage in as_multi (max_weight 0), 1-byte keys",
+            Box::new(|n| {
+                as_multi_wrapping(
+                    frame_system::Call::<Runtime>::kill_storage {
+                        keys: vec![vec![0u8]; n as usize],
                     }
                     .into(),
                 )
