@@ -4672,6 +4672,7 @@ fn m_decode_expansion_family() {
     //     class has room. At the limit only; D4 meets them at the new limit.
     //     The storage-key class needs none: its 1-byte-keys shape already
     //     fills the outer vector's top order with every key in a 16 B block.
+    // compositions[0] is the BABE one (M4 and M7 below use it).
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
     {
         let n = limits[idx("BABE report, one header")];
@@ -4797,6 +4798,26 @@ fn m_decode_expansion_family() {
         (
             "BABE, batch and kill_storage in three orders + 2 MiB remark",
             mixed,
+        ),
+        // claude_reviewer F16's multi-order blocks (no remark: it does not
+        // fit Normal's length beside a 2.6 MB report). Both trap at 01b1cfa.
+        (
+            "M1: 1-byte trie-node report at the limit + BABE one header at /2 and /4",
+            vec![
+                (shapes[idx("BABE report, key_owner_proof of 1-byte trie nodes")].1)(
+                    limits[idx("BABE report, key_owner_proof of 1-byte trie nodes")],
+                ),
+                babe(limits[0] / 2),
+                babe(limits[0] / 4),
+            ],
+        ),
+        (
+            "M4: BABE rounding composition at the limit + BABE one header at /2 and /4",
+            vec![
+                compositions[0].1.clone(),
+                babe(limits[0] / 2),
+                babe(limits[0] / 4),
+            ],
         ),
     ] {
         let (_, net) = measure(label, head, &mut failures);
