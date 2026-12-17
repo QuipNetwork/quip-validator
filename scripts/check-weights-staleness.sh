@@ -112,6 +112,24 @@ stale="$(comm -23 \
   <(printf '%s' "$touched" | sed '/^$/d') \
   <(printf '%s\n' "$refreshed" | sed '/^$/d'))"
 
+# GregoAI 006's runtime-local benchmark, pallet_key_owner_proof: its weights
+# (runtime*/src/weights/pallet_key_owner_proof.rs) depend on runtime files, not
+# a pallet crate -- the benchmark module, the proof bounds, the proof systems'
+# wrappers, and BABE/GRANDPA `MaxAuthorities` (a changed line in configs/mod.rs).
+kop_inputs="$(printf '%s\n' "$changed" \
+  | grep -E '^runtime(-testnet)?/src/configs/(key_owner_proof|key_owner_proof_benchmarking|slashing)\.rs$' \
+  || true)"
+if git diff "$base"...HEAD -- runtime/src/configs/mod.rs runtime-testnet/src/configs/mod.rs \
+  | grep -qE '^[-+][^-+].*MaxAuthorities'; then
+  kop_inputs+=$'\n'"configs/mod.rs (MaxAuthorities)"
+fi
+kop_refreshed="$(printf '%s\n' "$changed" \
+  | grep -E '^runtime(-testnet)?/src/weights/pallet_key_owner_proof\.rs$' || true)"
+if [ -n "$(printf '%s' "$kop_inputs" | sed '/^$/d')" ] && [ -z "$kop_refreshed" ]; then
+  stale+=$'\n'"pallet_key_owner_proof (runtime*/src/weights/pallet_key_owner_proof.rs)"
+  stale="$(printf '%s\n' "$stale" | sed '/^$/d')"
+fi
+
 if [ -n "$unbenchmarked" ]; then
   echo "Ignoring pallets with no benchmarking.rs (nothing regenerates their weights):"
   printf '%s' "$unbenchmarked" | sed 's/^/  - /'

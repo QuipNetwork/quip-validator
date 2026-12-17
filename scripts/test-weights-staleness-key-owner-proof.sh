@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Fixture test for check-weights-staleness.sh's advisory heuristic on GregoAI
+# 006's runtime-local benchmark: a change to one of pallet_key_owner_proof's
+# inputs without regenerated runtime weights warns (exit 1); with the weights
+# refreshed, or for an unrelated change, it is quiet (exit 0). It runs the
+# script in a disposable git repository; working trees are never mutated.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+script="$repo_root/scripts/check-weights-staleness.sh"
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+mkdir -p runtime/src/configs runtime/src/weights pallets
+printf 'pub fn bench() {}\n' > runtime/src/configs/key_owner_proof_benchmarking.rs
+printf 'pub fn weight() {}\n' > runtime/src/weights/pallet_key_owner_proof.rs
+printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = ();\n' > runtime/src/configs/mod.rs
+git add -A && git commit -qm base
+base="$(git rev-parse HEAD)"
+
+run() { CI_MERGE_REQUEST_DIFF_BASE_SHA="$base" bash "$script" 2>&1; }
+expect() {
+  local want="$1" what="$2" out code
+  set +e
+  out="$(run)"; code=$?
+  set -e
+  [ "$code" -eq "$want" ] || fail "$what: expected exit $want, got $code (output: $out)"
+  if [ "$want" -eq 1 ]; then
+    printf '%s\n' "$out" | grep -q 'pallet_key_owner_proof' \
+      || fail "$what: pallet_key_owner_proof not reported (output: $out)"
+  fi
+}
+reset() { git reset -q --hard "$base"; }
+
+# The benchmark module changed, its weights not regenerated: warn.
+printf 'pub fn bench() { /* changed */ }\n' > runtime/src/configs/key_owner_proof_benchmarking.rs
+git commit -qam bench
+expect 1 "benchmark changed"
+
+# ... with the weights regenerated in the same MR: quiet.
+printf 'pub fn weight() { /* regenerated */ }\n' > runtime/src/weights/pallet_key_owner_proof.rs
+git commit -qam weights
+expect 0 "benchmark and weights changed"
+reset
+
+# A MaxAuthorities line changed in configs/mod.rs: warn.
+printf 'type MaxAuthorities = ConstU32<128>;\ntype Other = ();\n' > runtime/src/configs/mod.rs
+git commit -qam authorities
+expect 1 "MaxAuthorities changed"
+reset
+
+# Negative control: another line of configs/mod.rs changed: quiet.
+printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = u8;\n' > runtime/src/configs/mod.rs
+git commit -qam other
+expect 0 "unrelated configs/mod.rs change"
+
+echo "OK: pallet_key_owner_proof's inputs flag its runtime weights as stale, and only those."
