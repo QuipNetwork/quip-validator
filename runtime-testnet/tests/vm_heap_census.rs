@@ -30,7 +30,6 @@ use frame_support::{dispatch::DispatchClass, traits::Get, BoundedVec};
 use quip_testnet_runtime::{
     configs::key_owner_proof::{
         BoundedMembershipProof, MAX_PROOF_BYTES, MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES,
-        MAX_SESSION_VALIDATORS,
     },
     native_tx_extension, Address, Block, Header, Nonce, Runtime, RuntimeCall, RuntimeGenesisConfig,
     Signature, SignedPayload, TxExtension, UncheckedExtrinsic, ETH_TRANSACT_PAYLOAD_TOO_LARGE,
@@ -2671,7 +2670,15 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
     // shapes, each as many as the builder admits: the decode maximum (over
     // `MAX_PROOF_BYTES`, so the total-bytes guard rejects each at dispatch),
     // and the largest within the total, which reaches `Historical`'s trie
-    // build. Both are included with a failed dispatch.
+    // build. Both are included with a failed dispatch. Each proof declares the
+    // session's real validator count, so `Historical` passes its count check
+    // and builds the trie (E4g: with a wrong count it stopped there,
+    // "InvalidCount"); its `runtime::historical` log is read to pin that.
+    let validators = chain
+        .state()
+        .execute_with(|| pallet_session::Validators::<Runtime>::get().len() as u32);
+    let _ = log::set_logger(&HISTORICAL_LOGGER);
+    log::set_max_level(log::LevelFilter::Error);
     let mut report_worst = (0u32, String::new());
     for (label, nodes) in [
         ("decode maximum, over the total", MAX_PROOF_NODES),
@@ -2681,7 +2688,7 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
         ),
     ] {
         let calls: Vec<RuntimeCall> = (0..max_len as u32 / (nodes * MAX_PROOF_NODE_BYTES) + 4)
-            .map(|i| equivocation_report(i, nodes))
+            .map(|i| equivocation_report(i, nodes, validators))
             .collect();
         let (block, results) = chain.author_fast(calls);
         let included = block.extrinsics.len() - 1;
@@ -2694,10 +2701,17 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
             "(d) equivocation reports, {label}: included with a failed GRANDPA dispatch: \
              {results:?}"
         );
+        HISTORICAL_LOG.lock().unwrap().clear();
         let (ok, heap) = chain.import(&block);
+        let historical = std::mem::take(&mut *HISTORICAL_LOG.lock().unwrap());
         assert!(
             ok.is_ok(),
             "(d) equivocation reports, {label}: the block imports: {ok:?}"
+        );
+        assert!(
+            !historical.iter().any(|line| line.contains("InvalidCount")),
+            "(d) equivocation reports, {label}: Historical stopped at its count check: \
+             {historical:?}"
         );
         let net = heap.saturating_sub(empty_import);
         println!(
@@ -2742,11 +2756,33 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
     );
 }
 
+/// `Historical`'s `runtime::historical` log lines, which name why it rejected
+/// a proof ("InvalidCount" for a count mismatch).
+static HISTORICAL_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct HistoricalLog;
+impl log::Log for HistoricalLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.target() == "runtime::historical"
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            HISTORICAL_LOG
+                .lock()
+                .unwrap()
+                .push(record.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+static HISTORICAL_LOGGER: HistoricalLog = HistoricalLog;
+
 /// A signed `Grandpa::report_equivocation` whose key-ownership proof has
-/// `nodes` distinct full-size nodes. The equivocation is two conflicting
-/// prevotes signed by a key that belongs to no validator; the proof is junk,
-/// so the report is included with a failed dispatch.
-fn equivocation_report(i: u32, nodes: u32) -> RuntimeCall {
+/// `nodes` distinct full-size nodes and declares `validator_count`. The
+/// equivocation is two conflicting prevotes signed by a key that belongs to no
+/// validator; the proof is junk, so the report is included with a failed
+/// dispatch.
+fn equivocation_report(i: u32, nodes: u32, validator_count: u32) -> RuntimeCall {
     use sp_consensus_grandpa::{localized_payload, AuthorityPair, EquivocationProof};
     let key = AuthorityPair::from_string("//NotAValidator", None).expect("valid seed");
     let (set_id, round) = (0u64, 1u64);
@@ -2780,7 +2816,7 @@ fn equivocation_report(i: u32, nodes: u32) -> RuntimeCall {
         key_owner_proof: BoundedMembershipProof {
             session: 0,
             trie_nodes: trie_nodes.try_into().expect("within the node count"),
-            validator_count: MAX_SESSION_VALIDATORS,
+            validator_count,
         },
     }
     .into()
