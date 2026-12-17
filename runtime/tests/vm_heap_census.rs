@@ -4017,3 +4017,402 @@ fn h_submit_solution_with_transform_imports() {
         "seeded submit_solution block must import: {imported:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// QUI-2790 D1: the decode-expansion family. The runtime decodes each call
+// under `generic::UncheckedExtrinsic`'s 16 MiB tracked `MAX_CALL_SIZE`, which
+// revive's wrapper inherits, and QUI-2548's closure bounded encoded length
+// only. Types that expand on decode -- BABE report header digests, utility
+// batch call lists, `Vec<Vec<u8>>` under Root-only calls reachable inside a
+// batch -- reach several times that limit in importer heap from a few hundred
+// KB of extrinsic. Measured red first (claude_reviewer R9: a block of three
+// BABE reports plus a remark traps at import); D3's lower decode limit is
+// meant to make it pass, and D4 flips the expectation.
+// ---------------------------------------------------------------------------
+
+/// A signed BABE `report_equivocation` whose two headers carry `n1` and `n2`
+/// one-byte digest items (`RuntimeEnvironmentUpdated`: 1 B encoded, a whole
+/// `DigestItem` in memory). The proof is a small `MembershipProof`, so the
+/// headers are what is measured; the report fails at dispatch.
+fn babe_digest_report(n1: u32, n2: u32) -> RuntimeCall {
+    use sp_consensus_babe::{AuthorityPair, EquivocationProof};
+    let offender = AuthorityPair::from_string("//NotAValidator", None)
+        .expect("valid seed")
+        .public();
+    let header = |n: u32, t: u8| {
+        Header::new(
+            1,
+            H256::repeat_byte(t),
+            H256::zero(),
+            H256::zero(),
+            Digest {
+                logs: vec![DigestItem::RuntimeEnvironmentUpdated; n as usize],
+            },
+        )
+    };
+    pallet_babe::Call::<Runtime>::report_equivocation {
+        equivocation_proof: Box::new(EquivocationProof {
+            offender,
+            slot: Slot::from(1u64),
+            first_header: header(n1, 1),
+            second_header: header(n2, 2),
+        }),
+        key_owner_proof: sp_session::MembershipProof {
+            session: 0,
+            trie_nodes: vec![vec![0u8; 3]],
+            validator_count: 64,
+        },
+    }
+    .into()
+}
+
+/// The utility batch calls.
+#[derive(Clone, Copy)]
+enum BatchKind {
+    Batch,
+    BatchAll,
+    ForceBatch,
+}
+
+/// A batch of `n` empty remarks: 3 B each encoded, a whole `RuntimeCall` each
+/// in memory.
+fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
+    let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
+    let calls = vec![remark; n as usize];
+    match kind {
+        BatchKind::Batch => pallet_utility::Call::<Runtime>::batch { calls }.into(),
+        BatchKind::BatchAll => pallet_utility::Call::<Runtime>::batch_all { calls }.into(),
+        BatchKind::ForceBatch => pallet_utility::Call::<Runtime>::force_batch { calls }.into(),
+    }
+}
+
+/// A signed `MultiBlockElectionSigned::submit_page` whose compact solution
+/// carries `n` single-target votes: 2 B each encoded, `(u32, u16)` each in
+/// memory, with no voter bound at decode (`MaxVoters` is checked only later).
+/// Outside the signed phase it fails at dispatch.
+fn election_page(n: u32) -> RuntimeCall {
+    use quip_protocol_runtime::configs::election::NposCompactSolution16;
+    let solution = NposCompactSolution16 {
+        votes1: vec![(0, 0); n as usize],
+        ..Default::default()
+    };
+    pallet_election_provider_multi_block::signed::Call::<Runtime>::submit_page {
+        page: 0,
+        maybe_solution: Some(Box::new(solution)),
+    }
+    .into()
+}
+
+/// A Root-only `System::kill_storage` of `n` empty keys (a `Vec<Vec<u8>>`)
+/// inside a batch: the origin check runs only at dispatch, after decode.
+fn kill_storage_in_batch(n: u32) -> RuntimeCall {
+    let kill: RuntimeCall = frame_system::Call::<Runtime>::kill_storage {
+        keys: vec![vec![]; n as usize],
+    }
+    .into();
+    pallet_utility::Call::<Runtime>::batch { calls: vec![kill] }.into()
+}
+
+impl Chain {
+    /// One runtime call through the cached executor, without panicking.
+    fn try_call(
+        &self,
+        state: &mut TestExternalities,
+        method: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let wasm = WASM_BINARY.expect("wasm");
+        let fetcher = WrappedRuntimeCode(wasm.into());
+        let code = RuntimeCode {
+            code_fetcher: &fetcher,
+            heap_pages: None,
+            hash: sp_core::blake2_256(wasm).to_vec(),
+        };
+        self.executor
+            .call(&mut state.ext(), &code, method, data, CallContext::Onchain)
+            .0
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether the pool's `validate_transaction` gets past decoding `xt`:
+    /// valid or invalid, but not a trap.
+    fn pool_decodes(&self, xt: &UncheckedExtrinsic) -> bool {
+        use sp_runtime::transaction_validity::TransactionSource;
+        let data = (TransactionSource::External, xt, self.genesis_hash).encode();
+        self.try_call(
+            &mut self.state(),
+            "TaggedTransactionQueue_validate_transaction",
+            &data,
+        )
+        .is_ok()
+    }
+
+    /// Whether the block builder includes `call`, signed, alone in a block.
+    fn included_alone(&self, call: RuntimeCall) -> bool {
+        let (block, _) = self.author_fast(vec![call]);
+        block.extrinsics.len() == 2
+    }
+
+    /// The largest `n <= hi` for which the builder includes `build(n)` alone:
+    /// for a shape whose weight or length binds before the decode limit.
+    fn largest_included_alone(&self, build: &dyn Fn(u32) -> RuntimeCall, hi: u32) -> u32 {
+        assert!(self.included_alone(build(1)), "one element is included");
+        let (mut lo, mut hi) = (1u32, hi);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.included_alone(build(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The largest `n` for which the pool decodes `build(n)`, signed: doubling,
+    /// then bisection. The boundary is the runtime's, in Wasm, so it also pins
+    /// the in-memory sizes the decode limit counts.
+    fn largest_pool_decodable(&self, build: &dyn Fn(u32) -> RuntimeCall) -> u32 {
+        let decodes = |n: u32| self.pool_decodes(&self.sign(build(n), 0));
+        assert!(decodes(1), "one element decodes");
+        let (mut lo, mut hi) = (1u32, 2u32);
+        while decodes(hi) {
+            lo = hi;
+            hi = hi.checked_mul(2).expect("the decode limit bounds n");
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if decodes(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
+/// QUI-2790 D1 (red): the decode-expansion family, measured against the
+/// budget. Each shape is binary-searched to the largest `n` the pool decodes
+/// (the 16 MiB limit), then measured at that order and the two below it (n,
+/// n/2, n/4), alone with fillers; then in multi-order blocks with the remark
+/// family's worst (a 2 MiB remark) and fillers, and with census k's VM runs.
+/// The assertions are the budget's: every block imports; a block's non-VM net
+/// heap is at most `VM_BLOCK_RESIDENCY`; with the VM runs, the high-water
+/// leaves a quarter of the 128 MiB heap free. They fail today (claude_reviewer
+/// R9's figures at 01b1cfa), so the test collects every failure and expects
+/// the one panic that lists them; D4 removes the expectation once the decode
+/// limit lands. Heap measurement only, no timing.
+#[test]
+#[ignore = "QUI-2790 decode-expansion census (red until the decode limit lands): slow, run manually"]
+#[should_panic(expected = "QUI-2790: the decode-expansion family is over budget")]
+fn m_decode_expansion_family() {
+    let chain = Chain::new();
+    let residency = quip_protocol_runtime::configs::VM_BLOCK_RESIDENCY;
+    let ms = max_steps();
+    let (empty, _) = chain.author(vec![]);
+    let (_, empty_import) = chain.import(&empty);
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    let big = remark(2 * MIB as usize + 1024);
+    let fillers: Vec<RuntimeCall> = (0..1200)
+        .map(|_| remark(2049usize.saturating_sub(body0)))
+        .collect();
+    let attacker = account_id_from_public(&chain.attacker.public());
+    let proxy_real = Address::Id(attacker);
+    let shapes: Vec<(&str, Box<dyn Fn(u32) -> RuntimeCall>)> = vec![
+        (
+            "BABE report, one header",
+            Box::new(|n| babe_digest_report(n, 0)),
+        ),
+        (
+            "BABE report, both headers",
+            Box::new(|n| babe_digest_report(n, n)),
+        ),
+        (
+            "utility::batch",
+            Box::new(|n| remark_batch(BatchKind::Batch, n)),
+        ),
+        (
+            "utility::batch_all",
+            Box::new(|n| remark_batch(BatchKind::BatchAll, n)),
+        ),
+        (
+            "utility::force_batch",
+            Box::new(|n| remark_batch(BatchKind::ForceBatch, n)),
+        ),
+        (
+            "batch in proxy",
+            Box::new(move |n| {
+                pallet_proxy::Call::<Runtime>::proxy {
+                    real: proxy_real.clone(),
+                    force_proxy_type: None,
+                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                }
+                .into()
+            }),
+        ),
+        (
+            "batch in multisig",
+            Box::new(|n| {
+                pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
+                    other_signatories: vec![quip_protocol_runtime::AccountId::new([1; 32])],
+                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                }
+                .into()
+            }),
+        ),
+        (
+            "kill_storage keys in a batch",
+            Box::new(kill_storage_in_batch),
+        ),
+        ("signed election page", Box::new(election_page)),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    // Authors `head` then the fillers, checks every head call is included in
+    // order, imports, and returns (high-water, net).
+    let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<String>| {
+        let calls: Vec<RuntimeCall> = head
+            .iter()
+            .cloned()
+            .chain(fillers.iter().cloned())
+            .collect();
+        let (block, applied) = chain.author_fast(calls);
+        let included: Vec<RuntimeCall> = block.extrinsics[1..]
+            .iter()
+            .map(|xt| xt.0.function.clone())
+            .collect();
+        assert!(
+            included.len() >= head.len() && included[..head.len()] == head[..],
+            "(m) {label}: every measured call is included, in order"
+        );
+        let (ok, heap) = chain.import(&block);
+        let net = heap.saturating_sub(empty_import);
+        println!(
+            "(m) {label} + fillers: included {}, encoded {:.3} MiB | importer high-water {:.3} MiB \
+             (net {:.3}) | {}",
+            applied.len(),
+            block.encode().len() as f64 / MIB as f64,
+            mib(heap),
+            mib(net),
+            if ok.is_ok() { "IMPORTED" } else { "TRAP" }
+        );
+        if let Err(e) = &ok {
+            failures.push(format!(
+                "{label}: import traps: {}",
+                e.lines().next().unwrap_or("")
+            ));
+        }
+        (heap, net)
+    };
+
+    // 1. Each shape at the decode limit and the two orders below it.
+    let mut limits = Vec::new();
+    for (name, build) in &shapes {
+        let decodable = chain.largest_pool_decodable(build.as_ref());
+        // The largest the builder also includes: the decode limit binds, or
+        // the shape's weight or length binds first.
+        let (n, binds) = if chain.included_alone(build(decodable)) {
+            (decodable, "the decode limit")
+        } else {
+            (
+                chain.largest_included_alone(build.as_ref(), decodable),
+                "the builder (weight or length)",
+            )
+        };
+        let xt = chain.sign(build(n), 0);
+        println!(
+            "(m) {name}: largest pool-decodable n = {decodable}; largest included n = {n} \
+             (bound by {binds}), extrinsic {} B",
+            xt.encode().len()
+        );
+        limits.push(n);
+        for (order, k) in [("limit", 1u32), ("limit/2", 2), ("limit/4", 4)] {
+            let label = format!("{name} at the {order} (n = {})", n / k);
+            let (_, net) = measure(&label, vec![build(n / k)], &mut failures);
+            if u64::from(net) > residency {
+                failures.push(format!(
+                    "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ));
+            }
+        }
+    }
+
+    // 2. Multi-order blocks with the remark family's worst: BABE reports in
+    //    three orders (claude_reviewer R9's trapping block), and three shapes
+    //    in three orders.
+    let babe = &shapes[0].1;
+    let babe_orders = vec![
+        babe(limits[0]),
+        babe(limits[0] / 2),
+        babe(limits[0] / 4),
+        big.clone(),
+    ];
+    // claude_reviewer R9's exact block, which trapped at import at 01b1cfa:
+    // one report in the 16 MiB order (one header) and two split across both
+    // headers in the 8 and 4 MiB orders.
+    let r9 = vec![
+        babe_digest_report(838_793, 0),
+        babe_digest_report(209_716, 209_716),
+        babe_digest_report(104_858, 104_858),
+        big.clone(),
+    ];
+    let mixed = vec![
+        babe(limits[0]),
+        (shapes[2].1)(limits[2] / 2),
+        (shapes[7].1)(limits[7] / 4),
+        big.clone(),
+    ];
+    for (label, head) in [
+        (
+            "BABE reports in three orders + 2 MiB remark",
+            babe_orders.clone(),
+        ),
+        (
+            "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark",
+            r9,
+        ),
+        (
+            "BABE, batch and kill_storage in three orders + 2 MiB remark",
+            mixed,
+        ),
+    ] {
+        let (_, net) = measure(label, head, &mut failures);
+        if u64::from(net) > residency {
+            failures.push(format!(
+                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                mib(net),
+                residency as f64 / MIB as f64
+            ));
+        }
+    }
+
+    // 3. BABE reports in three orders with census k's VM runs at the shipped
+    //    cap: the high-water must leave a quarter of the 128 MiB heap free.
+    //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
+    let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, ms);
+    let mut head = vm_calls;
+    head.extend(babe_orders.into_iter().filter(|call| *call != big));
+    let label = "census k's VM runs + BABE reports in three orders";
+    let (heap, _) = measure(label, head, &mut failures);
+    if mib(heap) > 128.0 * 0.75 {
+        failures.push(format!(
+            "{label}: high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+            mib(heap)
+        ));
+    }
+
+    println!("(m) failures: {failures:#?}");
+    assert!(
+        failures.is_empty(),
+        "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
+    );
+}
