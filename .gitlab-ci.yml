@@ -421,8 +421,11 @@ benchmark-preflight:
 # switch is honoured only when CI_MERGE_REQUEST_TARGET_BRANCH_NAME equals
 # CI_DEFAULT_BRANCH, by the job's self-test step and by the scanner alike;
 # supplied anywhere else (a project, group or manual variable) it is ignored
-# with a NOTE and both checks run. The gate itself is unchanged. Neither job
-# runs on branch pushes; tags get no advisory scan, as before.
+# with a NOTE and both checks run. Both real scans run under `env -u` for the
+# scanner's test hooks (WEIGHTS_STALENESS_PALLETS_ROOT / _RUNTIMES_ROOT, and in
+# the gate also the defer switch), so no pipeline variable can point them away
+# from the real tree (E5r). Otherwise the gate is unchanged. Neither job runs
+# on branch pushes; tags get no advisory scan, as before.
 #
 # Warns when a merge request changes a pallet's benchmarkable surface without
 # regenerating that pallet's weights. benchmark-weights is manual by design (it
@@ -492,7 +495,10 @@ weights-staleness-check:
         echo "weights-staleness-check: the key-owner-proof fixture FAILED, so the advisory scan is broken and its verdict below cannot be trusted" >&2
         exit 3
       fi
-    - ./scripts/check-weights-staleness.sh
+    # The scan roots are test hooks for the fixtures above; a project or
+    # pipeline variable must not point the real scan elsewhere (E5r). The
+    # defer switch stays: the rule sets it.
+    - env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT ./scripts/check-weights-staleness.sh
 
 # Blocking release gate: no release ships a benchmark placeholder weight. A
 # placeholder (`BENCHMARK-PLACEHOLDER`) marks a weight that has not been measured
@@ -516,7 +522,11 @@ benchmark-placeholder-gate:
   script:
     # The scanner's own self-test first: a broken scanner must not pass a tag.
     - bash scripts/test-weights-staleness-placeholder.sh
-    - ./scripts/check-weights-staleness.sh --placeholders-only
+    # The self-test above needs the scanner's test hooks; the real scan must
+    # not honour them. With WEIGHTS_STALENESS_*_ROOT supplied as a project or
+    # pipeline variable, the gate would scan an empty tree and pass a release
+    # that ships a placeholder (claude F15 / mythos Low 2, closed in E5r).
+    - env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT -u WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE ./scripts/check-weights-staleness.sh --placeholders-only
 
 # The Python signer crate (crates/transaction-crypto-py) is *excluded* from the
 # workspace — its macOS `dynamic_lookup` link requirement would perturb the

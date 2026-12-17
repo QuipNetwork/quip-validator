@@ -16,8 +16,10 @@ script="$repo_root/scripts/check-weights-staleness.sh"
 # request into the default branch, CI puts WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1
 # in this job's environment, and an inherited value would change the cases.
 # The switch's guard reads the MR's target and default branch, so those are
-# cleared too and set per case.
-unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE CI_MERGE_REQUEST_TARGET_BRANCH_NAME CI_DEFAULT_BRANCH
+# cleared too and set per case, as are the scan-root hooks (E5r): a pipeline
+# variable must not point the fixture's scans away from its own tree.
+unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE CI_MERGE_REQUEST_TARGET_BRANCH_NAME CI_DEFAULT_BRANCH \
+  WEIGHTS_STALENESS_PALLETS_ROOT WEIGHTS_STALENESS_RUNTIMES_ROOT
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
