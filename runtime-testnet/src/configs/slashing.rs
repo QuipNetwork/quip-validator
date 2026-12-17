@@ -138,7 +138,10 @@ impl<O: Offence<Identification>> ReportOffence<AccountId, Identification, O> for
 /// and `check_proof` at the bound: the larger of the key shapes benchmarked
 /// in `key_owner_proof_benchmarking` (GregoAI 006). The SDK's own charge
 /// covers a proof check too, and BABE's benchmark includes the active-owner
-/// scan charged above; both overlaps overcharge, never under.
+/// scan charged above; both overlaps overcharge, never under. An unsigned
+/// report runs `check_proof` twice, in `pre_dispatch` (`check_evidence`) and
+/// again at dispatch, but is charged once; only a block author can include an
+/// unsigned report.
 pub struct EquivocationWeights;
 fn bucket_guard_weight() -> Weight {
     Weight::from_parts(10_000_000, 10_000)
