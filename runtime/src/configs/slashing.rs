@@ -165,18 +165,24 @@ fn active_babe_owner_weight() -> Weight {
     )
     .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(3))
 }
-/// `ActiveBabeKeyOwner::check_proof` at the bound, the worse shape.
+/// `ActiveBabeKeyOwner::check_proof` at the bound: the largest of the two key
+/// shapes, each with the real proof and with it padded to the bounds.
 pub fn babe_check_proof_weight() -> Weight {
-    use crate::weights::pallet_key_owner_proof::{SubstrateWeight, WeightInfo};
-    SubstrateWeight::<Runtime>::check_proof_babe_random()
-        .max(SubstrateWeight::<Runtime>::check_proof_babe_comb())
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight as W, WeightInfo};
+    W::<Runtime>::check_proof_babe_random()
+        .max(W::<Runtime>::check_proof_babe_comb())
+        .max(W::<Runtime>::check_proof_babe_random_padded())
+        .max(W::<Runtime>::check_proof_babe_comb_padded())
 }
 
-/// `GrandpaKeyOwner::check_proof` at the bound, the worse shape.
+/// `GrandpaKeyOwner::check_proof` at the bound: the largest of the two key
+/// shapes, each with the real proof and with it padded to the bounds.
 pub fn grandpa_check_proof_weight() -> Weight {
-    use crate::weights::pallet_key_owner_proof::{SubstrateWeight, WeightInfo};
-    SubstrateWeight::<Runtime>::check_proof_grandpa_random()
-        .max(SubstrateWeight::<Runtime>::check_proof_grandpa_comb())
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight as W, WeightInfo};
+    W::<Runtime>::check_proof_grandpa_random()
+        .max(W::<Runtime>::check_proof_grandpa_comb())
+        .max(W::<Runtime>::check_proof_grandpa_random_padded())
+        .max(W::<Runtime>::check_proof_grandpa_comb_padded())
 }
 
 impl pallet_babe::WeightInfo for EquivocationWeights {

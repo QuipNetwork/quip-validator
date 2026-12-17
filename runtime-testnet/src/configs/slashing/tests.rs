@@ -2444,3 +2444,43 @@ fn equivocation_reports_charge_the_proof_check_and_fit_a_normal_block() {
         }
     });
 }
+
+/// The `check_proof` charge covers every benchmarked case of its system: both
+/// key shapes, with the real proof and with it padded to the bounds. A term
+/// dropped from `babe_check_proof_weight`/`grandpa_check_proof_weight` fails
+/// this once measured weights differ.
+#[test]
+fn the_proof_check_charge_covers_every_benchmarked_case() {
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight as W, WeightInfo};
+    type R = Runtime;
+    let cases = [
+        (
+            "BABE",
+            babe_check_proof_weight(),
+            [
+                W::<R>::check_proof_babe_random(),
+                W::<R>::check_proof_babe_comb(),
+                W::<R>::check_proof_babe_random_padded(),
+                W::<R>::check_proof_babe_comb_padded(),
+            ],
+        ),
+        (
+            "GRANDPA",
+            grandpa_check_proof_weight(),
+            [
+                W::<R>::check_proof_grandpa_random(),
+                W::<R>::check_proof_grandpa_comb(),
+                W::<R>::check_proof_grandpa_random_padded(),
+                W::<R>::check_proof_grandpa_comb_padded(),
+            ],
+        ),
+    ];
+    for (name, charge, benchmarks) in cases {
+        for (i, benchmark) in benchmarks.into_iter().enumerate() {
+            assert!(
+                charge.all_gte(benchmark),
+                "{name}: case {i}: {charge:?} < {benchmark:?}"
+            );
+        }
+    }
+}

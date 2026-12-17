@@ -30,6 +30,10 @@ pub trait WeightInfo {
 	fn check_proof_babe_comb() -> Weight;
 	fn check_proof_grandpa_random() -> Weight;
 	fn check_proof_grandpa_comb() -> Weight;
+	fn check_proof_babe_random_padded() -> Weight;
+	fn check_proof_babe_comb_padded() -> Weight;
+	fn check_proof_grandpa_random_padded() -> Weight;
+	fn check_proof_grandpa_comb_padded() -> Weight;
 }
 
 /// Weights for `pallet_key_owner_proof` using the Substrate node and recommended hardware.
@@ -51,6 +55,22 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn check_proof_grandpa_comb() -> Weight {
 		Weight::from_parts(25_000_000_000, 329_236)
 	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_babe_random_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_babe_comb_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_grandpa_random_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_grandpa_comb_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
 }
 
 // For backwards compatibility and tests.
@@ -69,6 +89,22 @@ impl WeightInfo for () {
 	}
 	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
 	fn check_proof_grandpa_comb() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_babe_random_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_babe_comb_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_grandpa_random_padded() -> Weight {
+		Weight::from_parts(25_000_000_000, 329_236)
+	}
+	// BENCHMARK-PLACEHOLDER: 25 ms, 329,236 B.
+	fn check_proof_grandpa_comb_padded() -> Weight {
 		Weight::from_parts(25_000_000_000, 329_236)
 	}
 }

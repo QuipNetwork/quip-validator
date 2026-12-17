@@ -12,11 +12,18 @@
 //! Which key shape costs most is not settled by structure: random keys put the
 //! most key material in the trie (no shared prefixes), the comb makes the most
 //! nodes and the deepest proof (68 nodes). Both are benchmarked for each
-//! system, and `EquivocationWeights` charges the larger. Weights come from the
-//! reference machine only (`scripts/run-benchmarks.sh`).
+//! system, with the real proof and with the real proof padded to the bounds
+//! (383 nodes, `MAX_PROOF_BYTES` in all), the costliest input a report can
+//! carry: it passes every guard and the count check and fails only at
+//! `ensure_no_unused_nodes`. `EquivocationWeights` charges the largest of a
+//! system's four. Weights come from the reference machine only
+//! (`scripts/run-benchmarks.sh`).
 
 use super::{
-    key_owner_proof::{BoundedMembershipProof, MAX_SESSION_VALIDATORS},
+    key_owner_proof::{
+        BoundedMembershipProof, MAX_PROOF_BYTES, MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES,
+        MAX_SESSION_VALIDATORS,
+    },
     slashing::{ActiveBabeKeyOwner, GrandpaKeyOwner},
 };
 use crate::{AccountId, Runtime};
@@ -113,6 +120,45 @@ where
     (validators[last].clone(), (key_type, raw), proof)
 }
 
+/// `proof` padded with distinct junk nodes to the bounds: exactly
+/// `MAX_PROOF_NODES` nodes and exactly `MAX_PROOF_BYTES` in all, each node
+/// within `MAX_PROOF_NODE_BYTES`. It passes decode, the total guard, BABE's
+/// active-owner check and Historical's count check, so `check_proof` pays the
+/// trie rebuild, the duplicate set over every node, `into_memory_db` hashing
+/// every byte and both lookups, and fails only at `ensure_no_unused_nodes`.
+/// A failed report is charged its declared weight, so the charge must cover
+/// this (mythos, E5d).
+fn pad_to_bounds(proof: &BoundedMembershipProof) -> BoundedMembershipProof {
+    let mut padded = proof.clone();
+    let junk = (MAX_PROOF_NODES as usize).saturating_sub(proof.trie_nodes.len());
+    let room = (MAX_PROOF_BYTES as usize).saturating_sub(proof.node_bytes());
+    for n in 0..junk {
+        // Spread the room evenly; the first `room % junk` nodes take one more.
+        let len = room / junk + usize::from(n < room % junk);
+        let mut node = (0xbad_c0deu32, n as u32).encode();
+        node.resize(len.max(node.len()), 0xee);
+        padded
+            .trie_nodes
+            .try_push(node.try_into().expect("within MAX_PROOF_NODE_BYTES"))
+            .expect("within MAX_PROOF_NODES");
+    }
+    assert_eq!(padded.trie_nodes.len(), MAX_PROOF_NODES as usize);
+    assert_eq!(padded.node_bytes(), MAX_PROOF_BYTES as usize);
+    assert!(padded
+        .trie_nodes
+        .iter()
+        .all(|node| node.len() <= MAX_PROOF_NODE_BYTES as usize));
+    assert!(padded.within_total_bound());
+    // Distinct nodes, so Historical's duplicate check passes too.
+    let distinct: alloc::collections::BTreeSet<&[u8]> = padded
+        .trie_nodes
+        .iter()
+        .map(|node| node.as_slice())
+        .collect();
+    assert_eq!(distinct.len(), padded.trie_nodes.len());
+    padded
+}
+
 #[benchmarks]
 mod benchmarks {
     use super::*;
@@ -165,6 +211,82 @@ mod benchmarks {
         assert_eq!(result.map(|(who, _)| who), Some(owner));
     }
 
+    /// The real proof padded to the bounds: rejected, at the most cost.
+    #[benchmark]
+    fn check_proof_babe_random_padded() {
+        let (owner, key, proof) =
+            setup::<ActiveBabeKeyOwner>(Shape::Random, sp_consensus_babe::KEY_TYPE);
+        let padded = pad_to_bounds(&proof);
+        let result;
+        #[block]
+        {
+            result = ActiveBabeKeyOwner::check_proof(key.clone(), padded);
+        }
+        assert!(result.is_none());
+        // The padding alone is why: the real proof is accepted.
+        assert_eq!(
+            ActiveBabeKeyOwner::check_proof(key, proof).map(|(who, _)| who),
+            Some(owner)
+        );
+    }
+
+    /// The real proof padded to the bounds: rejected, at the most cost.
+    #[benchmark]
+    fn check_proof_babe_comb_padded() {
+        let (owner, key, proof) =
+            setup::<ActiveBabeKeyOwner>(Shape::Comb, sp_consensus_babe::KEY_TYPE);
+        let padded = pad_to_bounds(&proof);
+        let result;
+        #[block]
+        {
+            result = ActiveBabeKeyOwner::check_proof(key.clone(), padded);
+        }
+        assert!(result.is_none());
+        // The padding alone is why: the real proof is accepted.
+        assert_eq!(
+            ActiveBabeKeyOwner::check_proof(key, proof).map(|(who, _)| who),
+            Some(owner)
+        );
+    }
+
+    /// The real proof padded to the bounds: rejected, at the most cost.
+    #[benchmark]
+    fn check_proof_grandpa_random_padded() {
+        let (owner, key, proof) =
+            setup::<GrandpaKeyOwner>(Shape::Random, sp_consensus_grandpa::KEY_TYPE);
+        let padded = pad_to_bounds(&proof);
+        let result;
+        #[block]
+        {
+            result = GrandpaKeyOwner::check_proof(key.clone(), padded);
+        }
+        assert!(result.is_none());
+        // The padding alone is why: the real proof is accepted.
+        assert_eq!(
+            GrandpaKeyOwner::check_proof(key, proof).map(|(who, _)| who),
+            Some(owner)
+        );
+    }
+
+    /// The real proof padded to the bounds: rejected, at the most cost.
+    #[benchmark]
+    fn check_proof_grandpa_comb_padded() {
+        let (owner, key, proof) =
+            setup::<GrandpaKeyOwner>(Shape::Comb, sp_consensus_grandpa::KEY_TYPE);
+        let padded = pad_to_bounds(&proof);
+        let result;
+        #[block]
+        {
+            result = GrandpaKeyOwner::check_proof(key.clone(), padded);
+        }
+        assert!(result.is_none());
+        // The padding alone is why: the real proof is accepted.
+        assert_eq!(
+            GrandpaKeyOwner::check_proof(key, proof).map(|(who, _)| who),
+            Some(owner)
+        );
+    }
+
     impl_benchmark_test_suite!(
         Pallet,
         sp_io::TestExternalities::new_empty(),
@@ -206,6 +328,10 @@ mod registration {
                     b"check_proof_babe_comb",
                     b"check_proof_grandpa_random",
                     b"check_proof_grandpa_comb",
+                    b"check_proof_babe_random_padded",
+                    b"check_proof_babe_comb_padded",
+                    b"check_proof_grandpa_random_padded",
+                    b"check_proof_grandpa_comb_padded",
                 ]
             );
         });
