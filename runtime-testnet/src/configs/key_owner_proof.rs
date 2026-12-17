@@ -7,11 +7,12 @@
 //! runtime heap. [`BoundedMembershipProof`] has the same fields in the same
 //! order, so an in-bound proof encodes byte-for-byte as a `MembershipProof`,
 //! but its node list and each node are `BoundedVec`s. A proof with too many
-//! nodes, or with a node too large, fails at decode before any node is
-//! allocated, wherever it arrives: the pool, the author or a block import. A
-//! proof within both but over `MAX_PROOF_BYTES` in total decodes, and the
-//! proof systems' total-bytes guard rejects it before `Historical` reads any
-//! state or touches a node.
+//! nodes fails at decode on the list's length prefix, before any node is
+//! allocated, and a node too large fails on its own length prefix, wherever
+//! the proof arrives: the pool, the author or a block import. A proof within
+//! both but over `MAX_PROOF_BYTES` in total decodes (and, on the unsigned
+//! paths, is cloned), and the proof systems' total-bytes guard rejects it
+//! before `Historical` reads any state or builds a trie from its nodes.
 //!
 //! The bounds are structural, from the shape of the trie `historical` builds
 //! for a session (`ProvingTrie::generate_for`, `LayoutV0`, no extension
@@ -193,8 +194,8 @@ impl BoundedMembershipProof {
     }
 
     /// The second guard, after the decode bounds: the nodes' total size is
-    /// within `MAX_PROOF_BYTES`. The proof systems check it before
-    /// `Historical::check_proof` touches any node.
+    /// within `MAX_PROOF_BYTES`. The proof systems check it before calling
+    /// `Historical::check_proof`, which builds a trie from the nodes.
     pub fn within_total_bound(&self) -> bool {
         self.node_bytes() <= MAX_PROOF_BYTES as usize
     }

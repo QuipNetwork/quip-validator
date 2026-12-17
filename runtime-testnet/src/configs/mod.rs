@@ -850,10 +850,15 @@ parameter_types! {
     /// ([`key_owner_proof`], GregoAI 006): a proof over
     /// [`key_owner_proof::MAX_PROOF_NODES`] nodes, or with a node over
     /// [`key_owner_proof::MAX_PROOF_NODE_BYTES`], fails at decode, so a
-    /// decoded proof holds at most 383 × 1,511 B of nodes (about 579 KB);
+    /// report carries at most 383 × 1,511 B of nodes (about 584 KB signed);
     /// one over [`key_owner_proof::MAX_PROOF_BYTES`] (205,716 B) in total is
-    /// rejected by the proof systems' total-bytes guard before any node is
-    /// touched; signed Normal calls with
+    /// rejected by the proof systems' total-bytes guard before `Historical`
+    /// builds a trie from its nodes. A signed report is a free-length signed
+    /// Normal call, so it is in the remark family: census d measures a block
+    /// of six decode-max reports (all that `BlockLength` admits) at 33.52 MiB
+    /// of importer heap, and one of 17 reports just within the total, which
+    /// reach `Historical`, at 29.04 MiB, under the family's 61.97 MiB; signed
+    /// Normal calls with
     /// a free-length argument (`set_keys`'s proof, signed election pages) are
     /// the remark family. So the pinned sum is an upper bound on the importer
     /// heap for those classes -- VM runs (Σ and the fixed run), the largest

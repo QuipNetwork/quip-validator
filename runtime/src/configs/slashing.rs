@@ -33,7 +33,8 @@ type Identification = pallet_session::historical::IdentificationTuple<Runtime>;
 /// assign a released signing key to a different validator. Past sessions keep
 /// using their stored historical roots without this active-set cross-check.
 /// Proofs are `BoundedMembershipProof`s (GregoAI 006): bounded at decode, and
-/// over `MAX_PROOF_BYTES` in total rejected before any node is touched.
+/// over `MAX_PROOF_BYTES` in total rejected before `Historical` builds a trie
+/// from their nodes.
 pub struct ActiveBabeKeyOwner;
 impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveBabeKeyOwner {
     type Proof = BoundedMembershipProof;
@@ -70,9 +71,9 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveB
 }
 
 /// GRANDPA's key-owner proof system: `Historical` on `BoundedMembershipProof`,
-/// with the same total-bytes guard before any node is touched. Unlike BABE's,
-/// it has no active-owner cross-check: the GRANDPA current-session
-/// key-reassignment analogue remains accepted.
+/// with the same total-bytes guard before `Historical` builds a trie from the
+/// proof's nodes. Unlike BABE's, it has no active-owner cross-check: the
+/// GRANDPA current-session key-reassignment analogue remains accepted.
 pub struct GrandpaKeyOwner;
 impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for GrandpaKeyOwner {
     type Proof = BoundedMembershipProof;
