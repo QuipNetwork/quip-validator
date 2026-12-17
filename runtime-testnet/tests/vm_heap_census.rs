@@ -4704,7 +4704,7 @@ fn m_decode_expansion_family() {
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
             format!(
-                "BABE rounding: logs {l1} + {l2} just over 1/2 and 1/4 + {k} 1-byte trie nodes"
+                "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k})"
             ),
             build(k),
         ));
@@ -4725,7 +4725,8 @@ fn m_decode_expansion_family() {
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
             format!(
-                "batch rounding: inner batches of {} + {} + {} just over 1/2, 1/4, 1/8 + {k} of 37",
+                "batch rounding: inner batches just over 1/2, 1/4, 1/8 + inner batches of 37 \
+                 ({} + {} + {} + {k})",
                 m[0], m[1], m[2]
             ),
             build(k),
@@ -4747,7 +4748,7 @@ fn m_decode_expansion_family() {
             "(m) the election rounding page fits the block alone"
         );
         compositions.push((
-            format!("election rounding: votes1 {n1} just over 1/2 + votes2 {n2} just over 1/4"),
+            format!("election rounding: votes1 just over 1/2 + votes2 just over 1/4 ({n1} + {n2})"),
             call,
         ));
     }
@@ -4930,44 +4931,63 @@ fn m_decode_expansion_family() {
             .any(|(label, kind, _)| label == r9 && *kind == IMPORT_TRAPS),
         "(m) claude_reviewer R9's block must trap at import while the census is red"
     );
-    let at_limit = |name: &str| (OVER_RESIDENCY, format!("{name} at the limit (n = #)"));
+    let over = |label: &str| (OVER_RESIDENCY, label.to_string());
+    let trap = |label: &str| (IMPORT_TRAPS, label.to_string());
+    let floor = |label: &str| (UNDER_FREE_FLOOR, label.to_string());
+    let at_limit = |name: &str| over(&format!("{name} at the limit (n = #)"));
+    let at_half = |name: &str| over(&format!("{name} at the limit/2 (n = #)"));
+    let other_digests = "BABE report, one header of 1-byte Other digests";
+    let trie_nodes = "BABE report, key_owner_proof of 1-byte trie nodes";
+    let one_byte_keys = "kill_storage in as_multi (max_weight #), 1-byte keys";
+    let m1 = "M1: 1-byte trie-node report at the limit + BABE one header at /2 and /4";
+    let m4 = "M4: BABE rounding composition at the limit + BABE one header at /2 and /4";
+    let m6 = "M6: census k's VM runs + claude_reviewer R9's split BABE reports";
+    let m7 = "M7: census k's VM runs + BABE rounding composition + BABE one header at /2 and /4";
     let mut expected: Vec<(&str, String)> = vec![
+        // 1: shapes at the limit; the small-allocation ones also at /2.
         at_limit("BABE report, one header"),
         at_limit("BABE report, both headers"),
+        at_limit(other_digests),
+        at_half(other_digests),
+        at_limit(trie_nodes),
+        at_half(trie_nodes),
         at_limit("utility::batch"),
         at_limit("utility::batch_all"),
         at_limit("utility::force_batch"),
         at_limit("batch in proxy"),
         at_limit("batch in multisig"),
-        at_limit("batch in batch"),
-        (
-            OVER_RESIDENCY,
-            "signed election page at the limit (n = #); fewer fillers fit".into(),
-        ),
+        at_limit("batch of inner batches (# remarks each)"),
+        over("signed election page at the limit (n = #); fewer fillers fit"),
         at_limit("kill_storage in as_multi (max_weight #)"),
         at_limit("set_storage in as_multi (max_weight #)"),
-        (
-            OVER_RESIDENCY,
-            "BABE report, split just over half (# + #)".into(),
+        at_limit(one_byte_keys),
+        at_half(one_byte_keys),
+        // One signed extrinsic plus fillers traps import on its own.
+        trap(&format!("{one_byte_keys} at the limit (n = #)")),
+        // 1b, 1c: the worst BABE split; BABE and batch rounding (election
+        // rounding is under the line).
+        over("BABE report, split just over half (# + #)"),
+        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
+        over(
+            "batch rounding: inner batches just over 1/2, 1/4, 1/8 + inner batches of 37 \
+             (# + # + # + #) at the limit",
         ),
-        (
-            OVER_RESIDENCY,
-            "BABE reports in three orders + 2 MiB remark".into(),
-        ),
-        (IMPORT_TRAPS, r9.into()),
-        (OVER_RESIDENCY, r9.into()),
-        (
-            OVER_RESIDENCY,
-            "BABE, batch and kill_storage in three orders + 2 MiB remark".into(),
-        ),
-        (
-            OVER_RESIDENCY,
-            "BABE reports in every order, limit down to limit/256".into(),
-        ),
-        (
-            UNDER_FREE_FLOOR,
-            "census k's VM runs + BABE reports in three orders".into(),
-        ),
+        // 2: multi-order blocks.
+        over("BABE reports in three orders + 2 MiB remark"),
+        trap(r9),
+        over(r9),
+        over("BABE, batch and kill_storage in three orders + 2 MiB remark"),
+        trap(m1),
+        over(m1),
+        trap(m4),
+        over(m4),
+        over("BABE reports in every order, limit down to limit/256"),
+        // 3: with census k's VM runs.
+        floor("census k's VM runs + BABE reports in three orders"),
+        trap(m6),
+        floor(m6),
+        trap(m7),
+        floor(m7),
     ];
     let mut got: Vec<(&str, String)> = failures
         .iter()
@@ -4977,7 +4997,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (18, &expected),
+        (35, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
