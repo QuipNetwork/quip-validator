@@ -2185,6 +2185,8 @@ pub mod staking_rewards;
 pub mod validator_onboarding;
 
 pub mod key_owner_proof;
+#[cfg(feature = "runtime-benchmarks")]
+pub mod key_owner_proof_benchmarking;
 pub mod session_keys;
 pub mod slashing;
 pub mod vesting;
