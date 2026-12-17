@@ -4463,6 +4463,24 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // 2b. Every allocator order, not just three (mythos, D1f): one
+    //     single-header BABE report each at n, n/2, ... down to n/256 (about
+    //     64 KiB at the 16 MiB limit), with fillers. No remark: the reports
+    //     alone take about twice the limit's encoded length.
+    {
+        let n = limits[0];
+        let walk: Vec<RuntimeCall> = (0..=8).map(|i| babe(n >> i)).collect();
+        let label = "BABE reports in every order, limit down to limit/256";
+        let (_, net) = measure(label, walk, &mut failures);
+        if u64::from(net) > residency {
+            failures.push(format!(
+                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                mib(net),
+                residency as f64 / MIB as f64
+            ));
+        }
+    }
+
     // 3. BABE reports in three orders with census k's VM runs at the shipped
     //    cap: the high-water must leave a quarter of the 128 MiB heap free.
     //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
