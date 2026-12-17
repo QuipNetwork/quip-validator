@@ -181,7 +181,22 @@ printf '%s\n' "$kop_reasons" | sed -n 's/^\(.*\) (impl_opaque_keys! block not fo
 # sets WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 there and the scan runs once
 # per pipeline (GregoAI 006, MR !186). `--placeholders-only`, the gate's mode,
 # returns above and never reads it.
+#
+# The switch is honoured only on a merge request into the default branch,
+# where the gate runs (mythos, E5q). Supplied anywhere else -- a project,
+# group or manual pipeline variable on an MR into another branch -- it is
+# ignored, so a placeholder still warns where no gate would catch it.
+defer_placeholders=0
 if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ]; then
+  if [ -n "${CI_DEFAULT_BRANCH:-}" ] \
+    && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" = "$CI_DEFAULT_BRANCH" ]; then
+    defer_placeholders=1
+  else
+    echo "NOTE: WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 ignored: this merge request targets '${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}', not the default branch '${CI_DEFAULT_BRANCH:-}', so no gate scans for placeholders here."
+    echo
+  fi
+fi
+if [ "$defer_placeholders" = "1" ]; then
   placeholder_stale=""
   echo "Placeholder scan: left to benchmark-placeholder-gate in this pipeline."
   echo
@@ -190,7 +205,7 @@ else
 fi
 
 if [ -z "$stale" ] && [ -z "$placeholder_stale" ]; then
-  if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ]; then
+  if [ "$defer_placeholders" = "1" ]; then
     echo "OK: no pallet changed its benchmarkable surface without refreshed weights (placeholder weights: see benchmark-placeholder-gate)."
   else
     echo "OK: no pallet changed its benchmarkable surface without refreshed weights, and none ships a placeholder weight."

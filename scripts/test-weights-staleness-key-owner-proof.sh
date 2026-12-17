@@ -11,7 +11,9 @@ script="$repo_root/scripts/check-weights-staleness.sh"
 # The fixture sets the advisory skip itself where it tests it: on a merge
 # request into the default branch, CI puts WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1
 # in this job's environment, and an inherited value would change the cases.
-unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE
+# The switch's guard reads the MR's target and default branch, so those are
+# cleared too and set per case.
+unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE CI_MERGE_REQUEST_TARGET_BRANCH_NAME CI_DEFAULT_BRANCH
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -164,10 +166,22 @@ set -e
 [ "$code" -eq 1 ] && printf '%s\n' "$out" | grep 'demo_table.rs' >/dev/null \
   || fail "placeholder in an MR: not reported (exit $code, output: $out)"
 set +e
-out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 run)"; code=$?
+out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 CI_MERGE_REQUEST_TARGET_BRANCH_NAME=main CI_DEFAULT_BRANCH=main run)"; code=$?
 set -e
 [ "$code" -eq 0 ] && printf '%s\n' "$out" | grep 'left to benchmark-placeholder-gate' >/dev/null \
   || fail "placeholder left to the gate: expected exit 0 and the note (exit $code, output: $out)"
+# Supplied on an MR into another branch, or with no MR target at all, the
+# switch is ignored with a NOTE and the placeholder still warns (E5q).
+for env in "CI_MERGE_REQUEST_TARGET_BRANCH_NAME=grego-audit CI_DEFAULT_BRANCH=main" "CI_DEFAULT_BRANCH=main" ""; do
+  set +e
+  # $env is word-split on purpose: zero, one or two NAME=value words.
+  # shellcheck disable=SC2086
+  out="$(env WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 $env CI_MERGE_REQUEST_DIFF_BASE_SHA="$base" bash "$script" 2>&1)"; code=$?
+  set -e
+  [ "$code" -eq 1 ] && printf '%s\n' "$out" | grep 'demo_table.rs' >/dev/null \
+    && printf '%s\n' "$out" | grep 'WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 ignored' >/dev/null \
+    || fail "switch outside an MR into the default branch ('$env'): expected the NOTE and the placeholder reported, exit 1 (exit $code, output: $out)"
+done
 reset
 
 # The benchmarks.rs NOTE survives a long changed-file list: the file sorts

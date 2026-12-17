@@ -418,8 +418,11 @@ benchmark-preflight:
 # the self-test and the placeholder scan, so weights-staleness-check skips
 # both: its rule sets WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1, which the
 # advisory scan reads and `--placeholders-only` (the gate's mode) ignores. The
-# gate itself is unchanged. Neither job runs on branch pushes; tags get no
-# advisory scan, as before.
+# switch is honoured only when CI_MERGE_REQUEST_TARGET_BRANCH_NAME equals
+# CI_DEFAULT_BRANCH, by the job's self-test step and by the scanner alike;
+# supplied anywhere else (a project, group or manual variable) it is ignored
+# with a NOTE and both checks run. The gate itself is unchanged. Neither job
+# runs on branch pushes; tags get no advisory scan, as before.
 #
 # Warns when a merge request changes a pallet's benchmarkable surface without
 # regenerating that pallet's weights. benchmark-weights is manual by design (it
@@ -470,9 +473,13 @@ weights-staleness-check:
   script:
     # Prove the placeholder scan can still see a placeholder before trusting
     # its verdict; a scan that always passes would otherwise stay green. Skipped
-    # where the gate runs the same self-test.
+    # only on an MR into the default branch, where the gate runs the same
+    # self-test -- the scanner's guard on the same switch (see the table).
     - |
-      if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" != "1" ] && ! bash scripts/test-weights-staleness-placeholder.sh; then
+      if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ] && [ -n "${CI_DEFAULT_BRANCH:-}" ] \
+        && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "weights-staleness-check: placeholder-scan self-test left to benchmark-placeholder-gate in this pipeline"
+      elif ! bash scripts/test-weights-staleness-placeholder.sh; then
         echo "weights-staleness-check: the placeholder-scan self-test FAILED, so the scanner is broken and its verdict below cannot be trusted" >&2
         exit 3
       fi

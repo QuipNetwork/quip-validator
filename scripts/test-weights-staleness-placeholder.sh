@@ -15,7 +15,9 @@ script="$repo_root/scripts/check-weights-staleness.sh"
 # The fixture sets the advisory skip itself where it tests it: on a merge
 # request into the default branch, CI puts WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1
 # in this job's environment, and an inherited value would change the cases.
-unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE
+# The switch's guard reads the MR's target and default branch, so those are
+# cleared too and set per case.
+unset WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE CI_MERGE_REQUEST_TARGET_BRANCH_NAME CI_DEFAULT_BRANCH
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -94,7 +96,7 @@ cat > "$tmp/rt/runtime/src/weights/demo_table.rs" <<'RS'
 pub fn z() {}
 RS
 set +e
-out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 run)"; code=$?
+out="$(WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1 CI_MERGE_REQUEST_TARGET_BRANCH_NAME=main CI_DEFAULT_BRANCH=main run)"; code=$?
 set -e
 [ "$code" -eq 1 ] || fail "the gate's scan obeyed the advisory skip: expected exit 1, got $code (output: $out)"
 rm "$tmp/rt/runtime/src/weights/demo_table.rs"
