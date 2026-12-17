@@ -2677,8 +2677,41 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
     let validators = chain
         .state()
         .execute_with(|| pallet_session::Validators::<Runtime>::get().len() as u32);
+    // Install the collector, or find it already installed by this test; any
+    // other logger would leave the pin below blind, so that fails here.
     let _ = log::set_logger(&HISTORICAL_LOGGER);
+    assert!(
+        core::ptr::eq(
+            log::logger() as *const dyn log::Log as *const (),
+            &HISTORICAL_LOGGER as *const HistoricalLog as *const (),
+        ),
+        "(d) the runtime::historical collector is the process's logger"
+    );
     log::set_max_level(log::LevelFilter::Error);
+    // Positive control for the pin (E4h): one within-total report declaring a
+    // wrong count makes Historical stop at its count check, and the collector
+    // sees "InvalidCount".
+    {
+        let within = MAX_PROOF_BYTES / MAX_PROOF_NODE_BYTES;
+        let (block, results) =
+            chain.author_fast(vec![equivocation_report(0, within, validators + 1)]);
+        assert_eq!(
+            results.len(),
+            1,
+            "(d) the wrong-count control report is included"
+        );
+        HISTORICAL_LOG.lock().unwrap().clear();
+        let (ok, _) = chain.import(&block);
+        let historical = std::mem::take(&mut *HISTORICAL_LOG.lock().unwrap());
+        assert!(
+            ok.is_ok(),
+            "(d) the wrong-count control block imports: {ok:?}"
+        );
+        assert!(
+            historical.iter().any(|line| line.contains("InvalidCount")),
+            "(d) the wrong-count control: Historical's InvalidCount was not captured: {historical:?}"
+        );
+    }
     let mut report_worst = (0u32, String::new());
     for (label, nodes) in [
         ("decode maximum, over the total", MAX_PROOF_NODES),
