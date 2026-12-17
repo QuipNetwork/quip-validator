@@ -3051,6 +3051,65 @@ fn i_worst_case_fixed_run() {
     );
 }
 
+/// Census k's VM runs at cap `l`: the order sweep, the holder classes and the
+/// stack run, with each run's label and designed outcome, and the sweep and
+/// holder counts. Shared with the decode-expansion family (QUI-2790), which
+/// combines them with its own block.
+fn census_k_vm_runs(
+    chain: &Chain,
+    l: u64,
+    ms: u64,
+) -> (Vec<RuntimeCall>, Vec<(String, Option<u8>)>, usize, usize) {
+    let sweep = order_sweep(chain, l, ms);
+    // Each run's label and designed outcome, asserted once authored: a run
+    // that faults early builds nothing, and Σ would silently lose it.
+    let mut expected: Vec<(String, Option<u8>)> = sweep
+        .iter()
+        .map(|(name, _, _)| (name.clone(), sweep_designed_outcome(name)))
+        .collect();
+    let mut vm_calls: Vec<RuntimeCall> = sweep.into_iter().map(|(_, c, _)| c).collect();
+    let n_sweep = vm_calls.len();
+    // Holder classes (item 19): registers and OUTPUT clones in every order
+    // they fit and the 256-B model order; and the value stack plus the
+    // loop stack at their limits (census i's legal worst program, which
+    // charges far below any cap here). No ITER pile-ups: since xqvm 0.6.0
+    // (W1-011) a stored program cannot build one.
+    let holders = holder_sweep(chain, l, ms);
+    let n_holders = holders.len();
+    for (name, call, expect) in holders {
+        vm_calls.push(call);
+        expected.push((name, expect));
+    }
+    let stack_calldata: Vec<i64> = (0..256).collect();
+    // Its exact step count, natively, with a margin: a max-step limit
+    // would crowd the other runs out of the block by weight.
+    let stack_steps = {
+        let program = xqvm::Program::decode(&prog_fixed_worst_jumps()).expect("decodes");
+        let mut vm = xqvm::Vm::new();
+        vm.set_step_limit(ms);
+        vm.set_memory_limit(max_vm_memory());
+        vm.set_calldata(
+            stack_calldata
+                .iter()
+                .copied()
+                .map(xqvm::RegVal::Int)
+                .collect(),
+        );
+        vm.set_output_slots(256);
+        vm.run(&program)
+            .expect("the stack-holder run completes natively");
+        (vm.steps() * 5 / 4).min(ms)
+    };
+    vm_calls.push(chain.execute_with_outputs(
+        "fixed_worst_jumps",
+        &stack_calldata,
+        stack_steps,
+        256,
+    ));
+    expected.push(("stack run (fixed_worst_jumps)".into(), None));
+    (vm_calls, expected, n_sweep, n_holders)
+}
+
 /// Σ_orders evidence (W1-002 R8 items 10, 15, 19 and the xqvm 0.6.0 repin):
 /// census g's combined block, with the register, OUTPUT and stack holder runs
 /// and the `EQUALITY`/`ATLEASTW` vec-clone runs (holder iii, QUI-2546) added to
@@ -3107,53 +3166,7 @@ fn k_combined_block_with_holders_at_cap() {
     let mut sigma = Vec::new();
     let mut low_free = Vec::new();
     for l in [SHIPPED_CAP, 3 * MIB / 4] {
-        let sweep = order_sweep(&chain, l, ms);
-        // Each run's label and designed outcome, asserted once authored: a run
-        // that faults early builds nothing, and Σ would silently lose it.
-        let mut expected: Vec<(String, Option<u8>)> = sweep
-            .iter()
-            .map(|(name, _, _)| (name.clone(), sweep_designed_outcome(name)))
-            .collect();
-        let mut vm_calls: Vec<RuntimeCall> = sweep.into_iter().map(|(_, c, _)| c).collect();
-        let n_sweep = vm_calls.len();
-        // Holder classes (item 19): registers and OUTPUT clones in every order
-        // they fit and the 256-B model order; and the value stack plus the
-        // loop stack at their limits (census i's legal worst program, which
-        // charges far below any cap here). No ITER pile-ups: since xqvm 0.6.0
-        // (W1-011) a stored program cannot build one.
-        let holders = holder_sweep(&chain, l, ms);
-        let n_holders = holders.len();
-        for (name, call, expect) in holders {
-            vm_calls.push(call);
-            expected.push((name, expect));
-        }
-        let stack_calldata: Vec<i64> = (0..256).collect();
-        // Its exact step count, natively, with a margin: a max-step limit
-        // would crowd the other runs out of the block by weight.
-        let stack_steps = {
-            let program = xqvm::Program::decode(&prog_fixed_worst_jumps()).expect("decodes");
-            let mut vm = xqvm::Vm::new();
-            vm.set_step_limit(ms);
-            vm.set_memory_limit(max_vm_memory());
-            vm.set_calldata(
-                stack_calldata
-                    .iter()
-                    .copied()
-                    .map(xqvm::RegVal::Int)
-                    .collect(),
-            );
-            vm.set_output_slots(256);
-            vm.run(&program)
-                .expect("the stack-holder run completes natively");
-            (vm.steps() * 5 / 4).min(ms)
-        };
-        vm_calls.push(chain.execute_with_outputs(
-            "fixed_worst_jumps",
-            &stack_calldata,
-            stack_steps,
-            256,
-        ));
-        expected.push(("stack run (fixed_worst_jumps)".into(), None));
+        let (vm_calls, expected, n_sweep, n_holders) = census_k_vm_runs(&chain, l, ms);
         let control = chain.control_import(&vm_calls, empty_import);
         let (vm_block, vm_applied) = chain.author_fast(vm_calls.clone());
         assert_eq!(vm_applied.len(), vm_calls.len(), "every VM run is included");
