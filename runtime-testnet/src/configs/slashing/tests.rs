@@ -2345,9 +2345,15 @@ fn over_total_past_session_babe_proofs_are_rejected_signed_and_unsigned() {
     });
 }
 
+/// The weights file the `check_proof` charge reads (E5b), as committed.
+const KEY_OWNER_PROOF_WEIGHTS: &str = include_str!("../../weights/pallet_key_owner_proof.rs");
+
 /// The `check_proof` charge's placeholder (E5b) covers its derivation: the
-/// proof's bound plus 64 `NextKeys` reads at their largest. Until the
-/// reference machine measures it, neither shape may charge less.
+/// proof's bound plus 64 `NextKeys` reads at their largest, and 25 ms. The
+/// floor binds only while the weights file still carries the
+/// BENCHMARK-PLACEHOLDER sentinel: the reference machine's measured weights
+/// replace it, and they are what the charge then rests on (E5f). The fit and
+/// coverage tests below check the charge includes `check_proof` either way.
 #[test]
 fn the_proof_check_placeholder_covers_its_derivation() {
     use super::key_owner_proof::{MAX_PROOF_BYTES, MAX_SESSION_VALIDATORS};
@@ -2362,6 +2368,10 @@ fn the_proof_check_placeholder_covers_its_derivation() {
     let floor = u64::from(MAX_PROOF_BYTES)
         + u64::from(MAX_SESSION_VALIDATORS) * (storage_key + keys) as u64;
     assert_eq!((storage_key, keys, floor), (72, 1_858, 329_236));
+    if !KEY_OWNER_PROOF_WEIGHTS.contains("BENCHMARK-PLACEHOLDER") {
+        // Measured weights: no placeholder floor to hold them to.
+        return;
+    }
     for weight in [babe_check_proof_weight(), grandpa_check_proof_weight()] {
         assert!(weight.proof_size() >= floor, "{weight:?}");
         assert!(weight.ref_time() >= 25_000_000_000, "{weight:?}");
