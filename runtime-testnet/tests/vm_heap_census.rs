@@ -4516,6 +4516,25 @@ fn m_decode_expansion_family() {
             }),
         ),
         (
+            // The second weight-free wrapper (mythos, D1n): with_weight
+            // declares the caller's `weight` and the inner call's class, and
+            // ensure_root runs only at dispatch, after decode. kill_storage is
+            // Operational, so this is admitted under the 3.75 MiB length.
+            "kill_storage in with_weight (weight 0), 1-byte keys",
+            Box::new(|n| {
+                pallet_utility::Call::<Runtime>::with_weight {
+                    call: Box::new(
+                        frame_system::Call::<Runtime>::kill_storage {
+                            keys: vec![vec![0u8]; n as usize],
+                        }
+                        .into(),
+                    ),
+                    weight: frame_support::weights::Weight::zero(),
+                }
+                .into()
+            }),
+        ),
+        (
             "set_storage in as_multi (max_weight 0)",
             Box::new(|n| {
                 as_multi_wrapping(
