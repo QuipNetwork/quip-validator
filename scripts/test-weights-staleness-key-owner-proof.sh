@@ -121,6 +121,12 @@ RS
 git commit -qam qualified-keys
 base_saved="$base"; base="$qualified_base"
 expect 1 "SessionKeys changed under an unmatched impl_opaque_keys! header"
+# The reason is printed, so the warning points at the pattern to fix.
+set +e
+out="$(run)"
+set -e
+printf '%s\n' "$out" | grep 'impl_opaque_keys! block not found' >/dev/null \
+  || fail "unmatched header: the 'block not found' reason is not printed (output: $out)"
 base="$base_saved"
 reset
 

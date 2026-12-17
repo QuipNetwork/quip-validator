@@ -145,9 +145,13 @@ for runtime_dir in runtime runtime-testnet; do
 done
 kop_refreshed="$(printf '%s\n' "$changed" \
   | grep -E '^runtime(-testnet)?/src/weights/pallet_key_owner_proof\.rs$' || true)"
+# Why pallet_key_owner_proof is stale, printed under it below (claude F14):
+# without the reasons a fail-closed warning reads like any other.
+kop_reasons=""
 if [ -n "$(printf '%s' "$kop_inputs" | sed '/^$/d')" ] && [ -z "$kop_refreshed" ]; then
   stale+=$'\n'"pallet_key_owner_proof (runtime*/src/weights/pallet_key_owner_proof.rs)"
   stale="$(printf '%s\n' "$stale" | sed '/^$/d')"
+  kop_reasons="$(printf '%s\n' "$kop_inputs" | sed '/^$/d')"
 fi
 
 if [ -n "$unbenchmarked" ]; then
@@ -164,6 +168,14 @@ if printf '%s\n' "$changed" | grep -x 'runtime/src/benchmarks.rs' >/dev/null; th
   echo
 fi
 
+# A fail-closed SessionKeys check names what to fix: once the macro's header
+# changes form, every later MR warns until the pattern here is updated.
+printf '%s\n' "$kop_reasons" | sed -n 's/^\(.*\) (impl_opaque_keys! block not found)$/\1/p' \
+  | while IFS= read -r lib; do
+    echo "NOTE: $lib: impl_opaque_keys! block not found; update the pattern in scripts/check-weights-staleness.sh."
+    echo
+  done
+
 placeholder_stale="$(scan_placeholders)"
 
 if [ -z "$stale" ] && [ -z "$placeholder_stale" ]; then
@@ -174,6 +186,10 @@ fi
 if [ -n "$stale" ]; then
   echo "WARNING: these pallets changed lib.rs/benchmarking.rs but their weights were not regenerated:"
   printf '%s\n' "$stale" | sed 's/^/  - /'
+  # pallet_key_owner_proof is appended last, so its reasons follow it.
+  if [ -n "$kop_reasons" ]; then
+    printf '%s\n' "$kop_reasons" | sed 's/^/      because: /'
+  fi
   echo
 fi
 
