@@ -4541,7 +4541,8 @@ fn m_decode_expansion_family() {
     // (label, kind, detail): D1d pins the (kind, label) pairs.
     let mut failures: Vec<Failure> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
-    // order, imports, and returns (high-water, net).
+    // order, imports, and returns (high-water, net, apply results in
+    // inclusion order).
     let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<Failure>| {
         let calls: Vec<RuntimeCall> = head
             .iter()
@@ -4583,7 +4584,7 @@ fn m_decode_expansion_family() {
                 e.lines().next().unwrap_or("").to_string(),
             ));
         }
-        (heap, net)
+        (heap, net, applied)
     };
 
     // 1. Each shape at the decode limit and the two orders below it.
@@ -4621,7 +4622,7 @@ fn m_decode_expansion_family() {
         };
         for (order, k) in [("limit", 1u32), ("limit/2", 2), ("limit/4", 4)] {
             let label = format!("{name} at the {order} (n = {}){note}", n / k);
-            let (_, net) = measure(&label, vec![build(n / k)], &mut failures);
+            let (_, net, _) = measure(&label, vec![build(n / k)], &mut failures);
             if k == 1 {
                 limit_nets.push(net);
             }
@@ -4653,7 +4654,7 @@ fn m_decode_expansion_family() {
             "BABE report, split just over half ({first} + {})",
             n - first
         );
-        let (_, net) = measure(
+        let (_, net, _) = measure(
             &label,
             vec![babe_digest_report(first, n - first)],
             &mut failures,
@@ -4752,7 +4753,7 @@ fn m_decode_expansion_family() {
     }
     for (label, call) in &compositions {
         let label = format!("{label} at the limit");
-        let (_, net) = measure(&label, vec![call.clone()], &mut failures);
+        let (_, net, _) = measure(&label, vec![call.clone()], &mut failures);
         if u64::from(net) > residency {
             failures.push((
                 label,
@@ -4807,7 +4808,7 @@ fn m_decode_expansion_family() {
         ),
         (
             "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark",
-            r9,
+            r9.clone(),
         ),
         (
             "BABE, batch and kill_storage in three orders + 2 MiB remark",
@@ -4834,7 +4835,7 @@ fn m_decode_expansion_family() {
             ],
         ),
     ] {
-        let (_, net) = measure(label, head, &mut failures);
+        let (_, net, _) = measure(label, head, &mut failures);
         if u64::from(net) > residency {
             failures.push((
                 label.to_string(),
@@ -4856,7 +4857,7 @@ fn m_decode_expansion_family() {
         let n = limits[0];
         let walk: Vec<RuntimeCall> = (0..=8).map(|i| babe(n >> i)).collect();
         let label = "BABE reports in every order, limit down to limit/256";
-        let (_, net) = measure(label, walk, &mut failures);
+        let (_, net, _) = measure(label, walk, &mut failures);
         if u64::from(net) > residency {
             failures.push((
                 label.to_string(),
@@ -4873,20 +4874,46 @@ fn m_decode_expansion_family() {
     // 3. BABE reports in three orders with census k's VM runs at the shipped
     //    cap: the high-water must leave a quarter of the 128 MiB heap free.
     //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
-    let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, ms);
-    let mut head = vm_calls;
-    head.extend(babe_orders.into_iter().filter(|call| *call != big));
-    let label = "census k's VM runs + BABE reports in three orders";
-    let (heap, _) = measure(label, head, &mut failures);
-    if mib(heap) > 128.0 * 0.75 {
-        failures.push((
-            label.to_string(),
-            UNDER_FREE_FLOOR,
-            format!(
-                "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
-                mib(heap)
-            ),
-        ));
+    //    D1's case (claude's M5) and claude_reviewer F18's M6 and M7, which
+    //    trap at 01b1cfa. Each VM run must reach census k's designed outcome.
+    let (vm_calls, expected, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, ms);
+    let no_remark = |calls: &[RuntimeCall]| -> Vec<RuntimeCall> {
+        calls.iter().filter(|call| **call != big).cloned().collect()
+    };
+    for (label, extra) in [
+        (
+            "census k's VM runs + BABE reports in three orders",
+            no_remark(&babe_orders),
+        ),
+        (
+            "M6: census k's VM runs + claude_reviewer R9's split BABE reports",
+            no_remark(&r9),
+        ),
+        (
+            "M7: census k's VM runs + BABE rounding composition + BABE one header at /2 and /4",
+            vec![
+                compositions[0].1.clone(),
+                babe(limits[0] / 2),
+                babe(limits[0] / 4),
+            ],
+        ),
+    ] {
+        let mut head = vm_calls.clone();
+        head.extend(extra);
+        let (heap, _, applied) = measure(label, head, &mut failures);
+        for (r, (name, expect)) in applied.iter().zip(&expected) {
+            assert_designed_outcome(r, *expect, &format!("(m) {label}: census k {name}"));
+        }
+        if mib(heap) > 128.0 * 0.75 {
+            failures.push((
+                label.to_string(),
+                UNDER_FREE_FLOOR,
+                format!(
+                    "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                    mib(heap)
+                ),
+            ));
+        }
     }
 
     println!("(m) failures: {failures:#?}");
