@@ -294,8 +294,27 @@ impl Harness {
         let mut included = vec![timestamp];
         let mut results = Vec::new();
         for extrinsic in extrinsics {
+            // As sc-block-builder does (`execute_in_transaction`): apply in a
+            // transaction, keep it only on `Ok(Ok(_))`, and otherwise roll
+            // back, so a failed apply leaves nothing in the sealed state.
+            let depth = state.overlayed_changes().transaction_depth();
+            state.execute_with(sp_io::storage::start_transaction);
             let result = self.call(&mut state, "BlockBuilder_apply_extrinsic", extrinsic);
-            if result.is_ok() {
+            let applied = result.as_ref().is_ok_and(|out| {
+                ApplyExtrinsicResult::decode(&mut &out[..]).is_ok_and(|applied| applied.is_ok())
+            });
+            // A trapped runtime can leave its own transactions open; the
+            // client's `exit_runtime` rolls those back.
+            while state.overlayed_changes().transaction_depth() > depth + 1 {
+                state.execute_with(sp_io::storage::rollback_transaction);
+            }
+            if applied {
+                state.execute_with(sp_io::storage::commit_transaction);
+            } else {
+                state.execute_with(sp_io::storage::rollback_transaction);
+            }
+            assert_eq!(state.overlayed_changes().transaction_depth(), depth);
+            if applied {
                 included.push(extrinsic.clone());
             }
             results.push(result);
