@@ -4086,6 +4086,37 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
     }
 }
 
+/// `size_of::<DigestItem>()` in the Wasm runtime (wasm32). The decode limit
+/// counts it (codec's `on_before_alloc_mem` per chunk), and the searched
+/// one-header limit confirms it: 838,801 items x 20 B = 16,776,020 B, just
+/// under 16 MiB.
+const DIGEST_ITEM_WASM_BYTES: u64 = 20;
+
+/// The fewest digest items whose decoded `Vec<DigestItem>` is over
+/// `top >> j` bytes, where `top` is the allocator order holding `n` items.
+/// Codec's chunked decode ends with `reserve_exact(len)`, so the final buffer
+/// is exactly `len x 20` bytes and the allocator rounds it up to a power of
+/// two: this count takes the order `top >> (j - 1)`, one above what `n >> j`
+/// items take. At n = 838,801 (top 16 MiB): j = 1 gives 419,431 and j = 2, 3
+/// give claude_reviewer R9's 209,716 and 104,858.
+fn babe_items_over(n: u32, j: u32) -> u32 {
+    let top = (u64::from(n) * DIGEST_ITEM_WASM_BYTES).next_power_of_two();
+    u32::try_from((top >> j) / DIGEST_ITEM_WASM_BYTES + 1).expect("fits u32")
+}
+
+/// The derived boundaries reproduce claude_reviewer R9's trapping sizes at
+/// today's limit, and the split crosses the 8 MiB order n/2 + 16 missed.
+#[test]
+fn babe_items_over_reproduces_r9_sizes() {
+    let n = 838_801; // the one-header limit searched at 01b1cfa
+    assert_eq!(babe_items_over(n, 1), 419_431);
+    assert_eq!(babe_items_over(n, 2), 209_716);
+    assert_eq!(babe_items_over(n, 3), 104_858);
+    let eight_mib = 8 * 1024 * 1024;
+    assert!(u64::from(babe_items_over(n, 1)) * DIGEST_ITEM_WASM_BYTES > eight_mib);
+    assert!(u64::from(n / 2 + 16) * DIGEST_ITEM_WASM_BYTES < eight_mib);
+}
+
 /// `call` inside `Multisig::as_multi` with threshold 2, a real co-signatory and
 /// `max_weight` 0. `as_multi` declares its own weight plus `max_weight`, not
 /// the inner call's, so a large inner call is paid for by its length alone
@@ -4343,6 +4374,13 @@ fn m_decode_expansion_family() {
 
     // `limits[0]` below is this shape's limit.
     assert_eq!(shapes[0].0, "BABE report, one header");
+    // Shapes are found by name, so inserting one cannot shift a reference.
+    let idx = |name: &str| {
+        shapes
+            .iter()
+            .position(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("no shape named {name}"))
+    };
 
     let mut failures: Vec<String> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
@@ -4384,6 +4422,7 @@ fn m_decode_expansion_family() {
 
     // 1. Each shape at the decode limit and the two orders below it.
     let mut limits = Vec::new();
+    let mut limit_nets = Vec::new();
     for (name, build) in &shapes {
         let decodable = chain.largest_pool_decodable(build.as_ref());
         // The largest the builder also includes: the decode limit binds, or
@@ -4421,6 +4460,9 @@ fn m_decode_expansion_family() {
         for (order, k) in [("limit", 1u32), ("limit/2", 2), ("limit/4", 4)] {
             let label = format!("{name} at the {order} (n = {}){note}", n / k);
             let (_, net) = measure(&label, vec![build(n / k)], &mut failures);
+            if k == 1 {
+                limit_nets.push(net);
+            }
             if u64::from(net) > residency {
                 failures.push(format!(
                     "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
@@ -4434,11 +4476,13 @@ fn m_decode_expansion_family() {
     // 1b. The worst single BABE report (claude_reviewer R9: 85.5 MiB): the
     //     digest split just over half in one header and the rest in the
     //     other, so the first header's buffer takes the next allocator order
-    //     (mythos, D1c). Derived from the searched limit, with the margin of
-    //     claude's R9 sizes (16 items) to clear the boundary.
+    //     (mythos, D1c). The boundary is in bytes, not items: n/2 + 16
+    //     (419,416 x 20 B = 8,388,320 B) stayed under 8 MiB and measured the
+    //     same as both headers at the limit, so the first header now takes
+    //     babe_items_over(n, 1) and is asserted to cost more.
     {
         let n = limits[0];
-        let first = n / 2 + 16;
+        let first = babe_items_over(n, 1);
         let label = format!(
             "BABE report, split just over half ({first} + {})",
             n - first
@@ -4447,6 +4491,14 @@ fn m_decode_expansion_family() {
             &label,
             vec![babe_digest_report(first, n - first)],
             &mut failures,
+        );
+        let both = limit_nets[idx("BABE report, both headers")];
+        assert!(
+            net > both + 1024 * 1024,
+            "(m) {label}: net {:.3} MiB is not above both headers at the limit ({:.3} MiB), \
+             so the first header did not take the next order: check DIGEST_ITEM_WASM_BYTES",
+            mib(net),
+            mib(both)
         );
         if u64::from(net) > residency {
             failures.push(format!(
@@ -4460,13 +4512,6 @@ fn m_decode_expansion_family() {
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
     //    three orders (claude_reviewer R9's trapping block), and three shapes
     //    in three orders.
-    // Shapes are found by name, so inserting one cannot shift a reference.
-    let idx = |name: &str| {
-        shapes
-            .iter()
-            .position(|(n, _)| *n == name)
-            .unwrap_or_else(|| panic!("no shape named {name}"))
-    };
     let babe = &shapes[idx("BABE report, one header")].1;
     let babe_orders = vec![
         babe(limits[0]),
@@ -4477,15 +4522,17 @@ fn m_decode_expansion_family() {
     // claude_reviewer R9's block, which trapped at import at 01b1cfa, derived
     // from the searched one-header limit n so that it still decodes after D3
     // lowers the limit (mythos, D1e): one report at the limit in one header,
-    // and two whose headers are each just over a quarter and an eighth of it,
-    // so each header's buffer takes the next allocator order. At 16 MiB
-    // claude's literal sizes were 838,793 / 209,716 x2 / 104,858 x2; n is
-    // 838,801 there, so these give 838,801 / 209,716 x2 / 104,858 x2.
+    // and two whose headers are each just over a quarter and an eighth of the
+    // limit's order in bytes (babe_items_over), so each header's buffer takes
+    // the next allocator order. At 16 MiB claude's literal sizes were
+    // 838,793 / 209,716 x2 / 104,858 x2; n is 838,801 there, so these give
+    // 838,801 / 209,716 x2 / 104,858 x2. n/4 + 16 and n/8 + 8 cleared those
+    // boundaries by under one item and need not after D3.
     let n = limits[0];
     let r9 = vec![
         babe_digest_report(n, 0),
-        babe_digest_report(n / 4 + 16, n / 4 + 16),
-        babe_digest_report(n / 8 + 8, n / 8 + 8),
+        babe_digest_report(babe_items_over(n, 2), babe_items_over(n, 2)),
+        babe_digest_report(babe_items_over(n, 3), babe_items_over(n, 3)),
         big.clone(),
     ];
     let mixed = vec![
