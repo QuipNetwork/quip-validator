@@ -4419,13 +4419,18 @@ fn m_decode_expansion_family() {
         babe(limits[0] / 4),
         big.clone(),
     ];
-    // claude_reviewer R9's exact block, which trapped at import at 01b1cfa:
-    // one report in the 16 MiB order (one header) and two split across both
-    // headers in the 8 and 4 MiB orders.
+    // claude_reviewer R9's block, which trapped at import at 01b1cfa, derived
+    // from the searched one-header limit n so that it still decodes after D3
+    // lowers the limit (mythos, D1e): one report at the limit in one header,
+    // and two whose headers are each just over a quarter and an eighth of it,
+    // so each header's buffer takes the next allocator order. At 16 MiB
+    // claude's literal sizes were 838,793 / 209,716 x2 / 104,858 x2; n is
+    // 838,801 there, so these give 838,801 / 209,716 x2 / 104,858 x2.
+    let n = limits[0];
     let r9 = vec![
-        babe_digest_report(838_793, 0),
-        babe_digest_report(209_716, 209_716),
-        babe_digest_report(104_858, 104_858),
+        babe_digest_report(n, 0),
+        babe_digest_report(n / 4 + 16, n / 4 + 16),
+        babe_digest_report(n / 8 + 8, n / 8 + 8),
         big.clone(),
     ];
     let mixed = vec![
