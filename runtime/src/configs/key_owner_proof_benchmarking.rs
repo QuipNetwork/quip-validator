@@ -132,11 +132,20 @@ fn pad_to_bounds(proof: &BoundedMembershipProof) -> BoundedMembershipProof {
     let mut padded = proof.clone();
     let junk = (MAX_PROOF_NODES as usize).saturating_sub(proof.trie_nodes.len());
     let room = (MAX_PROOF_BYTES as usize).saturating_sub(proof.node_bytes());
+    // The worst case for Historical's duplicate check: it inserts every node
+    // into a `BTreeSet`, whose in-node search is linear from the left. Junk
+    // nodes share one fill and differ only in a big-endian counter in their
+    // last four bytes, and are appended in ascending order. So every
+    // comparison runs to the counter, and each insert is greater than every
+    // key on its path, so each visited node's keys are all compared
+    // (claude_reviewer F8; descending order would stop at each node's first
+    // key). The first junk node takes the remainder bytes; the rest are equal.
+    let len = room / junk;
+    assert!(len >= 4, "room for the counter");
     for n in 0..junk {
-        // Spread the room evenly; the first `room % junk` nodes take one more.
-        let len = room / junk + usize::from(n < room % junk);
-        let mut node = (0xbad_c0deu32, n as u32).encode();
-        node.resize(len.max(node.len()), 0xee);
+        let size = if n == 0 { len + room % junk } else { len };
+        let mut node = alloc::vec![0xee; size - 4];
+        node.extend((n as u32).to_be_bytes());
         padded
             .trie_nodes
             .try_push(node.try_into().expect("within MAX_PROOF_NODE_BYTES"))
@@ -156,6 +165,15 @@ fn pad_to_bounds(proof: &BoundedMembershipProof) -> BoundedMembershipProof {
         .map(|node| node.as_slice())
         .collect();
     assert_eq!(distinct.len(), padded.trie_nodes.len());
+    // Pin the shape: after the first, consecutive junk nodes share all but
+    // their last four bytes, in ascending order.
+    let junk_nodes = &padded.trie_nodes[proof.trie_nodes.len() + 1..];
+    for pair in junk_nodes.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[..a.len() - 4], b[..b.len() - 4], "junk shares its prefix");
+        assert!(a < b, "junk ascends");
+    }
     padded
 }
 
