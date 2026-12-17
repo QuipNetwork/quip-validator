@@ -156,7 +156,10 @@ if [ -n "$unbenchmarked" ]; then
   echo
 fi
 
-if printf '%s\n' "$changed" | grep -qx 'runtime/src/benchmarks.rs'; then
+# Not `grep -q` (E5j's class): on a long changed-file list, grep exiting at
+# the match can break the pipe, fail the pipeline under pipefail, and drop
+# the NOTE.
+if printf '%s\n' "$changed" | grep -x 'runtime/src/benchmarks.rs' >/dev/null; then
   echo "NOTE: runtime/src/benchmarks.rs changed — the registered pallet set may have moved."
   echo
 fi

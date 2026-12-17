@@ -17,6 +17,9 @@ cd "$tmp"
 git init -q
 git config user.name fixture
 git config user.email fixture@example.invalid
+# No background gc: it could still be writing .git when the trap removes it.
+git config gc.auto 0
+git config maintenance.auto false
 mkdir -p runtime/src/configs runtime/src/weights pallets
 printf 'pub fn bench() {}\n' > runtime/src/configs/key_owner_proof_benchmarking.rs
 printf 'pub fn weight() {}\n' > runtime/src/weights/pallet_key_owner_proof.rs
@@ -139,5 +142,19 @@ fn other() { let _ = 1; }
 RS
 git commit -qam lib-other
 expect 0 "unrelated lib.rs change"
+
+# The benchmarks.rs NOTE survives a long changed-file list: the file sorts
+# before thousands of others, so a reader that stops at the match would break
+# the pipe and drop the NOTE.
+mkdir -p zz
+printf 'pub fn benches() {}\n' > runtime/src/benchmarks.rs
+for i in $(seq 1 6000); do printf '%s\n' "$i" > "zz/changed_file_$i.txt"; done
+git add -A && git commit -qm many
+set +e
+out="$(run)"
+set -e
+printf '%s\n' "$out" | grep 'NOTE: runtime/src/benchmarks.rs changed' >/dev/null \
+  || fail "benchmarks.rs in a long changed-file list: the NOTE was dropped (output: $out)"
+reset
 
 echo "OK: pallet_key_owner_proof's inputs flag its runtime weights as stale, and only those."
