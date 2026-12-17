@@ -2674,6 +2674,9 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
     // session's real validator count, so `Historical` passes its count check
     // and builds the trie (E4g: with a wrong count it stopped there,
     // "InvalidCount"); its `runtime::historical` log is read to pin that.
+    // Gap: the census genesis seats no validators, so that rebuild is of an
+    // empty trie; a 64-validator session's rebuild transients (192 hybrid-key
+    // leaves) are not in these figures. The proof's own nodes are.
     let validators = chain
         .state()
         .execute_with(|| pallet_session::Validators::<Runtime>::get().len() as u32);
