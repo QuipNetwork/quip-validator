@@ -4383,6 +4383,32 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // 1b. The worst single BABE report (claude_reviewer R9: 85.5 MiB): the
+    //     digest split just over half in one header and the rest in the
+    //     other, so the first header's buffer takes the next allocator order
+    //     (mythos, D1c). Derived from the searched limit, with the margin of
+    //     claude's R9 sizes (16 items) to clear the boundary.
+    {
+        let n = limits[0];
+        let first = n / 2 + 16;
+        let label = format!(
+            "BABE report, split just over half ({first} + {})",
+            n - first
+        );
+        let (_, net) = measure(
+            &label,
+            vec![babe_digest_report(first, n - first)],
+            &mut failures,
+        );
+        if u64::from(net) > residency {
+            failures.push(format!(
+                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                mib(net),
+                residency as f64 / MIB as f64
+            ));
+        }
+    }
+
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
     //    three orders (claude_reviewer R9's trapping block), and three shapes
     //    in three orders.
