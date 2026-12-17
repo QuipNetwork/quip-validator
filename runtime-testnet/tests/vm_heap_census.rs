@@ -4396,7 +4396,13 @@ fn m_decode_expansion_family() {
     let residency = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY;
     let ms = max_steps();
     let (empty, _) = chain.author(vec![]);
-    let (_, empty_import) = chain.import(&empty);
+    let (empty_ok, empty_import) = chain.import(&empty);
+    // Every net figure is relative to this block, so it must import
+    // (claude_reviewer F17).
+    assert!(
+        empty_ok.is_ok(),
+        "(m) the empty block imports: {empty_ok:?}"
+    );
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: vec![0u8; p],
@@ -4562,7 +4568,15 @@ fn m_decode_expansion_family() {
             mib(net),
             if ok.is_ok() { "IMPORTED" } else { "TRAP" }
         );
+        // Only the allocator running out counts as the budget's trap. Any
+        // other import error (a state root, a bad extrinsic) means the
+        // harness is broken, and must not pass as "over budget" under
+        // should_panic (claude_reviewer F17, mutant Q2b).
         if let Err(e) = &ok {
+            assert!(
+                e.contains("Allocator ran out of space"),
+                "(m) {label}: import failed, but not by running out of heap: {e}"
+            );
             failures.push((
                 label.to_string(),
                 IMPORT_TRAPS,
