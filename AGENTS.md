@@ -121,7 +121,7 @@ python3 scripts/test-live-testnet-spec.py   # negative fixtures for that gate
 python3 scripts/test-vesting-benchmark-inventory.py  # benchmark inventory guard fixtures
 ```
 
-Some runtime tests run only in release builds. They compile the Wasm runtime in a native executor, which is too slow in debug, so CI's debug `cargo test` skips them. Run them before a push that touches the runtime:
+Some runtime tests run only in release builds. They compile the Wasm runtime in a native executor, which is too slow in debug, so CI's debug `cargo test` skips them. CI's `cargo-test` job runs them in release after its release runtime build (GregoAI 006, MR !186); run them locally before a push that touches the runtime:
 
 ```bash
 # GregoAI 006: an oversized equivocation key-ownership proof is refused at decode

@@ -241,6 +241,16 @@ cargo-test:
     - cargo build -p quip-network-node
     - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+    # GregoAI 006's PoC (MR !186): an oversized equivocation key-ownership
+    # proof is refused at decode by the pool, the author and a block import.
+    # It is release-only -- it compiles the runtime Wasm into a native
+    # executor, too slow in a debug build, so the debug `cargo test` above
+    # ignores it -- and it is the only test that runs the real Wasm
+    # allocator against the finding's inputs. The release runtimes are built
+    # just above; the first run also compiles sc-executor and wasmtime in
+    # release, within the 90m timeout.
+    - cargo test --release --locked -p quip-protocol-runtime --test equivocation_proof_poc -- --test-threads 1
+    - cargo test --release --locked -p quip-testnet-runtime --test equivocation_proof_poc -- --test-threads 1
   artifacts:
     when: always
     paths:
