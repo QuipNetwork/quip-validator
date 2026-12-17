@@ -1,0 +1,26 @@
+# The assembler scripts/test-xqvm-onchain.sh uses to turn the xquad
+# conformance vectors into bytecode. It is its own workspace, with its own
+# Cargo.lock, so CI builds it with --locked instead of resolving its
+# dependencies fresh on every run.
+#
+# Both pins must equal the `xqvm` pin in the root Cargo.toml; the script
+# checks this. crates.io records xquad commit 98bbf276 as the source of
+# xqasm 0.5.1 and xqvm 0.5.1, the commit the script checks out for the
+# vectors. xqvm is pinned here as well because xqasm only asks for ^0.5.1,
+# and the bytecode must come from the xqvm the node runs.
+#
+# Cargo.lock was seeded from xquad's own Cargo.lock at that commit, so every
+# dependency is a version xquad builds and tests with. After changing a pin,
+# seed it again the same way: copy xquad's Cargo.lock for the new tag here,
+# then run `cargo metadata --format-version 1 >/dev/null` in this directory.
+[package]
+name = "quip-xqvm-assemble"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+xqasm = "=0.5.1"
+xqvm = "=0.5.1"
