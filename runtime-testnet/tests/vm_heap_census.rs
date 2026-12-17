@@ -4302,6 +4302,17 @@ fn m_decode_expansion_family() {
             }),
         ),
         (
+            // An outer batch holding one inner batch of n empty remarks: the
+            // inner call decodes inside the outer one's decode budget.
+            "batch in batch",
+            Box::new(|n| {
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![remark_batch(BatchKind::Batch, n)],
+                }
+                .into()
+            }),
+        ),
+        (
             "kill_storage keys in a batch",
             Box::new(kill_storage_in_batch),
         ),
@@ -4329,6 +4340,9 @@ fn m_decode_expansion_family() {
             }),
         ),
     ];
+
+    // `limits[0]` below is this shape's limit.
+    assert_eq!(shapes[0].0, "BABE report, one header");
 
     let mut failures: Vec<String> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
@@ -4446,7 +4460,14 @@ fn m_decode_expansion_family() {
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
     //    three orders (claude_reviewer R9's trapping block), and three shapes
     //    in three orders.
-    let babe = &shapes[0].1;
+    // Shapes are found by name, so inserting one cannot shift a reference.
+    let idx = |name: &str| {
+        shapes
+            .iter()
+            .position(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("no shape named {name}"))
+    };
+    let babe = &shapes[idx("BABE report, one header")].1;
     let babe_orders = vec![
         babe(limits[0]),
         babe(limits[0] / 2),
@@ -4469,8 +4490,10 @@ fn m_decode_expansion_family() {
     ];
     let mixed = vec![
         babe(limits[0]),
-        (shapes[2].1)(limits[2] / 2),
-        (shapes[7].1)(limits[7] / 4),
+        (shapes[idx("utility::batch")].1)(limits[idx("utility::batch")] / 2),
+        (shapes[idx("kill_storage keys in a batch")].1)(
+            limits[idx("kill_storage keys in a batch")] / 4,
+        ),
         big.clone(),
     ];
     for (label, head) in [
