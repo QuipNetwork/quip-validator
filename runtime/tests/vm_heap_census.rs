@@ -4086,6 +4086,35 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
     }
 }
 
+/// A census failure: (label, kind, detail).
+type Failure = (String, &'static str, String);
+const IMPORT_TRAPS: &str = "import traps";
+const OVER_RESIDENCY: &str = "net over VM_BLOCK_RESIDENCY";
+const UNDER_FREE_FLOOR: &str = "high-water under the 25 % free floor";
+
+/// `label` with each run of digits inside parentheses replaced by `#`, so
+/// a pinned label does not depend on a searched n or a derived size.
+fn mask_parenthesized_numbers(label: &str) -> String {
+    let (mut out, mut depth, mut in_digits) = (String::new(), 0u32, false);
+    for c in label.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > 0 && c.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+            }
+            in_digits = true;
+        } else {
+            in_digits = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `size_of::<DigestItem>()` in the Wasm runtime (wasm32). The decode limit
 /// counts it (codec's `on_before_alloc_mem` per chunk), and the searched
 /// one-header limit confirms it: 838,801 items x 20 B = 16,776,020 B, just
@@ -4102,6 +4131,24 @@ const DIGEST_ITEM_WASM_BYTES: u64 = 20;
 fn babe_items_over(n: u32, j: u32) -> u32 {
     let top = (u64::from(n) * DIGEST_ITEM_WASM_BYTES).next_power_of_two();
     u32::try_from((top >> j) / DIGEST_ITEM_WASM_BYTES + 1).expect("fits u32")
+}
+
+#[test]
+fn mask_parenthesized_numbers_masks_only_inside_parentheses() {
+    assert_eq!(
+        mask_parenthesized_numbers(
+            "set_storage in as_multi (max_weight 0) at the limit (n = 699040)"
+        ),
+        "set_storage in as_multi (max_weight #) at the limit (n = #)"
+    );
+    assert_eq!(
+        mask_parenthesized_numbers("BABE report, split just over half (419431 + 419370)"),
+        "BABE report, split just over half (# + #)"
+    );
+    assert_eq!(
+        mask_parenthesized_numbers("BABE reports in every order, limit down to limit/256 + 2 MiB"),
+        "BABE reports in every order, limit down to limit/256 + 2 MiB"
+    );
 }
 
 /// The derived boundaries reproduce claude_reviewer R9's trapping sizes at
@@ -4382,10 +4429,11 @@ fn m_decode_expansion_family() {
             .unwrap_or_else(|| panic!("no shape named {name}"))
     };
 
-    let mut failures: Vec<String> = Vec::new();
+    // (label, kind, detail): D1d pins the (kind, label) pairs.
+    let mut failures: Vec<Failure> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
     // order, imports, and returns (high-water, net).
-    let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<String>| {
+    let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<Failure>| {
         let calls: Vec<RuntimeCall> = head
             .iter()
             .cloned()
@@ -4412,9 +4460,10 @@ fn m_decode_expansion_family() {
             if ok.is_ok() { "IMPORTED" } else { "TRAP" }
         );
         if let Err(e) = &ok {
-            failures.push(format!(
-                "{label}: import traps: {}",
-                e.lines().next().unwrap_or("")
+            failures.push((
+                label.to_string(),
+                IMPORT_TRAPS,
+                e.lines().next().unwrap_or("").to_string(),
             ));
         }
         (heap, net)
@@ -4464,10 +4513,14 @@ fn m_decode_expansion_family() {
                 limit_nets.push(net);
             }
             if u64::from(net) > residency {
-                failures.push(format!(
-                    "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
+                failures.push((
+                    label.to_string(),
+                    OVER_RESIDENCY,
+                    format!(
+                        "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                        mib(net),
+                        residency as f64 / MIB as f64
+                    ),
                 ));
             }
         }
@@ -4501,10 +4554,14 @@ fn m_decode_expansion_family() {
             mib(both)
         );
         if u64::from(net) > residency {
-            failures.push(format!(
-                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                mib(net),
-                residency as f64 / MIB as f64
+            failures.push((
+                label.to_string(),
+                OVER_RESIDENCY,
+                format!(
+                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
             ));
         }
     }
@@ -4559,10 +4616,14 @@ fn m_decode_expansion_family() {
     ] {
         let (_, net) = measure(label, head, &mut failures);
         if u64::from(net) > residency {
-            failures.push(format!(
-                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                mib(net),
-                residency as f64 / MIB as f64
+            failures.push((
+                label.to_string(),
+                OVER_RESIDENCY,
+                format!(
+                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
             ));
         }
     }
@@ -4577,10 +4638,14 @@ fn m_decode_expansion_family() {
         let label = "BABE reports in every order, limit down to limit/256";
         let (_, net) = measure(label, walk, &mut failures);
         if u64::from(net) > residency {
-            failures.push(format!(
-                "{label}: net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                mib(net),
-                residency as f64 / MIB as f64
+            failures.push((
+                label.to_string(),
+                OVER_RESIDENCY,
+                format!(
+                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
             ));
         }
     }
@@ -4594,13 +4659,80 @@ fn m_decode_expansion_family() {
     let label = "census k's VM runs + BABE reports in three orders";
     let (heap, _) = measure(label, head, &mut failures);
     if mib(heap) > 128.0 * 0.75 {
-        failures.push(format!(
-            "{label}: high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
-            mib(heap)
+        failures.push((
+            label.to_string(),
+            UNDER_FREE_FLOOR,
+            format!(
+                "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                mib(heap)
+            ),
         ));
     }
 
     println!("(m) failures: {failures:#?}");
+
+    // D1d: pin exactly what fails while the census is red, so a shape that
+    // silently stops failing, or a new one that starts, shows up rather than
+    // hiding under should_panic. Labels are compared with the numbers inside
+    // parentheses masked (searched n, split sizes), so D3's lower limit does
+    // not change the keys; D4 removes this pin together with should_panic.
+    let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
+    assert!(
+        failures
+            .iter()
+            .any(|(label, kind, _)| label == r9 && *kind == IMPORT_TRAPS),
+        "(m) claude_reviewer R9's block must trap at import while the census is red"
+    );
+    let at_limit = |name: &str| (OVER_RESIDENCY, format!("{name} at the limit (n = #)"));
+    let mut expected: Vec<(&str, String)> = vec![
+        at_limit("BABE report, one header"),
+        at_limit("BABE report, both headers"),
+        at_limit("utility::batch"),
+        at_limit("utility::batch_all"),
+        at_limit("utility::force_batch"),
+        at_limit("batch in proxy"),
+        at_limit("batch in multisig"),
+        at_limit("batch in batch"),
+        (
+            OVER_RESIDENCY,
+            "signed election page at the limit (n = #); fewer fillers fit".into(),
+        ),
+        at_limit("kill_storage in as_multi (max_weight #)"),
+        at_limit("set_storage in as_multi (max_weight #)"),
+        (
+            OVER_RESIDENCY,
+            "BABE report, split just over half (# + #)".into(),
+        ),
+        (
+            OVER_RESIDENCY,
+            "BABE reports in three orders + 2 MiB remark".into(),
+        ),
+        (IMPORT_TRAPS, r9.into()),
+        (OVER_RESIDENCY, r9.into()),
+        (
+            OVER_RESIDENCY,
+            "BABE, batch and kill_storage in three orders + 2 MiB remark".into(),
+        ),
+        (
+            OVER_RESIDENCY,
+            "BABE reports in every order, limit down to limit/256".into(),
+        ),
+        (
+            UNDER_FREE_FLOOR,
+            "census k's VM runs + BABE reports in three orders".into(),
+        ),
+    ];
+    let mut got: Vec<(&str, String)> = failures
+        .iter()
+        .map(|(label, kind, _)| (*kind, mask_parenthesized_numbers(label)))
+        .collect();
+    expected.sort();
+    got.sort();
+    assert_eq!(
+        (got.len(), &got),
+        (18, &expected),
+        "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
+    );
     assert!(
         failures.is_empty(),
         "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
