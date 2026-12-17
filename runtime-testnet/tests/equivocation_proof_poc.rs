@@ -43,7 +43,9 @@ use sp_io::{SubstrateHostFunctions, TestExternalities};
 use sp_runtime::{
     generic,
     traits::Header as _,
-    transaction_validity::{TransactionSource, TransactionValidity},
+    transaction_validity::{
+        InvalidTransaction, TransactionSource, TransactionValidity, TransactionValidityError,
+    },
     ApplyExtrinsicResult, BuildStorage, Digest, DigestItem, Storage,
 };
 use std::sync::Mutex;
@@ -395,6 +397,20 @@ fn oversized_equivocation_proof() {
     assert!(ApplyExtrinsicResult::decode(&mut &out[..]).unwrap().is_ok());
     node.import(&control_block)
         .expect("a peer imports the control block");
+
+    // The author's `Ok(Err(_))` branch: the control twice. The second is stale
+    // (its nonce is spent), so the author rolls it back and leaves it out. The
+    // block is the control block byte for byte, so the rollback left no trace,
+    // and it imports.
+    let (twice, results) = node.author(&[control.clone(), control.clone()]);
+    let second = results[1].as_ref().expect("the runtime answers");
+    assert_eq!(
+        ApplyExtrinsicResult::decode(&mut &second[..]).unwrap(),
+        Err(TransactionValidityError::Invalid(InvalidTransaction::Stale))
+    );
+    assert_eq!(twice, control_block, "the stale apply left no trace");
+    node.import(&twice)
+        .expect("a peer imports the block without the stale copy");
 
     // 1. One entry over 458,752: the pool refuses it at decode. The author's
     //    `apply_extrinsic` rejects it at decode too, not on an allocation, and
