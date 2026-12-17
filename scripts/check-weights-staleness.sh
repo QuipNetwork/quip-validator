@@ -119,8 +119,10 @@ stale="$(comm -23 \
 kop_inputs="$(printf '%s\n' "$changed" \
   | grep -E '^runtime(-testnet)?/src/configs/(key_owner_proof|key_owner_proof_benchmarking|slashing)\.rs$' \
   || true)"
+# Not `grep -q`: under pipefail, grep exiting at the first match can SIGPIPE
+# `git diff` on a large diff, failing the pipeline and skipping the warning.
 if git diff "$base"...HEAD -- runtime/src/configs/mod.rs runtime-testnet/src/configs/mod.rs \
-  | grep -qE '^[-+][^-+].*MaxAuthorities'; then
+  | grep -E '^[-+][^-+].*MaxAuthorities' >/dev/null; then
   kop_inputs+=$'\n'"configs/mod.rs (MaxAuthorities)"
 fi
 kop_refreshed="$(printf '%s\n' "$changed" \

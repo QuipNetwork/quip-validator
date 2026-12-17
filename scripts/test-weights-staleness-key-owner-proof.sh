@@ -55,6 +55,17 @@ git commit -qam authorities
 expect 1 "MaxAuthorities changed"
 reset
 
+# The same in a large diff: the match comes first and the diff runs on for
+# megabytes, so a reader that stops at the match (`grep -q` under pipefail)
+# would break the pipe and lose the warning.
+{
+  printf 'type MaxAuthorities = ConstU32<128>;\ntype Other = ();\n'
+  awk 'BEGIN { for (i = 0; i < 200000; i++) printf "// filler line %d of a large change\n", i }'
+} > runtime/src/configs/mod.rs
+git commit -qam large
+expect 1 "MaxAuthorities changed in a large diff"
+reset
+
 # Negative control: another line of configs/mod.rs changed: quiet.
 printf 'type MaxAuthorities = ConstU32<64>;\ntype Other = u8;\n' > runtime/src/configs/mod.rs
 git commit -qam other
