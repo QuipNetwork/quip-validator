@@ -101,7 +101,7 @@ fn each_bound_is_named_in_a_warning() {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains(text), "{}", warnings[0]);
         assert!(
-            warnings[0].contains("dropping a generated"),
+            warnings[0].contains("dropping a generated `gran` key-ownership proof"),
             "{}",
             warnings[0]
         );

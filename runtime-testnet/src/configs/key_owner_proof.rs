@@ -201,6 +201,7 @@ impl BoundedMembershipProof {
 }
 
 /// The target of the over-bound warning.
+#[doc(hidden)]
 pub const LOG_TARGET: &str = "runtime::key_owner_proof";
 
 /// The bound a proof is over, with the proof's size against it.
@@ -253,8 +254,15 @@ pub fn prove<D: AsRef<[u8]>>(key: (KeyTypeId, D)) -> Option<BoundedMembershipPro
 /// The bounded proof, or `None`. A real proof over a bound is a bound
 /// regression, not a missing authority, so it is logged at `warn`: the BABE
 /// and GRANDPA clients log a `None` only at debug, as "offender is not part of
-/// the authority set". Public for its test, which needs a process of its own
+/// the authority set". The level follows the SDK's `runtime::*` targets.
+///
+/// On-chain release blobs compile the line out: `on-chain-release-build`
+/// enables `sp-api/disable-logging`, which sets `log/max_level_off`. It shows
+/// from runtimes built without that feature, and in tests.
+///
+/// Public for its test, which needs a process of its own
 /// (`runtime/tests/key_owner_proof_log.rs`).
+#[doc(hidden)]
 pub fn prove_or_warn(
     key_type: KeyTypeId,
     proof: Option<MembershipProof>,
@@ -262,9 +270,11 @@ pub fn prove_or_warn(
     match bound(proof?) {
         Ok(proof) => Some(proof),
         Err(over) => {
+            // The key type's ASCII id, "babe" or "gran".
+            let id = core::str::from_utf8(&key_type.0).unwrap_or("?");
             log::warn!(
                 target: LOG_TARGET,
-                "dropping a generated {key_type:?} key-ownership proof over its {over}",
+                "dropping a generated `{id}` key-ownership proof over its {over}",
             );
             None
         }
