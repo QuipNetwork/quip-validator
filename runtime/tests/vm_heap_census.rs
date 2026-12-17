@@ -4162,6 +4162,40 @@ fn mask_parenthesized_numbers_masks_only_inside_parentheses() {
     );
 }
 
+/// The Wasm allocator's per-allocation header: a block holds `size + 8` bytes
+/// rounded up to a power of two.
+const ALLOC_HEADER: u64 = 8;
+
+/// `size_of::<RuntimeCall>()` in the Wasm runtime (wasm32), measured as the
+/// searched batch limit gives it: 16 MiB / 74,898 empty remarks = 224 B.
+const RUNTIME_CALL_WASM_BYTES: u64 = 224;
+
+/// The fewest `item`-byte elements whose buffer, with the allocator header,
+/// is over `top >> j` bytes, where `top` is the allocator order that `n`
+/// elements fill: the vector lands just over a power of two and takes the
+/// order above it, about twice what the decode limit counts. Derived from the
+/// searched `n`, so the compositions follow the limit when D3 lowers it.
+fn items_over_order(n: u32, item: u64, j: u32) -> u32 {
+    let top = (u64::from(n) * item).next_power_of_two();
+    u32::try_from(((top >> j) - ALLOC_HEADER) / item + 1).expect("fits u32")
+}
+
+#[test]
+fn items_over_order_reproduces_claudes_r13d_sizes() {
+    // claude_reviewer R13d at n = 838,801: logs 419,431 + 209,715.
+    assert_eq!(
+        items_over_order(838_801, DIGEST_ITEM_WASM_BYTES, 1),
+        419_431
+    );
+    assert_eq!(
+        items_over_order(838_801, DIGEST_ITEM_WASM_BYTES, 2),
+        209_715
+    );
+    let n = items_over_order(838_801, DIGEST_ITEM_WASM_BYTES, 2);
+    assert!(u64::from(n) * DIGEST_ITEM_WASM_BYTES + ALLOC_HEADER > 4 * 1024 * 1024);
+    assert!(u64::from(n - 1) * DIGEST_ITEM_WASM_BYTES + ALLOC_HEADER <= 4 * 1024 * 1024);
+}
+
 /// The derived boundaries reproduce claude_reviewer R9's trapping sizes at
 /// today's limit, and the split crosses the 8 MiB order n/2 + 16 missed.
 #[test]
@@ -4195,9 +4229,16 @@ fn as_multi_wrapping(call: RuntimeCall) -> RuntimeCall {
 /// memory, with no voter bound at decode (`MaxVoters` is checked only later).
 /// Outside the signed phase it fails at dispatch.
 fn election_page(n: u32) -> RuntimeCall {
+    election_page_votes(n, 0)
+}
+
+/// As `election_page`, with `n1` single votes and `n2` two-target votes.
+fn election_page_votes(n1: u32, n2: u32) -> RuntimeCall {
     use quip_protocol_runtime::configs::election::NposCompactSolution16;
+    use sp_runtime::PerU16;
     let solution = NposCompactSolution16 {
-        votes1: vec![(0, 0); n as usize],
+        votes1: vec![(0, 0); n1 as usize],
+        votes2: vec![(0, [(0, PerU16::zero())], 0); n2 as usize],
         ..Default::default()
     };
     pallet_election_provider_multi_block::signed::Call::<Runtime>::submit_page {
@@ -4290,6 +4331,25 @@ impl Chain {
             }
         }
         lo
+    }
+
+    /// The largest `n` the pool decodes, and the largest the builder also
+    /// includes alone, with whether the builder (weight or length) bound it
+    /// first: `(decodable, included, builder_bound)`.
+    fn largest_decodable_and_included(
+        &self,
+        build: &dyn Fn(u32) -> RuntimeCall,
+    ) -> (u32, u32, bool) {
+        let decodable = self.largest_pool_decodable(build);
+        if self.included_alone(build(decodable)) {
+            (decodable, decodable, false)
+        } else {
+            (
+                decodable,
+                self.largest_included_alone(build, decodable),
+                true,
+            )
+        }
     }
 
     /// The largest `n` for which the pool decodes `build(n)`, signed: doubling,
@@ -4516,17 +4576,13 @@ fn m_decode_expansion_family() {
     let mut limits = Vec::new();
     let mut limit_nets = Vec::new();
     for (name, build) in &shapes {
-        let decodable = chain.largest_pool_decodable(build.as_ref());
         // The largest the builder also includes: the decode limit binds, or
         // the shape's weight or length binds first.
-        let builder_bound = !chain.included_alone(build(decodable));
-        let (n, binds) = if builder_bound {
-            (
-                chain.largest_included_alone(build.as_ref(), decodable),
-                "the builder (weight or length)",
-            )
+        let (decodable, n, builder_bound) = chain.largest_decodable_and_included(build.as_ref());
+        let binds = if builder_bound {
+            "the builder (weight or length)"
         } else {
-            (decodable, "the decode limit")
+            "the decode limit"
         };
         let xt = chain.sign(build(n), 0);
         println!(
@@ -4599,6 +4655,92 @@ fn m_decode_expansion_family() {
         if u64::from(net) > residency {
             failures.push((
                 label.to_string(),
+                OVER_RESIDENCY,
+                format!(
+                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
+            ));
+        }
+    }
+
+    // 1c. Rounding compositions, one per class (claude_reviewer F16): vectors
+    //     sized just over half and a quarter of the order the class's limit
+    //     fills (items_over_order, from the searched n), so each takes the
+    //     order above it, and the rest of the decode limit filled where the
+    //     class has room. At the limit only; D4 meets them at the new limit.
+    //     The storage-key class needs none: its 1-byte-keys shape already
+    //     fills the outer vector's top order with every key in a 16 B block.
+    let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
+    {
+        let n = limits[idx("BABE report, one header")];
+        let l1 = items_over_order(n, DIGEST_ITEM_WASM_BYTES, 1) as usize;
+        let l2 = items_over_order(n, DIGEST_ITEM_WASM_BYTES, 2) as usize;
+        let rte = DigestItem::RuntimeEnvironmentUpdated;
+        let build = |k: u32| {
+            babe_report(
+                vec![rte.clone(); l1],
+                vec![rte.clone(); l2],
+                vec![vec![0u8]; k as usize],
+            )
+        };
+        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        compositions.push((
+            format!(
+                "BABE rounding: logs {l1} + {l2} just over 1/2 and 1/4 + {k} 1-byte trie nodes"
+            ),
+            build(k),
+        ));
+    }
+    {
+        let n = limits[idx("utility::batch")];
+        let m: Vec<u32> = (1..=3)
+            .map(|j| items_over_order(n, RUNTIME_CALL_WASM_BYTES, j))
+            .collect();
+        let build = |k: u32| -> RuntimeCall {
+            let mut calls: Vec<RuntimeCall> = m
+                .iter()
+                .map(|&mj| remark_batch(BatchKind::Batch, mj))
+                .collect();
+            calls.extend(vec![remark_batch(BatchKind::Batch, 37); k as usize]);
+            pallet_utility::Call::<Runtime>::batch { calls }.into()
+        };
+        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        compositions.push((
+            format!(
+                "batch rounding: inner batches of {} + {} + {} just over 1/2, 1/4, 1/8 + {k} of 37",
+                m[0], m[1], m[2]
+            ),
+            build(k),
+        ));
+    }
+    {
+        // votes1 (u32, u16) and votes2 (u32, [(u16, PerU16); 1], u16) hold no
+        // pointers, so their native size is the Wasm one.
+        let v1 = core::mem::size_of::<(u32, u16)>() as u64;
+        let v2 = core::mem::size_of::<(u32, [(u16, u16); 1], u16)>() as u64;
+        let n = limits[idx("signed election page")];
+        let n1 = items_over_order(n, v1, 1);
+        // votes2 just over a quarter of the same order.
+        let top = (u64::from(n) * v1).next_power_of_two();
+        let n2 = u32::try_from(((top >> 2) - ALLOC_HEADER) / v2 + 1).expect("fits u32");
+        let call = election_page_votes(n1, n2);
+        assert!(
+            chain.included_alone(call.clone()),
+            "(m) the election rounding page fits the block alone"
+        );
+        compositions.push((
+            format!("election rounding: votes1 {n1} just over 1/2 + votes2 {n2} just over 1/4"),
+            call,
+        ));
+    }
+    for (label, call) in &compositions {
+        let label = format!("{label} at the limit");
+        let (_, net) = measure(&label, vec![call.clone()], &mut failures);
+        if u64::from(net) > residency {
+            failures.push((
+                label,
                 OVER_RESIDENCY,
                 format!(
                     "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
