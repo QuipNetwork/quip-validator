@@ -4439,7 +4439,7 @@ fn m_decode_expansion_family() {
             }),
         ),
         (
-            "BABE report, key_owner_proof of 1-byte trie nodes",
+            "BABE report, key_owner_proof of 1-byte trie nodes (drops with the key-owner proof bound)",
             Box::new(|n| babe_report(vec![], vec![], vec![vec![0u8]; n as usize])),
         ),
         (
@@ -4726,8 +4726,10 @@ fn m_decode_expansion_family() {
     //     (claude_reviewer: Other digests hold about 28 MiB live, measure
     //     113.2). 9b2d363 argued this class needed none; measured, it is the
     //     costliest single extrinsic that imports (123.7 MiB high-water).
-    // compositions[0] is the BABE one (M4 and M7 below use it), [1] its
-    // Other-digest variant (M4o).
+    // compositions[0] is the BABE one with trie nodes, [1] its Other-digest
+    // variant. M4 and M7 use [1]: GregoAI 006's proof bound caps trie nodes,
+    // so blocks that should outlive it are built from classes it does not
+    // touch (claude_reviewer F21).
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
     {
         let n = limits[idx("BABE report, one header")];
@@ -4744,7 +4746,7 @@ fn m_decode_expansion_family() {
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
             format!(
-                "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k})"
+                "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k}) (drops with the key-owner proof bound)"
             ),
             build(k),
         ));
@@ -4916,25 +4918,17 @@ fn m_decode_expansion_family() {
         // claude_reviewer F16's multi-order blocks (no remark: it does not
         // fit Normal's length beside a 2.6 MB report). Both trap at 01b1cfa.
         (
-            "M1: 1-byte trie-node report at the limit + BABE one header at /2 and /4",
+            "M1: 1-byte Other-digest report at the limit + BABE one header at /2 and /4",
             vec![
-                (shapes[idx("BABE report, key_owner_proof of 1-byte trie nodes")].1)(
-                    limits[idx("BABE report, key_owner_proof of 1-byte trie nodes")],
+                (shapes[idx("BABE report, one header of 1-byte Other digests")].1)(
+                    limits[idx("BABE report, one header of 1-byte Other digests")],
                 ),
                 babe(limits[0] / 2),
                 babe(limits[0] / 4),
             ],
         ),
         (
-            "M4: BABE rounding composition at the limit + BABE one header at /2 and /4",
-            vec![
-                compositions[0].1.clone(),
-                babe(limits[0] / 2),
-                babe(limits[0] / 4),
-            ],
-        ),
-        (
-            "M4o: BABE rounding with Other digests at the limit + BABE one header at /2 and /4",
+            "M4: BABE rounding with Other digests at the limit + BABE one header at /2 and /4",
             vec![
                 compositions[1].1.clone(),
                 babe(limits[0] / 2),
@@ -5004,9 +4998,9 @@ fn m_decode_expansion_family() {
             no_remark(&r9),
         ),
         (
-            "M7: census k's VM runs + BABE rounding composition + BABE one header at /2 and /4",
+            "M7: census k's VM runs + BABE rounding with Other digests + BABE one header at /2 and /4",
             vec![
-                compositions[0].1.clone(),
+                compositions[1].1.clone(),
                 babe(limits[0] / 2),
                 babe(limits[0] / 4),
             ],
@@ -5054,12 +5048,14 @@ fn m_decode_expansion_family() {
     let at_limit = |name: &str| over(&format!("{name} at the limit (n = #)"));
     let at_half = |name: &str| over(&format!("{name} at the limit/2 (n = #)"));
     let other_digests = "BABE report, one header of 1-byte Other digests";
-    let trie_nodes = "BABE report, key_owner_proof of 1-byte trie nodes";
+    let trie_nodes =
+        "BABE report, key_owner_proof of 1-byte trie nodes (drops with the key-owner proof bound)";
     let one_byte_keys = "kill_storage in as_multi (max_weight #), 1-byte keys";
-    let m1 = "M1: 1-byte trie-node report at the limit + BABE one header at /2 and /4";
-    let m4 = "M4: BABE rounding composition at the limit + BABE one header at /2 and /4";
+    let m1 = "M1: 1-byte Other-digest report at the limit + BABE one header at /2 and /4";
+    let m4 = "M4: BABE rounding with Other digests at the limit + BABE one header at /2 and /4";
     let m6 = "M6: census k's VM runs + claude_reviewer R9's split BABE reports";
-    let m7 = "M7: census k's VM runs + BABE rounding composition + BABE one header at /2 and /4";
+    let m7 =
+        "M7: census k's VM runs + BABE rounding with Other digests + BABE one header at /2 and /4";
     let mut expected: Vec<(&str, String)> = vec![
         // 1: shapes at the limit; the small-allocation ones also at /2.
         at_limit("BABE report, one header"),
@@ -5086,7 +5082,7 @@ fn m_decode_expansion_family() {
         // 1b, 1c: the worst BABE split; BABE and batch rounding (election
         // rounding is under the line).
         over("BABE report, split just over half (# + #)"),
-        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
+        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) (drops with the key-owner proof bound) at the limit"),
         over("BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests (# + #) at the limit"),
         over(
             "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
@@ -5105,7 +5101,6 @@ fn m_decode_expansion_family() {
         over(m1),
         trap(m4),
         over(m4),
-        over("M4o: BABE rounding with Other digests at the limit + BABE one header at /2 and /4"),
         over("as_multi kill_storage with 1-byte keys at /2, /4 and /8"),
         over("BABE reports in every order, limit down to limit/256"),
         // 3: with census k's VM runs.
