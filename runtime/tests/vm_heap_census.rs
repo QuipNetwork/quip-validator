@@ -4724,7 +4724,8 @@ fn m_decode_expansion_family() {
     //     The storage-key class's composition (D1p) is measured below rather
     //     than argued: live-byte arithmetic does not predict the high-water
     //     (claude_reviewer: Other digests hold about 28 MiB live, measure
-    //     113.2).
+    //     113.2). 9b2d363 argued this class needed none; measured, it is the
+    //     costliest single extrinsic that imports (123.7 MiB high-water).
     // compositions[0] is the BABE one (M4 and M7 below use it), [1] its
     // Other-digest variant (M4o).
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
@@ -5078,12 +5079,19 @@ fn m_decode_expansion_family() {
         at_limit("set_storage in as_multi (max_weight #)"),
         at_limit(one_byte_keys),
         at_half(one_byte_keys),
+        at_limit("kill_storage in with_weight (weight #), 1-byte keys"),
+        at_half("kill_storage in with_weight (weight #), 1-byte keys"),
         // One signed extrinsic plus fillers traps import on its own.
         trap(&format!("{one_byte_keys} at the limit (n = #)")),
         // 1b, 1c: the worst BABE split; BABE and batch rounding (election
         // rounding is under the line).
         over("BABE report, split just over half (# + #)"),
         over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
+        over("BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests (# + #) at the limit"),
+        over(
+            "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
+             (# + # + # + #) at the limit",
+        ),
         over(
             "batch rounding: inner batches just over 1/2, 1/4, 1/8 + inner batches of 37 \
              (# + # + # + #) at the limit",
@@ -5097,6 +5105,8 @@ fn m_decode_expansion_family() {
         over(m1),
         trap(m4),
         over(m4),
+        over("M4o: BABE rounding with Other digests at the limit + BABE one header at /2 and /4"),
+        over("as_multi kill_storage with 1-byte keys at /2, /4 and /8"),
         over("BABE reports in every order, limit down to limit/256"),
         // 3: with census k's VM runs.
         floor("census k's VM runs + BABE reports in three orders"),
@@ -5113,7 +5123,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (35, &expected),
+        (41, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
