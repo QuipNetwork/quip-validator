@@ -537,6 +537,17 @@ impl EthExtra for EthExtraImpl {
 /// revive's fee code, which builds that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
+// QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
+// code as a `Vec<u8>`, counted at its length, which is under the Operational
+// block length, behind at most three call boxes (a proxy, the Foundation's
+// `propose`, `dispatch_as_root`), each counted at `size_of::<RuntimeCall>()`.
+// A limit at least this large admits every upgrade route, so raising the
+// Operational length past it fails the build rather than stranding upgrades.
+const _: () = assert!(
+    MAX_CALL_SIZE
+        >= configs::OPERATIONAL_BLOCK_LENGTH as usize + 3 * core::mem::size_of::<RuntimeCall>()
+);
+
 /// Unchecked extrinsic type as expected by this runtime.
 pub type UncheckedExtrinsic = pallet_revive::evm::runtime::UncheckedExtrinsic<
     Address,
