@@ -4723,7 +4723,8 @@ fn m_decode_expansion_family() {
     //     class has room. At the limit only; D4 meets them at the new limit.
     //     The storage-key class needs none: its 1-byte-keys shape already
     //     fills the outer vector's top order with every key in a 16 B block.
-    // compositions[0] is the BABE one (M4 and M7 below use it).
+    // compositions[0] is the BABE one (M4 and M7 below use it), [1] its
+    // Other-digest variant (M4o).
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
     {
         let n = limits[idx("BABE report, one header")];
@@ -4741,6 +4742,23 @@ fn m_decode_expansion_family() {
         compositions.push((
             format!(
                 "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k})"
+            ),
+            build(k),
+        ));
+        // The same rounding with the small allocations as 1-byte Other
+        // digests in the second header instead of trie nodes (mythos, D1m):
+        // GregoAI 006's proof bound caps trie nodes at 383, not digests.
+        let build = |k: u32| {
+            babe_report(
+                vec![rte.clone(); l1],
+                vec![DigestItem::Other(vec![0u8]); k as usize],
+                vec![vec![0u8; 3]],
+            )
+        };
+        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        compositions.push((
+            format!(
+                "BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests ({l1} + {k})"
             ),
             build(k),
         ));
@@ -4803,6 +4821,12 @@ fn m_decode_expansion_family() {
             ));
         }
     }
+
+    let one_byte_keys_orders: Vec<RuntimeCall> = {
+        let name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
+        let n = limits[idx(name)];
+        (1..=3).map(|j| (shapes[idx(name)].1)(n >> j)).collect()
+    };
 
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
     //    three orders (claude_reviewer R9's trapping block), and three shapes
@@ -4871,6 +4895,21 @@ fn m_decode_expansion_family() {
                 babe(limits[0] / 4),
             ],
         ),
+        (
+            "M4o: BABE rounding with Other digests at the limit + BABE one header at /2 and /4",
+            vec![
+                compositions[1].1.clone(),
+                babe(limits[0] / 2),
+                babe(limits[0] / 4),
+            ],
+        ),
+        // The costliest class in the orders that fit Normal's length beside
+        // fillers (mythos, D1m): at the limit it traps alone, and after D3
+        // these blocks are what D4 faces.
+        (
+            "as_multi kill_storage with 1-byte keys at /2, /4 and /8",
+            one_byte_keys_orders.clone(),
+        ),
     ] {
         let (_, net, _) = measure(label, head, &mut failures);
         if u64::from(net) > residency {
@@ -4933,6 +4972,10 @@ fn m_decode_expansion_family() {
                 babe(limits[0] / 2),
                 babe(limits[0] / 4),
             ],
+        ),
+        (
+            "census k's VM runs + as_multi kill_storage with 1-byte keys at /2, /4 and /8",
+            one_byte_keys_orders.clone(),
         ),
     ] {
         let mut head = vm_calls.clone();
