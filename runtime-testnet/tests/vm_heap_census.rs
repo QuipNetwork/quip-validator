@@ -5099,7 +5099,7 @@ fn m_decode_expansion_family() {
         over("BABE, batch and kill_storage in three orders + 2 MiB remark"),
         trap(m1),
         over(m1),
-        trap(m4),
+        // With Other digests (F21) M4 imports, over the line (121.6 MiB).
         over(m4),
         over("as_multi kill_storage with 1-byte keys at /2, /4 and /8"),
         over("BABE reports in every order, limit down to limit/256"),
@@ -5118,7 +5118,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (41, &expected),
+        (39, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
