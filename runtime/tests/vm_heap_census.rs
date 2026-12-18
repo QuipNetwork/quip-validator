@@ -5126,3 +5126,322 @@ fn m_decode_expansion_family() {
         "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// QUI-2790 D2: the decode limit each legitimate maximum needs.
+// ---------------------------------------------------------------------------
+
+impl Chain {
+    /// The largest `m` for which the pool decodes `build(m)`, signed, by
+    /// bisection on `[lo, hi]` (`lo` decodes, `hi` does not).
+    fn largest_decodable_in(&self, build: &dyn Fn(u32) -> RuntimeCall, lo: u32, hi: u32) -> u32 {
+        let decodes = |m: u32| self.pool_decodes(&self.sign(build(m), 0));
+        assert!(decodes(lo), "the lower end decodes");
+        assert!(!decodes(hi), "the upper end does not");
+        let (mut lo, mut hi) = (lo, hi);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if decodes(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
+/// A batch of `head` and then a pad of exactly `t` counted bytes: `t / 224`
+/// empty remarks (one `RuntimeCall` slot each, nothing else) and one remark
+/// of `t % 224` bytes. Codec counts a `Vec<RuntimeCall>` as `len x 224` and a
+/// remark's `Vec<u8>` as its length, so each step of `t` adds exactly one
+/// counted byte, while the encoding stays small (3 B per empty remark).
+/// Large raw byte vectors cannot probe the limit through the pool: a
+/// top-level remark over about 8 MiB runs the Wasm allocator out in
+/// `validate_transaction` (input copy plus decode copies) before the decode
+/// limit counts it.
+fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
+    let per = RUNTIME_CALL_WASM_BYTES as u32;
+    let remark = |m: u32| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; m as usize],
+        }
+        .into()
+    };
+    let mut calls = head.to_vec();
+    calls.extend(vec![remark(0); (t / per) as usize]);
+    calls.push(remark(t % per));
+    pallet_utility::Call::<Runtime>::batch { calls }.into()
+}
+
+/// What the decode limit counts for `call` as an extrinsic's call: the
+/// smallest `MAX_CALL_SIZE` at which it decodes. The extrinsic decodes its
+/// call with `Call::decode_with_mem_limit(MAX_CALL_SIZE + 1)`
+/// (sp-runtime unchecked_extrinsic.rs:416), which counts the allocations
+/// inside the call and not the call itself, so this is measured in Wasm, by
+/// difference: `t0` is the largest pad that decodes alone, `t1` the largest
+/// beside `call`. `call` adds one `RuntimeCall` slot and its own
+/// allocations, so `inner = t0 - t1 - RUNTIME_CALL_WASM_BYTES`.
+fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
+    let head = [call.clone()];
+    let t1 = chain.largest_decodable_in(&|t| padded_batch(&head, t), 0, t0 + 1);
+    u64::from(t0 - t1) - RUNTIME_CALL_WASM_BYTES
+}
+
+/// The decode limit the runtime applies today: sp-runtime's
+/// `DEFAULT_MAX_CALL_SIZE` (unchecked_extrinsic.rs:69, not re-exported),
+/// inherited by revive's extrinsic wrapper. D2's calibration asserts the
+/// runtime agrees: a top-level remark decodes up to exactly this. D3 changes
+/// it.
+const DECODE_LIMIT: u32 = 16 * 1024 * 1024;
+
+/// QUI-2790 D2: the smallest decode limit at which every legitimate maximum
+/// still decodes, measured in Wasm and pinned. D3's limit must sit above the
+/// largest; the owner's decision weighs the margin.
+#[test]
+#[ignore = "QUI-2790 D2 legitimate maxima: slow (bisection over 16 MiB extrinsics), run manually"]
+fn n_legitimate_maxima_decode_limit() {
+    let chain = Chain::new();
+    let limit = DECODE_LIMIT;
+    let remark = |m: u32| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; m as usize],
+        }
+        .into()
+    };
+    // Calibration: the pad alone counts its remark's slot plus t, so the
+    // largest that decodes is the limit less one slot -- the runtime's limit,
+    // to the byte.
+    let t0 = chain.largest_decodable_in(&|t| padded_batch(&[], t), 0, limit);
+    assert_eq!(
+        u64::from(limit - t0),
+        RUNTIME_CALL_WASM_BYTES,
+        "(n) the pad alone decodes up to the limit less one RuntimeCall slot"
+    );
+    // A call with no allocations needs nothing: the method's zero.
+    let empty: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
+    assert_eq!(
+        counted_decode_bytes(&chain, t0, &empty),
+        0,
+        "(n) an empty remark counts 0"
+    );
+    // And a remark counts its bytes.
+    assert_eq!(
+        counted_decode_bytes(&chain, t0, &remark(1000)),
+        1000,
+        "(n) a remark counts its bytes"
+    );
+
+    let mut cases: Vec<(String, RuntimeCall)> = Vec::new();
+
+    // 1. The runtime upgrade as the Foundation proposes it (runtime lib.rs
+    //    the_foundation_upgrade_proposal_fits_the_operational_block_length):
+    //    propose(4, dispatch_as_root(set_code(code))), the code as large as
+    //    the Operational block length admits the signed extrinsic.
+    let upgrade = |p: usize| -> RuntimeCall {
+        let proposal: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+            call: Box::new(set_code_call(p)),
+        }
+        .into();
+        pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+            threshold: 4,
+            length_bound: proposal.encoded_size() as u32,
+            proposal: Box::new(proposal),
+        }
+        .into()
+    };
+    let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
+    let p0 = 3_800_000;
+    let p = p0 + op - chain.sign(upgrade(p0), 0).encode().len();
+    assert_eq!(
+        chain.sign(upgrade(p), 0).encode().len(),
+        op,
+        "(n) the upgrade extrinsic fills the Operational length"
+    );
+    // Filling the whole Operational length leaves no room for the timestamp,
+    // so the builder refuses it (ExhaustsResources): what must decode is the
+    // largest it includes.
+    let p = chain.largest_included_alone(&|p| upgrade(p as usize), p as u32) as usize;
+    cases.push((
+        format!("Foundation upgrade proposal, the largest the builder includes (code {p} B)"),
+        upgrade(p),
+    ));
+
+    // 2. eth_transact at its payload cap.
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    // Its real path is unsigned (census d); the call decodes the same either
+    // way, and the cap is checked before the runtime decodes it (A10b).
+    cases.push((
+        format!("eth_transact at MAX_ETH_TRANSACT_PAYLOAD ({cap} B)"),
+        pallet_revive::Call::<Runtime>::eth_transact {
+            payload: vec![0u8; cap],
+        }
+        .into(),
+    ));
+
+    // 3. The maximal QuantumProof: MaxSolutions packed solutions of MaxNodes
+    //    bytes each (census f's shape).
+    {
+        type MaxN = <Runtime as pallet_quantum_pow::Config>::MaxNodes;
+        let nodes = MaxN::get() as usize;
+        let sols = <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize;
+        let one: BoundedVec<u8, MaxN> = vec![0b0101_0101u8; nodes].try_into().expect("MaxNodes");
+        let proof = pallet_quantum_pow::types::QuantumProof {
+            topology_hash: H256::repeat_byte(1),
+            nonce: sp_core::U256::zero(),
+            salt: [0u8; 32],
+            solutions: vec![one; sols].try_into().expect("MaxSolutions"),
+            device_access_time_us: 0,
+        };
+        cases.push((
+            format!("submit_proof, {sols} solutions of {nodes} B"),
+            pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into(),
+        ));
+    }
+
+    // 4. store_program at MaxProgramSize.
+    let max_prog = <Runtime as pallet_xqvm::Config>::MaxProgramSize::get() as usize;
+    cases.push((
+        format!("store_program at MaxProgramSize ({max_prog} B)"),
+        pallet_xqvm::Call::<Runtime>::store_program {
+            bytecode: vec![0u8; max_prog].try_into().expect("fits MaxProgramSize"),
+        }
+        .into(),
+    ));
+
+    // 5. The largest legitimate election page: every voter of a page
+    //    (VoterSnapshotPerBlock) with the most targets (votes16), within
+    //    MinerMaxLength.
+    {
+        use quip_protocol_runtime::configs::election::{
+            MinerMaxLength, NposCompactSolution16, VoterSnapshotPerBlock,
+        };
+        use sp_runtime::PerU16;
+        let voters = VoterSnapshotPerBlock::get() as usize;
+        let solution = NposCompactSolution16 {
+            votes16: vec![(0, [(0, PerU16::zero()); 15], 0); voters],
+            ..Default::default()
+        };
+        assert!(
+            solution.encoded_size() <= MinerMaxLength::get() as usize,
+            "(n) the page fits MinerMaxLength"
+        );
+        cases.push((
+            format!("election page, {voters} voters x 16 targets"),
+            pallet_election_provider_multi_block::signed::Call::<Runtime>::submit_page {
+                page: 0,
+                maybe_solution: Some(Box::new(solution)),
+            }
+            .into(),
+        ));
+    }
+
+    // 6. The largest batch utility dispatches: batched_calls_limit() calls,
+    //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<RuntimeCall>() rounded up to
+    //    CALL_ALIGN (1024), evaluated with the Wasm size (frame/utility
+    //    lib.rs:143). Two rows: transfers, and the same count of calls with
+    //    one remark filling Normal's length (the most a legitimate batch can
+    //    carry).
+    let calls_limit = (sp_core::MAX_POSSIBLE_ALLOCATION as u64
+        / 3
+        / RUNTIME_CALL_WASM_BYTES.div_ceil(1024)
+        / 1024) as usize;
+    let transfer: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
+        dest: Address::Id(quip_protocol_runtime::AccountId::new([1; 32])),
+        value: 1,
+    }
+    .into();
+    // batched_calls_limit() calls are over the block's weight, so the
+    // builder refuses them: what must decode is the largest batch it
+    // includes. Transfers first.
+    let transfers = |n: u32| -> RuntimeCall {
+        pallet_utility::Call::<Runtime>::batch {
+            calls: vec![transfer.clone(); n as usize],
+        }
+        .into()
+    };
+    let n = chain.largest_included_alone(&transfers, calls_limit as u32);
+    cases.push((
+        format!(
+            "utility::batch of transfers, the largest the builder includes ({n} of {calls_limit})"
+        ),
+        transfers(n),
+    ));
+    // Then k empty remarks and one remark that fills the rest of Normal's
+    // length: each empty remark counts a whole RuntimeCall slot, the remark
+    // its bytes, so this is the most a batch can count per encoded byte.
+    // The longest signed Normal extrinsic the builder includes beside the
+    // timestamp, from a plain remark: Normal's length less the timestamp's.
+    let normal = quip_protocol_runtime::configs::NORMAL_BLOCK_LENGTH as usize;
+    let r_max = chain.largest_included_alone(&remark, normal as u32);
+    let normal = chain.sign(remark(r_max), 0).encode().len();
+    let filled = |k: u32| -> RuntimeCall {
+        let with = |r: usize| -> RuntimeCall {
+            let mut calls = vec![remark(0); k as usize];
+            calls.push(remark(r as u32));
+            pallet_utility::Call::<Runtime>::batch { calls }.into()
+        };
+        let r0 = 1_000_000;
+        let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
+        with(r)
+    };
+    let k = chain.largest_included_alone(&filled, calls_limit as u32 - 1);
+    assert_eq!(
+        chain.sign(filled(k), 0).encode().len(),
+        normal,
+        "(n) the filled batch is as long as the longest included remark"
+    );
+    cases.push((
+        format!(
+            "utility::batch of {k} empty remarks + one remark filling Normal's length, \
+             the largest the builder includes"
+        ),
+        filled(k),
+    ));
+
+    let mut needs: Vec<(String, u64)> = Vec::new();
+    for (label, call) in cases {
+        let need = counted_decode_bytes(&chain, t0, &call);
+        let len = chain.sign(call.clone(), 0).encode().len();
+        let verdict = match chain.apply_alone(call) {
+            Ok(r) => format!("{r:?}"),
+            Err(e) => format!("trap: {}", e.lines().next().unwrap_or("")),
+        };
+        println!(
+            "(n) {label}: needs a decode limit of {need} B ({:.3} MiB); extrinsic {len} B; \
+             builder alone: {verdict}",
+            need as f64 / MIB as f64
+        );
+        needs.push((label, need));
+    }
+    // Pinned at 01b1cfa's runtime, in case order. Each is what the decode
+    // limit counts for the call; the extrinsic's own bytes are not counted.
+    let pinned: [u64; 7] = [
+        3_930_727, // Foundation upgrade proposal (code 3,930,279 B)
+        1_245_184, // eth_transact at its cap
+        160_384,   // submit_proof, 32 x 5000
+        65_536,    // store_program at MaxProgramSize
+        74_992,    // election page, 1,100 voters x 16
+        1_722_112, // batch of 7,688 transfers
+        6_081_684, // batch of 10,920 empty remarks + one remark filling Normal
+    ];
+    let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
+    assert_eq!(
+        measured, pinned,
+        "(n) a legitimate maximum's decode need moved"
+    );
+    let (worst, floor) = needs.iter().max_by_key(|(_, n)| *n).expect("cases");
+    println!(
+        "(n) the smallest decode limit at which every legitimate maximum decodes: {floor} B \
+         ({:.3} MiB), set by {worst}",
+        *floor as f64 / MIB as f64
+    );
+    // The filled batch is valid and dispatches, but no real sender builds
+    // it; without it the floor is the runtime upgrade. D3's limit is the
+    // owner's choice between the two (QUI-2790).
+    let (worst, floor) = needs[..6].iter().max_by_key(|(_, n)| *n).expect("cases");
+    println!(
+        "(n) without the filled batch: {floor} B ({:.3} MiB), set by {worst}",
+        *floor as f64 / MIB as f64
+    );
+}
