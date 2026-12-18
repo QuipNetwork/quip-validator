@@ -1,6 +1,7 @@
 //! Equivocation reporting and the council's bounded discretionary slash route.
 use super::{
     election::MaxBackersPerWinnerFinal,
+    key_owner_proof::{self, BoundedMembershipProof},
     validator_onboarding::{BondingDuration, SessionsPerEra},
     EpochDuration,
 };
@@ -31,16 +32,22 @@ type Identification = pallet_session::historical::IdentificationTuple<Runtime>;
 /// Historical's current-session trie uses mutable NextKeys, which can already
 /// assign a released signing key to a different validator. Past sessions keep
 /// using their stored historical roots without this active-set cross-check.
+/// Proofs are `BoundedMembershipProof`s (GregoAI 006): bounded at decode, and
+/// over `MAX_PROOF_BYTES` in total rejected before `Historical` builds a trie
+/// from their nodes.
 pub struct ActiveBabeKeyOwner;
 impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveBabeKeyOwner {
-    type Proof = sp_session::MembershipProof;
+    type Proof = BoundedMembershipProof;
     type IdentificationTuple = Identification;
 
     fn prove(key: (sp_runtime::KeyTypeId, D)) -> Option<Self::Proof> {
-        Historical::prove(key)
+        key_owner_proof::prove(key)
     }
 
     fn check_proof(key: (sp_runtime::KeyTypeId, D), proof: Self::Proof) -> Option<Identification> {
+        if !proof.within_total_bound() {
+            return None;
+        }
         let active_index =
             if proof.session == pallet_session::CurrentIndex::<Runtime>::get() {
                 if key.0 != sp_consensus_babe::KEY_TYPE {
@@ -52,7 +59,7 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveB
             } else {
                 None
             };
-        let owner = Historical::check_proof(key, proof)?;
+        let owner = Historical::check_proof(key, proof.into())?;
         if let Some(index) = active_index {
             // Session supplies BABE authorities in the same order as Validators.
             if pallet_session::Validators::<Runtime>::get().get(index) != Some(&owner.0) {
@@ -60,6 +67,27 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for ActiveB
             }
         }
         Some(owner)
+    }
+}
+
+/// GRANDPA's key-owner proof system: `Historical` on `BoundedMembershipProof`,
+/// with the same total-bytes guard before `Historical` builds a trie from the
+/// proof's nodes. Unlike BABE's, it has no active-owner cross-check: the
+/// GRANDPA current-session key-reassignment analogue remains accepted.
+pub struct GrandpaKeyOwner;
+impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(sp_runtime::KeyTypeId, D)> for GrandpaKeyOwner {
+    type Proof = BoundedMembershipProof;
+    type IdentificationTuple = Identification;
+
+    fn prove(key: (sp_runtime::KeyTypeId, D)) -> Option<Self::Proof> {
+        key_owner_proof::prove(key)
+    }
+
+    fn check_proof(key: (sp_runtime::KeyTypeId, D), proof: Self::Proof) -> Option<Identification> {
+        if !proof.within_total_bound() {
+            return None;
+        }
+        Historical::check_proof(key, proof.into())
     }
 }
 
@@ -106,7 +134,14 @@ impl<O: Offence<Identification>> ReportOffence<AccountId, Identification, O> for
     }
 }
 
-/// SDK weights plus the report-age guard and BABE's active-owner cross-check.
+/// SDK weights plus the report-age guard, BABE's active-owner cross-check,
+/// and `check_proof` at the bound: the larger of the key shapes benchmarked
+/// in `key_owner_proof_benchmarking` (GregoAI 006). The SDK's own charge
+/// covers a proof check too, and BABE's benchmark includes the active-owner
+/// scan charged above; both overlaps overcharge, never under. An unsigned
+/// report runs `check_proof` twice, in `pre_dispatch` (`check_evidence`) and
+/// again at dispatch, but is charged once; only a block author can include an
+/// unsigned report.
 pub struct EquivocationWeights;
 fn bucket_guard_weight() -> Weight {
     Weight::from_parts(10_000_000, 10_000)
@@ -133,6 +168,26 @@ fn active_babe_owner_weight() -> Weight {
     )
     .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(3))
 }
+/// `ActiveBabeKeyOwner::check_proof` at the bound: the largest of the two key
+/// shapes, each with the real proof and with it padded to the bounds.
+pub fn babe_check_proof_weight() -> Weight {
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight as W, WeightInfo};
+    W::<Runtime>::check_proof_babe_random()
+        .max(W::<Runtime>::check_proof_babe_comb())
+        .max(W::<Runtime>::check_proof_babe_random_padded())
+        .max(W::<Runtime>::check_proof_babe_comb_padded())
+}
+
+/// `GrandpaKeyOwner::check_proof` at the bound: the largest of the two key
+/// shapes, each with the real proof and with it padded to the bounds.
+pub fn grandpa_check_proof_weight() -> Weight {
+    use crate::weights::pallet_key_owner_proof::{SubstrateWeight as W, WeightInfo};
+    W::<Runtime>::check_proof_grandpa_random()
+        .max(W::<Runtime>::check_proof_grandpa_comb())
+        .max(W::<Runtime>::check_proof_grandpa_random_padded())
+        .max(W::<Runtime>::check_proof_grandpa_comb_padded())
+}
+
 impl pallet_babe::WeightInfo for EquivocationWeights {
     fn plan_config_change() -> Weight {
         <() as pallet_babe::WeightInfo>::plan_config_change()
@@ -141,6 +196,7 @@ impl pallet_babe::WeightInfo for EquivocationWeights {
         <() as pallet_babe::WeightInfo>::report_equivocation(validators, nominators)
             .saturating_add(bucket_guard_weight())
             .saturating_add(active_babe_owner_weight())
+            .saturating_add(babe_check_proof_weight())
     }
 }
 impl pallet_grandpa::WeightInfo for EquivocationWeights {
@@ -150,6 +206,7 @@ impl pallet_grandpa::WeightInfo for EquivocationWeights {
     fn report_equivocation(validators: u32, nominators: u32) -> Weight {
         <() as pallet_grandpa::WeightInfo>::report_equivocation(validators, nominators)
             .saturating_add(bucket_guard_weight())
+            .saturating_add(grandpa_check_proof_weight())
     }
 }
 

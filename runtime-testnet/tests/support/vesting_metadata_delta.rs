@@ -3,8 +3,8 @@
 //! enumerated regenerated-weight values, exact mempool changes, staking constants,
 //! appended staking commission error, exact XQVM audit changes, the exact
 //! MinerRegistry W1-009 retention/paging changes, and the exact QuantumPow
-//! W1-007 topology summary, and the exact compute-mempool W1-006 reward escrow
-//! changes below.
+//! W1-007 topology summary, the exact compute-mempool W1-006 reward escrow
+//! changes, and the GregoAI 006 bounded key-ownership proof below.
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -3103,6 +3103,131 @@ fn normalize_answer_index(before: &mut Value, after: &mut Value) -> Result<(), S
     Ok(())
 }
 
+// GregoAI 006: BABE's and GRANDPA's `KeyOwnerProof` is the runtime's
+// `BoundedMembershipProof`, a twin of `sp_session::MembershipProof` whose node
+// list and nodes are `BoundedVec`s. The wire format is unchanged. The graph
+// differs in the type path, which is local to each runtime crate, and in
+// `trie_nodes`: a `BoundedVec` of `BoundedVec<u8, _>` where the baseline has
+// `Vec<Vec<u8>>`. The bounds themselves are not in the metadata.
+const MEMBERSHIP_PROOF_PATH: [&str; 2] = ["sp_session", "MembershipProof"];
+const BOUNDED_PROOF_PATHS: [[&str; 4]; 2] = [
+    [
+        "quip_protocol_runtime",
+        "configs",
+        "key_owner_proof",
+        "BoundedMembershipProof",
+    ],
+    [
+        "quip_testnet_runtime",
+        "configs",
+        "key_owner_proof",
+        "BoundedMembershipProof",
+    ],
+];
+const BOUNDED_TRIE_NODES: &str = "BoundedVec<BoundedVec<u8, MaxProofNodeBytes>, MaxProofNodes>";
+
+fn type_ids_where(metadata: &Value, pred: impl Fn(&Value) -> bool) -> Vec<usize> {
+    metadata["types"]["types"]
+        .as_array()
+        .map(|types| {
+            types
+                .iter()
+                .enumerate()
+                .filter(|(_, ty)| pred(&ty["type"]))
+                .map(|(index, _)| index)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_primitive_type(metadata: &Value, id: &Value, primitive: &str) -> bool {
+    registry_type(metadata, id).is_some_and(|ty| ty["def"]["primitive"] == primitive)
+}
+
+fn is_byte_vec(metadata: &Value, id: &Value) -> bool {
+    registry_type(metadata, id)
+        .is_some_and(|ty| is_primitive_type(metadata, &ty["def"]["sequence"]["type"], "u8"))
+}
+
+/// The element type of a `BoundedVec<T, S>` at `id`.
+fn bounded_vec_element(metadata: &Value, id: &Value) -> Option<Value> {
+    let ty = registry_type(metadata, id)?;
+    if ty["path"] != serde_json::json!(["bounded_collections", "bounded_vec", "BoundedVec"]) {
+        return None;
+    }
+    let fields = ty.pointer("/def/composite/fields")?.as_array()?;
+    let [field] = fields.as_slice() else {
+        return None;
+    };
+    let element = registry_type(metadata, &field["type"])?["def"]["sequence"]["type"].clone();
+    let params = serde_json::json!([
+        {"name": "T", "type": element},
+        {"name": "S", "type": null},
+    ]);
+    let exact = field.as_object()?.len() == 2 && field["typeName"] == "Vec<T>";
+    (exact && ty["params"] == params && element.is_u64()).then_some(element)
+}
+
+fn proof_fields(u32_id: &Value, trie_nodes: &Value, trie_nodes_name: &str) -> Value {
+    serde_json::json!([
+        {"name": "session", "type": u32_id, "typeName": "SessionIndex"},
+        {"name": "trie_nodes", "type": trie_nodes, "typeName": trie_nodes_name},
+        {"name": "validator_count", "type": u32_id, "typeName": "ValidatorCount"},
+    ])
+}
+
+fn normalize_key_owner_proof(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let membership = serde_json::json!(MEMBERSHIP_PROOF_PATH);
+    let found = type_ids_where(before, |ty| ty["path"] == membership);
+    let [baseline] = found.as_slice() else {
+        return Err("missing baseline sp_session::MembershipProof".into());
+    };
+    let fields = &before["types"]["types"][*baseline]["type"]["def"]["composite"]["fields"];
+    let (u32_id, nodes) = (&fields[0]["type"], &fields[1]["type"]);
+    let nodes_ok = registry_type(before, nodes)
+        .is_some_and(|ty| is_byte_vec(before, &ty["def"]["sequence"]["type"]));
+    if *fields != proof_fields(u32_id, nodes, "Vec<Vec<u8>>")
+        || !is_primitive_type(before, u32_id, "u32")
+        || !nodes_ok
+    {
+        return Err("unexpected baseline sp_session::MembershipProof".into());
+    }
+
+    if !type_ids_where(after, |ty| ty["path"] == membership).is_empty() {
+        return Err("missing required BoundedMembershipProof delta".into());
+    }
+    let bounded = BOUNDED_PROOF_PATHS.map(|path| serde_json::json!(path));
+    let found = type_ids_where(after, |ty| bounded.contains(&ty["path"]));
+    let [candidate] = found.as_slice() else {
+        return Err("missing candidate BoundedMembershipProof".into());
+    };
+    let types = after.clone();
+    let vec_vec = type_ids_where(&types, |ty| {
+        is_byte_vec(&types, &ty["def"]["sequence"]["type"])
+    });
+    let [vec_vec] = vec_vec.as_slice() else {
+        return Err("candidate needs exactly one Vec<Vec<u8>> type".into());
+    };
+    let ty = &mut after["types"]["types"][*candidate]["type"];
+    let fields = &ty["def"]["composite"]["fields"];
+    let (u32_id, nodes) = (fields[0]["type"].clone(), fields[1]["type"].clone());
+    let nodes_ok = bounded_vec_element(&types, &nodes)
+        .and_then(|node| bounded_vec_element(&types, &node))
+        .is_some_and(|byte| is_primitive_type(&types, &byte, "u8"));
+    let shape = serde_json::json!({
+        "def": {"composite": {"fields": proof_fields(&u32_id, &nodes, BOUNDED_TRIE_NODES)}},
+        "path": ty["path"].clone(),
+    });
+    if *ty != shape || !is_primitive_type(&types, &u32_id, "u32") || !nodes_ok {
+        return Err("incorrect required BoundedMembershipProof delta".into());
+    }
+    *ty = serde_json::json!({
+        "def": {"composite": {"fields": proof_fields(&u32_id, &Value::from(*vec_vec), "Vec<Vec<u8>>")}},
+        "path": membership,
+    });
+    Ok(())
+}
+
 pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     // A stale outer clone must not satisfy the graph comparison after only
     // the pallet target was normalized (codex_rigorous_reviewer's P2 finding).
@@ -3160,6 +3285,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     // Before normalize_block_submitters, which expects its error last.
     normalize_proof_submitters(&mut left, &mut right)?;
     normalize_block_submitters(&mut left, &mut right)?;
+    normalize_key_owner_proof(&mut left, &mut right)?;
     let before_types = left["types"]["types"]
         .as_array()
         .ok_or("missing baseline registry")?
@@ -4794,5 +4920,94 @@ mod tests {
             .unwrap()
             .retain(|constant| constant["name"] != "OrderRetentionBlocks");
         assert!(check(&before, &missing).is_err());
+    }
+
+    #[test]
+    fn requires_exact_bounded_key_owner_proof_delta() {
+        let (before, after) = metadata_pair();
+        check(&before, &after).unwrap();
+        let bounded = BOUNDED_PROOF_PATHS.map(|path| serde_json::json!(path));
+        let proof_at = type_ids_where(&after, |ty| bounded.contains(&ty["path"]))[0];
+        let proof = after["types"]["types"][proof_at]["type"].clone();
+        let nodes = proof["def"]["composite"]["fields"][1]["type"].clone();
+        let node = bounded_vec_element(&after, &nodes).unwrap();
+        let vec_vec = type_ids_where(&after, |ty| {
+            is_byte_vec(&after, &ty["def"]["sequence"]["type"])
+        });
+        let u64_id = type_ids_where(&after, |ty| ty["def"]["primitive"] == "u64")[0];
+        let mut cases: Vec<(String, Value)> = Vec::new();
+        let mut mutate = |what: &str, pointer: &str, value: Value| {
+            let mut wrong = after.clone();
+            *wrong.pointer_mut(pointer).unwrap() = value;
+            cases.push((what.into(), wrong));
+        };
+        let proof_ptr = format!("/types/types/{proof_at}/type");
+        let fields = format!("{proof_ptr}/def/composite/fields");
+        mutate(
+            "upstream path kept",
+            &format!("{proof_ptr}/path"),
+            serde_json::json!(MEMBERSHIP_PROOF_PATH),
+        );
+        mutate(
+            "foreign path",
+            &format!("{proof_ptr}/path/0"),
+            Value::from("other_runtime"),
+        );
+        mutate(
+            "unbounded node list",
+            &format!("{fields}/1/type"),
+            Value::from(vec_vec[0]),
+        );
+        // The node list's element made a plain `Vec<u8>`: unbounded nodes.
+        let node_seq =
+            registry_type(&after, &nodes).unwrap()["def"]["composite"]["fields"][0]["type"].clone();
+        mutate(
+            "unbounded nodes",
+            &format!("/types/types/{node_seq}/type/def/sequence/type"),
+            registry_type(&after, &node).unwrap()["def"]["composite"]["fields"][0]["type"].clone(),
+        );
+        for (index, field) in ["session", "trie_nodes", "validator_count"]
+            .iter()
+            .enumerate()
+        {
+            mutate(
+                &format!("renamed {field}"),
+                &format!("{fields}/{index}/name"),
+                Value::from("other"),
+            );
+            mutate(
+                &format!("type name of {field}"),
+                &format!("{fields}/{index}/typeName"),
+                Value::from("Vec<u8>"),
+            );
+            mutate(
+                &format!("retyped {field}"),
+                &format!("{fields}/{index}/type"),
+                Value::from(u64_id),
+            );
+        }
+        let mut wrong = after.clone();
+        wrong
+            .pointer_mut(&fields)
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .pop();
+        cases.push(("missing validator_count".into(), wrong));
+        let mut wrong = after.clone();
+        wrong.pointer_mut(&proof_ptr).unwrap()["docs"] = serde_json::json!(["mutated"]);
+        cases.push(("added docs".into(), wrong));
+        for (name, wrong) in cases {
+            assert!(check(&before, &wrong).is_err(), "accepted {name}");
+        }
+        // The baseline side: an unexpected baseline proof shape fails too.
+        let mut old = before.clone();
+        let membership = serde_json::json!(MEMBERSHIP_PROOF_PATH);
+        let at = type_ids_where(&old, |ty| ty["path"] == membership)[0];
+        old["types"]["types"][at]["type"]["def"]["composite"]["fields"][2]["typeName"] =
+            Value::from("u32");
+        assert!(
+            check(&old, &after).is_err(),
+            "accepted altered baseline proof"
+        );
     }
 }
