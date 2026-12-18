@@ -5125,6 +5125,7 @@ fn m_decode_expansion_family() {
             "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
              (# + # + # + #) at the limit",
         ),
+        over("storage-key slot rounding in as_multi: a slot vector just over 1/2 + the rest (# + #) at the limit"),
         over(
             "batch rounding: inner batches just over 1/2, 1/4, 1/8 + inner batches of 37 \
              (# + # + # + #) at the limit",
@@ -5155,7 +5156,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (39, &expected),
+        (40, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
