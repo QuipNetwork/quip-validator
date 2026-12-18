@@ -526,9 +526,24 @@ impl EthExtra for EthExtraImpl {
     }
 }
 
+/// The most heap a call may count while it is decoded (QUI-2790 D3): codec's
+/// `len x size_of::<T>()` for every vector and box inside the call, checked
+/// when `UncheckedExtrinsic` decodes it, in the pool and at import. The SDK
+/// default is 16 MiB; types that expand on decode (header digests, batches of
+/// calls, vectors of vectors) reach several times their count in importer
+/// heap, so the runtime sets 4 MiB, a quarter of the default and above every
+/// legitimate maximum the census measures (the largest is the runtime
+/// upgrade, about 3.75 MiB). One constant serves the extrinsic type and
+/// revive's fee code, which builds that type.
+pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
+
 /// Unchecked extrinsic type as expected by this runtime.
-pub type UncheckedExtrinsic =
-    pallet_revive::evm::runtime::UncheckedExtrinsic<Address, Signature, EthExtraImpl>;
+pub type UncheckedExtrinsic = pallet_revive::evm::runtime::UncheckedExtrinsic<
+    Address,
+    Signature,
+    EthExtraImpl,
+    MAX_CALL_SIZE,
+>;
 
 /// The payload being signed in transactions.
 pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
@@ -1190,7 +1205,7 @@ mod tests {
         }
 
         fn bare(payload: Vec<u8>) -> UncheckedExtrinsic {
-            generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+            generic::UncheckedExtrinsic::new_bare(
                 pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
             )
             .into()

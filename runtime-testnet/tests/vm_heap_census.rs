@@ -32,9 +32,8 @@ use quip_testnet_runtime::{
         BoundedMembershipProof, MAX_PROOF_BYTES, MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES,
     },
     native_tx_extension, Address, Block, Header, Nonce, Runtime, RuntimeCall, RuntimeGenesisConfig,
-    Signature, SignedPayload, TxExtension, UncheckedExtrinsic, ETH_TRANSACT_PAYLOAD_TOO_LARGE,
-    MAX_ETH_TRANSACT_PAYLOAD, REVIVE_BLOB_BYTES, REVIVE_CALLDATA_BYTES, SLOT_DURATION, UNIT,
-    WASM_BINARY,
+    SignedPayload, UncheckedExtrinsic, ETH_TRANSACT_PAYLOAD_TOO_LARGE, MAX_ETH_TRANSACT_PAYLOAD,
+    REVIVE_BLOB_BYTES, REVIVE_CALLDATA_BYTES, SLOT_DURATION, UNIT, WASM_BINARY,
 };
 use quip_transaction_crypto::{account_id_from_public, HybridPair, HybridTxSignature};
 use sc_executor::WasmExecutor;
@@ -1463,7 +1462,7 @@ impl Chain {
     }
 
     fn timestamp(slot: u64) -> UncheckedExtrinsic {
-        generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+        generic::UncheckedExtrinsic::new_bare(
             pallet_timestamp::Call::<Runtime>::set {
                 now: SLOT_DURATION * slot,
             }
@@ -2140,7 +2139,7 @@ fn author_items(chain: &Chain, items: Vec<Item>) -> (Block, Vec<ApplyExtrinsicRe
 
 /// An unsigned `eth_transact` carrying `payload`.
 fn eth_bare(payload: Vec<u8>) -> UncheckedExtrinsic {
-    generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+    generic::UncheckedExtrinsic::new_bare(
         pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
     )
     .into()
@@ -5268,79 +5267,16 @@ fn m_decode_expansion_family() {
     // hiding under should_panic. Labels are compared with the numbers inside
     // parentheses masked (searched n, split sizes), so D3's lower limit does
     // not change the keys; D4 removes this pin together with should_panic.
-    let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
-    assert!(
-        failures
-            .iter()
-            .any(|(label, kind, _)| label == r9 && *kind == IMPORT_TRAPS),
-        "(m) claude_reviewer R9's block must trap at import while the census is red"
-    );
+    //
+    // At the runtime's 4 MiB limit (D3) every block imports and every VM
+    // block keeps the free floor; of the 38 entries pinned at 16 MiB, two
+    // remain, both non-VM blocks with the remark family's 2 MiB remark, over
+    // the 64 MiB residency line (64.86 and 70.86 MiB net).
     let over = |label: &str| (OVER_RESIDENCY, label.to_string());
-    let trap = |label: &str| (IMPORT_TRAPS, label.to_string());
-    let floor = |label: &str| (UNDER_FREE_FLOOR, label.to_string());
-    let at_limit = |name: &str| over(&format!("{name} at the limit (n = #)"));
-    let at_half = |name: &str| over(&format!("{name} at the limit/2 (n = #)"));
-    let other_digests = "BABE report, one header of 1-byte Other digests";
-    let one_byte_keys = "kill_storage in as_multi (max_weight #), 1-byte keys";
-    let m1 = "M1: 1-byte Other-digest report at the limit + BABE one header at /2 and /4";
-    let m4 = "M4: BABE rounding with Other digests at the limit + BABE one header at /2 and /4";
-    let m6 = "M6: census k's VM runs + claude_reviewer R9's split BABE reports";
-    let m7 =
-        "M7: census k's VM runs + BABE rounding with Other digests + BABE one header at /2 and /4";
+    let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
     let mut expected: Vec<(&str, String)> = vec![
-        // 1: shapes at the limit; the small-allocation ones also at /2.
-        at_limit("BABE report, one header"),
-        at_limit("BABE report, both headers"),
-        at_limit(other_digests),
-        at_half(other_digests),
-        at_limit("utility::batch"),
-        at_limit("utility::batch_all"),
-        at_limit("utility::force_batch"),
-        at_limit("batch in proxy"),
-        at_limit("batch in multisig"),
-        at_limit("batch of inner batches (# remarks each)"),
-        over("signed election page at the limit (n = #); fewer fillers fit"),
-        at_limit("kill_storage in as_multi (max_weight #)"),
-        at_limit("set_storage in as_multi (max_weight #)"),
-        at_limit(one_byte_keys),
-        at_half(one_byte_keys),
-        at_limit("kill_storage in with_weight (weight #), 1-byte keys"),
-        at_half("kill_storage in with_weight (weight #), 1-byte keys"),
-        // One signed extrinsic plus fillers traps import on its own.
-        trap(&format!("{one_byte_keys} at the limit (n = #)")),
-        // 1b, 1c: the worst BABE split; BABE and batch rounding (election
-        // rounding is under the line).
-        over("BABE report, split just over half (# + #)"),
-        // With 006's bound its trie nodes are capped at 383, and its rounded
-        // logs still carry it over the line (claude_reviewer F24: 89.96 MiB).
-        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
-        over("BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests (# + #) at the limit"),
-        over(
-            "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
-             (# + # + # + #) at the limit",
-        ),
-        over("storage-key slot rounding in as_multi: a slot vector just over 1/2 + the rest (# + #) at the limit"),
-        over(
-            "batch rounding: inner batches just over 1/2, 1/4, 1/8 + inner batches of 37 \
-             (# + # + # + #) at the limit",
-        ),
-        // 2: multi-order blocks.
         over("BABE reports in three orders + 2 MiB remark"),
-        trap(r9),
         over(r9),
-        over("BABE, batch and kill_storage in three orders + 2 MiB remark"),
-        trap(m1),
-        over(m1),
-        // With Other digests (F21) M4 imports, over the line (121.6 MiB).
-        over(m4),
-        over("as_multi kill_storage with 1-byte keys at /2, /4 and /8"),
-        over("BABE reports in every order, limit down to limit/256"),
-        // 3: with census k's VM runs.
-        floor("census k's VM runs + BABE reports in three orders"),
-        trap(m6),
-        floor(m6),
-        trap(m7),
-        floor(m7),
     ];
     let mut got: Vec<(&str, String)> = failures
         .iter()
@@ -5350,7 +5286,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (38, &expected),
+        (2, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
@@ -5420,18 +5356,18 @@ fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
     u64::from(t0 - t1) - RUNTIME_CALL_WASM_BYTES
 }
 
-/// The decode limit the runtime applies today: sp-runtime's
-/// `DEFAULT_MAX_CALL_SIZE` (unchecked_extrinsic.rs:69, not re-exported),
-/// inherited by revive's extrinsic wrapper. D2's calibration asserts the
-/// runtime agrees: a top-level remark decodes up to exactly this. D3 changes
-/// it.
-const DECODE_LIMIT: u32 = 16 * 1024 * 1024;
+/// The decode limit the runtime applies: its `MAX_CALL_SIZE`, passed to
+/// revive's extrinsic wrapper and from there to sp-runtime's
+/// `UncheckedExtrinsic` (QUI-2790 D3). D2's calibration asserts the runtime
+/// agrees: the pad alone decodes up to exactly this less one call slot.
+const DECODE_LIMIT: u32 = quip_testnet_runtime::MAX_CALL_SIZE as u32;
 
 /// QUI-2790 D2: the smallest decode limit at which every legitimate maximum
-/// still decodes, measured in Wasm and pinned. D3's limit must sit above the
-/// largest; the owner's decision weighs the margin.
+/// still decodes, measured in Wasm and pinned, and checked against the
+/// runtime's limit (D3: 4 MiB). The filled batch, which needs more, is
+/// asserted rejected at that limit.
 #[test]
-#[ignore = "QUI-2790 D2 legitimate maxima: slow (bisection over 16 MiB extrinsics), run manually"]
+#[ignore = "QUI-2790 D2 legitimate maxima: slow (bisection at the decode limit), run manually"]
 fn n_legitimate_maxima_decode_limit() {
     let chain = Chain::new();
     let limit = DECODE_LIMIT;
@@ -5617,19 +5553,43 @@ fn n_legitimate_maxima_decode_limit() {
         let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
         with(r)
     };
-    let k = chain.largest_included_alone(&filled, calls_limit as u32 - 1);
+    // The largest such batch the builder included at the SDK's 16 MiB limit
+    // (D2 at 01b1cfa): 10,920 empty remarks, counting 6,081,684 B. It is
+    // valid and dispatches, but no real sender builds it -- it is two
+    // independent payloads glued together, and its extra count is the very
+    // decode expansion the limit bounds -- so at the runtime's limit it is
+    // asserted rejected alone, by the pool and by the builder, at decode
+    // and not by the allocator (claude_reviewer F27).
+    let k = 10_920;
+    let filled_xt = chain.sign(filled(k), 0);
     assert_eq!(
-        chain.sign(filled(k), 0).encode().len(),
+        filled_xt.encode().len(),
         normal,
         "(n) the filled batch is as long as the longest included remark"
     );
-    cases.push((
-        format!(
-            "utility::batch of {k} empty remarks + one remark filling Normal's length, \
-             the largest the builder includes"
-        ),
-        filled(k),
-    ));
+    {
+        use sp_runtime::transaction_validity::TransactionSource;
+        let pool = chain.try_call(
+            &mut chain.state(),
+            "TaggedTransactionQueue_validate_transaction",
+            &(TransactionSource::External, &filled_xt, chain.genesis_hash).encode(),
+        );
+        let builder = chain.apply_alone(filled(k));
+        for (path, verdict) in [("pool", pool.map(|_| ())), ("builder", builder.map(|_| ()))] {
+            let err = verdict.expect_err(&format!(
+                "(n) the filled batch ({k} empty remarks) is rejected alone by the {path}"
+            ));
+            assert!(
+                !err.contains("Allocator ran out of space"),
+                "(n) the {path} rejects the filled batch at decode, not in the allocator: {err}"
+            );
+            println!(
+                "(n) filled batch, {k} empty remarks, extrinsic {} B: the {path} rejects it: {}",
+                filled_xt.encode().len(),
+                err.lines().next().unwrap_or("")
+            );
+        }
+    }
 
     let mut needs: Vec<(String, u64)> = Vec::new();
     for (label, call) in cases {
@@ -5648,14 +5608,14 @@ fn n_legitimate_maxima_decode_limit() {
     }
     // Pinned at 01b1cfa's runtime, in case order. Each is what the decode
     // limit counts for the call; the extrinsic's own bytes are not counted.
-    let pinned: [u64; 7] = [
+    // None depends on the limit, and each is under it.
+    let pinned: [u64; 6] = [
         3_930_727, // Foundation upgrade proposal (code 3,930,279 B)
         1_245_184, // eth_transact at its cap
         160_384,   // submit_proof, 32 x 5000
         65_536,    // store_program at MaxProgramSize
         74_992,    // election page, 1,100 voters x 16
         1_722_112, // batch of 7,688 transfers
-        6_081_684, // batch of 10,920 empty remarks + one remark filling Normal
     ];
     let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
     assert_eq!(
@@ -5665,15 +5625,11 @@ fn n_legitimate_maxima_decode_limit() {
     let (worst, floor) = needs.iter().max_by_key(|(_, n)| *n).expect("cases");
     println!(
         "(n) the smallest decode limit at which every legitimate maximum decodes: {floor} B \
-         ({:.3} MiB), set by {worst}",
+         ({:.3} MiB), set by {worst}; the runtime's is {limit} B",
         *floor as f64 / MIB as f64
     );
-    // The filled batch is valid and dispatches, but no real sender builds
-    // it; without it the floor is the runtime upgrade. D3's limit is the
-    // owner's choice between the two (QUI-2790).
-    let (worst, floor) = needs[..6].iter().max_by_key(|(_, n)| *n).expect("cases");
-    println!(
-        "(n) without the filled batch: {floor} B ({:.3} MiB), set by {worst}",
-        *floor as f64 / MIB as f64
+    assert!(
+        *floor < u64::from(limit),
+        "(n) every legitimate maximum decodes at the runtime's limit"
     );
 }

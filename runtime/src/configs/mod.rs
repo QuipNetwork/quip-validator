@@ -602,7 +602,8 @@ impl pallet_revive::Config for Runtime {
     type PVFMemory = ConstU32<{ 512 * 1024 * 1024 }>;
     type ChainId = pallet_evm_chain_id::ChainId<Runtime>;
     type NativeToEthRatio = ReviveNativeToEthRatio;
-    type FeeInfo = pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl>;
+    type FeeInfo =
+        pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl, { crate::MAX_CALL_SIZE }>;
     type MaxEthExtrinsicWeight = ReviveMaxEthExtrinsicWeight;
     type DebugEnabled = ConstBool<false>;
     type GasScale = ConstU32<1_000>;
