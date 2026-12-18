@@ -4214,7 +4214,7 @@ fn h_submit_solution_with_transform_imports() {
 
 /// A signed BABE `report_equivocation` whose two headers carry `n1` and `n2`
 /// one-byte digest items (`RuntimeEnvironmentUpdated`: 1 B encoded, a whole
-/// `DigestItem` in memory). The proof is a small `MembershipProof`, so the
+/// `DigestItem` in memory). The proof is a small `BoundedMembershipProof`, so the
 /// headers are what is measured; the report fails at dispatch.
 fn babe_digest_report(n1: u32, n2: u32) -> RuntimeCall {
     let logs = |n: u32| vec![DigestItem::RuntimeEnvironmentUpdated; n as usize];
@@ -4222,9 +4222,11 @@ fn babe_digest_report(n1: u32, n2: u32) -> RuntimeCall {
 }
 
 /// A signed BABE equivocation report with explicit header logs and explicit
-/// key-owner-proof trie nodes (claude_reviewer R13's `r13_babe2`). At this
-/// base the proof is a plain `MembershipProof`, so its nodes decode unbounded
-/// except by the decode limit.
+/// key-owner-proof trie nodes (claude_reviewer R13's `r13_babe2`). Since
+/// GregoAI 006 the proof is a `BoundedMembershipProof`: at most
+/// `MAX_PROOF_NODES` nodes of at most `MAX_PROOF_NODE_BYTES` each, so a proof
+/// past the bound cannot be built as a value, and asking for one panics
+/// (claude_reviewer F25).
 fn babe_report(
     logs1: Vec<DigestItem>,
     logs2: Vec<DigestItem>,
@@ -4250,9 +4252,14 @@ fn babe_report(
             first_header: header(logs1, 1),
             second_header: header(logs2, 2),
         }),
-        key_owner_proof: sp_session::MembershipProof {
+        key_owner_proof: BoundedMembershipProof {
             session: 0,
-            trie_nodes,
+            trie_nodes: trie_nodes
+                .into_iter()
+                .map(|node| node.try_into().expect("within MAX_PROOF_NODE_BYTES"))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("within MAX_PROOF_NODES"),
             validator_count: 64,
         },
     }
@@ -4620,10 +4627,11 @@ fn m_decode_expansion_family() {
                 )
             }),
         ),
-        (
-            "BABE report, key_owner_proof of 1-byte trie nodes (drops with the key-owner proof bound)",
-            Box::new(|n| babe_report(vec![], vec![], vec![vec![0u8]; n as usize])),
-        ),
+        // No key_owner_proof shape (claude_reviewer F25): GregoAI 006 bounds
+        // the proof by type at MAX_PROOF_NODES nodes, so 1-byte trie nodes
+        // stop at 383 (a few KB of heap), far below the decode limit; the
+        // bounded proof's own worst, full-size nodes, is census d's
+        // "equivocation reports" and equivocation_proof_poc's.
         (
             "utility::batch",
             Box::new(|n| remark_batch(BatchKind::Batch, n)),
@@ -4913,26 +4921,34 @@ fn m_decode_expansion_family() {
     // compositions[0] is the BABE one with trie nodes, [1] its Other-digest
     // variant. M4 and M7 use [1]: GregoAI 006's proof bound caps trie nodes,
     // so blocks that should outlive it are built from classes it does not
-    // touch (claude_reviewer F21).
+    // touch (claude_reviewer F21). [0]'s trie nodes are the bound's 383, not
+    // searched: past it the proof cannot be built (F25), and the bound binds
+    // long before the decode limit, which the assertions below pin.
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
     {
         let n = limits[idx("BABE report, one header")];
         let l1 = items_over_order(n, DIGEST_ITEM_WASM_BYTES, 1) as usize;
         let l2 = items_over_order(n, DIGEST_ITEM_WASM_BYTES, 2) as usize;
         let rte = DigestItem::RuntimeEnvironmentUpdated;
-        let build = |k: u32| {
-            babe_report(
-                vec![rte.clone(); l1],
-                vec![rte.clone(); l2],
-                vec![vec![0u8]; k as usize],
-            )
-        };
-        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        let k = MAX_PROOF_NODES;
+        let call = babe_report(
+            vec![rte.clone(); l1],
+            vec![rte.clone(); l2],
+            vec![vec![0u8]; k as usize],
+        );
+        assert!(
+            chain.pool_decodes(&chain.sign(call.clone(), 0)),
+            "(m) BABE rounding with the bound's {k} trie nodes decodes"
+        );
+        assert!(
+            chain.included_alone(call.clone()),
+            "(m) BABE rounding with the bound's {k} trie nodes is included alone"
+        );
         compositions.push((
             format!(
                 "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k})"
             ),
-            build(k),
+            call,
         ));
         // The same rounding with the small allocations as 1-byte Other
         // digests in the second header instead of trie nodes (mythos, D1m):
@@ -5265,8 +5281,6 @@ fn m_decode_expansion_family() {
     let at_limit = |name: &str| over(&format!("{name} at the limit (n = #)"));
     let at_half = |name: &str| over(&format!("{name} at the limit/2 (n = #)"));
     let other_digests = "BABE report, one header of 1-byte Other digests";
-    let trie_nodes =
-        "BABE report, key_owner_proof of 1-byte trie nodes (drops with the key-owner proof bound)";
     let one_byte_keys = "kill_storage in as_multi (max_weight #), 1-byte keys";
     let m1 = "M1: 1-byte Other-digest report at the limit + BABE one header at /2 and /4";
     let m4 = "M4: BABE rounding with Other digests at the limit + BABE one header at /2 and /4";
@@ -5279,8 +5293,6 @@ fn m_decode_expansion_family() {
         at_limit("BABE report, both headers"),
         at_limit(other_digests),
         at_half(other_digests),
-        at_limit(trie_nodes),
-        at_half(trie_nodes),
         at_limit("utility::batch"),
         at_limit("utility::batch_all"),
         at_limit("utility::force_batch"),
@@ -5299,8 +5311,8 @@ fn m_decode_expansion_family() {
         // 1b, 1c: the worst BABE split; BABE and batch rounding (election
         // rounding is under the line).
         over("BABE report, split just over half (# + #)"),
-        // Not marked to drop with 006: capped at 383 nodes, its rounded logs
-        // still carry it over the line (claude_reviewer F24: 89.96 MiB).
+        // With 006's bound its trie nodes are capped at 383, and its rounded
+        // logs still carry it over the line (claude_reviewer F24: 89.96 MiB).
         over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
         over("BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests (# + #) at the limit"),
         over(
@@ -5338,7 +5350,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (40, &expected),
+        (38, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
