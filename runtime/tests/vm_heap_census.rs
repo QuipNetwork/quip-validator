@@ -4748,7 +4748,7 @@ fn m_decode_expansion_family() {
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
             format!(
-                "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k}) (drops with the key-owner proof bound)"
+                "BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes ({l1} + {l2} + {k})"
             ),
             build(k),
         ));
@@ -5117,7 +5117,9 @@ fn m_decode_expansion_family() {
         // 1b, 1c: the worst BABE split; BABE and batch rounding (election
         // rounding is under the line).
         over("BABE report, split just over half (# + #)"),
-        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) (drops with the key-owner proof bound) at the limit"),
+        // Not marked to drop with 006: capped at 383 nodes, its rounded logs
+        // still carry it over the line (claude_reviewer F24: 89.96 MiB).
+        over("BABE rounding: logs just over 1/2 and 1/4 + 1-byte trie nodes (# + # + #) at the limit"),
         over("BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests (# + #) at the limit"),
         over(
             "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
