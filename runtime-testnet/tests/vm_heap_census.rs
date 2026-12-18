@@ -4659,6 +4659,23 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // RUNTIME_CALL_WASM_BYTES sizes the batch compositions, and RuntimeCall
+    // grows when a pallet adds a bigger call (mythos, D1o). Both searched
+    // limits measure the same decode limit, so the BABE one (20 B per digest,
+    // guarded by the split assertion below) implies the RuntimeCall size:
+    // 838,801 x 20 / 74,898 = 223.98 at 01b1cfa. The BABE report's other
+    // allocations (about 1.2 KB counted) keep it a little under, so compare
+    // rounded rather than to one item.
+    {
+        let babe_bytes = u64::from(limits[idx("BABE report, one header")]) * DIGEST_ITEM_WASM_BYTES;
+        let implied = babe_bytes as f64 / f64::from(limits[idx("utility::batch")]);
+        assert!(
+            (implied - RUNTIME_CALL_WASM_BYTES as f64).abs() < 0.5,
+            "(m) the searched limits imply size_of::<RuntimeCall>() = {implied:.2} B in Wasm, \
+             not RUNTIME_CALL_WASM_BYTES = {RUNTIME_CALL_WASM_BYTES}: update the constant"
+        );
+    }
+
     // 1b. The worst single BABE report (claude_reviewer R9: 85.5 MiB): the
     //     digest split just over half in one header and the rest in the
     //     other, so the first header's buffer takes the next allocator order
