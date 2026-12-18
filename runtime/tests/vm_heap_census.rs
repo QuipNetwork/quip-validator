@@ -4721,8 +4721,10 @@ fn m_decode_expansion_family() {
     //     fills (items_over_order, from the searched n), so each takes the
     //     order above it, and the rest of the decode limit filled where the
     //     class has room. At the limit only; D4 meets them at the new limit.
-    //     The storage-key class needs none: its 1-byte-keys shape already
-    //     fills the outer vector's top order with every key in a 16 B block.
+    //     The storage-key class's composition (D1p) is measured below rather
+    //     than argued: live-byte arithmetic does not predict the high-water
+    //     (claude_reviewer: Other digests hold about 28 MiB live, measure
+    //     113.2).
     // compositions[0] is the BABE one (M4 and M7 below use it), [1] its
     // Other-digest variant (M4o).
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
@@ -4804,6 +4806,41 @@ fn m_decode_expansion_family() {
         compositions.push((
             format!("election rounding: votes1 just over 1/2 + votes2 just over 1/4 ({n1} + {n2})"),
             call,
+        ));
+    }
+    {
+        // Storage keys in a weight-free wrapper (mythos, D1p). A key's bytes
+        // are counted and encoded one for one, so the order that matters is
+        // the length's, not the decode limit's: P is the largest power of two
+        // at or under the 1-byte-keys shape's encoded size at its limit
+        // (2 MiB today). Three keys just over P/2, P/4 and P/8 (each takes
+        // the order above it), then 1-byte keys searched to the binding limit.
+        let name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
+        let len = chain
+            .sign((shapes[idx(name)].1)(limits[idx(name)]), 0)
+            .encode()
+            .len() as u64;
+        let p = if len.is_power_of_two() {
+            len
+        } else {
+            len.next_power_of_two() / 2
+        };
+        let key_lens: Vec<usize> = (1..=3)
+            .map(|j| ((p >> j) - ALLOC_HEADER + 1) as usize)
+            .collect();
+        let build = |k: u32| {
+            let mut keys: Vec<Vec<u8>> = key_lens.iter().map(|&b| vec![0u8; b]).collect();
+            keys.extend(vec![vec![0u8]; k as usize]);
+            as_multi_wrapping(frame_system::Call::<Runtime>::kill_storage { keys }.into())
+        };
+        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        compositions.push((
+            format!(
+                "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
+                 ({} + {} + {} + {k})",
+                key_lens[0], key_lens[1], key_lens[2]
+            ),
+            build(k),
         ));
     }
     for (label, call) in &compositions {
