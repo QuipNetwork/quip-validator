@@ -4724,8 +4724,10 @@ fn m_decode_expansion_family() {
     //     The storage-key class's composition (D1p) is measured below rather
     //     than argued: live-byte arithmetic does not predict the high-water
     //     (claude_reviewer: Other digests hold about 28 MiB live, measure
-    //     113.2). 9b2d363 argued this class needed none; measured, it is the
-    //     costliest single extrinsic that imports (123.7 MiB high-water).
+    //     113.2). 9b2d363 argued this class needed none; measured, D1p's is a
+    //     costliest measured single extrinsic that imports (123.7 MiB
+    //     high-water), and the slot-vector composition after it is higher
+    //     still (claude_reviewer F23: 125.76).
     // compositions[0] is the BABE one with trie nodes, [1] its Other-digest
     // variant. M4 and M7 use [1]: GregoAI 006's proof bound caps trie nodes,
     // so blocks that should outlive it are built from classes it does not
@@ -4842,6 +4844,39 @@ fn m_decode_expansion_family() {
                 "storage-key rounding in as_multi: keys just over P/2, P/4, P/8 + 1-byte keys \
                  ({} + {} + {} + {k})",
                 key_lens[0], key_lens[1], key_lens[2]
+            ),
+            build(k),
+        ));
+    }
+    {
+        // The storage-key class's slot-vector rounding (claude_reviewer F23,
+        // its W3): a kill_storage of 1-byte keys whose 12 B slot buffer lands
+        // just over half the order the 1-byte-keys shape fills (699,051 keys
+        // at 16 MiB), then a second kill_storage with the rest, in a batch in
+        // as_multi. Above D1p at today's limit, and the class's worst at
+        // about 4 MiB counted (54.3 against D1p's 45.1), so D3's re-pin
+        // carries it.
+        let name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
+        let n1 = items_over_order(limits[idx(name)], 12, 1);
+        let kill = |n: u32| -> RuntimeCall {
+            frame_system::Call::<Runtime>::kill_storage {
+                keys: vec![vec![0u8]; n as usize],
+            }
+            .into()
+        };
+        let build = |k: u32| {
+            as_multi_wrapping(
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![kill(n1), kill(k)],
+                }
+                .into(),
+            )
+        };
+        let (_, k, _) = chain.largest_decodable_and_included(&build);
+        compositions.push((
+            format!(
+                "storage-key slot rounding in as_multi: a slot vector just over 1/2 + the rest \
+                 ({n1} + {k})"
             ),
             build(k),
         ));
