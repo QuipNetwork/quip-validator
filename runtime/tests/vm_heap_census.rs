@@ -5378,10 +5378,24 @@ fn m_decode_expansion_family() {
             let (block, _) = chain.author_fast(vec![copy.clone(); 256]);
             let copies = block.extrinsics.len() - 1;
             // The count is the Normal length's, not a guess: what block 1 has
-            // left after its header and timestamp, over one copy's length.
+            // left after its header and timestamp, filled copy by copy, each
+            // at its own nonce (from nonce 64 the compact nonce takes a second
+            // byte; mythos F51).
             let normal = quip_protocol_runtime::configs::NORMAL_BLOCK_LENGTH as usize;
-            let by_length =
-                (normal - block_one_used(&chain)) / chain.sign(copy.clone(), 0).encode().len();
+            let mut room = normal - block_one_used(&chain);
+            let mut by_length = 0usize;
+            let mut sign_state = chain.state();
+            loop {
+                let len = chain
+                    .sign_in(&mut sign_state, copy.clone(), by_length as Nonce)
+                    .encode()
+                    .len();
+                if len > room {
+                    break;
+                }
+                room -= len;
+                by_length += 1;
+            }
             assert!(
                 copies >= 2 && copies == by_length,
                 "(m) copies control, {name}: {copies} copies included, {by_length} by length"
