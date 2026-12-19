@@ -532,9 +532,11 @@ impl EthExtra for EthExtraImpl {
 /// default is 16 MiB; types that expand on decode (header digests, batches of
 /// calls, vectors of vectors) reach several times their count in importer
 /// heap, so the runtime sets 4 MiB, a quarter of the default and above every
-/// legitimate maximum the census measures (the largest is the runtime
-/// upgrade, about 3.75 MiB). One constant serves the extrinsic type and
-/// revive's fee code, which builds that type.
+/// legitimate maximum the census measures. The largest is the runtime upgrade:
+/// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
+/// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
+/// B under). One constant serves the extrinsic type and revive's fee code,
+/// which builds that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the

@@ -1382,8 +1382,16 @@ impl Chain {
         heap.saturating_sub(empty_import)
     }
 
+    /// A fresh state at genesis. It carries `ReadRuntimeVersionExt` (backed by
+    /// this executor), as a node's externalities do, so `set_code` and
+    /// `apply_authorized_upgrade` can read a code's runtime version
+    /// (QUI-2790 D3c); without it that read traps.
     fn state(&self) -> TestExternalities {
-        TestExternalities::new(self.genesis.clone())
+        let mut state = TestExternalities::new(self.genesis.clone());
+        state.register_extension(sp_core::traits::ReadRuntimeVersionExt::new(
+            self.executor.clone(),
+        ));
+        state
     }
 
     fn call(&self, state: &mut TestExternalities, method: &str, data: &[u8]) -> Vec<u8> {
@@ -4470,6 +4478,11 @@ impl Chain {
     /// Whether the pool's `validate_transaction` gets past decoding `xt`:
     /// valid or invalid, but not a trap.
     fn pool_decodes(&self, xt: &UncheckedExtrinsic) -> bool {
+        self.pool_trap(xt).is_none()
+    }
+
+    /// The trap, if the pool's `validate_transaction` traps on `xt`.
+    fn pool_trap(&self, xt: &UncheckedExtrinsic) -> Option<String> {
         use sp_runtime::transaction_validity::TransactionSource;
         let data = (TransactionSource::External, xt, self.genesis_hash).encode();
         self.try_call(
@@ -4477,7 +4490,17 @@ impl Chain {
             "TaggedTransactionQueue_validate_transaction",
             &data,
         )
-        .is_ok()
+        .err()
+    }
+
+    /// claude_reviewer F27: a search's failing end must fail at decode, not in
+    /// the Wasm allocator; an allocator trap first would stop the search short
+    /// of the limit, silently. See [`assert_decode_refusal`].
+    fn assert_refused_at_decode(&self, xt: &UncheckedExtrinsic, what: &str) {
+        let trap = self
+            .pool_trap(xt)
+            .unwrap_or_else(|| panic!("{what}: the pool decodes it"));
+        assert_decode_refusal(&trap, &format!("{what}: the pool"));
     }
 
     /// The builder's verdict on `call`, signed, alone in block 1 after the
@@ -4559,8 +4582,26 @@ impl Chain {
                 hi = mid;
             }
         }
+        self.assert_refused_at_decode(&self.sign(build(hi), 0), "the search's first refused n");
         lo
     }
+}
+
+/// That `trap` is a decode refusal (claude_reviewer F27, F35; mythos F33). The
+/// runtime refuses an extrinsic over the decode limit by panicking on its
+/// input (the runtime API cannot decode it), which traps as a Wasm
+/// `unreachable`. The allocator fails differently, and first would hide the
+/// limit: out of space, or a single request over its 32 MiB maximum.
+fn assert_decode_refusal(trap: &str, what: &str) {
+    assert!(
+        trap.contains("wasm `unreachable` instruction executed"),
+        "{what} refuses it, but not at decode (no Wasm `unreachable`): {trap}"
+    );
+    assert!(
+        !trap.contains("Allocator ran out of space")
+            && !trap.contains("Requested allocation size is too large"),
+        "{what} refuses it in the allocator, not at decode: {trap}"
+    );
 }
 
 /// QUI-2790 D1 (red): the decode-expansion family, measured against the
@@ -5300,12 +5341,37 @@ fn m_decode_expansion_family() {
 // ---------------------------------------------------------------------------
 
 impl Chain {
+    /// The builder's verdict on a bare `apply_authorized_upgrade` of `code`,
+    /// alone in block 1 after the timestamp, with `code`'s hash authorized
+    /// (version checked) in state: `Ok` with the apply result, or `Err` with
+    /// the trap.
+    fn apply_bare_authorized(&self, code: Vec<u8>) -> Result<ApplyExtrinsicResult, String> {
+        let mut state = self.state();
+        self.call(
+            &mut state,
+            "Core_initialize_block",
+            &self.header(1).encode(),
+        );
+        let (ts, _) = self.apply_in_transaction(&mut state, &Self::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        state.execute_with(|| {
+            let hash = <Runtime as frame_system::Config>::Hashing::hash(&code);
+            frame_system::Pallet::<Runtime>::do_authorize_upgrade(hash, true);
+        });
+        let xt: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+            frame_system::Call::<Runtime>::apply_authorized_upgrade { code }.into(),
+        )
+        .into();
+        self.try_call(&mut state, "BlockBuilder_apply_extrinsic", &xt.encode())
+            .map(|out| ApplyExtrinsicResult::decode(&mut &out[..]).expect("decodes"))
+    }
+
     /// The largest `m` for which the pool decodes `build(m)`, signed, by
     /// bisection on `[lo, hi]` (`lo` decodes, `hi` does not).
     fn largest_decodable_in(&self, build: &dyn Fn(u32) -> RuntimeCall, lo: u32, hi: u32) -> u32 {
         let decodes = |m: u32| self.pool_decodes(&self.sign(build(m), 0));
         assert!(decodes(lo), "the lower end decodes");
-        assert!(!decodes(hi), "the upper end does not");
+        self.assert_refused_at_decode(&self.sign(build(hi), 0), "the upper end");
         let (mut lo, mut hi) = (lo, hi);
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
@@ -5315,6 +5381,7 @@ impl Chain {
                 hi = mid;
             }
         }
+        self.assert_refused_at_decode(&self.sign(build(hi), 0), "the first refused m");
         lo
     }
 }
@@ -5434,6 +5501,63 @@ fn n_legitimate_maxima_decode_limit() {
         format!("Foundation upgrade proposal, the largest the builder includes (code {p} B)"),
         upgrade(p),
     ));
+    // 1b. The same proposal through a proxy (claude_reviewer F28): the proxy
+    //     call takes the inner call's class, Operational, and adds one call
+    //     box.
+    let proxied = |p: usize| -> RuntimeCall {
+        pallet_proxy::Call::<Runtime>::proxy {
+            real: Address::Id(quip_protocol_runtime::AccountId::new([2; 32])),
+            force_proxy_type: None,
+            call: Box::new(upgrade(p)),
+        }
+        .into()
+    };
+    let pp = chain.largest_included_alone(&|q| proxied(q as usize), p as u32) as usize;
+    cases.push((
+        format!(
+            "the upgrade proposal through a proxy, the largest the builder includes (code {pp} B)"
+        ),
+        proxied(pp),
+    ));
+    // 1c. The bare apply_authorized_upgrade (claude_reviewer F28), the
+    //     runtime's cheap route: a motion authorizes the code's hash, then
+    //     anyone submits the code unsigned, Operational, with no call box. The
+    //     largest code the builder includes with the hash authorized; it is the
+    //     largest upgrade call there is.
+    let bare_included = |q: usize| -> bool {
+        match chain.apply_bare_authorized(vec![0u8; q]) {
+            Ok(r) => r.is_ok(),
+            Err(e) => panic!("(n) the bare upgrade of {q} B traps in the builder: {e}"),
+        }
+    };
+    let (mut lo, mut hi) = (op - 8192, op);
+    assert!(
+        bare_included(lo),
+        "(n) the bare upgrade's lower end is included"
+    );
+    assert!(
+        !bare_included(hi),
+        "(n) the bare upgrade's upper end is not"
+    );
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if bare_included(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    println!(
+        "(n) bare apply_authorized_upgrade: code {lo} B included, {hi} B: {:?}",
+        chain.apply_bare_authorized(vec![0u8; hi])
+    );
+    cases.push((
+        format!("bare apply_authorized_upgrade, the largest the builder includes (code {lo} B)"),
+        frame_system::Call::<Runtime>::apply_authorized_upgrade {
+            code: vec![0u8; lo],
+        }
+        .into(),
+    ));
 
     // 2. eth_transact at its payload cap.
     let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
@@ -5504,6 +5628,108 @@ fn n_legitimate_maxima_decode_limit() {
         ));
     }
 
+    // 6a. F29 (mythos, claude_reviewer): the calls whose types bound a large
+    //     argument, each at its bounds. A compute job at the mempool's
+    //     bounds: MaxNodes nodes and fields, MaxEdges edges and couplings,
+    //     a Bid for MaxBidMiners miners of all eight types, and a callback
+    //     endpoint of 256 B.
+    {
+        use pallet_quantum_compute_mempool::types::{
+            IsingParams, JobMode, MinerType, ResultDelivery, RewardResolution,
+        };
+        type Mempool = Runtime;
+        let nodes = <Mempool as pallet_quantum_compute_mempool::Config>::MaxNodes::get();
+        let edges = <Mempool as pallet_quantum_compute_mempool::Config>::MaxEdges::get();
+        let miners = <Mempool as pallet_quantum_compute_mempool::Config>::MaxBidMiners::get();
+        let call: RuntimeCall = pallet_quantum_compute_mempool::Call::<Runtime>::propose_job {
+            spec_id: H256::zero(),
+            ising_params: IsingParams {
+                nodes: (0..nodes)
+                    .collect::<Vec<u32>>()
+                    .try_into()
+                    .expect("MaxNodes"),
+                edges: vec![(0u32, 1u32); edges as usize]
+                    .try_into()
+                    .expect("MaxEdges"),
+                h_values: vec![0i32; nodes as usize].try_into().expect("MaxNodes"),
+                j_values: vec![0i32; edges as usize].try_into().expect("MaxEdges"),
+                max_energy_milli: None,
+                min_diversity_milli: None,
+                min_solutions: None,
+            },
+            reward: UNIT,
+            mode: JobMode::Bid {
+                miners: Some(
+                    vec![quip_protocol_runtime::AccountId::new([3; 32]); miners as usize]
+                        .try_into()
+                        .expect("MaxBidMiners"),
+                ),
+                miner_types: Some(vec![MinerType::Cpu; 8].try_into().expect("eight types")),
+            },
+            resolution: RewardResolution::SingleBest,
+            deadline_blocks: 100,
+            block_wait: 1,
+            delivery: ResultDelivery::Callback {
+                endpoint: vec![0u8; 256].try_into().expect("256 B"),
+            },
+        }
+        .into();
+        cases.push((
+            format!("propose_job at the mempool's bounds ({nodes} nodes, {edges} edges)"),
+            call,
+        ));
+    }
+    // 6b. revive's code calls at the blob and calldata bounds.
+    cases.push((
+        format!("revive upload_code at REVIVE_BLOB_BYTES ({REVIVE_BLOB_BYTES} B)"),
+        pallet_revive::Call::<Runtime>::upload_code {
+            code: vec![0u8; REVIVE_BLOB_BYTES as usize],
+            storage_deposit_limit: UNIT,
+        }
+        .into(),
+    ));
+    cases.push((
+        format!(
+            "revive instantiate_with_code at REVIVE_BLOB_BYTES + REVIVE_CALLDATA_BYTES \
+             ({REVIVE_BLOB_BYTES} + {REVIVE_CALLDATA_BYTES} B)"
+        ),
+        pallet_revive::Call::<Runtime>::instantiate_with_code {
+            value: 0,
+            weight_limit: frame_support::weights::Weight::zero(),
+            storage_deposit_limit: UNIT,
+            code: vec![0u8; REVIVE_BLOB_BYTES as usize],
+            data: vec![0u8; REVIVE_CALLDATA_BYTES as usize],
+            salt: Some([0u8; 32]),
+        }
+        .into(),
+    ));
+    // 6c. A validator's set_keys: the hybrid session keys (boxed) and their
+    //     two proofs of possession, which have fixed sizes.
+    {
+        use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
+        use sp_core::proof_of_possession::ProofOfPossessionGenerator;
+        let owner = account_id_from_public(&chain.attacker.public()).encode();
+        let mut babe = sr25519_fndsa512::Pair::from_string("//Alice", None).expect("seed");
+        let mut grandpa = ed25519_fndsa512::Pair::from_string("//Alice", None).expect("seed");
+        let keys: quip_protocol_runtime::BoxedSessionKeys = quip_protocol_runtime::SessionKeys {
+            babe: babe.public().into(),
+            grandpa: grandpa.public().into(),
+        }
+        .into();
+        let proof = (
+            babe.generate_proof_of_possession(&owner),
+            grandpa.generate_proof_of_possession(&owner),
+        )
+            .encode();
+        cases.push((
+            format!(
+                "session set_keys, hybrid keys and proofs ({} B proof)",
+                proof.len()
+            ),
+            pallet_session::Call::<Runtime>::set_keys { keys, proof }.into(),
+        ));
+    }
+
     // 6. The largest batch utility dispatches: batched_calls_limit() calls,
     //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<RuntimeCall>() rounded up to
     //    CALL_ALIGN (1024), evaluated with the Wasm size (frame/utility
@@ -5553,43 +5779,51 @@ fn n_legitimate_maxima_decode_limit() {
         let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
         with(r)
     };
-    // The largest such batch the builder included at the SDK's 16 MiB limit
-    // (D2 at 01b1cfa): 10,920 empty remarks, counting 6,081,684 B. It is
-    // valid and dispatches, but no real sender builds it -- it is two
-    // independent payloads glued together, and its extra count is the very
-    // decode expansion the limit bounds -- so at the runtime's limit it is
-    // asserted rejected alone, by the pool and by the builder, at decode
-    // and not by the allocator (claude_reviewer F27).
-    let k = 10_920;
-    let filled_xt = chain.sign(filled(k), 0);
+    // At the SDK's 16 MiB limit the builder included such a batch of 10,920
+    // empty remarks (D2 at 01b1cfa), counting 6,081,684 B. It is valid and
+    // dispatches, but no real sender builds it -- two independent payloads
+    // glued together, whose extra count is the very decode expansion the limit
+    // bounds -- so at the runtime's limit it is bracketed rather than pinned
+    // (mythos F33): the largest k that decodes is included, k + 1 is refused
+    // by the pool and the builder at decode (claude_reviewer F27), and what k
+    // counts is within one call slot of the limit.
+    let k = chain.largest_decodable_in(&filled, 0, 10_920);
+    let filled_r = |k: u32| -> u64 {
+        match filled(k) {
+            RuntimeCall::Utility(pallet_utility::Call::batch { calls }) => match calls.last() {
+                Some(RuntimeCall::System(frame_system::Call::remark { remark })) => {
+                    remark.len() as u64
+                }
+                _ => unreachable!("the filled batch ends with its remark"),
+            },
+            _ => unreachable!("the filled batch is a batch"),
+        }
+    };
+    let counted = (u64::from(k) + 1) * RUNTIME_CALL_WASM_BYTES + filled_r(k);
     assert_eq!(
-        filled_xt.encode().len(),
+        chain.sign(filled(k), 0).encode().len(),
         normal,
         "(n) the filled batch is as long as the longest included remark"
     );
-    {
-        use sp_runtime::transaction_validity::TransactionSource;
-        let pool = chain.try_call(
-            &mut chain.state(),
-            "TaggedTransactionQueue_validate_transaction",
-            &(TransactionSource::External, &filled_xt, chain.genesis_hash).encode(),
-        );
-        let builder = chain.apply_alone(filled(k));
-        for (path, verdict) in [("pool", pool.map(|_| ())), ("builder", builder.map(|_| ()))] {
-            let err = verdict.expect_err(&format!(
-                "(n) the filled batch ({k} empty remarks) is rejected alone by the {path}"
-            ));
-            assert!(
-                !err.contains("Allocator ran out of space"),
-                "(n) the {path} rejects the filled batch at decode, not in the allocator: {err}"
-            );
-            println!(
-                "(n) filled batch, {k} empty remarks, extrinsic {} B: the {path} rejects it: {}",
-                filled_xt.encode().len(),
-                err.lines().next().unwrap_or("")
-            );
-        }
-    }
+    assert_eq!(
+        chain.apply_alone(filled(k)),
+        Ok(Ok(Ok(()))),
+        "(n) the largest filled batch that decodes ({k} empty remarks) is included"
+    );
+    let refused = chain.apply_alone(filled(k + 1));
+    let builder_trap = refused.expect_err("(n) the builder refuses k + 1 at decode");
+    assert_decode_refusal(&builder_trap, "(n) at k + 1, the builder");
+    assert!(
+        counted <= u64::from(limit) && u64::from(limit) - counted < RUNTIME_CALL_WASM_BYTES,
+        "(n) the filled batch at k = {k} counts {counted} B, within one call slot of the limit"
+    );
+    println!(
+        "(n) filled batch: {k} empty remarks + a {} B remark decode and are included \
+         (counting {counted} B, {} B under the limit); {} are refused at decode",
+        filled_r(k),
+        u64::from(limit) - counted,
+        k + 1
+    );
 
     let mut needs: Vec<(String, u64)> = Vec::new();
     for (label, call) in cases {
@@ -5606,15 +5840,24 @@ fn n_legitimate_maxima_decode_limit() {
         );
         needs.push((label, need));
     }
-    // Pinned at 01b1cfa's runtime, in case order. Each is what the decode
-    // limit counts for the call; the extrinsic's own bytes are not counted.
+    // Pinned in case order (D2 at 01b1cfa; the upgrade routes and F29 rows at
+    // D3c). Each is what the decode limit counts for the call; the
+    // extrinsic's own bytes are not counted. The bare upgrade's "builder
+    // alone" verdict above is for its signed form, which is longer; the bare
+    // form's inclusion is what `apply_bare_authorized` checks.
     // None depends on the limit, and each is under it.
-    let pinned: [u64; 6] = [
+    let pinned: [u64; 12] = [
         3_930_727, // Foundation upgrade proposal (code 3,930,279 B)
+        3_930_915, // the proposal through a proxy (F28)
+        3_931_985, // bare apply_authorized_upgrade (F28): the largest upgrade call
         1_245_184, // eth_transact at its cap
         160_384,   // submit_proof, 32 x 5000
         65_536,    // store_program at MaxProgramSize
         74_992,    // election page, 1,100 voters x 16
+        640_776,   // propose_job: 5000 x (4 + 4) + 50,000 x (8 + 4) + 16 x 32 + 8 + 256 (F29)
+        1_048_576, // upload_code at REVIVE_BLOB_BYTES (F29)
+        1_179_648, // instantiate_with_code at blob + calldata (F29)
+        3_320,     // set_keys: a 1,462 B proof + the boxed SessionKeys (F29)
         1_722_112, // batch of 7,688 transfers
     ];
     let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
