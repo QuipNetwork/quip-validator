@@ -6110,10 +6110,13 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
         .map(|code| code.to_vec())
 }
 
-/// QUI-2790 D3c: a runtime upgrade still works at the decode limit, by both
-/// routes and with code at the largest size the builder admits: the pool
-/// accepts the extrinsic that carries the code, the author includes it, and a
-/// peer imports the blocks, after which `:code` is the new code.
+/// QUI-2790 D3c: a runtime upgrade's code is still carried and stored at the
+/// decode limit, by both routes and at the largest size the builder admits:
+/// the pool accepts the extrinsic that carries the code, the author includes
+/// it, and a peer imports the blocks, after which `:code` is the new code. The
+/// claim is transport and storage (F45): the new code is this runtime under a
+/// bumped version section, so no migration runs and no behaviour changes;
+/// this is not a test of a transition between two runtime versions.
 ///
 /// The code is this runtime's Wasm with `spec_version` raised by one (so
 /// `can_set_code` accepts it), padded to the target length with a zstd
