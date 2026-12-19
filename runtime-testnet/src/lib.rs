@@ -548,12 +548,16 @@ pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 // block length, behind call boxes, each counted at `size_of::<RuntimeCall>()`:
 // three for the Foundation's proposal through a proxy, and one more for every
 // batch or multisig layer around it (F38:
-// `as_multi(proxy(propose(dispatch_as_root(set_code))))` needs four). Decode
-// stops nesting at `MAX_EXTRINSIC_DEPTH` calls, so a limit this large admits
-// any wrapping of an upgrade the codec accepts: 57,344 B of boxes at Wasm's
-// 224-B `RuntimeCall`, against the 262,144 B between the limit and the
-// Operational length. Raising the Operational length past it fails the build
-// rather than stranding upgrades.
+// `as_multi(proxy(propose(dispatch_as_root(set_code))))` needs four). The
+// guard allows `MAX_EXTRINSIC_DEPTH` (256) boxes, so it covers any route up
+// to 256 nested calls: 57,344 B at Wasm's 224-B `RuntimeCall` (98,304 B at
+// the native 384 B), against the 262,144 B between the limit and the
+// Operational length. It is a tripwire, not a bound on every route (F44):
+// decode does not enforce that depth on the extrinsic's call --
+// frame-executive's depth limit wraps the extrinsic, but `UncheckedExtrinsic`
+// decodes its call from a copy of the input under the memory limit alone --
+// and the headroom covers about 1,170 boxes. Raising the Operational length
+// past it fails the build rather than stranding upgrades.
 const _: () = assert!(
     MAX_CALL_SIZE
         >= configs::OPERATIONAL_BLOCK_LENGTH as usize
