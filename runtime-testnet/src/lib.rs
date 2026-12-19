@@ -541,13 +541,14 @@ impl EthExtra for EthExtraImpl {
 /// pre-digest is 840 B against the census's 13 B, and an epoch-change block
 /// deposits BABE's `NextEpochData` for 64 hybrid keys, 60,012 B, in
 /// `on_initialize`, before any extrinsic, which leaves 3,872,013 B for the
-/// largest bare upgrade (GRANDPA's `ScheduledChange` is deposited in
-/// `on_finalize` and takes no room). Keep upgrade blobs at or under the
-/// Operational length less 128 KiB, 3,801,088 B, about 70 KB under that. A
-/// bare upgrade too large for an epoch-change block stays valid in the pool
-/// but does not fit those blocks: each one it is tried in costs the author a
-/// skip (liveness, not consensus). One constant serves the extrinsic type and
-/// revive's fee code, which builds that type.
+/// largest bare upgrade in a secondary-slot epoch-change block and about
+/// 3,871,186 B in a primary-slot one, 827 B less (F50; GRANDPA's
+/// `ScheduledChange` is deposited in `on_finalize` and takes no room). Keep
+/// upgrade blobs at or under the Operational length less 128 KiB, 3,801,088 B,
+/// about 70 KB under that. A bare upgrade too large for an epoch-change block
+/// stays valid in the pool but does not fit those blocks: each one it is tried
+/// in costs the author a skip (liveness, not consensus). One constant serves
+/// the extrinsic type and revive's fee code, which builds that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
