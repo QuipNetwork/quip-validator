@@ -91,6 +91,7 @@ hex.workspace = true
 quip-transaction-crypto-core.workspace = true
 sc-executor = { workspace = true, default-features = true }
 sc-executor-common = { workspace = true, default-features = true }
+sp-maybe-compressed-blob.workspace = true
 subxt-core.workspace = true
 
 [build-dependencies]

@@ -134,6 +134,7 @@ pallet-transaction-payment-rpc-runtime-api = { git = "https://gitlab.com/quip.ne
 scale-info = { version = "2.11.6", default-features = false }
 serde = { version = "1.0.228", default-features = false, features = ["alloc", "derive"] }
 sc-executor-common = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "5b78048e828c43c6ef63af317766821b3ba867c7", default-features = false }
+sp-maybe-compressed-blob = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "5b78048e828c43c6ef63af317766821b3ba867c7", default-features = false }
 serde_json = { version = "1.0.132", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 sp-consensus-grandpa = { git = "https://gitlab.com/quip.network/polkadot-sdk.git", rev = "5b78048e828c43c6ef63af317766821b3ba867c7", default-features = false }
