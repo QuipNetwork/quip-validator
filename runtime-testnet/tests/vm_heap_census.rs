@@ -5608,7 +5608,17 @@ fn m_decode_expansion_family() {
     //     control keeps it visible. Not a budget check: within 2 MiB of one
     //     copy is "about the same". Since E3 one at-limit copy fills the block,
     //     so the copies are an eighth of the limit (mythos F57), and the count
-    //     is what the Normal length allows by the charged length.
+    //     is what the Normal length allows by the charged length. No fillers:
+    //     1,200 fillers hold about 21 MiB of their own, more than seven
+    //     accumulating copies would add, so a baseline of one copy plus
+    //     fillers could not see the copies add up. The baseline is one copy
+    //     plus remarks of the copy's encoded length, one per further copy: the
+    //     importer also holds heap in proportion to the block's encoded length
+    //     (the block, its extrinsics and `ExtrinsicData` until finalize), which
+    //     the block length bounds and the remark family measures, and the
+    //     matched block has the same. The control also checks that it can
+    //     fail: `copies` accumulating copies would exceed one copy by more than
+    //     the tolerance.
     {
         let batch_in_as_multi = |n: u32| as_multi_wrapping(remark_batch(BatchKind::Batch, n));
         let batch_in_as_multi_limit = chain.largest_included_alone(
@@ -5636,28 +5646,64 @@ fn m_decode_expansion_family() {
                 "(m) copies control, {name}: {copies} copies included, {by_length} by the \
                  charged length ({charged} B each)"
             );
-            let (_, one, _) = measure(
-                &format!("copies control: {name}, one copy"),
-                vec![copy.clone()],
-                &mut failures,
+            let net_of = |block: &Block| -> u32 {
+                let (ok, heap) = chain.import(block);
+                assert!(
+                    ok.is_ok(),
+                    "(m) copies control, {name}: the block imports: {ok:?}"
+                );
+                heap.saturating_sub(empty_import)
+            };
+            let copy_body = opaque_body_len(&chain.sign(copy.clone(), 0));
+            let mut q = copy_body.saturating_sub(body0);
+            while opaque_body_len(&chain.sign(remark(q), 0)) > copy_body {
+                q -= 1;
+            }
+            let matched_calls: Vec<RuntimeCall> = std::iter::once(copy.clone())
+                .chain((1..copies).map(|_| remark(q)))
+                .collect();
+            let (matched_block, matched_applied) = chain.author_fast(matched_calls);
+            assert_eq!(
+                matched_applied.len(),
+                copies,
+                "(m) copies control, {name}: the length-matched block is included whole"
             );
-            let (_, many, _) = measure(
-                &format!("copies control: {name}, as many copies as fit ({copies})"),
-                vec![copy; copies],
-                &mut failures,
+            let (one_block, one_applied) = chain.author_fast(vec![copy]);
+            assert_eq!(
+                one_applied.len(),
+                1,
+                "(m) copies control, {name}: one copy is included"
             );
+            let one = net_of(&one_block);
+            let matched = net_of(&matched_block);
+            let many = net_of(&block);
             println!(
-                "(m) copies control, {name}: one copy net {:.3} MiB, {copies} copies net {:.3} MiB",
+                "(m) copies control, {name}, no fillers: one copy net {:.3} MiB (block {} B); one \
+                 copy + {} remarks of its length net {:.3} MiB (block {} B); {copies} copies net \
+                 {:.3} MiB (block {} B)",
                 mib(one),
-                mib(many)
+                one_block.encode().len(),
+                copies - 1,
+                mib(matched),
+                matched_block.encode().len(),
+                mib(many),
+                block.encode().len()
+            );
+            let copies_u64 = u64::try_from(copies).expect("fits");
+            assert!(
+                u64::from(one) * (copies_u64 - 1) > 2 * MIB,
+                "(m) copies control, {name}: one copy holds {:.3} MiB net, too little for \
+                 {copies} accumulating copies to exceed the 2 MiB tolerance; the control \
+                 could not fail",
+                mib(one)
             );
             assert!(
-                u64::from(many) <= u64::from(one) + 2 * MIB,
+                u64::from(many) <= u64::from(matched) + 2 * MIB,
                 "(m) copies control, {name}: {copies} copies hold {:.3} MiB net against {:.3} \
-                 for one; copies accumulate, so a block's heap is no longer its worst \
-                 extrinsic plus distinct orders",
+                 for one copy in a block of the same length; copies accumulate, so a block's \
+                 heap is no longer its worst extrinsic plus distinct orders",
                 mib(many),
-                mib(one)
+                mib(matched)
             );
         }
     }
