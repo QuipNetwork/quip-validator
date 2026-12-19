@@ -4624,6 +4624,56 @@ fn assert_decode_refusal(trap: &str, what: &str) {
     );
 }
 
+/// A census chain whose Foundation seats six members, the attacker among them,
+/// so a `Foundation::propose` the attacker signs dispatches and is stored as
+/// it would be on the network (claude_reviewer P3).
+fn chain_with_foundation() -> Chain {
+    use quip_protocol_runtime::{AccountId, RuntimeOrigin};
+    let mut chain = Chain::new();
+    let proposer = account_id_from_public(&chain.attacker.public());
+    let mut members: Vec<AccountId> = (1u8..=5)
+        .map(|i| AccountId::new([i; 32]))
+        .chain([proposer])
+        .collect();
+    members.sort();
+    let mut genesis = chain.state();
+    genesis.execute_with(|| {
+        quip_protocol_runtime::FoundationMembership::reset_members(RuntimeOrigin::root(), members)
+            .expect("seats");
+    });
+    chain.genesis = snapshot(&mut genesis);
+    chain
+}
+
+/// What block 1 holds before its extrinsics: the header (frame_system counts
+/// its encoded size into the block length) and the timestamp.
+fn block_one_used(chain: &Chain) -> usize {
+    let mut state = chain.state();
+    chain.call(
+        &mut state,
+        "Core_initialize_block",
+        &chain.header(1).encode(),
+    );
+    let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+    assert_eq!(ts, Ok(Ok(())), "timestamp");
+    state.execute_with(|| frame_system::Pallet::<Runtime>::block_size()) as usize
+}
+
+/// A member's `Foundation::propose(4, dispatch_as_root(set_code(code)))` with
+/// `p` bytes of code: the Operational call that carries an upgrade.
+fn upgrade_proposal(p: usize) -> RuntimeCall {
+    let proposal: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+        call: Box::new(set_code_call(p)),
+    }
+    .into();
+    pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+        threshold: 4,
+        length_bound: proposal.encoded_size() as u32,
+        proposal: Box::new(proposal),
+    }
+    .into()
+}
+
 /// QUI-2790 D1 (red): the decode-expansion family, measured against the
 /// budget. Each shape is binary-searched to the largest `n` the pool decodes
 /// (the runtime's decode limit), then measured at that order and the two
@@ -5163,6 +5213,12 @@ fn m_decode_expansion_family() {
         let n = limits[idx(name)];
         (0..=2).map(|j| (shapes[idx(name)].1)(n >> j)).collect()
     };
+    let slot_vector = compositions
+        .iter()
+        .find(|(label, _)| label.starts_with("storage-key slot rounding in as_multi"))
+        .expect("the slot-vector composition")
+        .1
+        .clone();
 
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
     //    three orders (claude_reviewer R9's trapping block), and three shapes
@@ -5243,6 +5299,17 @@ fn m_decode_expansion_family() {
             one_byte_keys_orders
                 .iter()
                 .cloned()
+                .chain([big.clone()])
+                .collect(),
+        ),
+        // mythos F47: the class's worst single extrinsic, the slot-vector
+        // composition, in place of the limit-order keys.
+        (
+            "slot-vector composition + as_multi kill_storage with 1-byte keys at /2 and /4 \
+             + 2 MiB remark",
+            [slot_vector.clone()]
+                .into_iter()
+                .chain(one_byte_keys_orders[1..].iter().cloned())
                 .chain([big.clone()])
                 .collect(),
         ),
@@ -5389,6 +5456,138 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // 4. The upgrade proposal beside the worst shapes (claude_reviewer F42,
+    //    mythos F47): the largest `Foundation::propose(dispatch_as_root(
+    //    set_code))` the Operational length leaves beside them (it is
+    //    Operational, so it fits where fillers would not), on a chain that
+    //    seats the proposer, so it dispatches and its proposal is stored.
+    //    Each block's net is against that chain's empty block. F42's block
+    //    carries census k's VM runs; the same block without them gives its
+    //    non-VM part.
+    {
+        let council = chain_with_foundation();
+        let (empty, _) = council.author(vec![]);
+        let (empty_ok, council_empty) = council.import(&empty);
+        assert!(
+            empty_ok.is_ok(),
+            "(m) the Foundation chain's empty block imports: {empty_ok:?}"
+        );
+        let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
+        let used = block_one_used(&council);
+        // The largest proposal the Operational length leaves beside `head`.
+        let largest_beside = |head: &[RuntimeCall]| -> usize {
+            let head_len: usize = head
+                .iter()
+                .enumerate()
+                .map(|(i, call)| council.sign(call.clone(), i as Nonce).encode().len())
+                .sum();
+            let p0 = 1_000_000;
+            let over = council
+                .sign(upgrade_proposal(p0), head.len() as Nonce)
+                .encode()
+                .len()
+                - p0;
+            op - used - head_len - over
+        };
+        let r9_reports = no_remark(&r9);
+        let mut vm_r9 = vm_calls.clone();
+        vm_r9.extend(r9_reports.iter().cloned());
+        let f42_code = largest_beside(&vm_r9);
+        for (label, head, code, with_vm) in [
+            (
+                "F42: census k's VM runs + R9's split reports + the largest upgrade proposal \
+                 beside them",
+                vm_r9.clone(),
+                f42_code,
+                true,
+            ),
+            (
+                "F42 without the VM runs: R9's split reports + the same upgrade proposal",
+                r9_reports.clone(),
+                f42_code,
+                false,
+            ),
+            (
+                "census k's VM runs + the largest upgrade proposal beside them",
+                vm_calls.clone(),
+                largest_beside(&vm_calls),
+                true,
+            ),
+            (
+                "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the \
+                 largest upgrade proposal beside them",
+                one_byte_keys_orders.clone(),
+                largest_beside(&one_byte_keys_orders),
+                false,
+            ),
+        ] {
+            let mut calls = head.clone();
+            calls.push(upgrade_proposal(code));
+            let (block, applied) = council.author_fast(calls.clone());
+            let included: Vec<RuntimeCall> = block.extrinsics[1..]
+                .iter()
+                .map(|xt| xt.0.function.clone())
+                .collect();
+            assert!(
+                included == calls,
+                "(m) {label}: every call is included, in order (code {code} B)"
+            );
+            assert_eq!(
+                applied[head.len()],
+                Ok(Ok(())),
+                "(m) {label}: the proposal dispatches"
+            );
+            if with_vm {
+                for (r, (name, expect)) in applied.iter().zip(&expected) {
+                    assert_designed_outcome(r, *expect, &format!("(m) {label}: census k {name}"));
+                }
+            }
+            let (ok, heap) = council.import(&block);
+            let net = heap.saturating_sub(council_empty);
+            println!(
+                "(m) {label} (code {code} B): included {}, encoded {:.3} MiB | importer \
+                 high-water {:.3} MiB (net {:.3}) | {}",
+                applied.len(),
+                block.encode().len() as f64 / MIB as f64,
+                mib(heap),
+                mib(net),
+                if ok.is_ok() { "IMPORTED" } else { "TRAP" }
+            );
+            if let Err(e) = &ok {
+                assert!(
+                    e.contains("Allocator ran out of space"),
+                    "(m) {label}: import failed, but not by running out of heap: {e}"
+                );
+                failures.push((
+                    label.to_string(),
+                    IMPORT_TRAPS,
+                    e.lines().next().unwrap_or("").to_string(),
+                ));
+            }
+            if with_vm && mib(heap) > 128.0 * 0.75 {
+                failures.push((
+                    label.to_string(),
+                    UNDER_FREE_FLOOR,
+                    format!(
+                        "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                        mib(heap)
+                    ),
+                ));
+            }
+            if !with_vm && u64::from(net) > residency {
+                failures.push((
+                    label.to_string(),
+                    OVER_RESIDENCY,
+                    format!(
+                        "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                        mib(net),
+                        residency as f64 / MIB as f64
+                    ),
+                ));
+            }
+        }
+    }
+
     println!("(m) failures: {failures:#?}");
 
     // D1d: pin exactly what fails while the census is red, so a shape that
@@ -5398,11 +5597,12 @@ fn m_decode_expansion_family() {
     // not change the keys; D4 removes this pin together with should_panic.
     //
     // At the runtime's 4 MiB limit (D3) every block imports and every VM
-    // block keeps the free floor. Three non-VM blocks, each with the remark
-    // family's 2 MiB remark, are over the 64 MiB residency line: two of the
-    // 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net) and, since D3d
-    // builds the 1-byte-keys blocks from the limit downwards, claude_reviewer
-    // F22's block (72.73 MiB net, as forecast).
+    // block keeps the free floor. Six non-VM blocks are over the 64 MiB
+    // residency line, all with a 2 MiB remark or an upgrade proposal: two of
+    // the 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net), claude_reviewer
+    // F22's block (72.73, D3d), mythos F47's slot-vector block (76.73, the
+    // worst), F42's block without its VM runs (66.28) and F47's upgrade
+    // proposal beside the 1-byte keys (71.06).
     let over = |label: &str| (OVER_RESIDENCY, label.to_string());
     let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
     let f22 = "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark";
@@ -5410,6 +5610,15 @@ fn m_decode_expansion_family() {
         over("BABE reports in three orders + 2 MiB remark"),
         over(r9),
         over(f22),
+        over(
+            "slot-vector composition + as_multi kill_storage with 1-byte keys at /2 and /4 + 2 \
+             MiB remark",
+        ),
+        over("F42 without the VM runs: R9's split reports + the same upgrade proposal"),
+        over(
+            "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the largest \
+             upgrade proposal beside them",
+        ),
     ];
     let mut got: Vec<(&str, String)> = failures
         .iter()
@@ -5419,7 +5628,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (3, &expected),
+        (6, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
