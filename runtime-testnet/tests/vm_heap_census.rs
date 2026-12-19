@@ -4224,10 +4224,11 @@ fn h_submit_solution_with_transform_imports() {
 }
 
 // ---------------------------------------------------------------------------
-// QUI-2790 D1: the decode-expansion family. The runtime decodes each call
-// under `generic::UncheckedExtrinsic`'s 16 MiB tracked `MAX_CALL_SIZE`, which
-// revive's wrapper inherits, and QUI-2548's closure bounded encoded length
-// only. Types that expand on decode -- BABE report header digests, utility
+// QUI-2790 D1: the decode-expansion family. Until D3 the runtime decoded each
+// call under `generic::UncheckedExtrinsic`'s default tracked `MAX_CALL_SIZE`,
+// 16 MiB, which revive's wrapper inherits; since D3 it sets its own, 4 MiB
+// (`quip_testnet_runtime::MAX_CALL_SIZE`). QUI-2548's closure bounded encoded
+// length only. Types that expand on decode -- BABE report header digests, utility
 // batch call lists, `Vec<Vec<u8>>` under Root-only calls reachable inside a
 // batch -- reach several times that limit in importer heap from a few hundred
 // KB of extrinsic. Measured red first (claude_reviewer R9: a block of three
@@ -4340,8 +4341,9 @@ fn mask_parenthesized_numbers(label: &str) -> String {
 
 /// `size_of::<DigestItem>()` in the Wasm runtime (wasm32). The decode limit
 /// counts it (codec's `on_before_alloc_mem` per chunk), and the searched
-/// one-header limit confirms it: 838,801 items x 20 B = 16,776,020 B, just
-/// under 16 MiB.
+/// one-header limit confirms it: at the SDK's 16 MiB default, 838,801 items x
+/// 20 B = 16,776,020 B; at the runtime's 4 MiB, 209,656 x 20 B = 4,193,120 B,
+/// each just under the limit.
 const DIGEST_ITEM_WASM_BYTES: u64 = 20;
 
 /// The fewest digest items whose decoded `Vec<DigestItem>` is over
@@ -4379,7 +4381,9 @@ fn mask_parenthesized_numbers_masks_only_inside_parentheses() {
 const ALLOC_HEADER: u64 = 8;
 
 /// `size_of::<RuntimeCall>()` in the Wasm runtime (wasm32), measured as the
-/// searched batch limit gives it: 16 MiB / 74,898 empty remarks = 224 B.
+/// searched batch limit gave it at the SDK's 16 MiB default: 16 MiB / 74,898
+/// empty remarks = 224 B. At the runtime's 4 MiB, census n's pad calibration
+/// asserts the same 224 B.
 const RUNTIME_CALL_WASM_BYTES: u64 = 224;
 
 /// The fewest `item`-byte elements whose buffer, with the allocator header,
@@ -4622,8 +4626,8 @@ fn assert_decode_refusal(trap: &str, what: &str) {
 
 /// QUI-2790 D1 (red): the decode-expansion family, measured against the
 /// budget. Each shape is binary-searched to the largest `n` the pool decodes
-/// (the 16 MiB limit), then measured at that order and the two below it (n,
-/// n/2, n/4), alone with fillers; then in multi-order blocks with the remark
+/// (the runtime's decode limit), then measured at that order and the two
+/// below it (n, n/2, n/4), alone with fillers; then in multi-order blocks with the remark
 /// family's worst (a 2 MiB remark) and fillers, and with census k's VM runs.
 /// The assertions are the budget's: every block imports; a block's non-VM net
 /// heap is at most `VM_BLOCK_RESIDENCY`; with the VM runs, the high-water
@@ -5259,7 +5263,7 @@ fn m_decode_expansion_family() {
 
     // 2b. Every allocator order, not just three (mythos, D1f): one
     //     single-header BABE report each at n, n/2, ... down to n/256 (about
-    //     64 KiB at the 16 MiB limit), with fillers. No remark: the reports
+    //     16 KiB at the 4 MiB limit), with fillers. No remark: the reports
     //     alone take about twice the limit's encoded length.
     {
         let n = limits[0];
