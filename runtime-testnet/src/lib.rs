@@ -537,10 +537,15 @@ impl EthExtra for EthExtraImpl {
 /// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
 /// B under). That size was measured in a block whose header carries a BABE
 /// secondary-plain pre-digest; frame_system counts the header into the block
-/// length, and a primary slot's header is about 100 B larger, so it is not a
-/// usable maximum. Keep upgrade blobs at or under 3,900,000 B, which leaves
-/// room for any header. One constant serves the extrinsic type and revive's
-/// fee code, which builds that type.
+/// length, so it is not a usable maximum (F40, F43): a primary slot's
+/// pre-digest is about 96 B larger, and an epoch- or session-change block
+/// carries `NextEpochData` and a GRANDPA `ScheduledChange` for up to 64
+/// hybrid keys, about 120 KB. Keep upgrade blobs at or under the Operational
+/// length less 128 KiB, 3,801,088 B. A bare upgrade between that and the
+/// measured size stays valid in the pool but does not fit those blocks: each
+/// one it is tried in costs the author a skip (liveness, not consensus). One
+/// constant serves the extrinsic type and revive's fee code, which builds
+/// that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the

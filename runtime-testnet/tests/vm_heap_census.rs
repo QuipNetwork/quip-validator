@@ -6119,14 +6119,14 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// `can_set_code` accepts it), padded to the target length with a zstd
 /// skippable frame. The target is what block 1 has left after its header
 /// (frame_system counts the header into the block length; this one carries a
-/// BABE secondary-plain pre-digest, and a primary slot's header is about 100 B
-/// larger) and the timestamp. These sizes are what the census measures, not a
-/// usable maximum: keep upgrade blobs at or under 3,900,000 B (see
-/// `MAX_CALL_SIZE`). Each route first checks that the builder includes the
-/// code at that size and refuses one byte more (`ExhaustsResources`), so the
-/// size is the largest admitted, not just a large one. The pool validates on
-/// an empty block with a digest-free header and admits slightly more (the bare
-/// upgrade up to 3,932,050 B at D3c).
+/// BABE secondary-plain pre-digest) and the timestamp. These sizes are what
+/// the census measures in that block, not a usable maximum: primary slots and
+/// epoch- or session-change blocks carry larger digests, so keep upgrade blobs
+/// at or under 3,801,088 B (see `MAX_CALL_SIZE`). Each route first checks that
+/// the builder includes the code at that size and refuses one byte more
+/// (`ExhaustsResources`), so the size is the largest admitted, not just a
+/// large one. The pool validates on an empty block with a digest-free header
+/// and admits slightly more (the bare upgrade up to 3,932,050 B at D3c).
 ///
 /// - Bare: `apply_authorized_upgrade(code)` with the code's hash authorized
 ///   (the motion that authorizes it is small and is not repeated here; the
