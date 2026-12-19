@@ -4761,25 +4761,32 @@ fn assert_decode_refusal(trap: &str, what: &str) {
     );
 }
 
-/// The judgement for a block without VM runs (QUI-2790 D4, owner's split
-/// criterion): it fails only if its high-water leaves less than a quarter of
-/// the 128 MiB heap free; over the 64 MiB residency line it is listed, for the
-/// informational pin.
-fn judge_non_vm(
-    label: &str,
-    heap: u32,
-    net: u32,
-    residency: u64,
-    failures: &mut Vec<Failure>,
-    over_line: &mut Vec<String>,
-) {
+/// The judgement for a block without VM runs (QUI-2790 D4, the owner's rule,
+/// mythos F58): a non-VM block must stay within 64 MiB -- its importer
+/// high-water, net of the empty block, within `VM_BLOCK_RESIDENCY` -- and a
+/// block over it fails (`NON_VM_OVER_RESIDENCY`). Only blocks carrying an
+/// Operational Foundation upgrade proposal are judged on the 96 MiB floor
+/// instead, and they do not come through here. The floor is also checked, as
+/// an outer bound every block meets.
+fn judge_non_vm(label: &str, heap: u32, net: u32, residency: u64, failures: &mut Vec<Failure>) {
     judge_floor(label, heap, failures);
     if u64::from(net) > residency {
-        over_line.push(label.to_string());
+        failures.push((
+            label.to_string(),
+            NON_VM_OVER_RESIDENCY,
+            format!(
+                "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                mib(net),
+                residency as f64 / MIB as f64
+            ),
+        ));
     }
 }
 
 /// The 25 % free floor: a high-water over 96 MiB of the 128 MiB heap fails.
+/// The owner's rule judges only blocks carrying an Operational Foundation
+/// upgrade proposal on this floor alone (the F42 exception); for every other
+/// block it is an outer bound beside the 64 MiB rule.
 fn judge_floor(label: &str, heap: u32, failures: &mut Vec<Failure>) {
     if mib(heap) > 128.0 * 0.75 {
         failures.push((
@@ -4796,9 +4803,16 @@ fn judge_floor(label: &str, heap: u32, failures: &mut Vec<Failure>) {
 /// An XQVM block's non-VM content over `VM_BLOCK_RESIDENCY`.
 const XQVM_OVER_RESIDENCY: &str = "XQVM block's non-VM part over VM_BLOCK_RESIDENCY";
 
-/// The blocks census m expects over the 64 MiB residency line (informational,
-/// D4), labels with the numbers inside parentheses masked.
-const EXPECTED_OVER_LINE: &[&str] = &[];
+/// A block without VM runs (and without a Foundation upgrade proposal) over
+/// `VM_BLOCK_RESIDENCY` (mythos F58).
+const NON_VM_OVER_RESIDENCY: &str = "non-VM block over VM_BLOCK_RESIDENCY";
+
+/// The blocks carrying an Operational Foundation upgrade proposal that census
+/// m expects between the 64 MiB line and the 96 MiB floor -- the owner's F42
+/// exception, the only blocks allowed there -- as an exact set, labels with
+/// the numbers inside parentheses masked. None today: the worst, census k's VM
+/// runs beside the largest proposal, is 61.74 MiB net.
+const EXPECTED_UPGRADE_OVER_LINE: &[&str] = &[];
 
 impl Chain {
     /// Whether the builder includes every one of `calls`, signed in order,
@@ -4909,12 +4923,16 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// part. Refusals are asserted where the charged length or a cap is the point
 /// (F48's at-limit orders, claude_reviewer's F52 shape).
 ///
-/// The criterion is the owner's (D3/D4): zero import traps; XQVM blocks keep
-/// their non-VM content within `VM_BLOCK_RESIDENCY` (64 MiB) and a quarter of
-/// the 128 MiB heap free; non-XQVM blocks, and blocks carrying an Operational
-/// Foundation upgrade proposal (the F42 exception), keep a quarter of the heap
-/// free. Blocks over the 64 MiB line are pinned as an exact, informational set.
-/// Heap measurement only, no timing.
+/// The criterion is the owner's (D3/D4): zero import traps; non-VM blocks
+/// within 64 MiB (`VM_BLOCK_RESIDENCY`); XQVM blocks keep their non-VM part
+/// within 64 MiB; only blocks carrying an Operational Foundation upgrade
+/// proposal are judged on the floor (at most 96 MiB, a quarter of the 128 MiB
+/// heap free; the F42 exception). Any block breaking it lands in `failures`.
+/// The upgrade-proposal blocks between 64 and 96 MiB are pinned as an exact set
+/// (none today). The worst non-VM block at D4 is census d's remark family,
+/// 49.970 MiB (a 2,099,621 B remark + fillers), which census d holds within
+/// `VM_BLOCK_RESIDENCY` less 1 MiB; this test's worst is 45.90 MiB. Heap
+/// measurement only, no timing.
 #[test]
 #[ignore = "QUI-2790 decode-expansion census: slow, run manually"]
 fn m_decode_expansion_family() {
@@ -5086,7 +5104,7 @@ fn m_decode_expansion_family() {
 
     // (label, kind, detail): D1d pins the (kind, label) pairs.
     let mut failures: Vec<Failure> = Vec::new();
-    let mut over_line: Vec<String> = Vec::new();
+    let mut upgrade_over_line: Vec<String> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
     // order, imports, and returns (high-water, net, apply results in
     // inclusion order).
@@ -5173,7 +5191,7 @@ fn m_decode_expansion_family() {
             if k == 1 {
                 limit_nets.push(net);
             }
-            judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
+            judge_non_vm(&label, heap, net, residency, &mut failures);
         }
     }
 
@@ -5221,7 +5239,7 @@ fn m_decode_expansion_family() {
             mib(net),
             mib(both)
         );
-        judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
+        judge_non_vm(&label, heap, net, residency, &mut failures);
     }
 
     // 1c. Rounding compositions, one per class (claude_reviewer F16): vectors
@@ -5432,7 +5450,7 @@ fn m_decode_expansion_family() {
     for (label, call) in &compositions {
         let label = format!("{label} at the limit");
         let (heap, net, _) = measure(&label, vec![call.clone()], &mut failures);
-        judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
+        judge_non_vm(&label, heap, net, residency, &mut failures);
     }
 
     // D4 (QUI-2790): since E3 the executive charges each extrinsic
@@ -5595,7 +5613,7 @@ fn m_decode_expansion_family() {
         let (s, calls) = fitted(label, head);
         fitted_scale.insert(label, s);
         let (heap, net, _) = measure(label, calls, &mut failures);
-        judge_non_vm(label, heap, net, residency, &mut failures, &mut over_line);
+        judge_non_vm(label, heap, net, residency, &mut failures);
     }
 
     // 2c. Copies of one shape do not add up (claude_reviewer F30, R16b): the
@@ -5878,7 +5896,7 @@ fn m_decode_expansion_family() {
             "(m) {label}: the charged lengths fill at least 90 % of the Normal room"
         );
         let (heap, net, _) = measure(label, calls, &mut failures);
-        judge_non_vm(label, heap, net, residency, &mut failures, &mut over_line);
+        judge_non_vm(label, heap, net, residency, &mut failures);
     }
 
     // 2f. The residual under the 64 KiB cap on Ethereum calls to the runtime
@@ -6005,7 +6023,6 @@ fn m_decode_expansion_family() {
             heap.saturating_sub(empty_import),
             residency,
             &mut failures,
-            &mut over_line,
         );
     }
 
@@ -6226,24 +6243,39 @@ fn m_decode_expansion_family() {
                     e.lines().next().unwrap_or("").to_string(),
                 ));
             }
-            // The owner's F42 exception: the floor only.
+            // The owner's F42 exception: a block carrying an Operational
+            // Foundation upgrade proposal is judged on the floor only; between
+            // 64 and 96 MiB it is pinned below.
             judge_floor(label, heap, &mut failures);
             if u64::from(net) > residency {
-                over_line.push(label.to_string());
+                upgrade_over_line.push(label.to_string());
             }
         }
     }
 
     println!("(m) failures: {failures:#?}");
-    println!("(m) over the 64 MiB line (informational): {over_line:#?}");
+    println!(
+        "(m) Foundation upgrade-proposal blocks over the 64 MiB line (the F42 exception): \
+         {upgrade_over_line:#?}"
+    );
 
-    // The blocks still over the 64 MiB residency line, pinned as an exact set
-    // (architect, D4): none fails the criterion -- non-XQVM blocks and
-    // Foundation-upgrade blocks are judged on the floor -- but a block that
-    // starts or stops crossing the line shows up here. Labels are compared
-    // with the numbers inside parentheses masked.
-    let mut expected_over: Vec<String> = EXPECTED_OVER_LINE.iter().map(|s| s.to_string()).collect();
-    let mut got_over: Vec<String> = over_line
+    // The owner's rule (D3/D4, mythos F58): zero import traps; non-VM blocks
+    // within 64 MiB; XQVM blocks keep their non-VM part within 64 MiB; only
+    // blocks carrying an Operational Foundation upgrade proposal are judged on
+    // the floor (at most 96 MiB).
+    assert!(
+        failures.is_empty(),
+        "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
+    );
+    // The upgrade-proposal blocks between 64 and 96 MiB, pinned as an exact
+    // set (architect, D4): they pass under the exception, but a block that
+    // starts or stops crossing the line shows up here. Labels are compared with
+    // the numbers inside parentheses masked.
+    let mut expected_over: Vec<String> = EXPECTED_UPGRADE_OVER_LINE
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut got_over: Vec<String> = upgrade_over_line
         .iter()
         .map(|l| mask_parenthesized_numbers(l))
         .collect();
@@ -6251,15 +6283,8 @@ fn m_decode_expansion_family() {
     got_over.sort();
     assert_eq!(
         got_over, expected_over,
-        "(m) the set of blocks over the 64 MiB line moved: got vs expected"
-    );
-    // The criterion (owner, D3/D4): zero import traps; XQVM blocks keep the
-    // 64 MiB residency budget for their non-VM content and a quarter of the
-    // heap free; non-XQVM blocks, and blocks carrying a Foundation upgrade
-    // proposal, keep a quarter of the heap free.
-    assert!(
-        failures.is_empty(),
-        "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
+        "(m) the set of Foundation upgrade-proposal blocks over the 64 MiB line moved: got vs \
+         expected"
     );
 }
 
@@ -7004,8 +7029,12 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// `apply_authorized_upgrade`, `dispatch_as_root` and `close` all return `Ok`
 /// when the code is rejected, so each route asserts the events: `CodeUpdated`,
 /// no `RejectedInvalidAuthorizedUpgrade`, and `RootDispatched`/`Executed` with
-/// `Ok`. Each import is held to the non-XQVM budget (QUI-2790 D4): at least a
-/// quarter of the 128 MiB heap free.
+/// `Ok`. Each import is held to the owner's rule (QUI-2790 D4, mythos F58):
+/// the bare `apply_authorized_upgrade` block and the `close` block carry no
+/// Foundation upgrade proposal, so they stay within 64 MiB
+/// (`VM_BLOCK_RESIDENCY`); only the `propose` block, which carries the
+/// Operational Foundation upgrade proposal, is judged on the floor (at most 96
+/// MiB, a quarter of the 128 MiB heap free; the F42 exception).
 ///
 /// The stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
 /// the executor decompresses it through the padding, compiles and
@@ -7042,6 +7071,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         InvalidTransaction::ExhaustsResources,
     ));
     let floor = 128.0 * 0.75;
+    let line = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64;
     let compressed = bumped_compressed_runtime();
     // The node reads the padded blob's version: the new spec_version, this
     // network's spec_name.
@@ -7115,8 +7145,8 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         mib(heap)
     );
     assert!(
-        mib(heap) <= floor,
-        "(o) bare: {:.3} MiB leaves less than 25 % free",
+        mib(heap) <= line,
+        "(o) bare: {:.3} MiB is over the 64 MiB non-VM line",
         mib(heap)
     );
     let events = events_in(&mut peer);
@@ -7261,8 +7291,8 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         mib(heap)
     );
     assert!(
-        mib(heap) <= floor,
-        "(o) Foundation block 2: {:.3} MiB leaves less than 25 % free",
+        mib(heap) <= line,
+        "(o) Foundation block 2 (close): {:.3} MiB is over the 64 MiB non-VM line",
         mib(heap)
     );
     let events = events_in(&mut peer);
