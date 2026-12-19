@@ -541,13 +541,19 @@ pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
 // code as a `Vec<u8>`, counted at its length, which is under the Operational
-// block length, behind at most three call boxes (a proxy, the Foundation's
-// `propose`, `dispatch_as_root`), each counted at `size_of::<RuntimeCall>()`.
-// A limit at least this large admits every upgrade route, so raising the
-// Operational length past it fails the build rather than stranding upgrades.
+// block length, behind call boxes, each counted at `size_of::<RuntimeCall>()`:
+// three for the Foundation's proposal through a proxy, and one more for every
+// batch or multisig layer around it (F38:
+// `as_multi(proxy(propose(dispatch_as_root(set_code))))` needs four). Decode
+// stops nesting at `MAX_EXTRINSIC_DEPTH` calls, so a limit this large admits
+// any wrapping of an upgrade the codec accepts: 57,344 B of boxes at Wasm's
+// 224-B `RuntimeCall`, against the 262,144 B between the limit and the
+// Operational length. Raising the Operational length past it fails the build
+// rather than stranding upgrades.
 const _: () = assert!(
     MAX_CALL_SIZE
-        >= configs::OPERATIONAL_BLOCK_LENGTH as usize + 3 * core::mem::size_of::<RuntimeCall>()
+        >= configs::OPERATIONAL_BLOCK_LENGTH as usize
+            + frame_support::MAX_EXTRINSIC_DEPTH as usize * core::mem::size_of::<RuntimeCall>()
 );
 
 /// Unchecked extrinsic type as expected by this runtime.
