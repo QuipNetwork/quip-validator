@@ -535,8 +535,12 @@ impl EthExtra for EthExtraImpl {
 /// legitimate maximum the census measures. The largest is the runtime upgrade:
 /// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
 /// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
-/// B under). One constant serves the extrinsic type and revive's fee code,
-/// which builds that type.
+/// B under). That size was measured in a block whose header carries a BABE
+/// secondary-plain pre-digest; frame_system counts the header into the block
+/// length, and a primary slot's header is about 100 B larger, so it is not a
+/// usable maximum. Keep upgrade blobs at or under 3,900,000 B, which leaves
+/// room for any header. One constant serves the extrinsic type and revive's
+/// fee code, which builds that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
