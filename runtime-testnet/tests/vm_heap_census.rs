@@ -5407,6 +5407,63 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // 2d. Distinct orders do add up (claude_reviewer F48, D3d): one extrinsic
+    //     per allocator order. Each one is as_multi(max_weight 0) of a batch
+    //     of c inner batches of s empty remarks. s puts every inner
+    //     Vec<RuntimeCall> just over half of order 2^e, and c is the largest
+    //     the pool decodes. Alone, each imports at 31 to 38 MiB net. But the
+    //     freeing-bump allocator reuses a freed block only for the same order,
+    //     and the executive holds two decoded copies during apply. So each
+    //     order keeps about 15.5 MiB, and seven of them trap at import at
+    //     4 MiB: a 124.97 MiB high-water at 93516dc, with every extrinsic
+    //     included. Contrast 2c, where copies of one shape reuse one order. The
+    //     orders are ranked by single-extrinsic net, largest first. The 2 MiB
+    //     remark is not needed.
+    {
+        let inner = |e: u32| -> u32 {
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+                .expect("an inner batch length fits u32")
+        };
+        let per_order = |e: u32| {
+            let s = inner(e);
+            move |c: u32| -> RuntimeCall {
+                as_multi_wrapping(
+                    pallet_utility::Call::<Runtime>::batch {
+                        calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                    }
+                    .into(),
+                )
+            }
+        };
+        let head: Vec<RuntimeCall> = [17u32, 16, 14, 15, 18, 13, 19]
+            .into_iter()
+            .map(|e| {
+                let build = per_order(e);
+                let c = chain.largest_pool_decodable(&build);
+                println!(
+                    "(m) F48 order 2^{e}: {c} inner batches of {} empty remarks, extrinsic {} B",
+                    inner(e),
+                    chain.sign(build(c), 0).encode().len()
+                );
+                build(c)
+            })
+            .collect();
+        let label =
+            "claude_reviewer F48's block: as_multi batches, one per allocator order, seven orders";
+        let (_, net, _) = measure(label, head, &mut failures);
+        if u64::from(net) > residency {
+            failures.push((
+                label.to_string(),
+                OVER_RESIDENCY,
+                format!(
+                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
+            ));
+        }
+    }
+
     // 3. BABE reports in three orders with census k's VM runs at the shipped
     //    cap: the high-water must leave a quarter of the 128 MiB heap free.
     //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
@@ -5596,16 +5653,22 @@ fn m_decode_expansion_family() {
     // parentheses masked (searched n, split sizes), so D3's lower limit does
     // not change the keys; D4 removes this pin together with should_panic.
     //
-    // At the runtime's 4 MiB limit (D3) every block imports and every VM
-    // block keeps the free floor. Six non-VM blocks are over the 64 MiB
-    // residency line, all with a 2 MiB remark or an upgrade proposal: two of
-    // the 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net), claude_reviewer
-    // F22's block (72.73, D3d), mythos F47's slot-vector block (76.73, the
-    // worst), F42's block without its VM runs (66.28) and F47's upgrade
-    // proposal beside the 1-byte keys (71.06).
+    // At the runtime's 4 MiB limit (D3) every block but one imports, and
+    // every VM block keeps the free floor. Six non-VM blocks are over the
+    // 64 MiB residency line, all with a 2 MiB remark or an upgrade proposal:
+    // two of the 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net),
+    // claude_reviewer F22's block (72.73, D3d), mythos F47's slot-vector block
+    // (76.73, the worst that imports), F42's block without its VM runs (66.28)
+    // and F47's upgrade proposal beside the 1-byte keys (71.06).
+    // claude_reviewer F48's block, one extrinsic in each of seven allocator
+    // orders, traps at import (2d), and is over the line at the failure: a
+    // per-extrinsic limit does not bound a block; the per-block bound (E1) and
+    // D4 must.
     let over = |label: &str| (OVER_RESIDENCY, label.to_string());
     let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
     let f22 = "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark";
+    let f48 =
+        "claude_reviewer F48's block: as_multi batches, one per allocator order, seven orders";
     let mut expected: Vec<(&str, String)> = vec![
         over("BABE reports in three orders + 2 MiB remark"),
         over(r9),
@@ -5615,6 +5678,8 @@ fn m_decode_expansion_family() {
              MiB remark",
         ),
         over("F42 without the VM runs: R9's split reports + the same upgrade proposal"),
+        over(f48),
+        (IMPORT_TRAPS, f48.to_string()),
         over(
             "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the largest \
              upgrade proposal beside them",
@@ -5628,7 +5693,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (6, &expected),
+        (8, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
