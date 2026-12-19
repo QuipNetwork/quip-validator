@@ -6051,6 +6051,49 @@ impl Chain {
     }
 }
 
+/// F39: `code` is a runtime the node can load and run, and the node takes it
+/// for the upgrade. The executor decompresses it (through the zstd skippable
+/// frame that pads it), compiles and instantiates it, and runs `Core_version`,
+/// which returns the compiled `VERSION`: `sp_version::embed` rewrote only the
+/// `runtime_version` custom section, not the constant. The node and
+/// `can_set_code` read the version from that section, and it gives
+/// `spec_version + 1`.
+fn assert_runs_as_upgrade(chain: &Chain, code: &[u8], what: &str) {
+    use sp_core::traits::ReadRuntimeVersion as _;
+    let fetcher = WrappedRuntimeCode(code.into());
+    let runtime = RuntimeCode {
+        code_fetcher: &fetcher,
+        heap_pages: None,
+        hash: sp_core::blake2_256(code).to_vec(),
+    };
+    let mut state = chain.state();
+    let (out, _) = chain.executor.call(
+        &mut state.ext(),
+        &runtime,
+        "Core_version",
+        &[],
+        CallContext::Offchain,
+    );
+    let out = out.unwrap_or_else(|e| panic!("{what}: :code does not load and run: {e}"));
+    let ran = sp_version::RuntimeVersion::decode(&mut &out[..]).expect("decodes");
+    let version = quip_testnet_runtime::VERSION;
+    assert_eq!(
+        (ran.spec_name.clone(), ran.spec_version),
+        (version.spec_name.clone(), version.spec_version),
+        "{what}: :code runs, and its Core_version is the compiled VERSION"
+    );
+    let read = chain
+        .executor
+        .read_runtime_version(code, &mut state.ext())
+        .unwrap_or_else(|e| panic!("{what}: the node cannot read :code's version: {e}"));
+    let read = sp_version::RuntimeVersion::decode(&mut &read[..]).expect("decodes");
+    assert_eq!(
+        (read.spec_name, read.spec_version),
+        (version.spec_name, version.spec_version + 1),
+        "{what}: the node reads :code as the upgrade"
+    );
+}
+
 /// The events in `state`, as the block that produced them left them.
 fn events_in(state: &mut TestExternalities) -> Vec<quip_testnet_runtime::RuntimeEvent> {
     state.execute_with(|| {
@@ -6100,6 +6143,15 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// no `RejectedInvalidAuthorizedUpgrade`, and `RootDispatched`/`Executed` with
 /// `Ok`. Each import is held to the non-XQVM budget (QUI-2790 D4): at least a
 /// quarter of the 128 MiB heap free.
+///
+/// The stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
+/// the executor decompresses it through the padding, compiles and
+/// instantiates it, and `Core_version` returns the compiled `VERSION` -- the
+/// current `spec_version`, because the bump is only in the embedded section --
+/// while the node's version read of the same code gives `spec_version + 1`.
+/// Host-side decompress and compile cost for a truly large runtime (up to
+/// `CODE_BLOB_BOMB_LIMIT` decompressed) is outside the decode limit and not
+/// covered here.
 #[test]
 #[ignore = "QUI-2790 D3c upgrade end to end: slow (4 MB blocks), run manually"]
 fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
@@ -6218,9 +6270,10 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     );
     assert_eq!(
         code_in(&mut peer),
-        Some(code),
+        Some(code.clone()),
         "(o) bare: :code is the new code"
     );
+    assert_runs_as_upgrade(&chain, &code, "(o) bare");
 
     // Foundation route. Six members, the proposer (the attacker account) and
     // three funded voters among them.
@@ -6372,7 +6425,8 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     );
     assert_eq!(
         code_in(&mut peer),
-        Some(code),
+        Some(code.clone()),
         "(o) Foundation: :code is the new code"
     );
+    assert_runs_as_upgrade(&chain, &code, "(o) Foundation");
 }
