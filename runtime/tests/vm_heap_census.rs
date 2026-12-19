@@ -2307,6 +2307,73 @@ fn a_block_with_an_oversize_eth_transact_fails_import() {
     assert!(imported.is_err(), "a block carrying it must not import");
 }
 
+/// QUI-2790 F52 in Wasm, as a node runs it: an Ethereum transaction to
+/// `RUNTIME_PALLETS_ADDR` whose call counts exactly the runtime's
+/// `MaxRuntimePalletsCallSize` (64 KiB, owner decision) while it is decoded is
+/// valid in the pool and applied by the builder; one byte more is
+/// `Invalid(Call)` in both. A remark counts its bytes. The gas limit is the
+/// first the pool accepts at the cap, so the two differ only in the call.
+#[test]
+fn runtime_pallets_call_is_capped_at_64_kib_in_wasm() {
+    use quip_protocol_runtime::RuntimeOrigin;
+    use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
+    let mut chain = Chain::new();
+    let eth = pallet_revive::evm::Account::default();
+    let mut genesis = chain.state();
+    genesis.execute_with(|| {
+        pallet_balances::Pallet::<Runtime>::force_set_balance(
+            RuntimeOrigin::root(),
+            Address::Id(eth.substrate_account()),
+            10_000 * UNIT,
+        )
+        .expect("funds");
+    });
+    chain.genesis = snapshot(&mut genesis);
+    // The owner's number; that the runtime is configured with it is checked
+    // last, so a missing cap fails at the refusal below.
+    let cap = 65_536;
+    let to = Some(pallet_revive::RUNTIME_PALLETS_ADDR);
+    let remark = |n: usize| -> Vec<u8> {
+        RuntimeCall::System(frame_system::Call::remark {
+            remark: vec![0u8; n],
+        })
+        .encode()
+    };
+    let xt = |n: usize, gas| eth_bare(eth_payload(&chain, &eth, to, remark(n), gas));
+    let gas = [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
+        .into_iter()
+        .map(sp_core::U256::from)
+        .find(|&gas| {
+            chain
+                .pool_validity(&mut chain.state(), &xt(cap, gas))
+                .is_ok()
+        })
+        .expect("some gas limit admits a call at the cap");
+    let refused = TransactionValidityError::Invalid(InvalidTransaction::Call);
+    assert_eq!(
+        chain.pool_validity(&mut chain.state(), &xt(cap + 1, gas)),
+        Err(refused)
+    );
+    let (_, results) = author_items(
+        &chain,
+        vec![Item::Raw(xt(cap, gas)), Item::Raw(xt(cap + 1, gas))],
+    );
+    assert!(
+        matches!(results[0], Ok(Ok(()))),
+        "the builder applies the call at the cap: {:?}",
+        results[0]
+    );
+    assert_eq!(
+        results[1],
+        Err(refused),
+        "the builder refuses one byte more"
+    );
+    assert_eq!(
+        <<Runtime as pallet_revive::Config>::MaxRuntimePalletsCallSize as Get<u32>>::get(),
+        65_536
+    );
+}
+
 fn set_code_call(p: usize) -> RuntimeCall {
     frame_system::Call::<Runtime>::set_code { code: vec![0u8; p] }.into()
 }

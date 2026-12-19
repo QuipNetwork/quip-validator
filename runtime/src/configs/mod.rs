@@ -503,6 +503,16 @@ parameter_types! {
     pub const ReviveDepositPerChildTrieItem: Balance = 2 * MILLI_UNIT;
     pub ReviveCodeHashLockupDepositPercent: Perbill = Perbill::from_percent(30);
     pub const ReviveMaxEthExtrinsicWeight: FixedU128 = FixedU128::from_rational(9, 10);
+    /// QUI-2790 F52 (owner decision: 64 KiB): the most the call carried by an
+    /// Ethereum transaction to `RUNTIME_PALLETS_ADDR` may allocate while it is
+    /// decoded, in codec's counted bytes, inclusive. It applies only to such
+    /// transactions: contract calls and native extrinsics are unaffected. That
+    /// decode happens in the transaction's check, after the executive charged
+    /// its length, so nothing else counts it; 64 KiB is about 290 simple calls
+    /// in a batch. A larger pallet call can be sent as a native extrinsic,
+    /// whose decoded size the charged length covers (E1). Over the limit the
+    /// transaction is `Invalid(Call)`.
+    pub const ReviveMaxRuntimePalletsCallSize: u32 = 64 * 1024;
     /// One native 12-decimal plank equals 10^6 Ethereum 18-decimal units.
     pub const ReviveNativeToEthRatio: u32 = 1_000_000;
 }
@@ -605,6 +615,7 @@ impl pallet_revive::Config for Runtime {
     type FeeInfo =
         pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl, { crate::MAX_CALL_SIZE }>;
     type MaxEthExtrinsicWeight = ReviveMaxEthExtrinsicWeight;
+    type MaxRuntimePalletsCallSize = ReviveMaxRuntimePalletsCallSize;
     type DebugEnabled = ConstBool<false>;
     type GasScale = ConstU32<1_000>;
 }

@@ -1334,6 +1334,37 @@ mod tests {
             });
         }
 
+        /// QUI-2790 F52 (owner decision: 64 KiB): an Ethereum transaction to
+        /// `RUNTIME_PALLETS_ADDR` whose call counts exactly
+        /// `ReviveMaxRuntimePalletsCallSize` while it is decoded is valid; one
+        /// byte more is `Invalid(Call)`. A remark counts its bytes. The gas limit
+        /// is the first that admits the call at the cap, so both sides differ
+        /// only in the call.
+        #[test]
+        fn runtime_pallets_call_is_capped_at_64_kib() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                let cap = configs::ReviveMaxRuntimePalletsCallSize::get() as usize;
+                assert_eq!(cap, 65_536);
+                let to = Some(pallet_revive::RUNTIME_PALLETS_ADDR);
+                let remark = |n: usize| -> Vec<u8> {
+                    RuntimeCall::System(frame_system::Call::remark {
+                        remark: vec![0u8; n],
+                    })
+                    .encode()
+                };
+                let gas = [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
+                    .into_iter()
+                    .map(U256::from)
+                    .find(|&gas| validate(bare(payload(&eth, to, remark(cap), gas))).is_ok())
+                    .expect("some gas limit admits a call at the cap");
+                assert_eq!(
+                    validate(bare(payload(&eth, to, remark(cap + 1), gas))),
+                    Err(InvalidTransaction::Call.into())
+                );
+            });
+        }
+
         /// The input of the largest instantiate revive accepts at dispatch: a
         /// PVM blob header naming exactly `BLOB_BYTES`, then `CALLDATA_BYTES`
         /// of constructor data.
