@@ -2374,6 +2374,31 @@ fn runtime_pallets_call_is_capped_at_64_kib_in_wasm() {
     );
 }
 
+/// QUI-2790 E3, in Wasm: the executive charges an extrinsic what its decode
+/// allocates when that is more than its encoding (`DecodedLength`), in the
+/// pool and in the builder alike. A batch of 17,000 empty remarks is about
+/// 51 KB encoded but counts a 224-B `RuntimeCall` per remark, 3.8 MB, more
+/// than the Normal length: both refuse it (`ExhaustsResources`), though it
+/// decodes (under the 4 MiB limit). A batch of 1,000 is accepted by both.
+#[test]
+fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
+    use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
+    let chain = Chain::new();
+    let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as u64;
+    let batch = |n: u32| remark_batch(BatchKind::Batch, n);
+    let over = 17_000;
+    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES > normal);
+    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES < u64::from(DECODE_LIMIT));
+    let big = chain.sign(batch(over), 0);
+    assert!((big.encode().len() as u64) < normal / 32, "small encoded");
+    let exhausts = TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources);
+    assert_eq!(chain.pool_validity(&mut chain.state(), &big), Err(exhausts));
+    assert_eq!(chain.apply_alone(batch(over)), Ok(Err(exhausts)));
+    let small = chain.sign(batch(1_000), 0);
+    assert!(chain.pool_validity(&mut chain.state(), &small).is_ok());
+    assert_eq!(chain.apply_alone(batch(1_000)), Ok(Ok(Ok(()))));
+}
+
 fn set_code_call(p: usize) -> RuntimeCall {
     frame_system::Call::<Runtime>::set_code { code: vec![0u8; p] }.into()
 }
@@ -5505,6 +5530,13 @@ fn m_decode_expansion_family() {
     //     included. Contrast 2c, where copies of one shape reuse one order. The
     //     orders are ranked by single-extrinsic net, largest first. The 2 MiB
     //     remark is not needed.
+    //
+    //     Since QUI-2790 E3 the executive charges each extrinsic what its decode
+    //     allocates when that is more than its encoding (`DecodedLength`), and
+    //     `CheckWeight` sums that against the block length. Each of these counts
+    //     close to the 4 MiB decode limit, more than the Normal length, so the
+    //     builder refuses every one of them (`ExhaustsResources`, even alone),
+    //     builds the block from what fits, and the block imports.
     {
         let inner = |e: u32| -> u32 {
             u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
@@ -5536,18 +5568,47 @@ fn m_decode_expansion_family() {
             .collect();
         let label =
             "claude_reviewer F48's block: as_multi batches, one per allocator order, seven orders";
-        let (_, net, _) = measure(label, head, &mut failures);
-        if u64::from(net) > residency {
-            failures.push((
-                label.to_string(),
-                OVER_RESIDENCY,
-                format!(
-                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
+        let calls: Vec<RuntimeCall> = head
+            .iter()
+            .cloned()
+            .chain(fillers.iter().cloned())
+            .collect();
+        let (block, applied) = chain.author_fast(calls);
+        let included: Vec<RuntimeCall> = block.extrinsics[1..]
+            .iter()
+            .map(|xt| xt.0.function.clone())
+            .collect();
+        let exhausts = Err(
+            sp_runtime::transaction_validity::TransactionValidityError::Invalid(
+                sp_runtime::transaction_validity::InvalidTransaction::ExhaustsResources,
+            ),
+        );
+        let mut refused = 0;
+        for call in &head {
+            if !included.contains(call) {
+                refused += 1;
+                assert_eq!(
+                    chain.apply_alone(call.clone()),
+                    Ok(exhausts),
+                    "(m) {label}: the builder refuses it alone for its charged length"
+                );
+            }
         }
+        let (ok, heap) = chain.import(&block);
+        println!(
+            "(m) {label} + fillers: {refused} of {} refused, included {}, encoded {:.3} MiB | \
+             importer high-water {:.3} MiB (net {:.3}) | {}",
+            head.len(),
+            applied.len(),
+            block.encode().len() as f64 / MIB as f64,
+            mib(heap),
+            mib(heap.saturating_sub(empty_import)),
+            if ok.is_ok() { "IMPORTED" } else { "TRAP" }
+        );
+        assert!(
+            ok.is_ok(),
+            "(m) {label}: the block the builder builds imports: {ok:?}"
+        );
     }
 
     // 3. BABE reports in three orders with census k's VM runs at the shipped
@@ -5747,14 +5808,13 @@ fn m_decode_expansion_family() {
     // (76.73, the worst that imports), F42's block without its VM runs (66.28)
     // and F47's upgrade proposal beside the 1-byte keys (71.06).
     // claude_reviewer F48's block, one extrinsic in each of seven allocator
-    // orders, traps at import (2d), and is over the line at the failure: a
-    // per-extrinsic limit does not bound a block; the per-block bound (E1) and
-    // D4 must.
+    // orders, trapped at import before E3 (2d): a per-extrinsic limit does not
+    // bound a block. Since E3 the charged length does, and the builder refuses
+    // those extrinsics. The rest of m is re-derived under the charged length in
+    // D4, which replaces this pin.
     let over = |label: &str| (OVER_RESIDENCY, label.to_string());
     let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
     let f22 = "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark";
-    let f48 =
-        "claude_reviewer F48's block: as_multi batches, one per allocator order, seven orders";
     let mut expected: Vec<(&str, String)> = vec![
         over("BABE reports in three orders + 2 MiB remark"),
         over(r9),
@@ -5764,8 +5824,6 @@ fn m_decode_expansion_family() {
              MiB remark",
         ),
         over("F42 without the VM runs: R9's split reports + the same upgrade proposal"),
-        over(f48),
-        (IMPORT_TRAPS, f48.to_string()),
         over(
             "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the largest \
              upgrade proposal beside them",
@@ -5779,7 +5837,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (8, &expected),
+        (6, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(

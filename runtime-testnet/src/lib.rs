@@ -588,13 +588,41 @@ pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
 ///
 /// Runtime 120 launches from fresh genesis, so legacy migrations are removed.
 /// Future in-place upgrades add migrations normally; storage versions remain.
+///
+/// QUI-2790 E3: each extrinsic is charged at its encoded length or what its
+/// decode allocates, whichever is larger (`DecodedLength`, the SDK fork's
+/// opt-in). `CheckWeight` sums that length per block and the length fee is
+/// charged on it, so the block length bounds what a block's extrinsics take
+/// when decoded, not only their bytes: a per-call decode limit cannot, because
+/// the allocator reuses a freed block only for the same size class
+/// (claude_reviewer F48). The `()` is the deprecated `OnRuntimeUpgrade`
+/// argument, which must be written out to reach the length parameter.
 pub type Executive = frame_executive::Executive<
     Runtime,
     Block,
     frame_system::ChainContext<Runtime>,
     Runtime,
     AllPalletsWithSystem,
+    (),
+    frame_executive::DecodedLength,
 >;
+
+/// What decoding `call` allocates, as codec counts it: a call's share of the
+/// length the executive charges its extrinsic (`DecodedLength`), for the fee
+/// queries that are given a call rather than an extrinsic. The extrinsic's
+/// preamble (address, signature, extensions) also counts in a real charge; a
+/// call-only quote cannot see it, and for Quip's preamble it adds nothing a
+/// fee needs (the encoded length covers it).
+pub fn call_decoded_len(call: &RuntimeCall) -> usize {
+    use codec::{Decode, Encode};
+    let encoded = call.encode();
+    let mut input = &encoded[..];
+    let mut counted = codec::MemTrackingInput::new(&mut input, usize::MAX);
+    match RuntimeCall::decode(&mut counted) {
+        Ok(_) => counted.used_mem(),
+        Err(_) => 0,
+    }
+}
 
 #[cfg(test)]
 mod mempool_vm_tests;
@@ -1219,6 +1247,90 @@ mod tests {
                 // spec_version -- and changes no code. A future apply leg must
                 // assert `CodeUpdated` and no `RejectedInvalidAuthorizedUpgrade`,
                 // with a spec-bumped blob or `authorize_upgrade_without_checks`.
+            });
+        }
+    }
+
+    // QUI-2790 E3: the executive charges `max(encoded, decoded)`
+    // (`DecodedLength`), and the fee queries quote that length. Native sizes
+    // differ from Wasm's (a `RuntimeCall` is 384 B here, 224 B in Wasm), so
+    // these assert relations, not figures (mythos F53); census m measures in
+    // Wasm.
+    mod charged_length {
+        use super::*;
+        use pallet_transaction_payment_rpc_runtime_api::{
+            runtime_decl_for_transaction_payment_api::TransactionPaymentApi,
+            runtime_decl_for_transaction_payment_call_api::TransactionPaymentCallApi,
+        };
+
+        fn batch_of_remarks(n: usize) -> RuntimeCall {
+            pallet_utility::Call::<Runtime>::batch {
+                calls: vec![frame_system::Call::<Runtime>::remark { remark: vec![] }.into(); n],
+            }
+            .into()
+        }
+
+        #[test]
+        fn an_expanding_extrinsic_is_charged_and_quoted_at_its_decoded_size() {
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            // 2,000 empty remarks: 3 B each encoded, a whole `RuntimeCall` each
+            // decoded.
+            let call = batch_of_remarks(2_000);
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                let xt = signed_test_extrinsic(&sender, who.clone().into(), call.clone(), 0);
+                let transfer = signed_test_extrinsic(
+                    &sender,
+                    who.into(),
+                    pallet_balances::Call::<Runtime>::transfer_keep_alive {
+                        dest: AccountId::new([7; 32]).into(),
+                        value: UNIT,
+                    }
+                    .into(),
+                    0,
+                );
+                let encoded = xt.encode().len() as u32;
+                let charged = Executive::charged_len(&xt) as u32;
+                assert!(charged > encoded, "{charged} for {encoded} B encoded");
+                assert!(
+                    charged >= 2_000 * core::mem::size_of::<RuntimeCall>() as u32,
+                    "the batch counts a RuntimeCall per remark"
+                );
+                // The RPC passes the encoded length; the runtime quotes the
+                // charged one, which is what apply charges.
+                let quoted =
+                    <Runtime as TransactionPaymentApi<Block, Balance>>::query_info(xt.clone(), encoded);
+                assert_eq!(
+                    quoted.partial_fee,
+                    TransactionPayment::query_info(xt.clone(), charged).partial_fee
+                );
+                assert!(
+                    quoted.partial_fee > TransactionPayment::query_info(xt.clone(), encoded).partial_fee
+                );
+                let details = <Runtime as TransactionPaymentApi<Block, Balance>>::query_fee_details(
+                    xt.clone(),
+                    encoded,
+                );
+                assert_eq!(
+                    details.inclusion_fee.expect("signed").len_fee,
+                    TransactionPayment::length_to_fee(charged)
+                );
+                // A call quote counts the call's decode the same way.
+                let decoded = call_decoded_len(&call) as u32;
+                assert!(decoded >= 2_000 * core::mem::size_of::<RuntimeCall>() as u32);
+                assert_eq!(
+                    <Runtime as TransactionPaymentCallApi<Block, Balance, RuntimeCall>>::query_call_info(
+                        call.clone(),
+                        encoded
+                    )
+                    .partial_fee,
+                    TransactionPayment::query_call_info(call, encoded.max(decoded)).partial_fee
+                );
+                // A transfer does not expand: it is charged its encoded length.
+                assert_eq!(Executive::charged_len(&transfer), transfer.encode().len());
             });
         }
     }
