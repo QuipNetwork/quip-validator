@@ -2177,6 +2177,18 @@ fn eth_payload(
     input: Vec<u8>,
     gas: sp_core::U256,
 ) -> Vec<u8> {
+    eth_payload_at(chain, eth, to, input, gas, 0)
+}
+
+/// Like `eth_payload`, at `nonce`.
+fn eth_payload_at(
+    chain: &Chain,
+    eth: &pallet_revive::evm::Account,
+    to: Option<sp_core::H160>,
+    input: Vec<u8>,
+    gas: sp_core::U256,
+    nonce: u64,
+) -> Vec<u8> {
     use pallet_revive::evm::{Bytes, TransactionLegacyUnsigned, TransactionUnsigned};
     let (chain_id, base_fee) = chain.state().execute_with(|| {
         (
@@ -2189,7 +2201,7 @@ fn eth_payload(
         gas,
         gas_price: base_fee,
         input: Bytes(input),
-        nonce: sp_core::U256::zero(),
+        nonce: sp_core::U256::from(nonce),
         to,
         value: sp_core::U256::zero(),
         ..Default::default()
@@ -2397,6 +2409,40 @@ fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
     let small = chain.sign(batch(1_000), 0);
     assert!(chain.pool_validity(&mut chain.state(), &small).is_ok());
     assert_eq!(chain.apply_alone(batch(1_000)), Ok(Ok(Ok(()))));
+    // At the boundary (mythos, E3 nit): a batch of n empty remarks counts
+    // exactly n x 224 B (the preamble counts nothing), so the largest the
+    // builder includes beside block 1's header and timestamp is the room over
+    // 224, and one more is refused. This pins RUNTIME_CALL_WASM_BYTES.
+    let room = normal - block_one_used(&chain) as u64;
+    let n_max = u32::try_from(room / RUNTIME_CALL_WASM_BYTES).expect("fits");
+    assert_eq!(
+        chain.charged_len(&chain.sign(batch(n_max), 0)),
+        n_max * RUNTIME_CALL_WASM_BYTES as u32,
+        "the charged length is the call's count"
+    );
+    // Included (its dispatch fails, TooManyCalls, past utility's call limit,
+    // which does not matter here); one more is refused.
+    assert!(matches!(chain.apply_alone(batch(n_max)), Ok(Ok(_))));
+    assert_eq!(chain.apply_alone(batch(n_max + 1)), Ok(Err(exhausts)));
+    // The pool draws the same line (it validates on an empty block whose
+    // digest-free header leaves it a little more room, so compare one call
+    // further out), and the block the builder builds with the largest imports:
+    // import charges what the builder did.
+    assert!(chain
+        .pool_validity(&mut chain.state(), &chain.sign(batch(n_max), 0))
+        .is_ok());
+    assert_eq!(
+        chain.pool_validity(&mut chain.state(), &chain.sign(batch(n_max + 2), 0)),
+        Err(exhausts)
+    );
+    let (block, _) = chain.author_fast(vec![batch(n_max)]);
+    assert_eq!(
+        block.extrinsics.len(),
+        2,
+        "the builder includes the largest"
+    );
+    let (imported, _) = chain.import(&block);
+    assert!(imported.is_ok(), "the block imports: {imported:?}");
 }
 
 fn set_code_call(p: usize) -> RuntimeCall {
@@ -4405,7 +4451,6 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
 /// A census failure: (label, kind, detail).
 type Failure = (String, &'static str, String);
 const IMPORT_TRAPS: &str = "import traps";
-const OVER_RESIDENCY: &str = "net over VM_BLOCK_RESIDENCY";
 const UNDER_FREE_FLOOR: &str = "high-water under the 25 % free floor";
 
 /// `label` with each run of digits inside parentheses replaced by `#`, so
@@ -4716,6 +4761,91 @@ fn assert_decode_refusal(trap: &str, what: &str) {
     );
 }
 
+/// The judgement for a block without VM runs (QUI-2790 D4, owner's split
+/// criterion): it fails only if its high-water leaves less than a quarter of
+/// the 128 MiB heap free; over the 64 MiB residency line it is listed, for the
+/// informational pin.
+fn judge_non_vm(
+    label: &str,
+    heap: u32,
+    net: u32,
+    residency: u64,
+    failures: &mut Vec<Failure>,
+    over_line: &mut Vec<String>,
+) {
+    judge_floor(label, heap, failures);
+    if u64::from(net) > residency {
+        over_line.push(label.to_string());
+    }
+}
+
+/// The 25 % free floor: a high-water over 96 MiB of the 128 MiB heap fails.
+fn judge_floor(label: &str, heap: u32, failures: &mut Vec<Failure>) {
+    if mib(heap) > 128.0 * 0.75 {
+        failures.push((
+            label.to_string(),
+            UNDER_FREE_FLOOR,
+            format!(
+                "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                mib(heap)
+            ),
+        ));
+    }
+}
+
+/// An XQVM block's non-VM content over `VM_BLOCK_RESIDENCY`.
+const XQVM_OVER_RESIDENCY: &str = "XQVM block's non-VM part over VM_BLOCK_RESIDENCY";
+
+/// The blocks census m expects over the 64 MiB residency line (informational,
+/// D4), labels with the numbers inside parentheses masked.
+const EXPECTED_OVER_LINE: &[&str] = &[];
+
+impl Chain {
+    /// Whether the builder includes every one of `calls`, signed in order,
+    /// alone in block 1 (no fillers).
+    fn includes_all(&self, calls: &[RuntimeCall]) -> bool {
+        let (block, _) = self.author_fast(calls.to_vec());
+        block.extrinsics.len() == calls.len() + 1
+    }
+
+    /// The largest `t` in `1..=hi` for which the builder includes every call of
+    /// `head(t)` alone in a block. `head`'s parts must not shrink as `t` grows.
+    fn largest_fitting(&self, head: &dyn Fn(u32) -> Vec<RuntimeCall>, hi: u32) -> u32 {
+        if self.includes_all(&head(hi)) {
+            return hi;
+        }
+        assert!(self.includes_all(&head(1)), "the smallest head fits");
+        let (mut lo, mut hi) = (1u32, hi);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.includes_all(&head(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The length the executive charges `xt`, in Wasm: what block 1's
+    /// `BlockSize` grows by when the builder applies it after the timestamp
+    /// (`DecodedLength`: max(encoded, counted decode)).
+    fn charged_len(&self, xt: &UncheckedExtrinsic) -> u32 {
+        let mut state = self.state();
+        self.call(
+            &mut state,
+            "Core_initialize_block",
+            &self.header(1).encode(),
+        );
+        let (ts, _) = self.apply_in_transaction(&mut state, &Self::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let before = state.execute_with(frame_system::Pallet::<Runtime>::block_size);
+        let (r, _) = self.apply_in_transaction(&mut state, xt, false);
+        assert!(r.is_ok(), "charged_len: the builder includes it: {r:?}");
+        state.execute_with(frame_system::Pallet::<Runtime>::block_size) - before
+    }
+}
+
 /// A census chain whose Foundation seats six members, the attacker among them,
 /// so a `Foundation::propose` the attacker signs dispatches and is stored as
 /// it would be on the network (claude_reviewer P3).
@@ -4766,22 +4896,27 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
     .into()
 }
 
-/// QUI-2790 D1 (red): the decode-expansion family, measured against the
-/// budget. Each shape is binary-searched to the largest `n` the pool decodes
-/// (the runtime's decode limit), then measured at that order and the two
-/// below it (n, n/2, n/4), alone with fillers; then in multi-order blocks with the remark
-/// family's worst (a 2 MiB remark) and fillers, and with census k's VM runs.
-/// The assertions are the budget's: every block imports; a block's non-VM net
-/// heap is at most `VM_BLOCK_RESIDENCY`; with the VM runs, the high-water
-/// leaves a quarter of the 128 MiB heap free. They fail today (claude_reviewer
-/// R9's figures at 01b1cfa), and not only at the limit: the decode limit does
-/// not count the allocator's header or rounding, so small-allocation shapes
-/// are over the line at /2 as well (claude_reviewer F16), so the test collects every failure and expects
-/// the one panic that lists them; D4 removes the expectation once the decode
-/// limit lands. Heap measurement only, no timing.
+/// QUI-2790 D1/D4: the decode-expansion family, measured against the budget.
+/// Since E3 the executive charges each extrinsic max(encoded length, bytes its
+/// decode counts) and the block length bounds the sum, so each shape is
+/// searched to the largest `n` the builder includes alone (no longer the decode
+/// limit), then measured there and at n/2 and n/4, alone with fillers. Blocks
+/// of several parts -- multi-order blocks with and without the remark family's
+/// worst (a 2 MiB remark), mythos F55's fitted block (one extrinsic per
+/// allocator order, charged lengths filling Normal), the capped Ethereum calls
+/// to the runtime pallets, census k's VM runs, the Foundation's upgrade
+/// proposal -- are fitted: the largest scale at which the builder includes every
+/// part. Refusals are asserted where the charged length or a cap is the point
+/// (F48's at-limit orders, claude_reviewer's F52 shape).
+///
+/// The criterion is the owner's (D3/D4): zero import traps; XQVM blocks keep
+/// their non-VM content within `VM_BLOCK_RESIDENCY` (64 MiB) and a quarter of
+/// the 128 MiB heap free; non-XQVM blocks, and blocks carrying an Operational
+/// Foundation upgrade proposal (the F42 exception), keep a quarter of the heap
+/// free. Blocks over the 64 MiB line are pinned as an exact, informational set.
+/// Heap measurement only, no timing.
 #[test]
-#[ignore = "QUI-2790 decode-expansion census (red until the decode limit lands): slow, run manually"]
-#[should_panic(expected = "QUI-2790: the decode-expansion family is over budget")]
+#[ignore = "QUI-2790 decode-expansion census: slow, run manually"]
 fn m_decode_expansion_family() {
     let chain = Chain::new();
     let residency = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY;
@@ -4951,6 +5086,7 @@ fn m_decode_expansion_family() {
 
     // (label, kind, detail): D1d pins the (kind, label) pairs.
     let mut failures: Vec<Failure> = Vec::new();
+    let mut over_line: Vec<String> = Vec::new();
     // Authors `head` then the fillers, checks every head call is included in
     // order, imports, and returns (high-water, net, apply results in
     // inclusion order).
@@ -4982,8 +5118,8 @@ fn m_decode_expansion_family() {
         );
         // Only the allocator running out counts as the budget's trap. Any
         // other import error (a state root, a bad extrinsic) means the
-        // harness is broken, and must not pass as "over budget" under
-        // should_panic (claude_reviewer F17, mutant Q2b).
+        // harness is broken, and fails here rather than as "over budget"
+        // (claude_reviewer F17, mutant Q2b).
         if let Err(e) = &ok {
             assert!(
                 e.contains("Allocator ran out of space"),
@@ -5033,21 +5169,11 @@ fn m_decode_expansion_family() {
         };
         for (order, k) in [("limit", 1u32), ("limit/2", 2), ("limit/4", 4)] {
             let label = format!("{name} at the {order} (n = {}){note}", n / k);
-            let (_, net, _) = measure(&label, vec![build(n / k)], &mut failures);
+            let (heap, net, _) = measure(&label, vec![build(n / k)], &mut failures);
             if k == 1 {
                 limit_nets.push(net);
             }
-            if u64::from(net) > residency {
-                failures.push((
-                    label.to_string(),
-                    OVER_RESIDENCY,
-                    format!(
-                        "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                        mib(net),
-                        residency as f64 / MIB as f64
-                    ),
-                ));
-            }
+            judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
         }
     }
 
@@ -5082,7 +5208,7 @@ fn m_decode_expansion_family() {
             "BABE report, split just over half ({first} + {})",
             n - first
         );
-        let (_, net, _) = measure(
+        let (heap, net, _) = measure(
             &label,
             vec![babe_digest_report(first, n - first)],
             &mut failures,
@@ -5095,17 +5221,7 @@ fn m_decode_expansion_family() {
             mib(net),
             mib(both)
         );
-        if u64::from(net) > residency {
-            failures.push((
-                label.to_string(),
-                OVER_RESIDENCY,
-                format!(
-                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
-        }
+        judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
     }
 
     // 1c. Rounding compositions, one per class (claude_reviewer F16): vectors
@@ -5127,6 +5243,7 @@ fn m_decode_expansion_family() {
     // searched: past it the proof cannot be built (F25), and the bound binds
     // long before the decode limit, which the assertions below pin.
     let mut compositions: Vec<(String, RuntimeCall)> = Vec::new();
+    let other_rounding_k: u32;
     {
         let n = limits[idx("BABE report, one header")];
         let l1 = items_over_order(n, DIGEST_ITEM_WASM_BYTES, 1) as usize;
@@ -5163,6 +5280,7 @@ fn m_decode_expansion_family() {
             )
         };
         let (_, k, _) = chain.largest_decodable_and_included(&build);
+        other_rounding_k = k;
         compositions.push((
             format!(
                 "BABE rounding, Other digests: logs just over 1/2 + 1-byte Other digests ({l1} + {k})"
@@ -5171,10 +5289,32 @@ fn m_decode_expansion_family() {
         ));
     }
     {
-        let n = limits[idx("utility::batch")];
-        let m: Vec<u32> = (1..=3)
-            .map(|j| items_over_order(n, RUNTIME_CALL_WASM_BYTES, j))
-            .collect();
+        // D4: under the charged length three batches just over 1/2, 1/4 and
+        // 1/8 of the order the batch limit fills no longer fit beside one
+        // inner batch, so the top order drops until they do.
+        let mut n = limits[idx("utility::batch")];
+        let rounding = |n: u32| -> Vec<u32> {
+            (1..=3)
+                .map(|j| items_over_order(n, RUNTIME_CALL_WASM_BYTES, j))
+                .collect()
+        };
+        let fits = |m: &[u32]| {
+            let mut calls: Vec<RuntimeCall> = m
+                .iter()
+                .map(|&mj| remark_batch(BatchKind::Batch, mj))
+                .collect();
+            calls.push(remark_batch(BatchKind::Batch, 37));
+            chain.included_alone(pallet_utility::Call::<Runtime>::batch { calls }.into())
+        };
+        while !fits(&rounding(n)) {
+            n = u32::try_from(
+                (u64::from(n) * RUNTIME_CALL_WASM_BYTES).next_power_of_two()
+                    / 2
+                    / RUNTIME_CALL_WASM_BYTES,
+            )
+            .expect("fits");
+        }
+        let m = rounding(n);
         let build = |k: u32| -> RuntimeCall {
             let mut calls: Vec<RuntimeCall> = m
                 .iter()
@@ -5198,11 +5338,19 @@ fn m_decode_expansion_family() {
         // pointers, so their native size is the Wasm one.
         let v1 = core::mem::size_of::<(u32, u16)>() as u64;
         let v2 = core::mem::size_of::<(u32, [(u16, u16); 1], u16)>() as u64;
-        let n = limits[idx("signed election page")];
-        let n1 = items_over_order(n, v1, 1);
-        // votes2 just over a quarter of the same order.
-        let top = (u64::from(n) * v1).next_power_of_two();
-        let n2 = u32::try_from(((top >> 2) - ALLOC_HEADER) / v2 + 1).expect("fits u32");
+        // D4: the top order drops until the page fits the charged length.
+        let page = |n: u32| -> (u32, u32) {
+            let n1 = items_over_order(n, v1, 1);
+            // votes2 just over a quarter of the same order.
+            let top = (u64::from(n) * v1).next_power_of_two();
+            let n2 = u32::try_from(((top >> 2) - ALLOC_HEADER) / v2 + 1).expect("fits u32");
+            (n1, n2)
+        };
+        let mut n = limits[idx("signed election page")];
+        while !chain.included_alone(election_page_votes(page(n).0, page(n).1)) {
+            n = u32::try_from((u64::from(n) * v1).next_power_of_two() / 2 / v1).expect("fits");
+        }
+        let (n1, n2) = page(n);
         let call = election_page_votes(n1, n2);
         assert!(
             chain.included_alone(call.clone()),
@@ -5283,214 +5431,210 @@ fn m_decode_expansion_family() {
     }
     for (label, call) in &compositions {
         let label = format!("{label} at the limit");
-        let (_, net, _) = measure(&label, vec![call.clone()], &mut failures);
-        if u64::from(net) > residency {
-            failures.push((
-                label,
-                OVER_RESIDENCY,
-                format!(
-                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
-        }
+        let (heap, net, _) = measure(&label, vec![call.clone()], &mut failures);
+        judge_non_vm(&label, heap, net, residency, &mut failures, &mut over_line);
     }
 
-    // The costliest class from the limit downwards (mythos, D3d): at 16 MiB
-    // its limit-order extrinsic trapped alone, so its blocks started at /2;
-    // at the runtime's limit it imports, and these are its worst blocks.
-    let one_byte_keys_orders: Vec<RuntimeCall> = {
-        let name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
-        let n = limits[idx(name)];
-        (0..=2).map(|j| (shapes[idx(name)].1)(n >> j)).collect()
+    // D4 (QUI-2790): since E3 the executive charges each extrinsic
+    // max(encoded, counted decode) and the block length bounds the sum, so a
+    // block's parts are no longer sized by the decode limit. Each block below
+    // is a function of a scale `s` (per mille of each part's limit) and is
+    // fitted: the largest `s` for which the builder includes every part, alone
+    // in a block. That is "the most heap subject to the charged length".
+    let sc = |x: u32, s: u32| -> u32 {
+        u32::try_from(u64::from(x) * u64::from(s) / 1000).expect("fits")
     };
-    let slot_vector = compositions
-        .iter()
-        .find(|(label, _)| label.starts_with("storage-key slot rounding in as_multi"))
-        .expect("the slot-vector composition")
-        .1
-        .clone();
-
-    // 2. Multi-order blocks with the remark family's worst: BABE reports in
-    //    three orders (claude_reviewer R9's trapping block), and three shapes
-    //    in three orders.
-    let babe = &shapes[idx("BABE report, one header")].1;
-    let babe_orders = vec![
-        babe(limits[0]),
-        babe(limits[0] / 2),
-        babe(limits[0] / 4),
-        big.clone(),
-    ];
-    // claude_reviewer R9's block, which trapped at import at 01b1cfa, derived
-    // from the searched one-header limit n so that it still decodes after D3
-    // lowers the limit (mythos, D1e): one report at the limit in one header,
-    // and two whose headers are each just over a quarter and an eighth of the
-    // limit's order in bytes (babe_items_over), so each header's buffer takes
-    // the next allocator order. At 16 MiB claude's literal sizes were
-    // 838,793 / 209,716 x2 / 104,858 x2; n is 838,801 there, so these give
-    // 838,801 / 209,716 x2 / 104,858 x2. n/4 + 16 and n/8 + 8 cleared those
-    // boundaries by under one item and need not after D3.
+    let fitted = |label: &str, head: &dyn Fn(u32) -> Vec<RuntimeCall>| -> (u32, Vec<RuntimeCall>) {
+        let s = chain.largest_fitting(head, 1000);
+        println!("(m) {label}: fitted at {s} per mille of the parts' limits");
+        (s, head(s))
+    };
     let n = limits[0];
-    let r9 = vec![
-        babe_digest_report(n, 0),
-        babe_digest_report(babe_items_over(n, 2), babe_items_over(n, 2)),
-        babe_digest_report(babe_items_over(n, 3), babe_items_over(n, 3)),
-        big.clone(),
-    ];
-    let mixed = vec![
-        babe(limits[0]),
-        (shapes[idx("utility::batch")].1)(limits[idx("utility::batch")] / 2),
-        (shapes[idx("kill_storage keys in a batch")].1)(
-            limits[idx("kill_storage keys in a batch")] / 4,
-        ),
-        big.clone(),
-    ];
-    for (label, head) in [
+    let babe = &shapes[idx("BABE report, one header")].1;
+    let other = &shapes[idx("BABE report, one header of 1-byte Other digests")].1;
+    let other_limit = limits[idx("BABE report, one header of 1-byte Other digests")];
+    let batch_shape = &shapes[idx("utility::batch")].1;
+    let batch_limit = limits[idx("utility::batch")];
+    let ks_shape = &shapes[idx("kill_storage keys in a batch")].1;
+    let ks_limit = limits[idx("kill_storage keys in a batch")];
+    let keys_name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
+    let keys = &shapes[idx(keys_name)].1;
+    let keys_limit = limits[idx(keys_name)];
+    let with_big = |mut calls: Vec<RuntimeCall>| -> Vec<RuntimeCall> {
+        calls.push(big.clone());
+        calls
+    };
+    let babe_orders = |s: u32| -> Vec<RuntimeCall> {
+        let t = sc(n, s);
+        vec![babe(t), babe(t / 2), babe(t / 4)]
+    };
+    // claude_reviewer R9's block (one report, then two split reports whose
+    // headers are just over a quarter and an eighth of the first's order).
+    let r9 = |s: u32| -> Vec<RuntimeCall> {
+        let t = sc(n, s);
+        vec![
+            babe_digest_report(t, 0),
+            babe_digest_report(babe_items_over(t, 2), babe_items_over(t, 2)),
+            babe_digest_report(babe_items_over(t, 3), babe_items_over(t, 3)),
+        ]
+    };
+    let mixed = |s: u32| -> Vec<RuntimeCall> {
+        vec![
+            babe(sc(n, s)),
+            batch_shape(sc(batch_limit, s) / 2),
+            ks_shape(sc(ks_limit, s) / 4),
+        ]
+    };
+    let m1 = |s: u32| -> Vec<RuntimeCall> {
+        vec![
+            other(sc(other_limit, s)),
+            babe(sc(n, s) / 2),
+            babe(sc(n, s) / 4),
+        ]
+    };
+    // compositions[1]'s structure (logs just over half the first header's
+    // order + 1-byte Other digests), scaled.
+    let m4 = |s: u32| -> Vec<RuntimeCall> {
+        let t = sc(n, s);
+        let rte = DigestItem::RuntimeEnvironmentUpdated;
+        vec![
+            babe_report(
+                vec![rte; items_over_order(t.max(1), DIGEST_ITEM_WASM_BYTES, 1) as usize],
+                vec![DigestItem::Other(vec![0u8]); sc(other_rounding_k, s) as usize],
+                vec![vec![0u8; 3]],
+            ),
+            babe(t / 2),
+            babe(t / 4),
+        ]
+    };
+    let keys_orders = |s: u32| -> Vec<RuntimeCall> {
+        let t = sc(keys_limit, s);
+        vec![keys(t), keys(t / 2), keys(t / 4)]
+    };
+    // The storage-key slot rounding (claude_reviewer F23) at `t` keys: a slot
+    // vector just over half the order `t` keys' 12 B slots fill, then the rest.
+    let slot = |t: u32| -> RuntimeCall {
+        let n1 = items_over_order(t.max(2), 12, 1).min(t);
+        let kill = |k: u32| -> RuntimeCall {
+            frame_system::Call::<Runtime>::kill_storage {
+                keys: vec![vec![0u8]; k as usize],
+            }
+            .into()
+        };
+        as_multi_wrapping(
+            pallet_utility::Call::<Runtime>::batch {
+                calls: vec![kill(n1), kill(t - n1)],
+            }
+            .into(),
+        )
+    };
+    let slot_keys = |s: u32| -> Vec<RuntimeCall> {
+        let t = sc(keys_limit, s);
+        vec![slot(t), keys(t / 2), keys(t / 4)]
+    };
+
+    // 2. Multi-order blocks, fitted, with and without the remark family's
+    //    worst (a 2 MiB remark): BABE reports in three orders (claude_reviewer
+    //    R9's trapping block), three shapes in three orders, claude_reviewer
+    //    F16's M1 and M4, the costliest class in three orders (mythos D1m,
+    //    claude_reviewer F22) and mythos F47's slot-vector block, and every
+    //    BABE order down to /256 (mythos D1f).
+    let walk = |s: u32| -> Vec<RuntimeCall> { (0..=8).map(|i| babe(sc(n, s) >> i)).collect() };
+    let mut fitted_scale: std::collections::BTreeMap<&str, u32> = Default::default();
+    let babe_orders_big = |s: u32| with_big(babe_orders(s));
+    let r9_big = |s: u32| with_big(r9(s));
+    let mixed_big = |s: u32| with_big(mixed(s));
+    let keys_orders_big = |s: u32| with_big(keys_orders(s));
+    let slot_keys_big = |s: u32| with_big(slot_keys(s));
+    let blocks: Vec<(&str, &dyn Fn(u32) -> Vec<RuntimeCall>)> = vec![
         (
             "BABE reports in three orders + 2 MiB remark",
-            babe_orders.clone(),
+            &babe_orders_big,
         ),
+        ("BABE reports in three orders", &babe_orders),
         (
             "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark",
-            r9.clone(),
+            &r9_big,
+        ),
+        (
+            "claude_reviewer R9's block: BABE reports, split, in three orders",
+            &r9,
         ),
         (
             "BABE, batch and kill_storage in three orders + 2 MiB remark",
-            mixed,
-        ),
-        // claude_reviewer F16's multi-order blocks (no remark: it does not
-        // fit Normal's length beside a 2.6 MB report). Both trap at 01b1cfa.
-        (
-            "M1: 1-byte Other-digest report at the limit + BABE one header at /2 and /4",
-            vec![
-                (shapes[idx("BABE report, one header of 1-byte Other digests")].1)(
-                    limits[idx("BABE report, one header of 1-byte Other digests")],
-                ),
-                babe(limits[0] / 2),
-                babe(limits[0] / 4),
-            ],
+            &mixed_big,
         ),
         (
-            "M4: BABE rounding with Other digests at the limit + BABE one header at /2 and /4",
-            vec![
-                compositions[1].1.clone(),
-                babe(limits[0] / 2),
-                babe(limits[0] / 4),
-            ],
-        ),
-        // The costliest class in three orders from the limit (mythos, D1m and
-        // D3d), alone and with the remark family's worst: claude_reviewer
-        // F22's block, forecast at about 73 MiB net at a 4 MiB limit.
-        (
-            "as_multi kill_storage with 1-byte keys at the limit, /2 and /4",
-            one_byte_keys_orders.clone(),
+            "M1: 1-byte Other-digest report + BABE one header at /2 and /4",
+            &m1,
         ),
         (
-            "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark",
-            one_byte_keys_orders
-                .iter()
-                .cloned()
-                .chain([big.clone()])
-                .collect(),
+            "M4: BABE rounding with Other digests + BABE one header at /2 and /4",
+            &m4,
         ),
-        // mythos F47: the class's worst single extrinsic, the slot-vector
-        // composition, in place of the limit-order keys.
+        (
+            "as_multi kill_storage with 1-byte keys in three orders",
+            &keys_orders,
+        ),
+        (
+            "as_multi kill_storage with 1-byte keys in three orders + 2 MiB remark",
+            &keys_orders_big,
+        ),
+        (
+            "slot-vector composition + as_multi kill_storage with 1-byte keys at /2 and /4",
+            &slot_keys,
+        ),
         (
             "slot-vector composition + as_multi kill_storage with 1-byte keys at /2 and /4 \
              + 2 MiB remark",
-            [slot_vector.clone()]
-                .into_iter()
-                .chain(one_byte_keys_orders[1..].iter().cloned())
-                .chain([big.clone()])
-                .collect(),
+            &slot_keys_big,
         ),
-    ] {
-        let (_, net, _) = measure(label, head, &mut failures);
-        if u64::from(net) > residency {
-            failures.push((
-                label.to_string(),
-                OVER_RESIDENCY,
-                format!(
-                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
-        }
-    }
-
-    // 2b. Every allocator order, not just three (mythos, D1f): one
-    //     single-header BABE report each at n, n/2, ... down to n/256 (about
-    //     16 KiB at the 4 MiB limit), with fillers. No remark: the reports
-    //     alone take about twice the limit's encoded length.
-    {
-        let n = limits[0];
-        let walk: Vec<RuntimeCall> = (0..=8).map(|i| babe(n >> i)).collect();
-        let label = "BABE reports in every order, limit down to limit/256";
-        let (_, net, _) = measure(label, walk, &mut failures);
-        if u64::from(net) > residency {
-            failures.push((
-                label.to_string(),
-                OVER_RESIDENCY,
-                format!(
-                    "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
-        }
+        ("BABE reports in every order, down to /256", &walk),
+    ];
+    for (label, head) in blocks {
+        let (s, calls) = fitted(label, head);
+        fitted_scale.insert(label, s);
+        let (heap, net, _) = measure(label, calls, &mut failures);
+        judge_non_vm(label, heap, net, residency, &mut failures, &mut over_line);
     }
 
     // 2c. Copies of one shape do not add up (claude_reviewer F30, R16b): the
     //     importer decodes one extrinsic at a time (`LazyBlock`), drops it
     //     after its apply, and the allocator reuses freed blocks of the same
-    //     order, so a block of as many at-limit copies as the length allows
-    //     holds about what one copy does. A block's heap is its worst
-    //     extrinsic plus the distinct orders beside it, which is what these
-    //     compositions measure; an SDK change to eager decoding would break
-    //     that silently, so this control keeps it visible. Not a budget check:
-    //     a copy within 2 MiB of one is "about the same" (claude measured
-    //     -1.6 to +0.9 MiB at 4 MiB), where eager decoding would add the
-    //     limit per copy.
+    //     order, so a block of as many copies as the length allows holds about
+    //     what one copy does. A block's heap is its worst extrinsic plus the
+    //     distinct orders beside it, which is what these compositions measure;
+    //     an SDK change to eager decoding would break that silently, so this
+    //     control keeps it visible. Not a budget check: within 2 MiB of one
+    //     copy is "about the same". Since E3 one at-limit copy fills the block,
+    //     so the copies are an eighth of the limit (mythos F57), and the count
+    //     is what the Normal length allows by the charged length.
     {
         let batch_in_as_multi = |n: u32| as_multi_wrapping(remark_batch(BatchKind::Batch, n));
-        let keys = &shapes[idx("kill_storage in as_multi (max_weight 0), 1-byte keys")].1;
-        let keys_n = limits[idx("kill_storage in as_multi (max_weight 0), 1-byte keys")];
+        let batch_in_as_multi_limit = chain.largest_included_alone(
+            &batch_in_as_multi,
+            chain.largest_pool_decodable(&batch_in_as_multi),
+        );
+        let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH;
         for (name, copy) in [
             (
-                "as_multi(max_weight 0) of an at-limit batch of empty remarks",
-                batch_in_as_multi(chain.largest_pool_decodable(&batch_in_as_multi)),
+                "as_multi(max_weight 0) of a batch of empty remarks, an eighth of the limit",
+                batch_in_as_multi(batch_in_as_multi_limit / 8),
             ),
             (
-                "as_multi kill_storage with 1-byte keys at the limit",
-                keys(keys_n),
+                "as_multi kill_storage with 1-byte keys, an eighth of the limit",
+                keys(keys_limit / 8),
             ),
         ] {
-            let (block, _) = chain.author_fast(vec![copy.clone(); 256]);
+            let (block, _) = chain.author_fast(vec![copy.clone(); 64]);
             let copies = block.extrinsics.len() - 1;
-            // The count is the Normal length's, not a guess: what block 1 has
-            // left after its header and timestamp, filled copy by copy, each
-            // at its own nonce (from nonce 64 the compact nonce takes a second
-            // byte; mythos F51).
-            let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as usize;
-            let mut room = normal - block_one_used(&chain);
-            let mut by_length = 0usize;
-            let mut sign_state = chain.state();
-            loop {
-                let len = chain
-                    .sign_in(&mut sign_state, copy.clone(), by_length as Nonce)
-                    .encode()
-                    .len();
-                if len > room {
-                    break;
-                }
-                room -= len;
-                by_length += 1;
-            }
+            let charged = chain.charged_len(&chain.sign(copy.clone(), 0));
+            let room = normal - u32::try_from(block_one_used(&chain)).expect("fits");
+            let by_length = (room / charged) as usize;
             assert!(
-                copies >= 2 && copies == by_length,
-                "(m) copies control, {name}: {copies} copies included, {by_length} by length"
+                copies >= 4 && copies == by_length,
+                "(m) copies control, {name}: {copies} copies included, {by_length} by the \
+                 charged length ({charged} B each)"
             );
             let (_, one, _) = measure(
                 &format!("copies control: {name}, one copy"),
@@ -5563,6 +5707,15 @@ fn m_decode_expansion_family() {
                     inner(e),
                     chain.sign(build(c), 0).encode().len()
                 );
+                // What the decode counts for it (as_multi's box and
+                // signatories, then c x (one call slot + s calls)): over the
+                // Normal length, so the refusal below is the charged length's.
+                let counted =
+                    256 + RUNTIME_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(inner(e)));
+                assert!(
+                    counted > u64::from(quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH),
+                    "(m) F48 order 2^{e}: counts {counted} B, over the Normal length"
+                );
                 build(c)
             })
             .collect();
@@ -5594,6 +5747,11 @@ fn m_decode_expansion_family() {
                 );
             }
         }
+        assert_eq!(
+            refused,
+            head.len(),
+            "(m) {label}: all seven are refused (mythos F54)"
+        );
         let (ok, heap) = chain.import(&block);
         println!(
             "(m) {label} + fillers: {refused} of {} refused, included {}, encoded {:.3} MiB | \
@@ -5611,50 +5769,306 @@ fn m_decode_expansion_family() {
         );
     }
 
-    // 3. BABE reports in three orders with census k's VM runs at the shipped
-    //    cap: the high-water must leave a quarter of the 128 MiB heap free.
-    //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
-    //    D1's case (claude's M5) and claude_reviewer F18's M6 and M7, which
-    //    trap at 01b1cfa. Each VM run must reach census k's designed outcome.
+    // 2e. The fitted block (mythos F55): what the charged length bounds. One
+    //     extrinsic per allocator order (F48's mechanism: the allocator keeps
+    //     each order's freed blocks for that order only), each an
+    //     as_multi(max_weight 0) of c inner batches of s empty remarks, s just
+    //     over half the order so every inner `Vec<RuntimeCall>` takes it, and
+    //     c sized so the seven charged lengths share the Normal length. All
+    //     are included; the block must import within the criterion. The
+    //     charged sum is asserted to fill at least 90 % of the room.
+    {
+        let orders = [19u32, 18, 17, 16, 15, 14, 13];
+        let inner = |e: u32| -> u32 {
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+                .expect("an inner batch length fits u32")
+        };
+        let per_order = |e: u32, c: u32| -> RuntimeCall {
+            as_multi_wrapping(
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![remark_batch(BatchKind::Batch, inner(e)); c as usize],
+                }
+                .into(),
+            )
+        };
+        let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH;
+        let room = normal - u32::try_from(block_one_used(&chain)).expect("fits");
+        let share = u64::from(room) / orders.len() as u64;
+        // A share of inner batches per order (each counts (s + 1) x 224 B),
+        // scaled down together until the builder includes all seven.
+        let full: Vec<u32> = orders
+            .iter()
+            .map(|&e| {
+                u32::try_from(
+                    (share / ((u64::from(inner(e)) + 1) * RUNTIME_CALL_WASM_BYTES)).max(1),
+                )
+                .expect("fits")
+            })
+            .collect();
+        let head = |s: u32| -> Vec<RuntimeCall> {
+            orders
+                .iter()
+                .zip(&full)
+                .map(|(&e, &c)| per_order(e, sc(c, s).max(1)))
+                .collect()
+        };
+        let label = "mythos F55's fitted block: one as_multi of inner remark batches per \
+                     allocator order, 2^19 down to 2^13, charged lengths filling Normal";
+        // Up to twice the share, so the orders whose inner batches are coarse
+        // still fill the room.
+        let s = chain.largest_fitting(&head, 2000);
+        println!("(m) {label}: fitted at {s} per mille of the share");
+        let calls = head(s);
+        let charged: u32 = calls
+            .iter()
+            .map(|call| chain.charged_len(&chain.sign(call.clone(), 0)))
+            .sum();
+        println!(
+            "(m) {label}: charged {charged} B of {room} B ({:.1} %)",
+            f64::from(charged) * 100.0 / f64::from(room)
+        );
+        assert!(
+            u64::from(charged) * 10 >= u64::from(room) * 9,
+            "(m) {label}: the charged lengths fill at least 90 % of the Normal room"
+        );
+        let (heap, net, _) = measure(label, calls, &mut failures);
+        judge_non_vm(label, heap, net, residency, &mut failures, &mut over_line);
+    }
+
+    // 2f. The residual under the 64 KiB cap on Ethereum calls to the runtime
+    //     pallets (claude_reviewer's E1b probe, QUI-2790 F52): that inner call
+    //     is decoded in the transaction's check, after the executive charged
+    //     the transaction's length, so the charged length does not count it.
+    //     One capped transaction per allocator order, 2^3 to 2^16 (batches of
+    //     inner remark batches for 2^8 and up, kill_storage keys just over
+    //     half the order below), each counting at most 65,536 B, beside
+    //     fillers, against the same block without them. Every transaction must
+    //     be included, and the block must import within the criterion.
+    {
+        const CAP: u64 = 64 * 1024;
+        let eth = pallet_revive::evm::Account::default();
+        let fund: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
+            dest: Address::Id(eth.substrate_account()),
+            value: 10_000 * UNIT,
+        }
+        .into();
+        let gas = sp_core::U256::from(1_000_000_000u64);
+        let batches = |s: u32, c: u32| -> RuntimeCall {
+            as_multi_wrapping(
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                }
+                .into(),
+            )
+        };
+        // as_multi's box (224) + other_signatories (32) + c x (224 + s x 224).
+        let batches_count = |s: u32, c: u32| 256 + 224 * u64::from(c) * (1 + u64::from(s));
+        let inner = |e: u32| -> u32 {
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+                .expect("fits")
+        };
+        let key_vecs = |b: usize, k: usize| -> RuntimeCall {
+            as_multi_wrapping(
+                frame_system::Call::<Runtime>::kill_storage {
+                    keys: vec![vec![0u8; b]; k],
+                }
+                .into(),
+            )
+        };
+        let keys_count = |b: usize, k: usize| 256 + (12 + b as u64) * k as u64;
+        let mut capped: Vec<(String, RuntimeCall)> = Vec::new();
+        for e in 8u32..=16 {
+            let s = inner(e);
+            let c = u32::try_from((CAP - 256) / (224 * (1 + u64::from(s)))).expect("fits");
+            if c == 0 {
+                continue;
+            }
+            assert!(batches_count(s, c) <= CAP);
+            capped.push((format!("2^{e}: {c} batches of {s}"), batches(s, c)));
+        }
+        for (e, b) in [(3u32, 1usize), (4, 9), (5, 17), (6, 33), (7, 65)] {
+            let k = usize::try_from((CAP - 256) / (12 + b as u64)).expect("fits");
+            assert!(keys_count(b, k) <= CAP);
+            capped.push((format!("2^{e}: {k} keys of {b} B"), key_vecs(b, k)));
+        }
+        let eth_items = || -> Vec<Item> {
+            capped
+                .iter()
+                .enumerate()
+                .map(|(nonce, (_, call))| {
+                    Item::Raw(eth_bare(eth_payload_at(
+                        &chain,
+                        &eth,
+                        Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+                        call.encode(),
+                        gas,
+                        nonce as u64,
+                    )))
+                })
+                .collect()
+        };
+        let signed_fillers =
+            || -> Vec<Item> { fillers.iter().cloned().map(Item::Signed).collect() };
+        let mut base_items = vec![Item::Signed(fund.clone())];
+        base_items.extend(signed_fillers());
+        let (base_block, _) = author_items(&chain, base_items);
+        let (base_ok, base_heap) = chain.import(&base_block);
+        assert!(
+            base_ok.is_ok(),
+            "(m) the fund + fillers block imports: {base_ok:?}"
+        );
+        let mut items = vec![Item::Signed(fund)];
+        items.extend(eth_items());
+        items.extend(signed_fillers());
+        let (block, results) = author_items(&chain, items);
+        for ((label, _), r) in capped.iter().zip(&results[1..=capped.len()]) {
+            assert!(
+                matches!(r, Ok(Ok(_))),
+                "(m) F52 residual: the capped call ({label}) is included: {r:?}"
+            );
+        }
+        let (ok, heap) = chain.import(&block);
+        let label = "claude_reviewer's E1b residual: one capped eth -> runtime-pallets call per \
+                     allocator order, 2^3 to 2^16, + fillers";
+        println!(
+            "(m) {label}: {} capped calls included, block {} extrinsics, encoded {:.3} MiB | \
+             importer high-water {:.3} MiB (net {:.3}), {:+.3} MiB over the same block without \
+             them | {}",
+            capped.len(),
+            block.extrinsics.len() - 1,
+            block.encode().len() as f64 / MIB as f64,
+            mib(heap),
+            mib(heap.saturating_sub(empty_import)),
+            (f64::from(heap) - f64::from(base_heap)) / MIB as f64,
+            if ok.is_ok() { "IMPORTED" } else { "TRAP" }
+        );
+        if let Err(e) = &ok {
+            assert!(
+                e.contains("Allocator ran out of space"),
+                "(m) {label}: import failed, but not by running out of heap: {e}"
+            );
+            failures.push((
+                label.to_string(),
+                IMPORT_TRAPS,
+                e.lines().next().unwrap_or("").to_string(),
+            ));
+        }
+        judge_non_vm(
+            label,
+            heap,
+            heap.saturating_sub(empty_import),
+            residency,
+            &mut failures,
+            &mut over_line,
+        );
+    }
+
+    // 2g. claude_reviewer's F52 shape is refused (QUI-2790 E1b): an Ethereum
+    //     transaction to the runtime pallets carrying a dense batch of batches
+    //     (600 batches of 585 empty remarks, a payload under the 1.2 MB eth
+    //     cap, about 78 MB decoded) is Invalid(Call) in the pool and the
+    //     builder: its call counts far over 64 KiB.
+    {
+        let eth = pallet_revive::evm::Account::default();
+        let fund: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
+            dest: Address::Id(eth.substrate_account()),
+            value: 10_000 * UNIT,
+        }
+        .into();
+        let dense = as_multi_wrapping(
+            pallet_utility::Call::<Runtime>::batch {
+                calls: vec![remark_batch(BatchKind::Batch, 585); 600],
+            }
+            .into(),
+        );
+        let payload = eth_payload_at(
+            &chain,
+            &eth,
+            Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+            dense.encode(),
+            sp_core::U256::from(1_000_000_000u64),
+            0,
+        );
+        assert!(
+            payload.len() <= MAX_ETH_TRANSACT_PAYLOAD as usize,
+            "under the eth payload cap"
+        );
+        let xt = eth_bare(payload);
+        let refused = sp_runtime::transaction_validity::TransactionValidityError::Invalid(
+            sp_runtime::transaction_validity::InvalidTransaction::Call,
+        );
+        let mut funded = chain.state();
+        let (_, results) = author_items(
+            &chain,
+            vec![Item::Signed(fund.clone()), Item::Raw(xt.clone())],
+        );
+        assert_eq!(
+            results[1],
+            Err(refused),
+            "(m) F52 shape: the builder refuses it"
+        );
+        // The pool, with the account funded as the builder had it.
+        funded.execute_with(|| {
+            pallet_balances::Pallet::<Runtime>::force_set_balance(
+                quip_testnet_runtime::RuntimeOrigin::root(),
+                Address::Id(eth.substrate_account()),
+                10_000 * UNIT,
+            )
+            .expect("funds");
+        });
+        assert_eq!(
+            chain.pool_validity(&mut funded, &xt),
+            Err(refused),
+            "(m) F52 shape: the pool refuses it"
+        );
+        println!("(m) F52 shape (600 x 585 remarks, payload under the eth cap): refused, Invalid(Call), by the pool and the builder");
+    }
+
+    // 3. Blocks with census k's VM runs at the shipped cap (XQVM blocks):
+    //    the high-water must leave a quarter of the 128 MiB heap free, and the
+    //    block's non-VM content -- the same parts without the VM runs -- must
+    //    keep within VM_BLOCK_RESIDENCY (64 MiB), the budget the VM runs are
+    //    counted beside. D1's case (claude's M5), claude_reviewer F18's M6 and
+    //    M7, and the costliest class, each fitted beside the VM runs. Each VM
+    //    run must reach census k's designed outcome.
     let (vm_calls, expected, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, ms);
-    let no_remark = |calls: &[RuntimeCall]| -> Vec<RuntimeCall> {
-        calls.iter().filter(|call| **call != big).cloned().collect()
-    };
-    for (label, extra) in [
-        (
-            "census k's VM runs + BABE reports in three orders",
-            no_remark(&babe_orders),
-        ),
-        (
-            "M6: census k's VM runs + claude_reviewer R9's split BABE reports",
-            no_remark(&r9),
-        ),
+    let vm_blocks: Vec<(&str, &dyn Fn(u32) -> Vec<RuntimeCall>)> = vec![
+        ("census k's VM runs + BABE reports in three orders", &babe_orders),
+        ("M6: census k's VM runs + claude_reviewer R9's split BABE reports", &r9),
         (
             "M7: census k's VM runs + BABE rounding with Other digests + BABE one header at /2 and /4",
-            vec![
-                compositions[1].1.clone(),
-                babe(limits[0] / 2),
-                babe(limits[0] / 4),
-            ],
+            &m4,
         ),
         (
-            "census k's VM runs + as_multi kill_storage with 1-byte keys at the limit, /2 and /4",
-            one_byte_keys_orders.clone(),
+            "census k's VM runs + as_multi kill_storage with 1-byte keys in three orders",
+            &keys_orders,
         ),
-    ] {
+    ];
+    let mut vm_scale: std::collections::BTreeMap<&str, u32> = Default::default();
+    for (label, extra) in vm_blocks {
+        let (s, _) = fitted(label, &|s| {
+            let mut head = vm_calls.clone();
+            head.extend(extra(s));
+            head
+        });
+        vm_scale.insert(label, s);
         let mut head = vm_calls.clone();
-        head.extend(extra);
+        head.extend(extra(s));
         let (heap, _, applied) = measure(label, head, &mut failures);
         for (r, (name, expect)) in applied.iter().zip(&expected) {
             assert_designed_outcome(r, *expect, &format!("(m) {label}: census k {name}"));
         }
-        if mib(heap) > 128.0 * 0.75 {
+        judge_floor(label, heap, &mut failures);
+        let alone = format!("{label}, without the VM runs");
+        let (_, net, _) = measure(&alone, extra(s), &mut failures);
+        if u64::from(net) > residency {
             failures.push((
-                label.to_string(),
-                UNDER_FREE_FLOOR,
+                alone,
+                XQVM_OVER_RESIDENCY,
                 format!(
-                    "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
-                    mib(heap)
+                    "non-VM part net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
                 ),
             ));
         }
@@ -5662,12 +6076,12 @@ fn m_decode_expansion_family() {
 
     // 4. The upgrade proposal beside the worst shapes (claude_reviewer F42,
     //    mythos F47): the largest `Foundation::propose(dispatch_as_root(
-    //    set_code))` the Operational length leaves beside them (it is
-    //    Operational, so it fits where fillers would not), on a chain that
-    //    seats the proposer, so it dispatches and its proposal is stored.
-    //    Each block's net is against that chain's empty block. F42's block
-    //    carries census k's VM runs; the same block without them gives its
-    //    non-VM part.
+    //    set_code))` the length leaves beside them (it is Operational, so it
+    //    fits where Normal fillers would not), on a chain that seats the
+    //    proposer, so it dispatches and its proposal is stored. Each block's
+    //    net is against that chain's empty block. The owner's F42 exception: a
+    //    block carrying an Operational Foundation upgrade proposal is judged on
+    //    the floor alone, with or without VM runs; its non-VM part is printed.
     {
         let council = chain_with_foundation();
         let (empty, _) = council.author(vec![]);
@@ -5676,27 +6090,25 @@ fn m_decode_expansion_family() {
             empty_ok.is_ok(),
             "(m) the Foundation chain's empty block imports: {empty_ok:?}"
         );
-        let op = quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
-        let used = block_one_used(&council);
-        // The largest proposal the Operational length leaves beside `head`.
-        let largest_beside = |head: &[RuntimeCall]| -> usize {
-            let head_len: usize = head
-                .iter()
-                .enumerate()
-                .map(|(i, call)| council.sign(call.clone(), i as Nonce).encode().len())
-                .sum();
-            let p0 = 1_000_000;
-            let over = council
-                .sign(upgrade_proposal(p0), head.len() as Nonce)
-                .encode()
-                .len()
-                - p0;
-            op - used - head_len - over
+        let op = quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH;
+        // The largest proposal the charged length leaves beside `head`.
+        let largest_beside = |head: &[RuntimeCall]| -> u32 {
+            council.largest_fitting(
+                &|p| {
+                    let mut calls = head.to_vec();
+                    calls.push(upgrade_proposal(p as usize));
+                    calls
+                },
+                op,
+            )
         };
-        let r9_reports = no_remark(&r9);
+        let r9_vm =
+            r9(vm_scale["M6: census k's VM runs + claude_reviewer R9's split BABE reports"]);
         let mut vm_r9 = vm_calls.clone();
-        vm_r9.extend(r9_reports.iter().cloned());
+        vm_r9.extend(r9_vm.iter().cloned());
         let f42_code = largest_beside(&vm_r9);
+        let keys_fit =
+            keys_orders(fitted_scale["as_multi kill_storage with 1-byte keys in three orders"]);
         for (label, head, code, with_vm) in [
             (
                 "F42: census k's VM runs + R9's split reports + the largest upgrade proposal \
@@ -5707,7 +6119,7 @@ fn m_decode_expansion_family() {
             ),
             (
                 "F42 without the VM runs: R9's split reports + the same upgrade proposal",
-                r9_reports.clone(),
+                r9_vm.clone(),
                 f42_code,
                 false,
             ),
@@ -5718,15 +6130,15 @@ fn m_decode_expansion_family() {
                 true,
             ),
             (
-                "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the \
-                 largest upgrade proposal beside them",
-                one_byte_keys_orders.clone(),
-                largest_beside(&one_byte_keys_orders),
+                "F47: as_multi kill_storage with 1-byte keys in three orders + the largest \
+                 upgrade proposal beside them",
+                keys_fit.clone(),
+                largest_beside(&keys_fit),
                 false,
             ),
         ] {
             let mut calls = head.clone();
-            calls.push(upgrade_proposal(code));
+            calls.push(upgrade_proposal(code as usize));
             let (block, applied) = council.author_fast(calls.clone());
             let included: Vec<RuntimeCall> = block.extrinsics[1..]
                 .iter()
@@ -5768,78 +6180,37 @@ fn m_decode_expansion_family() {
                     e.lines().next().unwrap_or("").to_string(),
                 ));
             }
-            if with_vm && mib(heap) > 128.0 * 0.75 {
-                failures.push((
-                    label.to_string(),
-                    UNDER_FREE_FLOOR,
-                    format!(
-                        "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
-                        mib(heap)
-                    ),
-                ));
-            }
-            if !with_vm && u64::from(net) > residency {
-                failures.push((
-                    label.to_string(),
-                    OVER_RESIDENCY,
-                    format!(
-                        "net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                        mib(net),
-                        residency as f64 / MIB as f64
-                    ),
-                ));
+            // The owner's F42 exception: the floor only.
+            judge_floor(label, heap, &mut failures);
+            if u64::from(net) > residency {
+                over_line.push(label.to_string());
             }
         }
     }
 
     println!("(m) failures: {failures:#?}");
+    println!("(m) over the 64 MiB line (informational): {over_line:#?}");
 
-    // D1d: pin exactly what fails while the census is red, so a shape that
-    // silently stops failing, or a new one that starts, shows up rather than
-    // hiding under should_panic. Labels are compared with the numbers inside
-    // parentheses masked (searched n, split sizes), so D3's lower limit does
-    // not change the keys; D4 removes this pin together with should_panic.
-    //
-    // At the runtime's 4 MiB limit (D3) every block but one imports, and
-    // every VM block keeps the free floor. Six non-VM blocks are over the
-    // 64 MiB residency line, all with a 2 MiB remark or an upgrade proposal:
-    // two of the 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net),
-    // claude_reviewer F22's block (72.73, D3d), mythos F47's slot-vector block
-    // (76.73, the worst that imports), F42's block without its VM runs (66.28)
-    // and F47's upgrade proposal beside the 1-byte keys (71.06).
-    // claude_reviewer F48's block, one extrinsic in each of seven allocator
-    // orders, trapped at import before E3 (2d): a per-extrinsic limit does not
-    // bound a block. Since E3 the charged length does, and the builder refuses
-    // those extrinsics. The rest of m is re-derived under the charged length in
-    // D4, which replaces this pin.
-    let over = |label: &str| (OVER_RESIDENCY, label.to_string());
-    let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
-    let f22 = "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark";
-    let mut expected: Vec<(&str, String)> = vec![
-        over("BABE reports in three orders + 2 MiB remark"),
-        over(r9),
-        over(f22),
-        over(
-            "slot-vector composition + as_multi kill_storage with 1-byte keys at /2 and /4 + 2 \
-             MiB remark",
-        ),
-        over("F42 without the VM runs: R9's split reports + the same upgrade proposal"),
-        over(
-            "F47: as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + the largest \
-             upgrade proposal beside them",
-        ),
-    ];
-    let mut got: Vec<(&str, String)> = failures
+    // The blocks still over the 64 MiB residency line, pinned as an exact set
+    // (architect, D4): none fails the criterion -- non-XQVM blocks and
+    // Foundation-upgrade blocks are judged on the floor -- but a block that
+    // starts or stops crossing the line shows up here. Labels are compared
+    // with the numbers inside parentheses masked.
+    let mut expected_over: Vec<String> = EXPECTED_OVER_LINE.iter().map(|s| s.to_string()).collect();
+    let mut got_over: Vec<String> = over_line
         .iter()
-        .map(|(label, kind, _)| (*kind, mask_parenthesized_numbers(label)))
+        .map(|l| mask_parenthesized_numbers(l))
         .collect();
-    expected.sort();
-    got.sort();
+    expected_over.sort();
+    got_over.sort();
     assert_eq!(
-        (got.len(), &got),
-        (6, &expected),
-        "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
+        got_over, expected_over,
+        "(m) the set of blocks over the 64 MiB line moved: got vs expected"
     );
+    // The criterion (owner, D3/D4): zero import traps; XQVM blocks keep the
+    // 64 MiB residency budget for their non-VM content and a quarter of the
+    // heap free; non-XQVM blocks, and blocks carrying a Foundation upgrade
+    // proposal, keep a quarter of the heap free.
     assert!(
         failures.is_empty(),
         "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
@@ -6294,9 +6665,11 @@ fn n_legitimate_maxima_decode_limit() {
     // dispatches, but no real sender builds it -- two independent payloads
     // glued together, whose extra count is the very decode expansion the limit
     // bounds -- so at the runtime's limit it is bracketed rather than pinned
-    // (mythos F33): the largest k that decodes is included, k + 1 is refused
-    // by the pool and the builder at decode (claude_reviewer F27), and what k
-    // counts is within one call slot of the limit.
+    // (mythos F33): k + 1 is refused by the pool and the builder at decode
+    // (claude_reviewer F27), and what the largest k that decodes counts is
+    // within one call slot of the limit. Since E3 the executive charges k's
+    // counted 4 MiB against the 3.5 MiB Normal length, so the builder refuses
+    // k too, for its charged length (ExhaustsResources).
     let k = chain.largest_decodable_in(&filled, 0, 10_920);
     let filled_r = |k: u32| -> u64 {
         match filled(k) {
@@ -6317,8 +6690,13 @@ fn n_legitimate_maxima_decode_limit() {
     );
     assert_eq!(
         chain.apply_alone(filled(k)),
-        Ok(Ok(Ok(()))),
-        "(n) the largest filled batch that decodes ({k} empty remarks) is included"
+        Ok(Err(
+            sp_runtime::transaction_validity::TransactionValidityError::Invalid(
+                sp_runtime::transaction_validity::InvalidTransaction::ExhaustsResources
+            )
+        )),
+        "(n) the largest filled batch that decodes ({k} empty remarks) is refused for its \
+         charged length"
     );
     let refused = chain.apply_alone(filled(k + 1));
     let builder_trap = refused.expect_err("(n) the builder refuses k + 1 at decode");
@@ -6328,8 +6706,9 @@ fn n_legitimate_maxima_decode_limit() {
         "(n) the filled batch at k = {k} counts {counted} B, within one call slot of the limit"
     );
     println!(
-        "(n) filled batch: {k} empty remarks + a {} B remark decode and are included \
-         (counting {counted} B, {} B under the limit); {} are refused at decode",
+        "(n) filled batch: {k} empty remarks + a {} B remark decode (counting {counted} B, \
+         {} B under the limit) and are refused for their charged length; {} are refused at \
+         decode",
         filled_r(k),
         u64::from(limit) - counted,
         k + 1
@@ -6339,7 +6718,19 @@ fn n_legitimate_maxima_decode_limit() {
     for (label, call) in cases {
         let need = counted_decode_bytes(&chain, t0, &call);
         let len = chain.sign(call.clone(), 0).encode().len();
-        let verdict = match chain.apply_alone(call) {
+        let applied = chain.apply_alone(call.clone());
+        // D4: for every row the builder includes, the executive charges what
+        // the decode limit counts (the preamble counts nothing), or the
+        // encoded length if that is more.
+        if matches!(applied, Ok(Ok(_))) {
+            let charged = chain.charged_len(&chain.sign(call.clone(), 0));
+            assert_eq!(
+                u64::from(charged),
+                need.max(len as u64),
+                "(n) {label}: charged max(encoded, counted)"
+            );
+        }
+        let verdict = match applied {
             Ok(r) => format!("{r:?}"),
             Err(e) => format!("trap: {}", e.lines().next().unwrap_or("")),
         };
