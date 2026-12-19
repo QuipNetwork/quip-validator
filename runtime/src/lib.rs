@@ -610,9 +610,9 @@ pub type Executive = frame_executive::Executive<
 /// What decoding `call` allocates, as codec counts it: a call's share of the
 /// length the executive charges its extrinsic (`DecodedLength`), for the fee
 /// queries that are given a call rather than an extrinsic. The extrinsic's
-/// preamble (address, signature, extensions) also counts in a real charge; a
-/// call-only quote cannot see it, and for Quip's preamble it adds nothing a
-/// fee needs (the encoded length covers it).
+/// preamble (address, signature, extensions) counts 0 B for Quip (measured,
+/// claude_reviewer, E3): a signed expanding extrinsic is charged exactly its
+/// call's count, so a call-only quote loses nothing.
 pub fn call_decoded_len(call: &RuntimeCall) -> usize {
     use codec::{Decode, Encode};
     let encoded = call.encode();
@@ -1318,8 +1318,10 @@ mod tests {
                     details.inclusion_fee.expect("signed").len_fee,
                     TransactionPayment::length_to_fee(charged)
                 );
-                // A call quote counts the call's decode the same way.
+                // The preamble counts nothing: the charge is the call's count.
                 let decoded = call_decoded_len(&call) as u32;
+                assert_eq!(charged, decoded.max(encoded));
+                // A call quote counts the call's decode the same way.
                 assert!(decoded >= 2_000 * core::mem::size_of::<RuntimeCall>() as u32);
                 assert_eq!(
                     <Runtime as TransactionPaymentCallApi<Block, Balance, RuntimeCall>>::query_call_info(

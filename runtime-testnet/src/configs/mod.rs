@@ -89,10 +89,13 @@ parameter_types! {
     /// Block length per dispatch class (QUI-2548, owner decision of
     /// 2026-11-25, `dec_20261125_205850_2d4af7ff`): Normal 3.5 MiB,
     /// Operational 3.75 MiB, Mandatory 5 MiB. `CheckWeight` admits an
-    /// extrinsic only while the block's total encoded length stays within its
-    /// class's limit, so no signed extrinsic -- Normal, or an Operational one
-    /// such as `set_code` or a council `propose` that is included even when
-    /// its dispatch fails -- carries a payload in the 8 MiB allocator order
+    /// extrinsic only while the block's total charged length stays within its
+    /// class's limit. Since QUI-2790 E3 an extrinsic is charged its encoded
+    /// length or what its decode counts, whichever is larger, so the limit
+    /// bounds a block's decoded calls as well as its bytes, and no signed
+    /// extrinsic -- Normal, or an Operational one such as `set_code` or a
+    /// council `propose` that is included even when its dispatch fails --
+    /// carries a payload in the 8 MiB allocator order
     /// (over 4 MiB), which an importer could not hold next to the VM budget
     /// (see [`VM_BLOCK_RESIDENCY`]). Operational keeps 0.25 MiB above Normal in
     /// reserve; Mandatory (inherents only) keeps the previous 5 MiB. A runtime
@@ -480,6 +483,13 @@ parameter_types! {
     ///   (Advantage2-sized order, no program) and a `reveal_solution` about
     ///   0.090, whatever the length;
     /// - an `eth_transact` at the payload cap adds about 0.125 QUIP to its gas.
+    ///
+    /// Since QUI-2790 E3 the length fee is charged on an extrinsic's charged
+    /// length, its encoded length or what its decode counts, whichever is
+    /// larger: calls that expand on decode pay for their decoded size. A
+    /// `utility::batch` of 7,688 transfers (the largest the builder includes)
+    /// counts 1,722,112 B against 278,474 B encoded, so its length fee rises
+    /// about 6.2 times; a plain transfer is unchanged.
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 
