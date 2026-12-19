@@ -5151,10 +5151,13 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // The costliest class from the limit downwards (mythos, D3d): at 16 MiB
+    // its limit-order extrinsic trapped alone, so its blocks started at /2;
+    // at the runtime's limit it imports, and these are its worst blocks.
     let one_byte_keys_orders: Vec<RuntimeCall> = {
         let name = "kill_storage in as_multi (max_weight 0), 1-byte keys";
         let n = limits[idx(name)];
-        (1..=3).map(|j| (shapes[idx(name)].1)(n >> j)).collect()
+        (0..=2).map(|j| (shapes[idx(name)].1)(n >> j)).collect()
     };
 
     // 2. Multi-order blocks with the remark family's worst: BABE reports in
@@ -5224,12 +5227,20 @@ fn m_decode_expansion_family() {
                 babe(limits[0] / 4),
             ],
         ),
-        // The costliest class in the orders that fit Normal's length beside
-        // fillers (mythos, D1m): at the limit it traps alone, and after D3
-        // these blocks are what D4 faces.
+        // The costliest class in three orders from the limit (mythos, D1m and
+        // D3d), alone and with the remark family's worst: claude_reviewer
+        // F22's block, forecast at about 73 MiB net at a 4 MiB limit.
         (
-            "as_multi kill_storage with 1-byte keys at /2, /4 and /8",
+            "as_multi kill_storage with 1-byte keys at the limit, /2 and /4",
             one_byte_keys_orders.clone(),
+        ),
+        (
+            "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark",
+            one_byte_keys_orders
+                .iter()
+                .cloned()
+                .chain([big.clone()])
+                .collect(),
         ),
     ] {
         let (_, net, _) = measure(label, head, &mut failures);
@@ -5268,6 +5279,63 @@ fn m_decode_expansion_family() {
         }
     }
 
+    // 2c. Copies of one shape do not add up (claude_reviewer F30, R16b): the
+    //     importer decodes one extrinsic at a time (`LazyBlock`), drops it
+    //     after its apply, and the allocator reuses freed blocks of the same
+    //     order, so a block of as many at-limit copies as the length allows
+    //     holds about what one copy does. A block's heap is its worst
+    //     extrinsic plus the distinct orders beside it, which is what these
+    //     compositions measure; an SDK change to eager decoding would break
+    //     that silently, so this control keeps it visible. Not a budget check:
+    //     a copy within 2 MiB of one is "about the same" (claude measured
+    //     -1.6 to +0.9 MiB at 4 MiB), where eager decoding would add the
+    //     limit per copy.
+    {
+        let batch_in_as_multi = |n: u32| as_multi_wrapping(remark_batch(BatchKind::Batch, n));
+        let keys = &shapes[idx("kill_storage in as_multi (max_weight 0), 1-byte keys")].1;
+        let keys_n = limits[idx("kill_storage in as_multi (max_weight 0), 1-byte keys")];
+        for (name, copy) in [
+            (
+                "as_multi(max_weight 0) of an at-limit batch of empty remarks",
+                batch_in_as_multi(chain.largest_pool_decodable(&batch_in_as_multi)),
+            ),
+            (
+                "as_multi kill_storage with 1-byte keys at the limit",
+                keys(keys_n),
+            ),
+        ] {
+            let (block, _) = chain.author_fast(vec![copy.clone(); 256]);
+            let copies = block.extrinsics.len() - 1;
+            assert!(
+                copies >= 2,
+                "(m) copies control, {name}: the length admits more than one copy ({copies})"
+            );
+            let (_, one, _) = measure(
+                &format!("copies control: {name}, one copy"),
+                vec![copy.clone()],
+                &mut failures,
+            );
+            let (_, many, _) = measure(
+                &format!("copies control: {name}, as many copies as fit ({copies})"),
+                vec![copy; copies],
+                &mut failures,
+            );
+            println!(
+                "(m) copies control, {name}: one copy net {:.3} MiB, {copies} copies net {:.3} MiB",
+                mib(one),
+                mib(many)
+            );
+            assert!(
+                u64::from(many) <= u64::from(one) + 2 * MIB,
+                "(m) copies control, {name}: {copies} copies hold {:.3} MiB net against {:.3} \
+                 for one; copies accumulate, so a block's heap is no longer its worst \
+                 extrinsic plus distinct orders",
+                mib(many),
+                mib(one)
+            );
+        }
+    }
+
     // 3. BABE reports in three orders with census k's VM runs at the shipped
     //    cap: the high-water must leave a quarter of the 128 MiB heap free.
     //    No 2 MiB remark: with the VM runs it would not fit Normal's length.
@@ -5295,7 +5363,7 @@ fn m_decode_expansion_family() {
             ],
         ),
         (
-            "census k's VM runs + as_multi kill_storage with 1-byte keys at /2, /4 and /8",
+            "census k's VM runs + as_multi kill_storage with 1-byte keys at the limit, /2 and /4",
             one_byte_keys_orders.clone(),
         ),
     ] {
@@ -5326,14 +5394,18 @@ fn m_decode_expansion_family() {
     // not change the keys; D4 removes this pin together with should_panic.
     //
     // At the runtime's 4 MiB limit (D3) every block imports and every VM
-    // block keeps the free floor; of the 38 entries pinned at 16 MiB, two
-    // remain, both non-VM blocks with the remark family's 2 MiB remark, over
-    // the 64 MiB residency line (64.86 and 70.86 MiB net).
+    // block keeps the free floor. Three non-VM blocks, each with the remark
+    // family's 2 MiB remark, are over the 64 MiB residency line: two of the
+    // 38 entries pinned at 16 MiB (64.86 and 70.86 MiB net) and, since D3d
+    // builds the 1-byte-keys blocks from the limit downwards, claude_reviewer
+    // F22's block (72.73 MiB net, as forecast).
     let over = |label: &str| (OVER_RESIDENCY, label.to_string());
     let r9 = "claude_reviewer R9's block: BABE reports, split, in three orders + 2 MiB remark";
+    let f22 = "as_multi kill_storage with 1-byte keys at the limit, /2 and /4 + 2 MiB remark";
     let mut expected: Vec<(&str, String)> = vec![
         over("BABE reports in three orders + 2 MiB remark"),
         over(r9),
+        over(f22),
     ];
     let mut got: Vec<(&str, String)> = failures
         .iter()
@@ -5343,7 +5415,7 @@ fn m_decode_expansion_family() {
     got.sort();
     assert_eq!(
         (got.len(), &got),
-        (2, &expected),
+        (3, &expected),
         "(m) the census's failure set moved: (count, (kind, label)) got vs expected"
     );
     assert!(
