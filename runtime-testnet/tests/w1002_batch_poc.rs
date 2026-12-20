@@ -68,6 +68,9 @@ type Executor = WasmExecutor<SubstrateHostFunctions>;
 /// (GregoAI's figure).
 const CALLS: usize = 74_896;
 
+/// One decoded input is about 16 MiB, well above the observed early refusals.
+const MAX_HEAP_PEAK: u32 = 16 * 1024 * 1024;
+
 fn mib(bytes: u32) -> f64 {
     f64::from(bytes) / f64::from(1u32 << 20)
 }
@@ -202,10 +205,14 @@ impl Env {
             method,
             data,
         );
-        (
-            result.map_err(|e| e.to_string()),
-            stats.map(|s| s.address_space_used).unwrap_or_default(),
-        )
+        let peak = stats
+            .expect("missing Wasm allocation statistics")
+            .address_space_used;
+        assert!(
+            peak <= MAX_HEAP_PEAK,
+            "{method}: heap peak {peak} bytes exceeds {MAX_HEAP_PEAK} bytes"
+        );
+        (result.map_err(|e| e.to_string()), peak)
     }
 
     fn sign(&self, call: RuntimeCall, nonce: Nonce) -> UncheckedExtrinsic {
@@ -223,14 +230,17 @@ impl Env {
     }
 
     /// The pool's `validate_transaction` on the genesis state.
-    fn pool(&self, xt: &UncheckedExtrinsic) -> Result<TransactionValidity, String> {
+    fn pool(&self, xt: &UncheckedExtrinsic) -> (Result<TransactionValidity, String>, u32) {
         let data = (TransactionSource::External, xt, self.genesis_hash).encode();
-        self.try_call(
+        let (result, peak) = self.measured(
+            &self.executor,
             &mut self.state(),
             "TaggedTransactionQueue_validate_transaction",
             &data,
-        )
-        .map(|out| TransactionValidity::decode(&mut &out[..]).expect("validity"))
+        );
+        let validity =
+            result.map(|out| TransactionValidity::decode(&mut &out[..]).expect("validity"));
+        (validity, peak)
     }
 
     fn timestamp() -> UncheckedExtrinsic {
@@ -363,9 +373,13 @@ fn assert_refused_everywhere(env: &Env, xts: &[UncheckedExtrinsic], label: &str)
         );
         assert!(native.is_err(), "{label} tx {i}: the node decodes it");
 
-        let pool = env.pool(xt);
+        let (pool, peak) = env.pool(xt);
         let trap = pool.expect_err(&format!("{label} tx {i}: the pool doesn't trap"));
-        println!("{label} tx {i}: pool: {}", first_line(&trap));
+        println!(
+            "{label} tx {i}: pool: {:.2} MiB, {}",
+            mib(peak),
+            first_line(&trap)
+        );
         assert_decode_refusal(&trap, &format!("{label} tx {i}: the pool"));
     }
 
@@ -492,10 +506,12 @@ fn nested_batches_under_the_limit_pass_one_per_block() {
         .map(|(call, signer)| env.sign_by(signer, call, 0))
         .collect();
     for (i, xt) in small.iter().enumerate() {
-        let validity = env.pool(xt).expect("the pool doesn't trap");
+        let (pool, peak) = env.pool(xt);
+        let validity = pool.expect("the pool doesn't trap");
         println!(
-            "control tx {i}: {} B encoded; pool: {:?}",
+            "control tx {i}: {} B encoded; pool: {:.2} MiB, {:?}",
             xt.encoded_size(),
+            mib(peak),
             validity.as_ref().map(|_| "valid")
         );
         assert!(
@@ -523,16 +539,18 @@ fn nested_batches_under_the_limit_pass_one_per_block() {
         }
     }
     assert_eq!(block.extrinsics.len(), 2, "the timestamp and one control");
-    let (imported, heap) = env.import_with(&env.executor, &block);
-    println!(
-        "control block: {} B, fees {:.4} QUIP, peer import {:.2} MiB, ok: {}",
-        block.encoded_size(),
-        fees as f64 / UNIT as f64,
-        mib(heap),
-        imported.is_ok()
-    );
-    assert!(
-        imported.is_ok(),
-        "the control block must import: {imported:?}"
-    );
+    for (heap_name, executor) in [("default", &env.executor), ("doubled", &env.doubled)] {
+        let (imported, heap) = env.import_with(executor, &block);
+        println!(
+            "control block: {} B, fees {:.4} QUIP, peer import on the {heap_name} heap: {:.2} MiB, ok: {}",
+            block.encoded_size(),
+            fees as f64 / UNIT as f64,
+            mib(heap),
+            imported.is_ok()
+        );
+        assert!(
+            imported.is_ok(),
+            "the control block must import on the {heap_name} heap: {imported:?}"
+        );
+    }
 }
