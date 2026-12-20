@@ -1,5 +1,5 @@
 //! THIS FILE WAS AUTO-GENERATED USING THE SUBSTRATE BENCHMARK CLI VERSION 54.0.0
-//! DATE: 2026-12-17 (Y/M/D)
+//! DATE: 2026-12-20 (Y/M/D)
 //! HOSTNAME: `runner-qkwqxw0vd-project-80034548-concurrent-0`, CPU: `AMD Ryzen 7 3700X 8-Core Processor`
 //!
 //! SHORT-NAME: `extrinsic`, LONG-NAME: `ExtrinsicBase`, RUNTIME: `Development`
@@ -29,17 +29,17 @@ parameter_types! {
     /// Calculated by multiplying the *Average* with `1.0` and adding `0`.
     ///
     /// Stats nanoseconds:
-    ///   Min, Max: 315_308, 316_858
-    ///   Average:  315_846
-    ///   Median:   315_838
-    ///   Std-Dev:  210.3
+    ///   Min, Max: 320_230, 321_988
+    ///   Average:  320_821
+    ///   Median:   320_760
+    ///   Std-Dev:  353.14
     ///
     /// Percentiles nanoseconds:
-    ///   99th: 316_327
-    ///   95th: 316_132
-    ///   75th: 315_938
+    ///   99th: 321_949
+    ///   95th: 321_610
+    ///   75th: 320_969
     pub const ExtrinsicBaseWeight: Weight =
-        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(315_846), 0);
+        Weight::from_parts(WEIGHT_REF_TIME_PER_NANOS.saturating_mul(320_821), 0);
 }
 
 #[cfg(test)]
