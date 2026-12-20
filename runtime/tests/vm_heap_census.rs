@@ -2547,8 +2547,12 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
             applied.iter().enumerate().all(|(i, r)| match r {
                 Ok(Ok(())) => true,
                 // A leading signed `set_code`, and the Operational fillers,
-                // fail at dispatch (`BadOrigin`), which is the point.
-                Ok(Err(_)) => (head_fails_at_dispatch && i == 0) || included[i] == op_filler,
+                // fail at dispatch with `BadOrigin`, which is the point; any
+                // other dispatch error is not.
+                Ok(Err(sp_runtime::DispatchError::BadOrigin)) => {
+                    (head_fails_at_dispatch && i == 0) || included[i] == op_filler
+                }
+                Ok(Err(_)) => false,
                 Err(_) => false,
             }),
             "{label}: every included extrinsic applies"
@@ -4987,9 +4991,10 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// 2,099,621 B remark (or a signed `set_code` of that body) with weightless
 /// Operational fillers to the Operational length (claude_reviewer C-D4a;
 /// 49.970 MiB with Normal fillers), which census d holds within
-/// `VM_BLOCK_RESIDENCY` less 1 MiB. This test's worst block without VM runs is
-/// 45.90 MiB; its worst non-VM part of an XQVM block is the same C-D4a shape,
-/// 50.972 MiB, beside VM runs at 65.935 MiB. Heap measurement only, no timing.
+/// `VM_BLOCK_RESIDENCY` less 1 MiB. This test's worst non-VM family block
+/// (sections 1-2) is 45.90 MiB; its worst non-VM part of an XQVM block is the
+/// same C-D4a shape, 50.972 MiB, beside VM runs at 65.939 MiB. Heap
+/// measurement only, no timing.
 #[test]
 #[ignore = "QUI-2790 decode-expansion census: slow, run manually"]
 fn m_decode_expansion_family() {
@@ -6376,8 +6381,9 @@ fn m_decode_expansion_family() {
 
     println!("(m) failures: {failures:#?}");
     println!(
-        "(m) Foundation upgrade-proposal blocks over the 64 MiB line (the F42 exception): \
-         {upgrade_over_line:#?}"
+        "(m) Foundation upgrade-proposal blocks over the {:.1} MiB line (VM_BLOCK_RESIDENCY; \
+         the F42 exception): {upgrade_over_line:#?}",
+        residency as f64 / MIB as f64
     );
 
     // The owner's rule (D3/D4, mythos F58): zero import traps; non-VM blocks
@@ -6403,9 +6409,11 @@ fn m_decode_expansion_family() {
     expected_over.sort();
     got_over.sort();
     assert_eq!(
-        got_over, expected_over,
-        "(m) the set of Foundation upgrade-proposal blocks over the 64 MiB line moved: got vs \
-         expected"
+        got_over,
+        expected_over,
+        "(m) the set of Foundation upgrade-proposal blocks over the {:.1} MiB line \
+         (VM_BLOCK_RESIDENCY) moved: got vs expected",
+        residency as f64 / MIB as f64
     );
 }
 
