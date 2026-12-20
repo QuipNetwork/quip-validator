@@ -76,10 +76,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `201 + r * (11 ±0)`
 		//  Estimated: `1742 + r * (2603 ±0)`
-		// Minimum execution time: 47_290_000 picoseconds.
-		Weight::from_parts(15_928_556, 1742)
-			// Standard Error: 2_862
-			.saturating_add(Weight::from_parts(32_525_939, 0).saturating_mul(r.into()))
+		// Minimum execution time: 46_959_000 picoseconds.
+		Weight::from_parts(15_673_796, 1742)
+			// Standard Error: 2_728
+			.saturating_add(Weight::from_parts(32_623_354, 0).saturating_mul(r.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(r.into())))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
@@ -92,8 +92,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `141`
 		//  Estimated: `3593`
-		// Minimum execution time: 53_641_000 picoseconds.
-		Weight::from_parts(55_014_000, 3593)
+		// Minimum execution time: 54_112_000 picoseconds.
+		Weight::from_parts(55_434_000, 3593)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -118,10 +118,10 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `201 + r * (11 ±0)`
 		//  Estimated: `1742 + r * (2603 ±0)`
-		// Minimum execution time: 47_290_000 picoseconds.
-		Weight::from_parts(15_928_556, 1742)
-			// Standard Error: 2_862
-			.saturating_add(Weight::from_parts(32_525_939, 0).saturating_mul(r.into()))
+		// Minimum execution time: 46_959_000 picoseconds.
+		Weight::from_parts(15_673_796, 1742)
+			// Standard Error: 2_728
+			.saturating_add(Weight::from_parts(32_623_354, 0).saturating_mul(r.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().reads((2_u64).saturating_mul(r.into())))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
@@ -134,8 +134,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `141`
 		//  Estimated: `3593`
-		// Minimum execution time: 53_641_000 picoseconds.
-		Weight::from_parts(55_014_000, 3593)
+		// Minimum execution time: 54_112_000 picoseconds.
+		Weight::from_parts(55_434_000, 3593)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}

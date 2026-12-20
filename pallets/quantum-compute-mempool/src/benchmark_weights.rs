@@ -88,8 +88,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `42`
 		//  Estimated: `3574`
-		// Minimum execution time: 32_441_000 picoseconds.
-		Weight::from_parts(33_814_000, 3574)
+		// Minimum execution time: 32_201_000 picoseconds.
+		Weight::from_parts(33_253_000, 3574)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -99,8 +99,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `143`
 		//  Estimated: `3574`
-		// Minimum execution time: 31_450_000 picoseconds.
-		Weight::from_parts(32_552_000, 3574)
+		// Minimum execution time: 31_210_000 picoseconds.
+		Weight::from_parts(32_261_000, 3574)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -110,8 +110,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `109`
 		//  Estimated: `3762`
-		// Minimum execution time: 18_315_000 picoseconds.
-		Weight::from_parts(19_146_000, 3762)
+		// Minimum execution time: 17_954_000 picoseconds.
+		Weight::from_parts(18_746_000, 3762)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -139,12 +139,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `180`
 		//  Estimated: `3770`
-		// Minimum execution time: 656_760_000 picoseconds.
-		Weight::from_parts(660_838_000, 3770)
-			// Standard Error: 4_906
-			.saturating_add(Weight::from_parts(332_285, 0).saturating_mul(n.into()))
-			// Standard Error: 490
-			.saturating_add(Weight::from_parts(105_344, 0).saturating_mul(e.into()))
+		// Minimum execution time: 648_129_000 picoseconds.
+		Weight::from_parts(653_078_000, 3770)
+			// Standard Error: 5_102
+			.saturating_add(Weight::from_parts(335_168, 0).saturating_mul(n.into()))
+			// Standard Error: 510
+			.saturating_add(Weight::from_parts(108_421, 0).saturating_mul(e.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(8_u64))
 	}
@@ -156,16 +156,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:1)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
 	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
@@ -173,18 +175,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `3794 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `144618 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_862_837_000 picoseconds.
-		Weight::from_parts(2_873_257_000, 644411)
-			// Standard Error: 16_925
-			.saturating_add(Weight::from_parts(402_905, 0).saturating_mul(n.into()))
-			// Standard Error: 1_692
-			.saturating_add(Weight::from_parts(80_439, 0).saturating_mul(e.into()))
-			// Standard Error: 4_260_775
-			.saturating_add(Weight::from_parts(95_884_321, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_519_802_000 picoseconds.
+		Weight::from_parts(3_540_872_000, 644411)
+			// Standard Error: 17_761
+			.saturating_add(Weight::from_parts(458_394, 0).saturating_mul(n.into()))
+			// Standard Error: 1_775
+			.saturating_add(Weight::from_parts(76_275, 0).saturating_mul(e.into()))
+			// Standard Error: 4_471_257
+			.saturating_add(Weight::from_parts(110_278_024, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(8_u64))
+			.saturating_add(T::DbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobSpecs` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
@@ -212,12 +214,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `180`
 		//  Estimated: `3770`
-		// Minimum execution time: 670_255_000 picoseconds.
-		Weight::from_parts(673_953_000, 3770)
-			// Standard Error: 4_945
-			.saturating_add(Weight::from_parts(333_168, 0).saturating_mul(n.into()))
-			// Standard Error: 494
-			.saturating_add(Weight::from_parts(105_367, 0).saturating_mul(e.into()))
+		// Minimum execution time: 660_271_000 picoseconds.
+		Weight::from_parts(667_324_000, 3770)
+			// Standard Error: 5_085
+			.saturating_add(Weight::from_parts(343_753, 0).saturating_mul(n.into()))
+			// Standard Error: 508
+			.saturating_add(Weight::from_parts(108_220, 0).saturating_mul(e.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().writes(9_u64))
 	}
@@ -229,16 +231,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:1)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
 	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
@@ -246,18 +250,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_with_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `3847 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `144671 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_867_105_000 picoseconds.
-		Weight::from_parts(2_881_132_000, 644411)
-			// Standard Error: 16_863
-			.saturating_add(Weight::from_parts(390_036, 0).saturating_mul(n.into()))
-			// Standard Error: 1_686
-			.saturating_add(Weight::from_parts(80_149, 0).saturating_mul(e.into()))
-			// Standard Error: 4_245_260
-			.saturating_add(Weight::from_parts(97_078_127, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_526_909_000 picoseconds.
+		Weight::from_parts(3_540_785_000, 644411)
+			// Standard Error: 17_750
+			.saturating_add(Weight::from_parts(449_865, 0).saturating_mul(n.into()))
+			// Standard Error: 1_774
+			.saturating_add(Weight::from_parts(75_344, 0).saturating_mul(e.into()))
+			// Standard Error: 4_468_448
+			.saturating_add(Weight::from_parts(113_315_484, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(9_u64))
+			.saturating_add(T::DbWeight::get().writes(10_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -267,6 +271,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
@@ -284,18 +290,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `7867 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149231 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_197_559_000 picoseconds.
-		Weight::from_parts(3_203_139_000, 644411)
-			// Standard Error: 17_235
-			.saturating_add(Weight::from_parts(397_683, 0).saturating_mul(n.into()))
-			// Standard Error: 1_723
-			.saturating_add(Weight::from_parts(81_860, 0).saturating_mul(e.into()))
-			// Standard Error: 4_338_816
-			.saturating_add(Weight::from_parts(95_297_802, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(42_u64))
-			.saturating_add(T::DbWeight::get().writes(12_u64))
+		// Minimum execution time: 3_918_016_000 picoseconds.
+		Weight::from_parts(3_933_075_000, 644411)
+			// Standard Error: 18_084
+			.saturating_add(Weight::from_parts(469_938, 0).saturating_mul(n.into()))
+			// Standard Error: 1_808
+			.saturating_add(Weight::from_parts(78_258, 0).saturating_mul(e.into()))
+			// Standard Error: 4_552_481
+			.saturating_add(Weight::from_parts(106_936_214, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(43_u64))
+			.saturating_add(T::DbWeight::get().writes(13_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -305,33 +311,35 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:2)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_replacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
+		//  Measured:  `45030 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_846_546_000 picoseconds.
-		Weight::from_parts(2_850_864_000, 644411)
-			// Standard Error: 17_077
-			.saturating_add(Weight::from_parts(407_514, 0).saturating_mul(n.into()))
-			// Standard Error: 1_707
-			.saturating_add(Weight::from_parts(78_994, 0).saturating_mul(e.into()))
-			// Standard Error: 4_299_062
-			.saturating_add(Weight::from_parts(98_582_731, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_500_723_000 picoseconds.
+		Weight::from_parts(3_511_714_000, 644411)
+			// Standard Error: 17_776
+			.saturating_add(Weight::from_parts(463_737, 0).saturating_mul(n.into()))
+			// Standard Error: 1_777
+			.saturating_add(Weight::from_parts(75_784, 0).saturating_mul(e.into()))
+			// Standard Error: 4_474_871
+			.saturating_add(Weight::from_parts(111_303_648, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(8_u64))
+			.saturating_add(T::DbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -341,33 +349,35 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:2)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_clear_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
+		//  Measured:  `44977 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_862_984_000 picoseconds.
-		Weight::from_parts(2_867_823_000, 644411)
-			// Standard Error: 16_985
-			.saturating_add(Weight::from_parts(417_768, 0).saturating_mul(n.into()))
-			// Standard Error: 1_698
-			.saturating_add(Weight::from_parts(79_480, 0).saturating_mul(e.into()))
-			// Standard Error: 4_275_880
-			.saturating_add(Weight::from_parts(95_200_179, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_495_089_000 picoseconds.
+		Weight::from_parts(3_505_900_000, 644411)
+			// Standard Error: 17_761
+			.saturating_add(Weight::from_parts(461_787, 0).saturating_mul(n.into()))
+			// Standard Error: 1_775
+			.saturating_add(Weight::from_parts(75_597, 0).saturating_mul(e.into()))
+			// Standard Error: 4_471_284
+			.saturating_add(Weight::from_parts(111_801_668, 0).saturating_mul(s.into()))
 			.saturating_add(T::DbWeight::get().reads(9_u64))
-			.saturating_add(T::DbWeight::get().writes(8_u64))
+			.saturating_add(T::DbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -385,18 +395,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn claim_reward() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `652144`
+		//  Measured:  `652187`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_346_469_000 picoseconds.
-		Weight::from_parts(2_365_936_000, 644411)
+		// Minimum execution time: 2_332_680_000 picoseconds.
+		Weight::from_parts(2_357_086_000, 644411)
 			.saturating_add(T::DbWeight::get().reads(70_u64))
-			.saturating_add(T::DbWeight::get().writes(72_u64))
+			.saturating_add(T::DbWeight::get().writes(71_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -414,18 +422,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn claim_reward_dust() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `652144`
+		//  Measured:  `652187`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_349_835_000 picoseconds.
-		Weight::from_parts(2_365_716_000, 644411)
+		// Minimum execution time: 2_325_496_000 picoseconds.
+		Weight::from_parts(2_339_202_000, 644411)
 			.saturating_add(T::DbWeight::get().reads(70_u64))
-			.saturating_add(T::DbWeight::get().writes(72_u64))
+			.saturating_add(T::DbWeight::get().writes(71_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -437,27 +443,25 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn reclaim_order() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `640743`
 		//  Estimated: `644411`
-		// Minimum execution time: 723_206_000 picoseconds.
-		Weight::from_parts(733_405_000, 644411)
+		// Minimum execution time: 737_664_000 picoseconds.
+		Weight::from_parts(743_275_000, 644411)
 			.saturating_add(T::DbWeight::get().reads(4_u64))
-			.saturating_add(T::DbWeight::get().writes(7_u64))
+			.saturating_add(T::DbWeight::get().writes(6_u64))
 	}
 	/// Storage: `QuantumComputeMempool::OrderResults` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderResults` (`max_values`: None, `max_size`: Some(2084), added: 4559, mode: `MaxEncodedLen`)
 	fn purge_result() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `325`
+		//  Measured:  `368`
 		//  Estimated: `5549`
-		// Minimum execution time: 19_537_000 picoseconds.
-		Weight::from_parts(20_328_000, 5549)
+		// Minimum execution time: 18_605_000 picoseconds.
+		Weight::from_parts(19_397_000, 5549)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -473,31 +477,35 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:8 w:0)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:0)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupCounter` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupCounter` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:256 w:256)
 	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:0)
-	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderResults` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderResults` (`max_values`: None, `max_size`: Some(2084), added: 4559, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupQueue` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupQueue` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `k` is `[0, 8]`.
 	fn finalise_expired_orders(k: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `1171 + k * (648627 ±0)`
+		//  Measured:  `1277 + k * (648627 ±0)`
 		//  Estimated: `3493 + k * (3285792 ±0)`
-		// Minimum execution time: 15_539_000 picoseconds.
-		Weight::from_parts(15_810_000, 3493)
-			// Standard Error: 431_318
-			.saturating_add(Weight::from_parts(926_133_308, 0).saturating_mul(k.into()))
+		// Minimum execution time: 14_869_000 picoseconds.
+		Weight::from_parts(15_389_000, 3493)
+			// Standard Error: 371_474
+			.saturating_add(Weight::from_parts(973_540_396, 0).saturating_mul(k.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().reads((68_u64).saturating_mul(k.into())))
-			.saturating_add(T::DbWeight::get().writes(2_u64))
-			.saturating_add(T::DbWeight::get().writes((69_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+			.saturating_add(T::DbWeight::get().writes((39_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:1)
@@ -510,8 +518,6 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::OrderDeposit` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:8 w:8)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
-	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:256 w:256)
 	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:256 w:256)
@@ -520,6 +526,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderFrontRunner` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderFrontRunner` (`max_values`: None, `max_size`: Some(72), added: 2547, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
@@ -531,17 +539,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `k` is `[0, 8]`.
 	fn prune_closed_orders(k: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `353 + k * (649477 ±0)`
-		//  Estimated: `5996 + k * (3285792 ±0)`
-		// Minimum execution time: 16_381_000 picoseconds.
-		Weight::from_parts(16_682_000, 5996)
-			// Standard Error: 399_998
-			.saturating_add(Weight::from_parts(680_002_750, 0).saturating_mul(k.into()))
+		//  Measured:  `360 + k * (646695 ±0)`
+		//  Estimated: `5996 + k * (643421 ±0)`
+		// Minimum execution time: 15_740_000 picoseconds.
+		Weight::from_parts(16_041_000, 5996)
+			// Standard Error: 1_201_232
+			.saturating_add(Weight::from_parts(573_231_284, 0).saturating_mul(k.into()))
 			.saturating_add(T::DbWeight::get().reads(3_u64))
-			.saturating_add(T::DbWeight::get().reads((101_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().reads((69_u64).saturating_mul(k.into())))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
-			.saturating_add(T::DbWeight::get().writes((106_u64).saturating_mul(k.into())))
-			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
+			.saturating_add(T::DbWeight::get().writes((75_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
 	/// Storage: `System::Account` (r:16 w:16)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
@@ -560,8 +568,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		//  Estimated: `1489 + k * (5206 ±0)`
 		// Minimum execution time: 200_000 picoseconds.
 		Weight::from_parts(220_000, 1489)
-			// Standard Error: 452_110
-			.saturating_add(Weight::from_parts(363_929_938, 0).saturating_mul(k.into()))
+			// Standard Error: 430_218
+			.saturating_add(Weight::from_parts(375_567_410, 0).saturating_mul(k.into()))
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().reads((3_u64).saturating_mul(k.into())))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
@@ -597,20 +605,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `524 + k * (641616 ±0)`
 		//  Estimated: `3493 + k * (643421 ±0)`
-		// Minimum execution time: 14_126_000 picoseconds.
-		Weight::from_parts(14_407_000, 3493)
-			// Standard Error: 1_197_554
-			.saturating_add(Weight::from_parts(1_079_838_998, 0).saturating_mul(k.into()))
-			.saturating_add(T::DbWeight::get().reads(5_u64))
+		// Minimum execution time: 12_734_000 picoseconds.
+		Weight::from_parts(13_064_000, 3493)
+			// Standard Error: 1_229_869
+			.saturating_add(Weight::from_parts(1_115_950_834, 0).saturating_mul(k.into()))
+			.saturating_add(T::DbWeight::get().reads(4_u64))
 			.saturating_add(T::DbWeight::get().reads((6_u64).saturating_mul(k.into())))
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 			.saturating_add(T::DbWeight::get().writes((8_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
-	/// Storage: `QuantumComputeMempool::OldestExpiryBucket` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OldestExpiryBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextExpiryBucket` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::NextExpiryBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:10 w:8)
@@ -625,6 +629,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderFrontRunner` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderFrontRunner` (`max_values`: None, `max_size`: Some(72), added: 2547, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
@@ -638,14 +644,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `250 + k * (641151 ±0)`
 		//  Estimated: `5996 + k * (643421 ±0)`
-		// Minimum execution time: 7_343_000 picoseconds.
-		Weight::from_parts(7_724_000, 5996)
-			// Standard Error: 741_632
-			.saturating_add(Weight::from_parts(464_943_220, 0).saturating_mul(k.into()))
-			.saturating_add(T::DbWeight::get().reads(4_u64))
+		// Minimum execution time: 3_878_000 picoseconds.
+		Weight::from_parts(4_147_000, 5996)
+			// Standard Error: 798_846
+			.saturating_add(Weight::from_parts(475_305_455, 0).saturating_mul(k.into()))
+			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().reads((5_u64).saturating_mul(k.into())))
-			.saturating_add(T::DbWeight::get().writes(3_u64))
-			.saturating_add(T::DbWeight::get().writes((10_u64).saturating_mul(k.into())))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(T::DbWeight::get().writes((11_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
@@ -658,33 +664,38 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:33 w:20)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:21)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:33 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:2)
+	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:21)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn reveal_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `7129 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149364 + e * (12 ±0) + n * (7 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_056_290_000 picoseconds.
-		Weight::from_parts(3_069_546_000, 644411)
-			// Standard Error: 17_228
-			.saturating_add(Weight::from_parts(427_210, 0).saturating_mul(n.into()))
-			// Standard Error: 1_722
-			.saturating_add(Weight::from_parts(77_976, 0).saturating_mul(e.into()))
-			// Standard Error: 4_336_919
-			.saturating_add(Weight::from_parts(103_945_403, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(42_u64))
-			.saturating_add(T::DbWeight::get().writes(10_u64))
+		// Minimum execution time: 3_804_836_000 picoseconds.
+		Weight::from_parts(3_830_846_000, 644411)
+			// Standard Error: 18_520
+			.saturating_add(Weight::from_parts(488_864, 0).saturating_mul(n.into()))
+			// Standard Error: 1_851
+			.saturating_add(Weight::from_parts(75_688, 0).saturating_mul(e.into()))
+			// Standard Error: 4_662_301
+			.saturating_add(Weight::from_parts(126_036_035, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(43_u64))
+			.saturating_add(T::DbWeight::get().writes(4_u64))
+			.saturating_add(T::DbWeight::get().writes((3_u64).saturating_mul(s.into())))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)
@@ -696,6 +707,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
@@ -713,18 +726,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `s` is `[1, 20]`.
 	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `8002 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149366 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_182_940_000 picoseconds.
-		Weight::from_parts(3_211_734_000, 644411)
-			// Standard Error: 17_554
-			.saturating_add(Weight::from_parts(443_106, 0).saturating_mul(n.into()))
-			// Standard Error: 1_755
-			.saturating_add(Weight::from_parts(78_987, 0).saturating_mul(e.into()))
-			// Standard Error: 4_419_192
-			.saturating_add(Weight::from_parts(103_309_382, 0).saturating_mul(s.into()))
-			.saturating_add(T::DbWeight::get().reads(43_u64))
-			.saturating_add(T::DbWeight::get().writes(13_u64))
+		// Minimum execution time: 3_946_635_000 picoseconds.
+		Weight::from_parts(3_957_987_000, 644411)
+			// Standard Error: 18_318
+			.saturating_add(Weight::from_parts(484_920, 0).saturating_mul(n.into()))
+			// Standard Error: 1_831
+			.saturating_add(Weight::from_parts(75_336, 0).saturating_mul(e.into()))
+			// Standard Error: 4_611_523
+			.saturating_add(Weight::from_parts(118_130_557, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(44_u64))
+			.saturating_add(T::DbWeight::get().writes(14_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -736,8 +749,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `640471`
 		//  Estimated: `644411`
-		// Minimum execution time: 378_024_000 picoseconds.
-		Weight::from_parts(382_994_000, 644411)
+		// Minimum execution time: 394_481_000 picoseconds.
+		Weight::from_parts(400_631_000, 644411)
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
@@ -752,20 +765,28 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `599 + n * (85 ±0)`
 		//  Estimated: `3493 + n * (2583 ±0)`
-		// Minimum execution time: 14_256_000 picoseconds.
-		Weight::from_parts(14_437_000, 3493)
-			// Standard Error: 1_720
-			.saturating_add(Weight::from_parts(1_319_722, 0).saturating_mul(n.into()))
+		// Minimum execution time: 13_856_000 picoseconds.
+		Weight::from_parts(14_107_000, 3493)
+			// Standard Error: 1_717
+			.saturating_add(Weight::from_parts(1_290_080, 0).saturating_mul(n.into()))
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(n.into())))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
-	/// BENCHMARK-PLACEHOLDER(QUI-2813) DB only, no timing
-	/// or proof measurement. One counter, eight queue keys and 256 payloads.
+	/// Storage: `QuantumComputeMempool::AnswerCleanupCounter` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupCounter` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupQueue` (r:8 w:8)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupQueue` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
+	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	fn sweep_answers() -> Weight {
-		Weight::from_parts(0, 0)
+		// Proof Size summary in bytes:
+		//  Measured:  `22635`
+		//  Estimated: `26287326`
+		// Minimum execution time: 383_219_000 picoseconds.
+		Weight::from_parts(392_296_000, 26287326)
 			.saturating_add(T::DbWeight::get().reads(265_u64))
 			.saturating_add(T::DbWeight::get().writes(265_u64))
 	}
@@ -779,8 +800,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `42`
 		//  Estimated: `3574`
-		// Minimum execution time: 32_441_000 picoseconds.
-		Weight::from_parts(33_814_000, 3574)
+		// Minimum execution time: 32_201_000 picoseconds.
+		Weight::from_parts(33_253_000, 3574)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -790,8 +811,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `143`
 		//  Estimated: `3574`
-		// Minimum execution time: 31_450_000 picoseconds.
-		Weight::from_parts(32_552_000, 3574)
+		// Minimum execution time: 31_210_000 picoseconds.
+		Weight::from_parts(32_261_000, 3574)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -801,8 +822,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `109`
 		//  Estimated: `3762`
-		// Minimum execution time: 18_315_000 picoseconds.
-		Weight::from_parts(19_146_000, 3762)
+		// Minimum execution time: 17_954_000 picoseconds.
+		Weight::from_parts(18_746_000, 3762)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -830,12 +851,12 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `180`
 		//  Estimated: `3770`
-		// Minimum execution time: 656_760_000 picoseconds.
-		Weight::from_parts(660_838_000, 3770)
-			// Standard Error: 4_906
-			.saturating_add(Weight::from_parts(332_285, 0).saturating_mul(n.into()))
-			// Standard Error: 490
-			.saturating_add(Weight::from_parts(105_344, 0).saturating_mul(e.into()))
+		// Minimum execution time: 648_129_000 picoseconds.
+		Weight::from_parts(653_078_000, 3770)
+			// Standard Error: 5_102
+			.saturating_add(Weight::from_parts(335_168, 0).saturating_mul(n.into()))
+			// Standard Error: 510
+			.saturating_add(Weight::from_parts(108_421, 0).saturating_mul(e.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(8_u64))
 	}
@@ -847,16 +868,18 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:1)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
 	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
@@ -864,18 +887,18 @@ impl WeightInfo for () {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `3794 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `144618 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_862_837_000 picoseconds.
-		Weight::from_parts(2_873_257_000, 644411)
-			// Standard Error: 16_925
-			.saturating_add(Weight::from_parts(402_905, 0).saturating_mul(n.into()))
-			// Standard Error: 1_692
-			.saturating_add(Weight::from_parts(80_439, 0).saturating_mul(e.into()))
-			// Standard Error: 4_260_775
-			.saturating_add(Weight::from_parts(95_884_321, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_519_802_000 picoseconds.
+		Weight::from_parts(3_540_872_000, 644411)
+			// Standard Error: 17_761
+			.saturating_add(Weight::from_parts(458_394, 0).saturating_mul(n.into()))
+			// Standard Error: 1_775
+			.saturating_add(Weight::from_parts(76_275, 0).saturating_mul(e.into()))
+			// Standard Error: 4_471_257
+			.saturating_add(Weight::from_parts(110_278_024, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(8_u64))
+			.saturating_add(RocksDbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobSpecs` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
@@ -903,12 +926,12 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `180`
 		//  Estimated: `3770`
-		// Minimum execution time: 670_255_000 picoseconds.
-		Weight::from_parts(673_953_000, 3770)
-			// Standard Error: 4_945
-			.saturating_add(Weight::from_parts(333_168, 0).saturating_mul(n.into()))
-			// Standard Error: 494
-			.saturating_add(Weight::from_parts(105_367, 0).saturating_mul(e.into()))
+		// Minimum execution time: 660_271_000 picoseconds.
+		Weight::from_parts(667_324_000, 3770)
+			// Standard Error: 5_085
+			.saturating_add(Weight::from_parts(343_753, 0).saturating_mul(n.into()))
+			// Standard Error: 508
+			.saturating_add(Weight::from_parts(108_220, 0).saturating_mul(e.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().writes(9_u64))
 	}
@@ -920,16 +943,18 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:1)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
 	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
@@ -937,18 +962,18 @@ impl WeightInfo for () {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_with_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `3847 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `144671 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_867_105_000 picoseconds.
-		Weight::from_parts(2_881_132_000, 644411)
-			// Standard Error: 16_863
-			.saturating_add(Weight::from_parts(390_036, 0).saturating_mul(n.into()))
-			// Standard Error: 1_686
-			.saturating_add(Weight::from_parts(80_149, 0).saturating_mul(e.into()))
-			// Standard Error: 4_245_260
-			.saturating_add(Weight::from_parts(97_078_127, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_526_909_000 picoseconds.
+		Weight::from_parts(3_540_785_000, 644411)
+			// Standard Error: 17_750
+			.saturating_add(Weight::from_parts(449_865, 0).saturating_mul(n.into()))
+			// Standard Error: 1_774
+			.saturating_add(Weight::from_parts(75_344, 0).saturating_mul(e.into()))
+			// Standard Error: 4_468_448
+			.saturating_add(Weight::from_parts(113_315_484, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(9_u64))
+			.saturating_add(RocksDbWeight::get().writes(10_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -958,6 +983,8 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
@@ -975,18 +1002,18 @@ impl WeightInfo for () {
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `7867 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149231 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_197_559_000 picoseconds.
-		Weight::from_parts(3_203_139_000, 644411)
-			// Standard Error: 17_235
-			.saturating_add(Weight::from_parts(397_683, 0).saturating_mul(n.into()))
-			// Standard Error: 1_723
-			.saturating_add(Weight::from_parts(81_860, 0).saturating_mul(e.into()))
-			// Standard Error: 4_338_816
-			.saturating_add(Weight::from_parts(95_297_802, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(42_u64))
-			.saturating_add(RocksDbWeight::get().writes(12_u64))
+		// Minimum execution time: 3_918_016_000 picoseconds.
+		Weight::from_parts(3_933_075_000, 644411)
+			// Standard Error: 18_084
+			.saturating_add(Weight::from_parts(469_938, 0).saturating_mul(n.into()))
+			// Standard Error: 1_808
+			.saturating_add(Weight::from_parts(78_258, 0).saturating_mul(e.into()))
+			// Standard Error: 4_552_481
+			.saturating_add(Weight::from_parts(106_936_214, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(43_u64))
+			.saturating_add(RocksDbWeight::get().writes(13_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -996,33 +1023,35 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:2)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_replacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
+		//  Measured:  `45030 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_846_546_000 picoseconds.
-		Weight::from_parts(2_850_864_000, 644411)
-			// Standard Error: 17_077
-			.saturating_add(Weight::from_parts(407_514, 0).saturating_mul(n.into()))
-			// Standard Error: 1_707
-			.saturating_add(Weight::from_parts(78_994, 0).saturating_mul(e.into()))
-			// Standard Error: 4_299_062
-			.saturating_add(Weight::from_parts(98_582_731, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_500_723_000 picoseconds.
+		Weight::from_parts(3_511_714_000, 644411)
+			// Standard Error: 17_776
+			.saturating_add(Weight::from_parts(463_737, 0).saturating_mul(n.into()))
+			// Standard Error: 1_777
+			.saturating_add(Weight::from_parts(75_784, 0).saturating_mul(e.into()))
+			// Standard Error: 4_474_871
+			.saturating_add(Weight::from_parts(111_303_648, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(8_u64))
+			.saturating_add(RocksDbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -1032,33 +1061,35 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:1 w:2)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn submit_solution_clear_payee(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
+		//  Measured:  `44977 + e * (12 ±0) + n * (28 ±0) + s * (5002 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_862_984_000 picoseconds.
-		Weight::from_parts(2_867_823_000, 644411)
-			// Standard Error: 16_985
-			.saturating_add(Weight::from_parts(417_768, 0).saturating_mul(n.into()))
-			// Standard Error: 1_698
-			.saturating_add(Weight::from_parts(79_480, 0).saturating_mul(e.into()))
-			// Standard Error: 4_275_880
-			.saturating_add(Weight::from_parts(95_200_179, 0).saturating_mul(s.into()))
+		// Minimum execution time: 3_495_089_000 picoseconds.
+		Weight::from_parts(3_505_900_000, 644411)
+			// Standard Error: 17_761
+			.saturating_add(Weight::from_parts(461_787, 0).saturating_mul(n.into()))
+			// Standard Error: 1_775
+			.saturating_add(Weight::from_parts(75_597, 0).saturating_mul(e.into()))
+			// Standard Error: 4_471_284
+			.saturating_add(Weight::from_parts(111_801_668, 0).saturating_mul(s.into()))
 			.saturating_add(RocksDbWeight::get().reads(9_u64))
-			.saturating_add(RocksDbWeight::get().writes(8_u64))
+			.saturating_add(RocksDbWeight::get().writes(9_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -1076,18 +1107,16 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn claim_reward() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `652144`
+		//  Measured:  `652187`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_346_469_000 picoseconds.
-		Weight::from_parts(2_365_936_000, 644411)
+		// Minimum execution time: 2_332_680_000 picoseconds.
+		Weight::from_parts(2_357_086_000, 644411)
 			.saturating_add(RocksDbWeight::get().reads(70_u64))
-			.saturating_add(RocksDbWeight::get().writes(72_u64))
+			.saturating_add(RocksDbWeight::get().writes(71_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -1105,18 +1134,16 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn claim_reward_dust() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `652144`
+		//  Measured:  `652187`
 		//  Estimated: `644411`
-		// Minimum execution time: 2_349_835_000 picoseconds.
-		Weight::from_parts(2_365_716_000, 644411)
+		// Minimum execution time: 2_325_496_000 picoseconds.
+		Weight::from_parts(2_339_202_000, 644411)
 			.saturating_add(RocksDbWeight::get().reads(70_u64))
-			.saturating_add(RocksDbWeight::get().writes(72_u64))
+			.saturating_add(RocksDbWeight::get().writes(71_u64))
 	}
 	/// Storage: `QuantumComputeMempool::JobOrders` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::JobOrders` (`max_values`: None, `max_size`: Some(640946), added: 643421, mode: `MaxEncodedLen`)
@@ -1128,27 +1155,25 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OrdersPrunableAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:1)
-	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:1)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	fn reclaim_order() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `640743`
 		//  Estimated: `644411`
-		// Minimum execution time: 723_206_000 picoseconds.
-		Weight::from_parts(733_405_000, 644411)
+		// Minimum execution time: 737_664_000 picoseconds.
+		Weight::from_parts(743_275_000, 644411)
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
-			.saturating_add(RocksDbWeight::get().writes(7_u64))
+			.saturating_add(RocksDbWeight::get().writes(6_u64))
 	}
 	/// Storage: `QuantumComputeMempool::OrderResults` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderResults` (`max_values`: None, `max_size`: Some(2084), added: 4559, mode: `MaxEncodedLen`)
 	fn purge_result() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `325`
+		//  Measured:  `368`
 		//  Estimated: `5549`
-		// Minimum execution time: 19_537_000 picoseconds.
-		Weight::from_parts(20_328_000, 5549)
+		// Minimum execution time: 18_605_000 picoseconds.
+		Weight::from_parts(19_397_000, 5549)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -1164,31 +1189,35 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:8 w:0)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:0)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupCounter` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupCounter` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:256 w:256)
 	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:0)
-	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderResults` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderResults` (`max_values`: None, `max_size`: Some(2084), added: 4559, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OpenOrders` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OpenOrders` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupQueue` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupQueue` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `k` is `[0, 8]`.
 	fn finalise_expired_orders(k: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `1171 + k * (648627 ±0)`
+		//  Measured:  `1277 + k * (648627 ±0)`
 		//  Estimated: `3493 + k * (3285792 ±0)`
-		// Minimum execution time: 15_539_000 picoseconds.
-		Weight::from_parts(15_810_000, 3493)
-			// Standard Error: 431_318
-			.saturating_add(Weight::from_parts(926_133_308, 0).saturating_mul(k.into()))
+		// Minimum execution time: 14_869_000 picoseconds.
+		Weight::from_parts(15_389_000, 3493)
+			// Standard Error: 371_474
+			.saturating_add(Weight::from_parts(973_540_396, 0).saturating_mul(k.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().reads((68_u64).saturating_mul(k.into())))
-			.saturating_add(RocksDbWeight::get().writes(2_u64))
-			.saturating_add(RocksDbWeight::get().writes((69_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
+			.saturating_add(RocksDbWeight::get().writes((39_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:1)
@@ -1201,8 +1230,6 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::OrderDeposit` (`max_values`: None, `max_size`: Some(40), added: 2515, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:8 w:8)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
-	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:256 w:256)
 	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayees` (r:256 w:256)
@@ -1211,6 +1238,8 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderFrontRunner` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderFrontRunner` (`max_values`: None, `max_size`: Some(72), added: 2547, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
@@ -1222,17 +1251,17 @@ impl WeightInfo for () {
 	/// The range of component `k` is `[0, 8]`.
 	fn prune_closed_orders(k: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `353 + k * (649477 ±0)`
-		//  Estimated: `5996 + k * (3285792 ±0)`
-		// Minimum execution time: 16_381_000 picoseconds.
-		Weight::from_parts(16_682_000, 5996)
-			// Standard Error: 399_998
-			.saturating_add(Weight::from_parts(680_002_750, 0).saturating_mul(k.into()))
+		//  Measured:  `360 + k * (646695 ±0)`
+		//  Estimated: `5996 + k * (643421 ±0)`
+		// Minimum execution time: 15_740_000 picoseconds.
+		Weight::from_parts(16_041_000, 5996)
+			// Standard Error: 1_201_232
+			.saturating_add(Weight::from_parts(573_231_284, 0).saturating_mul(k.into()))
 			.saturating_add(RocksDbWeight::get().reads(3_u64))
-			.saturating_add(RocksDbWeight::get().reads((101_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().reads((69_u64).saturating_mul(k.into())))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
-			.saturating_add(RocksDbWeight::get().writes((106_u64).saturating_mul(k.into())))
-			.saturating_add(Weight::from_parts(0, 3285792).saturating_mul(k.into()))
+			.saturating_add(RocksDbWeight::get().writes((75_u64).saturating_mul(k.into())))
+			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
 	/// Storage: `System::Account` (r:16 w:16)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
@@ -1251,8 +1280,8 @@ impl WeightInfo for () {
 		//  Estimated: `1489 + k * (5206 ±0)`
 		// Minimum execution time: 200_000 picoseconds.
 		Weight::from_parts(220_000, 1489)
-			// Standard Error: 452_110
-			.saturating_add(Weight::from_parts(363_929_938, 0).saturating_mul(k.into()))
+			// Standard Error: 430_218
+			.saturating_add(Weight::from_parts(375_567_410, 0).saturating_mul(k.into()))
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().reads((3_u64).saturating_mul(k.into())))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
@@ -1288,20 +1317,16 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `524 + k * (641616 ±0)`
 		//  Estimated: `3493 + k * (643421 ±0)`
-		// Minimum execution time: 14_126_000 picoseconds.
-		Weight::from_parts(14_407_000, 3493)
-			// Standard Error: 1_197_554
-			.saturating_add(Weight::from_parts(1_079_838_998, 0).saturating_mul(k.into()))
-			.saturating_add(RocksDbWeight::get().reads(5_u64))
+		// Minimum execution time: 12_734_000 picoseconds.
+		Weight::from_parts(13_064_000, 3493)
+			// Standard Error: 1_229_869
+			.saturating_add(Weight::from_parts(1_115_950_834, 0).saturating_mul(k.into()))
+			.saturating_add(RocksDbWeight::get().reads(4_u64))
 			.saturating_add(RocksDbWeight::get().reads((6_u64).saturating_mul(k.into())))
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
 			.saturating_add(RocksDbWeight::get().writes((8_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
-	/// Storage: `QuantumComputeMempool::OldestExpiryBucket` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::OldestExpiryBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::NextExpiryBucket` (r:1 w:1)
-	/// Proof: `QuantumComputeMempool::NextExpiryBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextPruneBucket` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextPruneBucket` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrdersPrunableAt` (r:10 w:8)
@@ -1316,6 +1341,8 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderFrontRunner` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderFrontRunner` (`max_values`: None, `max_size`: Some(72), added: 2547, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:0 w:8)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:0 w:8)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:0 w:8)
@@ -1329,14 +1356,14 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `250 + k * (641151 ±0)`
 		//  Estimated: `5996 + k * (643421 ±0)`
-		// Minimum execution time: 7_343_000 picoseconds.
-		Weight::from_parts(7_724_000, 5996)
-			// Standard Error: 741_632
-			.saturating_add(Weight::from_parts(464_943_220, 0).saturating_mul(k.into()))
-			.saturating_add(RocksDbWeight::get().reads(4_u64))
+		// Minimum execution time: 3_878_000 picoseconds.
+		Weight::from_parts(4_147_000, 5996)
+			// Standard Error: 798_846
+			.saturating_add(Weight::from_parts(475_305_455, 0).saturating_mul(k.into()))
+			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().reads((5_u64).saturating_mul(k.into())))
-			.saturating_add(RocksDbWeight::get().writes(3_u64))
-			.saturating_add(RocksDbWeight::get().writes((10_u64).saturating_mul(k.into())))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(RocksDbWeight::get().writes((11_u64).saturating_mul(k.into())))
 			.saturating_add(Weight::from_parts(0, 643421).saturating_mul(k.into()))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
@@ -1349,33 +1376,38 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:33 w:20)
+	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:21)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::NextSubmissionSeq` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderAnswers` (r:33 w:1)
-	/// Proof: `QuantumComputeMempool::OrderAnswers` (`max_values`: None, `max_size`: Some(120), added: 2595, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderTopSolvers` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::OrderTopSolvers` (`max_values`: None, `max_size`: Some(2585), added: 5060, mode: `MaxEncodedLen`)
-	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:2)
+	/// Storage: `QuantumComputeMempool::OrderPayees` (r:1 w:21)
 	/// Proof: `QuantumComputeMempool::OrderPayees` (`max_values`: None, `max_size`: Some(101), added: 2576, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrdersExpiringAt` (r:0 w:2)
+	/// Proof: `QuantumComputeMempool::OrdersExpiringAt` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
 	/// The range of component `n` is `[2, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 20]`.
 	fn reveal_solution(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `7129 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149364 + e * (12 ±0) + n * (7 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_056_290_000 picoseconds.
-		Weight::from_parts(3_069_546_000, 644411)
-			// Standard Error: 17_228
-			.saturating_add(Weight::from_parts(427_210, 0).saturating_mul(n.into()))
-			// Standard Error: 1_722
-			.saturating_add(Weight::from_parts(77_976, 0).saturating_mul(e.into()))
-			// Standard Error: 4_336_919
-			.saturating_add(Weight::from_parts(103_945_403, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(42_u64))
-			.saturating_add(RocksDbWeight::get().writes(10_u64))
+		// Minimum execution time: 3_804_836_000 picoseconds.
+		Weight::from_parts(3_830_846_000, 644411)
+			// Standard Error: 18_520
+			.saturating_add(Weight::from_parts(488_864, 0).saturating_mul(n.into()))
+			// Standard Error: 1_851
+			.saturating_add(Weight::from_parts(75_688, 0).saturating_mul(e.into()))
+			// Standard Error: 4_662_301
+			.saturating_add(Weight::from_parts(126_036_035, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(43_u64))
+			.saturating_add(RocksDbWeight::get().writes(4_u64))
+			.saturating_add(RocksDbWeight::get().writes((3_u64).saturating_mul(s.into())))
 	}
 	/// Storage: `QuantumComputeMempool::AnswerCommitments` (r:1 w:1)
 	/// Proof: `QuantumComputeMempool::AnswerCommitments` (`max_values`: None, `max_size`: Some(108), added: 2583, mode: `MaxEncodedLen`)
@@ -1387,6 +1419,8 @@ impl WeightInfo for () {
 	/// Proof: `QuantumComputeMempool::JobSpecs` (`max_values`: None, `max_size`: Some(297), added: 2772, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderPayeeRequirements` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::OrderPayeeRequirements` (`max_values`: None, `max_size`: Some(32), added: 2507, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderRowOwners` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::OrderRowOwners` (`max_values`: None, `max_size`: Some(141338), added: 143813, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:1 w:2)
 	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumComputeMempool::NextSubmissionSeq` (r:1 w:1)
@@ -1404,18 +1438,18 @@ impl WeightInfo for () {
 	/// The range of component `s` is `[1, 20]`.
 	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `8002 + e * (12 ±0) + n * (8 ±0)`
+		//  Measured:  `149366 + e * (12 ±0) + n * (8 ±0)`
 		//  Estimated: `644411`
-		// Minimum execution time: 3_182_940_000 picoseconds.
-		Weight::from_parts(3_211_734_000, 644411)
-			// Standard Error: 17_554
-			.saturating_add(Weight::from_parts(443_106, 0).saturating_mul(n.into()))
-			// Standard Error: 1_755
-			.saturating_add(Weight::from_parts(78_987, 0).saturating_mul(e.into()))
-			// Standard Error: 4_419_192
-			.saturating_add(Weight::from_parts(103_309_382, 0).saturating_mul(s.into()))
-			.saturating_add(RocksDbWeight::get().reads(43_u64))
-			.saturating_add(RocksDbWeight::get().writes(13_u64))
+		// Minimum execution time: 3_946_635_000 picoseconds.
+		Weight::from_parts(3_957_987_000, 644411)
+			// Standard Error: 18_318
+			.saturating_add(Weight::from_parts(484_920, 0).saturating_mul(n.into()))
+			// Standard Error: 1_831
+			.saturating_add(Weight::from_parts(75_336, 0).saturating_mul(e.into()))
+			// Standard Error: 4_611_523
+			.saturating_add(Weight::from_parts(118_130_557, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(44_u64))
+			.saturating_add(RocksDbWeight::get().writes(14_u64))
 	}
 	/// Storage: `QuantumComputeMempool::Solvers` (r:1 w:0)
 	/// Proof: `QuantumComputeMempool::Solvers` (`max_values`: None, `max_size`: Some(109), added: 2584, mode: `MaxEncodedLen`)
@@ -1427,8 +1461,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `640471`
 		//  Estimated: `644411`
-		// Minimum execution time: 378_024_000 picoseconds.
-		Weight::from_parts(382_994_000, 644411)
+		// Minimum execution time: 394_481_000 picoseconds.
+		Weight::from_parts(400_631_000, 644411)
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
@@ -1443,20 +1477,28 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `599 + n * (85 ±0)`
 		//  Estimated: `3493 + n * (2583 ±0)`
-		// Minimum execution time: 14_256_000 picoseconds.
-		Weight::from_parts(14_437_000, 3493)
-			// Standard Error: 1_720
-			.saturating_add(Weight::from_parts(1_319_722, 0).saturating_mul(n.into()))
+		// Minimum execution time: 13_856_000 picoseconds.
+		Weight::from_parts(14_107_000, 3493)
+			// Standard Error: 1_717
+			.saturating_add(Weight::from_parts(1_290_080, 0).saturating_mul(n.into()))
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().reads((1_u64).saturating_mul(n.into())))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
-	/// BENCHMARK-PLACEHOLDER(QUI-2813) DB only, no timing
-	/// or proof measurement. One counter, eight queue keys and 256 payloads.
+	/// Storage: `QuantumComputeMempool::AnswerCleanupCounter` (r:1 w:1)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupCounter` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::AnswerCleanupQueue` (r:8 w:8)
+	/// Proof: `QuantumComputeMempool::AnswerCleanupQueue` (`max_values`: None, `max_size`: Some(28), added: 2503, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumComputeMempool::OrderSolutions` (r:256 w:256)
+	/// Proof: `QuantumComputeMempool::OrderSolutions` (`max_values`: None, `max_size`: Some(100206), added: 102681, mode: `MaxEncodedLen`)
 	fn sweep_answers() -> Weight {
-		Weight::from_parts(0, 0)
+		// Proof Size summary in bytes:
+		//  Measured:  `22635`
+		//  Estimated: `26287326`
+		// Minimum execution time: 383_219_000 picoseconds.
+		Weight::from_parts(392_296_000, 26287326)
 			.saturating_add(RocksDbWeight::get().reads(265_u64))
 			.saturating_add(RocksDbWeight::get().writes(265_u64))
 	}
