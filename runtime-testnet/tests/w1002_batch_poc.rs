@@ -30,6 +30,10 @@
 //! Normal block length for a second. That block imports.
 //!
 //! Heap measurement only, no timing.
+//!
+//! The native harness is slow in debug. Run in release with `<package>` set
+//! to `quip-protocol-runtime` or `quip-testnet-runtime` for the corresponding copy.
+//! `cargo test --release --locked -p <package> --test w1002_batch_poc -- --test-threads 1`
 
 use codec::{Decode, Encode};
 use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
@@ -407,6 +411,7 @@ fn assert_refused_everywhere(env: &Env, xts: &[UncheckedExtrinsic], label: &str)
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 fn nested_batches_are_refused_at_decode_everywhere() {
     let env = Env::new();
     println!(
@@ -434,6 +439,7 @@ fn nested_batches_are_refused_at_decode_everywhere() {
 /// GregoAI's second test: seven transactions trapped the doubled heap. Now
 /// they are refused at decode like the four.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 fn seven_nested_batches_are_refused_at_decode_too() {
     let env = Env::new();
     let attack: Vec<_> = [8, 16, 32, 64, 128, 256, 512]
@@ -450,6 +456,7 @@ fn seven_nested_batches_are_refused_at_decode_too() {
 /// room in the Normal block length for another, so the other three exhaust
 /// the block. The block imports.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: run with --release")]
 fn nested_batches_under_the_limit_pass_one_per_block() {
     let env = Env::new();
     let calls: Vec<RuntimeCall> = [8, 16, 32, 64]
