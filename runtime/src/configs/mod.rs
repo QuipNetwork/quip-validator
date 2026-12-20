@@ -513,7 +513,17 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 /// transaction. The reference is never removed, so a signed account keeps its
 /// `System::Account` entry forever (80-byte key, 80-byte value), even at zero
 /// balance. Dust below the existential deposit is still burned. Accounts that
-/// never sign (keyless deployers, pure proxies) are unaffected.
+/// never sign (keyless deployers, pure proxies) are unaffected. With the pin as
+/// a second provider, an account that holds consumer references (session keys,
+/// proxies, held deposits) can now sweep its free balance to 0; the record and
+/// the references stay.
+///
+/// EVM payments to a swept signed account: the account still exists with no
+/// free balance, so Balances would refuse a deposit below the existential
+/// deposit. The SDK fork's pallet-revive `transfer` (QUI-2810 M1/N1) tops such
+/// a recipient up exactly as it tops up one that does not exist: when free
+/// balance plus the payment stays below the existential deposit, the payer also
+/// pays the deposit.
 ///
 /// Behaviour change: after an Ethereum `transfer_all`, the unused-gas refund now
 /// stays on the kept account. Before, the sweep reaped the account and the
@@ -525,11 +535,27 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   again after about 4.3 billion transactions from one account. That would
 ///   add a second, harmless reference; nonce reuse at the wrap is a separate
 ///   issue.
-/// - Two SDK paths advance a nonce without a signature: pallet-revive bumps the
-///   caller's nonce on a substrate-origin instantiate, and its dry-run API does
-///   so in a state that is never committed. The first reaches a keyed account
-///   only through a call that account signed, or through a proxy it set up by
-///   signing, so the account is already pinned.
+/// - The trigger assumes a fresh genesis, where every account starts at nonce
+///   0. If this runtime reached a live chain through `set_code`, accounts
+///   already past nonce 1 would never be pinned and stay replayable after a
+///   sweep. QUI-2810 ships only with the testnet reset and the mainnet launch.
+/// - Two SDK paths advance a nonce without a signature. pallet-revive's dry-run
+///   API does so in a state that is never committed. pallet-revive also bumps
+///   the caller's nonce on a substrate-origin instantiate. A keyed account
+///   normally reaches that only through a call it signed, or through a proxy it
+///   set up by signing, so it is already pinned. The exception is governance:
+///   Root or a council motion running `utility::dispatch_as(Signed(member),
+///   <revive deploy>)` for a Foundation member that has never signed (directly,
+///   or through a proxy added by a motion) moves its nonce from 0 to 1 with no
+///   pin. That member's first signature then runs at nonce 1, is never pinned,
+///   and its transactions stay replayable after a sweep (claude_reviewer's
+///   control C2, `audit-evidence/2026-12-20-qui-2810/claude_reviewer/r8-fc3892c`).
+///   Rule: governance must not `dispatch_as` a keyed account that has never
+///   signed; deploy through `ReviveRootDeployer` instead.
+/// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
+///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
+///   key `CheckNonce` has already touched, and on the first transaction one
+///   `inc_providers` write to the same key.
 pub struct KeepSignedAccounts;
 
 impl TxCreditHold<Runtime> for KeepSignedAccounts {
@@ -556,7 +582,7 @@ impl OnChargeTransaction<Runtime> for KeepSignedAccounts {
         )?;
         // The first signature advances nonce 0 to 1. Pin before dispatch, even
         // if the call itself fails, since that still consumes the nonce.
-        // This assumes a fresh genesis: no account starts with a nonce above 0.
+        // This assumes a fresh genesis (see the type's doc): every account starts at nonce 0.
         if System::account_nonce(who) == 1 {
             System::inc_providers(who);
         }
