@@ -7897,6 +7897,25 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
     );
 }
 
+/// The expiry benchmarks cover finalisation alone. Sweeping N older
+/// orders adds the same single allowance alongside zero or N finalisations.
+#[test]
+fn simultaneous_finalisation_and_answer_sweeps_charge_each_sweep_once() {
+    use crate::weights::{answer_sweep_weight, on_initialize_weight};
+
+    let charge = |finalised, swept| on_initialize_weight::<Test>(finalised, 0, 1, 0, 0, 0, swept);
+    for n in 1..=crate::types::MAX_ANSWER_SWEEPS_PER_BLOCK {
+        let extra = answer_sweep_weight::<Test>(n).saturating_sub(answer_sweep_weight::<Test>(0));
+        for finalised in [0, n] {
+            assert_eq!(
+                charge(finalised, n),
+                charge(finalised, 0).saturating_add(extra),
+                "{finalised} finalisations and {n} sweeps",
+            );
+        }
+    }
+}
+
 /// U1 (architect R4): once measured, the unsolved benchmarks' intercepts may
 /// come out larger than the solved ones. An all-unsolved block must still be
 /// charged at least what `finalise_unsolved_orders`/`prune_unsolved_orders`

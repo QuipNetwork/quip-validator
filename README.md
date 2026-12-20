@@ -320,10 +320,12 @@ decodes. This residual RPC cost remains part of QUIP-15/R7.
 Before release, run the reference-machine benchmarks for the 32 maximum-size
 solution deletions (QUIP-28), ED reserve/refund (QUIP-29), expiry fairness cursor
 and look-ahead reads (QUIP-27), and the eight-order closed-record sweep plus
-queue insertion (QUIP-30). For each order finalised, `finalise_expired_orders`
-retains 32 maximum-size payloads and sweeps another 32 from an older order.
-The hook budgets the answer sweep separately so it is covered even in blocks
-without finalisations. `prune_closed_orders` populates the settlement records.
+queue insertion (QUIP-30). Both finalisation benchmarks measure the expiry
+pass alone. For each solved order, `finalise_expired_orders` retains 32
+maximum-size payloads and queues them for later removal. The hook charges
+the answer sweep separately based on the number of orders swept, even in
+blocks without finalisations. `prune_closed_orders` populates the settlement
+records.
 The hook uses the larger of the measured weight and the per-order and
 per-bucket allowance for each weight component. The handwritten CPU, database
 and proof allowances remain unmeasured. The automatic weight-staleness

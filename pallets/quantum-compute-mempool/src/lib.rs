@@ -23,7 +23,8 @@
 //! block that emits `OrderExpired`. Winners remain readable for 100 blocks
 //! even if the order is settled immediately or nobody claims it. The sweep
 //! starts at finalisation + 100 and processes up to eight orders per block.
-//! A backlog can extend this window. Other solvers' rows go at finalisation.
+//! Fees limit arrivals, but the queue has no fixed length cap. A backlog
+//! can only extend this window. Other solvers' rows go at finalisation.
 //!
 //! ## Commit-reveal, for solvers (W3-001)
 //!
@@ -2509,7 +2510,7 @@ pub mod pallet {
         /// stored; processed keys are removed, so no per-bucket list is needed.
         /// Returns the orders finalised, by the path each took (U1), and the
         /// expiry buckets visited.
-        fn finalise_expired_orders(now: BlockNumberFor<T>) -> (types::OrderCounts, u64) {
+        pub(crate) fn finalise_expired_orders(now: BlockNumberFor<T>) -> (types::OrderCounts, u64) {
             let mut finalised = types::OrderCounts::default();
             let mut remaining = types::MAX_FINALISED_ORDERS_PER_BLOCK;
             let mut visits = types::MAX_FINALISED_ORDERS_PER_BLOCK;

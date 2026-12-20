@@ -1225,8 +1225,8 @@ mod benchmarks {
     /// Measures the worst-case order: maximum nodes and edges, 32 weighted
     /// winners with full-size solution vectors, and `CallbackWithPoll` with
     /// a maximum-length endpoint, including the `OrderResults` write.
-    /// Each newly finalised order coincides with a full older order due
-    /// for answer cleanup, so this still measures worst-case prefix removal.
+    /// Measure only expiry. The hook prices the independent answer sweep
+    /// separately, including in blocks with no orders to finalise.
     #[benchmark]
     fn finalise_expired_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
         let winner_count = types::MAX_REWARD_WINNERS;
@@ -1291,15 +1291,13 @@ mod benchmarks {
                 )
                 .is_ok());
             }
-            // The older retained order also has 32 maximum-size payloads.
-            let old_id = u64::MAX - u64::from(i);
+            // Retain a maximum-size payload for every ranked winner.
             for winner in &winners {
                 OrderSolutions::<T>::mutate(order_id, winner, |entry| {
                     let entry = entry.as_mut().expect("accepted solver payload");
                     entry.solutions =
                         solutions_with_dimensions::<T>(T::MaxNodes::get(), T::MaxSolutions::get());
                     entry.num_valid = T::MaxSolutions::get();
-                    OrderSolutions::<T>::insert(old_id, winner, &*entry);
                 });
             }
             fill_row_history::<T>(order_id);
@@ -1313,32 +1311,30 @@ mod benchmarks {
         // Measure one full bucket, not the empty buckets before it.
         NextExpiryBucket::<T>::put(expiry_block);
         OldestExpiryBucket::<T>::put(expiry_block);
-        assert!(k <= types::MAX_ANSWER_SWEEPS_PER_BLOCK);
+
+        // A due head catches accidentally benchmarking the full hook again.
+        // Expiry must append behind it without consuming it.
         AnswerCleanupCounter::<T>::put(types::CleanupQueueCounter {
-            insert: u64::from(k),
+            insert: 1,
             delete: 0,
         });
-        for i in 0..u64::from(k) {
-            AnswerCleanupQueue::<T>::insert(i, (u64::MAX - i, expiry_block));
-        }
+        AnswerCleanupQueue::<T>::insert(0, (u64::MAX, expiry_block));
 
         #[block]
         {
-            QuantumComputeMempool::<T>::on_initialize(expiry_block);
+            QuantumComputeMempool::<T>::finalise_expired_orders(expiry_block);
         }
 
+        // Finalisation only enqueues retained answers. No sweep is measured.
         let queue = AnswerCleanupCounter::<T>::get();
+        assert_eq!((queue.delete, queue.insert), (0, 1 + u64::from(k)));
         assert_eq!(
-            (queue.delete, queue.insert),
-            (u64::from(k), 2 * u64::from(k))
+            AnswerCleanupQueue::<T>::get(0),
+            Some((u64::MAX, expiry_block))
         );
         let due = expiry_block.saturating_add(types::ANSWER_RETENTION_BLOCKS.into());
-        for i in 0..u64::from(k) {
-            assert!(!AnswerCleanupQueue::<T>::contains_key(i));
-            assert!(OrderSolutions::<T>::iter_key_prefix(u64::MAX - i)
-                .next()
-                .is_none());
-            let (id, at) = AnswerCleanupQueue::<T>::get(queue.delete + i).unwrap();
+        for i in 1..queue.insert {
+            let (id, at) = AnswerCleanupQueue::<T>::get(i).unwrap();
             assert!(order_ids.contains(&id));
             assert_eq!(at, due);
         }
@@ -1557,8 +1553,8 @@ mod benchmarks {
     /// release from a full `ProposerOrders` index and the pruning schedule.
     /// Maximum-size orders (a full bid allow-list and `CallbackWithPoll` with
     /// a maximum endpoint), each from its own cold proposer, all in one expiry
-    /// bucket, measured through the whole hook so the cursor reads and the
-    /// bucket visit are inside the fit.
+    /// bucket. Measure the same expiry pass as the solved fixture, including
+    /// the cursor reads and bucket visit, with no answer sweep or pruning.
     #[benchmark]
     fn finalise_unsolved_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
         let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
@@ -1623,7 +1619,7 @@ mod benchmarks {
 
         #[block]
         {
-            QuantumComputeMempool::<T>::on_initialize(expiry_block);
+            QuantumComputeMempool::<T>::finalise_expired_orders(expiry_block);
         }
 
         assert_eq!(
