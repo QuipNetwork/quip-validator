@@ -16,6 +16,7 @@ import_paths = {
     "tests/signing_fixture.rs",
     "tests/support/signing_fixture.rs",
     "tests/vm_heap_census.rs",
+    "tests/w1002_batch_poc.rs",
 }
 
 
