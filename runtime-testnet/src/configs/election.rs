@@ -1609,6 +1609,8 @@ mod tests {
     // ---- QUI-2811 (GregoAI 011), through the real provider wrapper and its pinned fork ----
 
     /// Starts a round and collects its target page (claude_reviewer's probe011 set-up).
+    /// Used only by the hold tests, which need the real provider.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     fn target_page_collected(victim: &AccountId) -> u32 {
         assert_ok!(MultiBlockElection::start());
         poll();
@@ -1636,7 +1638,6 @@ mod tests {
             ));
             let full = Staking::weight_of(&victim);
             let round = target_page_collected(&victim);
-            assert!(AdmissionMultiBlockElection::is_snapshot_target(&victim));
             assert_ok!(Staking::chill(RuntimeOrigin::signed(victim.clone())));
             let active = pallet_staking::Ledger::<Runtime>::get(&victim)
                 .unwrap()
@@ -1648,6 +1649,8 @@ mod tests {
                 ),
                 pallet_staking::Error::<Runtime>::BondLockedForElection
             );
+            // Asked after the refusal, so a missing forward fails at the refusal itself.
+            assert!(AdmissionMultiBlockElection::is_snapshot_target(&victim));
             // Down to the minimum is allowed.
             let min = pallet_staking::MinValidatorBond::<Runtime>::get();
             assert!(active > min);
