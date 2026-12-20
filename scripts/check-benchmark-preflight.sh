@@ -118,7 +118,8 @@ check_quantum_compute_mempool_wrapper() {
   normalized="$(normalize_signature < "$file")"
   for required in \
     'usecrate::benchmark_weights' \
-    '.saturating_add(answer_sweep_weight::<T>(swept))' \
+    '.saturating_add(answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(),swept)))' \
+    'fnsweep_answers()->Weight;' \
     'fnprune_closed_orders(k:u32)->Weight;' \
     'asBenchmarkWeightInfo>::prune_closed_orders(k)' \
     'pubconstCLAIM_REWARD_PROOF_FLOOR:u64=1024*1024;' \
@@ -183,7 +184,7 @@ check_wrapper_guard() {
   fi
 
   local case_name
-  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders answer_sweep_weight; do
+  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders answer_sweep_weight sweep_answers; do
     sed "s/$case_name/unused_case/g" pallets/quantum-compute-mempool/src/weights.rs > "$plain_generated"
     if check_quantum_compute_mempool_wrapper "$plain_generated" >/dev/null 2>&1; then
       echo "ERROR: unconsumed $case_name passed the wrapper guard" >&2
@@ -214,10 +215,10 @@ check_wrapper_guard() {
   fi
   local composition
   composition="$(awk '/^pub fn on_initialize_weight_with</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
-  # U1 and QUI-2813: add the independent sweep charge after the larger
-  # finalisation intercept, before the per-order slopes.
-  if [[ "$composition" != *'{W::finalise_expired_orders(0).max(W::finalise_unsolved_orders(0)).saturating_add(answer_sweep_weight::<T>(swept)).saturating_add(per_order(W::finalise_expired_orders,finalised))'* ]]; then
-    echo "ERROR: on_initialize_weight lost the finalise intercept max, answer sweep charge or solved slope" >&2
+  # U1 and QUI-2813: after the larger finalisation intercept, charge the
+  # componentwise maximum of the hand floor and the scaled sweep benchmark.
+  if [[ "$composition" != *'{W::finalise_expired_orders(0).max(W::finalise_unsolved_orders(0)).saturating_add(answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(),swept))).saturating_add(per_order(W::finalise_expired_orders,finalised))'* ]]; then
+    echo "ERROR: on_initialize_weight lost the finalise intercept max, answer sweep max or solved slope" >&2
     return 1
   fi
   if [[ "$composition" != *'.saturating_add(per_order(W::finalise_unsolved_orders,finalised_unsolved))'* ]]; then

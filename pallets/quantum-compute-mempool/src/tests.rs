@@ -7897,43 +7897,51 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
     );
 }
 
-/// Check both generated providers directly so a regenerated sweep cost
-/// above the hook allowance fails in either weight dimension.
 #[test]
-fn full_answer_sweep_allowance_covers_the_reference_benchmark() {
+fn public_sweep_weights_match_both_generated_providers() {
     use crate::benchmark_weights::{SubstrateWeight, WeightInfo};
-    use crate::types::{MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS};
     use crate::weights::{SubstrateWeight as PublicWeight, WeightInfo as PublicWeightInfo};
 
+    assert_eq!(
+        <() as PublicWeightInfo>::sweep_answers(),
+        <() as WeightInfo>::sweep_answers()
+    );
+    assert_eq!(
+        PublicWeight::<Test>::sweep_answers(),
+        SubstrateWeight::<Test>::sweep_answers()
+    );
+}
+
+#[test]
+fn sweep_scaling_rounds_up_before_saturating_both_components() {
+    use crate::types::{MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS};
+    use crate::weights::scaled_sweep;
+    use frame_support::weights::Weight;
+
     assert_eq!((MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS), (8, 32));
-    let allowance = crate::weights::answer_sweep_weight::<Test>(MAX_ANSWER_SWEEPS_PER_BLOCK);
-    for (public, reference) in [
-        (
-            <() as PublicWeightInfo>::sweep_answers(),
-            <() as WeightInfo>::sweep_answers(),
-        ),
-        (
-            PublicWeight::<Test>::sweep_answers(),
-            SubstrateWeight::<Test>::sweep_answers(),
-        ),
-    ] {
-        assert_eq!(public, reference);
-        assert!(
-            allowance.all_gte(reference),
-            "full sweep allowance {allowance:?} below benchmark {reference:?}"
-        );
-    }
+    let full = Weight::from_parts(u64::MAX, 17);
+    assert_eq!(scaled_sweep(full, 0), Weight::zero());
+    assert_eq!(scaled_sweep(full, 1), Weight::from_parts(1 << 61, 3));
+    assert_eq!(scaled_sweep(full, 7), Weight::from_parts(7 << 61, 15));
+    assert_eq!(scaled_sweep(full, 8), full);
+    assert_eq!(scaled_sweep(Weight::MAX, 9), Weight::MAX);
 }
 
 /// The expiry benchmarks cover finalisation alone. Sweeping N older
 /// orders adds the same single allowance alongside zero or N finalisations.
 #[test]
 fn simultaneous_finalisation_and_answer_sweeps_charge_each_sweep_once() {
-    use crate::weights::{answer_sweep_weight, on_initialize_weight};
+    use crate::weights::{answer_sweep_weight, on_initialize_weight, scaled_sweep, WeightInfo};
 
     let charge = |finalised, swept| on_initialize_weight::<Test>(finalised, 0, 1, 0, 0, 0, swept);
     for n in 1..=crate::types::MAX_ANSWER_SWEEPS_PER_BLOCK {
-        let extra = answer_sweep_weight::<Test>(n).saturating_sub(answer_sweep_weight::<Test>(0));
+        let measured = scaled_sweep(
+            <<Test as crate::Config>::WeightInfo as WeightInfo>::sweep_answers(),
+            n,
+        );
+        let extra = answer_sweep_weight::<Test>(n)
+            .max(measured)
+            .saturating_sub(answer_sweep_weight::<Test>(0));
         for finalised in [0, n] {
             assert_eq!(
                 charge(finalised, n),
@@ -7944,19 +7952,14 @@ fn simultaneous_finalisation_and_answer_sweeps_charge_each_sweep_once() {
     }
 }
 
-/// U1 (architect R4): once measured, the unsolved benchmarks' intercepts may
-/// come out larger than the solved ones. An all-unsolved block must still be
-/// charged at least what `finalise_unsolved_orders`/`prune_unsolved_orders`
-/// measure, so each pass's fixed cost is the larger intercept. A synthetic
-/// `WeightInfo` with a heavy unsolved intercept shows it.
-#[test]
-fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
+mod hook_weights {
+    use super::Test;
     use crate::weights::{on_initialize_weight_with, WeightInfo};
     use frame_support::weights::Weight;
-    struct HeavyUnsolvedIntercept;
+    struct HeavyWeights;
     /// The unsolved benches' intercept, far above the solved ones'.
     const INTERCEPT: Weight = Weight::from_parts(9_000_000_000, 9_000_000);
-    impl WeightInfo for HeavyUnsolvedIntercept {
+    impl WeightInfo for HeavyWeights {
         fn propose_job_with_payee_requirement(n: u32, e: u32, b: u32, t: u32) -> Weight {
             <() as WeightInfo>::propose_job_with_payee_requirement(n, e, b, t)
         }
@@ -7994,7 +7997,8 @@ fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
             <() as WeightInfo>::prune_closed_orders(k)
         }
         fn sweep_answers() -> Weight {
-            <() as WeightInfo>::sweep_answers()
+            // 10 ms plus database work and one extra picosecond to exercise rounding.
+            Weight::from_parts(43_125_000_001, 17)
         }
         fn auto_close_unsolved(k: u32) -> Weight {
             <() as WeightInfo>::auto_close_unsolved(k)
@@ -8027,19 +8031,48 @@ fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
             <() as WeightInfo>::reveal_solution(n, e, s)
         }
     }
-    type W = HeavyUnsolvedIntercept;
-    assert!(W::finalise_unsolved_orders(0).all_gt(W::finalise_expired_orders(0)));
-    assert!(W::prune_unsolved_orders(0).all_gt(W::prune_closed_orders(0)));
-    for k in 0..=8 {
-        // Finalise and prune `k` unsolved orders each, one bucket visit each:
-        // at least both benches' measurements, both intercepts included.
-        let charged = on_initialize_weight_with::<Test, W>(0, k, 1, 0, k, 1, 0);
-        let measured = W::finalise_unsolved_orders(k).saturating_add(W::prune_unsolved_orders(k));
-        assert!(charged.all_gte(measured), "{k}: {charged:?} < {measured:?}");
+    #[test]
+    fn sweep_charge_covers_the_floor_and_the_measured_share() {
+        use crate::weights::{answer_sweep_weight, SubstrateWeight};
+        fn check<W: WeightInfo>() {
+            let hook = |n| on_initialize_weight_with::<Test, W>(0, 0, 0, 0, 0, 0, n);
+            let other = hook(0).saturating_sub(answer_sweep_weight::<Test>(0));
+            let full = W::sweep_answers();
+            for n in [0, 1, 7, 8] {
+                let share = |x: u64| (x * u64::from(n)).div_ceil(8);
+                let measured = Weight::from_parts(share(full.ref_time()), share(full.proof_size()));
+                let floor = answer_sweep_weight::<Test>(n);
+                let charged = hook(n).saturating_sub(other);
+                assert_eq!(charged, floor.max(measured), "swept {n}");
+            }
+        }
+        check::<()>();
+        check::<SubstrateWeight<Test>>();
+        check::<HeavyWeights>();
+        let floor = answer_sweep_weight::<Test>(8);
+        let full = HeavyWeights::sweep_answers();
+        assert!(full.ref_time() > floor.ref_time());
+        assert!(full.proof_size() < floor.proof_size());
     }
-    // An empty block still pays one base per pass, not two.
-    let empty = on_initialize_weight_with::<Test, W>(0, 0, 0, 0, 0, 0, 0);
-    assert!(empty.all_lt(INTERCEPT.saturating_mul(2).saturating_add(INTERCEPT)));
+
+    /// U1: the heavier unsolved intercept must be paid even on an empty pass.
+    #[test]
+    fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
+        type W = HeavyWeights;
+        assert!(W::finalise_unsolved_orders(0).all_gt(W::finalise_expired_orders(0)));
+        assert!(W::prune_unsolved_orders(0).all_gt(W::prune_closed_orders(0)));
+        for k in 0..=8 {
+            // Finalise and prune `k` unsolved orders each, one bucket visit each:
+            // at least both benches' measurements, both intercepts included.
+            let charged = on_initialize_weight_with::<Test, W>(0, k, 1, 0, k, 1, 0);
+            let measured =
+                W::finalise_unsolved_orders(k).saturating_add(W::prune_unsolved_orders(k));
+            assert!(charged.all_gte(measured), "{k}: {charged:?} < {measured:?}");
+        }
+        // An empty block still pays one base per pass, not two.
+        let empty = on_initialize_weight_with::<Test, W>(0, 0, 0, 0, 0, 0, 0);
+        assert!(empty.all_lt(INTERCEPT.saturating_mul(2).saturating_add(INTERCEPT)));
+    }
 }
 
 /// U1: `on_initialize` counts finalised and pruned orders by the path each

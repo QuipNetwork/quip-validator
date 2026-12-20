@@ -49,6 +49,17 @@ pub fn answer_sweep_weight<T: crate::Config>(swept: u32) -> Weight {
         ))
 }
 
+/// Scale the full benchmark once per component. The product of a u64 and a
+/// u32 fits in u128, so rounding up precedes saturation even at u64::MAX.
+pub(crate) fn scaled_sweep(full: Weight, swept: u32) -> Weight {
+    let cap = u128::from(crate::types::MAX_ANSWER_SWEEPS_PER_BLOCK);
+    let scale = |value: u64| {
+        let share = (u128::from(value) * u128::from(swept)).div_ceil(cap);
+        u64::try_from(share).unwrap_or(u64::MAX)
+    };
+    Weight::from_parts(scale(full.ref_time()), scale(full.proof_size()))
+}
+
 /// Unmeasured registration reserve/refund allowance pending reference weights.
 pub fn solver_deposit_weight<T: crate::Config>() -> Weight {
     Weight::from_parts(100_000_000, 16_000).saturating_add(T::DbWeight::get().reads_writes(4, 3))
@@ -177,7 +188,9 @@ pub fn on_initialize_weight_with<T: crate::Config, W: WeightInfo>(
 ) -> Weight {
     W::finalise_expired_orders(0)
         .max(W::finalise_unsolved_orders(0))
-        .saturating_add(answer_sweep_weight::<T>(swept))
+        .saturating_add(
+            answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(), swept)),
+        )
         .saturating_add(per_order(W::finalise_expired_orders, finalised))
         // U1: the unsolved path, auto-close and push included.
         .saturating_add(per_order(W::finalise_unsolved_orders, finalised_unsolved))
@@ -562,7 +575,7 @@ pub trait WeightInfo {
     fn finalise_expired_orders(k: u32) -> Weight;
     fn prune_closed_orders(k: u32) -> Weight;
     /// Reference cost for a full sweep. The hook charges the actual count
-    /// via `answer_sweep_weight`, tested against this benchmark at the cap.
+    /// using the larger of its share of this cost and `answer_sweep_weight`.
     fn sweep_answers() -> Weight;
     fn auto_close_unsolved(k: u32) -> Weight;
     /// U1: `on_initialize` finalising `k` unsolved orders (or orders it skips).
