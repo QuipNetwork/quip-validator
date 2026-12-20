@@ -371,3 +371,145 @@ fn a_first_signature_refunded_as_pays_no_still_pins() {
         assert_drained(&voter, 2);
     });
 }
+
+// QUI-2810 M1/N1. A swept signed account still exists with no free balance. pallet-revive
+// (SDK fork, `transfer`) tops it up exactly when free + payment stays below the ED, as it tops up
+// an account that does not exist, so an EVM payment below the ED lands as it did before the pin:
+// the payer also pays the ED. A payment of the ED or more carries no top-up.
+fn eth_value(
+    signer: &Account,
+    nonce: u64,
+    to: sp_core::H160,
+    native: Balance,
+) -> UncheckedExtrinsic {
+    let fee = Revive::evm_base_fee();
+    let ratio = configs::ReviveNativeToEthRatio::get();
+    let tx = Transaction1559Unsigned {
+        chain_id: <Runtime as pallet_revive::Config>::ChainId::get().into(),
+        nonce: nonce.into(),
+        gas: 10_000_000u64.into(),
+        gas_price: fee,
+        max_fee_per_gas: fee,
+        to: Some(to),
+        value: sp_core::U256::from(native) * sp_core::U256::from(ratio),
+        ..Default::default()
+    };
+    let payload = signer
+        .sign_transaction(TransactionUnsigned::Transaction1559Unsigned(tx))
+        .signed_payload();
+    generic::UncheckedExtrinsic::new_bare(
+        pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
+    )
+    .into()
+}
+
+/// An Ethereum payer, and an Ethereum payee that signed once and swept itself to 0. The 2M-gas
+/// sweep leaves a refund below the ED, so nothing comes back to the payee.
+fn swept_eth_payee() -> (Account, AccountId, Account, AccountId) {
+    let payee = Account::from_secret_key([1; 32]);
+    let payee_id = payee.substrate_account();
+    let payer = Account::from_secret_key([9; 32]);
+    let payer_id = payer.substrate_account();
+    deposit(&payer_id, 10 * UNIT);
+    deposit(&payee_id, 10 * UNIT);
+    let swept = eth(&payee, 0, 2_000_000, sweep(&AccountId::new([2; 32])));
+    assert_eq!(Executive::apply_extrinsic(swept), Ok(Ok(())));
+    assert_drained(&payee_id, 1);
+    (payer, payer_id, payee, payee_id)
+}
+
+/// The payment landed (no revert); the payee holds `top_up + value` and stays pinned; the payer
+/// paid the fee, the value and the top-up, plus the gas-to-plank rounding revive burns
+/// (under 1,000 planks in these runs; bounded here by a millionth of a QUIP).
+fn assert_paid(
+    payer: &AccountId,
+    payer_before: Balance,
+    payee: &AccountId,
+    value: Balance,
+    top_up: Balance,
+) {
+    let mut fee = None;
+    for record in System::events() {
+        match record.event {
+            RuntimeEvent::Revive(pallet_revive::Event::EthExtrinsicRevert { dispatch_error }) => {
+                panic!("payment reverted: {dispatch_error:?}")
+            }
+            RuntimeEvent::TransactionPayment(
+                pallet_transaction_payment::Event::TransactionFeePaid {
+                    who, actual_fee, ..
+                },
+            ) if who == *payer => fee = Some(actual_fee),
+            _ => {}
+        }
+    }
+    let fee = fee.expect("payer's fee event");
+    let spent = payer_before - Balances::free_balance(payer);
+    let rounding = spent
+        .checked_sub(fee + value + top_up)
+        .expect("payer paid less than due");
+    println!("value={value} top_up={top_up} fee={fee} spent={spent} rounding={rounding}");
+    assert!(rounding < MICRO_UNIT, "rounding {rounding}");
+    assert_eq!(Balances::free_balance(payee), top_up + value);
+    assert_eq!(System::account_nonce(payee), 1);
+    assert_eq!(System::providers(payee), 2);
+}
+
+#[test]
+fn an_evm_payment_to_a_swept_signed_account_is_topped_up_below_the_ed() {
+    // Below the ED: topped up, as for an account that does not exist. Exactly the ED: no top-up.
+    for (value, top_up) in [
+        (EXISTENTIAL_DEPOSIT - 1, EXISTENTIAL_DEPOSIT),
+        (EXISTENTIAL_DEPOSIT, 0),
+    ] {
+        revive_ext().execute_with(|| {
+            let (payer, payer_id, payee, payee_id) = swept_eth_payee();
+            let before = Balances::free_balance(&payer_id);
+            let pay = eth_value(&payer, 0, payee.address(), value);
+            assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
+            assert_paid(&payer_id, before, &payee_id, value, top_up);
+        });
+    }
+}
+
+/// `CALL(gas, payee, CALLVALUE)`, reverting unless the call succeeded.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn forwarder(payee: sp_core::H160) -> Vec<u8> {
+    let mut runtime = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x34, 0x73];
+    runtime.extend_from_slice(payee.as_bytes());
+    runtime.extend_from_slice(&[0x5a, 0xf1, 0x60, 0x28, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+    runtime.extend_from_slice(&[0x5b, 0x00]);
+    assert_eq!(runtime[0x28], 0x5b, "JUMPI target");
+    evm_initcode(&runtime)
+}
+
+// Root deploys through the funded ReviveRootDeployer; benchmark builds refuse Root deploys.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
+    revive_ext().execute_with(|| {
+        let (payer, payer_id, payee, payee_id) = swept_eth_payee();
+        let council: RuntimeOrigin =
+            pallet_collective::RawOrigin::<AccountId, pallet_collective::Instance1>::Members(4, 6)
+                .into();
+        funded(&configs::ReviveRootDeployer::get());
+        let deploy = instantiate_call(forwarder(payee.address()), 7);
+        assert_ok!(ValidatorAdmission::dispatch_as_root(
+            council,
+            Box::new(deploy.into())
+        ));
+        let contract = System::events()
+            .into_iter()
+            .find_map(|record| match record.event {
+                RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+                    Some(contract)
+                }
+                _ => None,
+            })
+            .expect("forwarder deployed");
+        let value = EXISTENTIAL_DEPOSIT - 1;
+        let before = Balances::free_balance(&payer_id);
+        let pay = eth_value(&payer, 0, contract, value);
+        assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
+        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT);
+    });
+}
