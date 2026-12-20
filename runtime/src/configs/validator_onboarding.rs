@@ -161,8 +161,9 @@ impl AdmissionData {
     /// An approved stash is a candidate while it validates, has session keys, and its own active
     /// bond is at least `MinValidatorBond` -- the quantity `validate` checks (QUI-2811, GregoAI
     /// 011). `validate` checks it once; a bond that fell below the minimum since (a raised
-    /// minimum, a slash) no longer makes a candidate, so the exposure an election builds always
-    /// starts from at least the minimum own stake.
+    /// minimum, a slash) no longer makes a candidate. A bond that falls below it after the
+    /// target page is collected restarts the round (`RestartZeroWeightSnapshot`, V3), so at the
+    /// voter snapshot every target's own bond is at least the minimum.
     fn candidates() -> Vec<AccountId> {
         System::register_extra_weight_unchecked(
             // Approved + issuance + the minimum bond, then intent, keys, stash mapping, ledger

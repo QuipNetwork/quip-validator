@@ -150,6 +150,14 @@ impl pallet_validator_admission::OnAdmissionRemoval for InvalidateAdmissionRound
 /// Catch stake lost between the target and voter snapshots. Executive calls
 /// PostInherents immediately before on_poll, so rotation must happen here, not
 /// inside the data provider (the engine advances phase after that call returns).
+///
+/// A target restarts the round when its weight is zero, or (QUI-2811, mythos J1)
+/// when its own active bond is below `MinValidatorBond` -- slashed after the target
+/// page, or the minimum raised mid-round. The comparison is `candidates()`'s, in
+/// balance units, so the restarted round's target page leaves the stash out and the
+/// guard cannot fire on it again. With `candidates()`, this makes every target's
+/// own bond at least the minimum at the voter snapshot. `electing_voters` still
+/// refuses only zero weight.
 pub struct RestartZeroWeightSnapshot;
 impl frame_support::traits::PostInherents for RestartZeroWeightSnapshot {
     fn post_inherents() {
@@ -164,12 +172,13 @@ impl frame_support::traits::PostInherents for RestartZeroWeightSnapshot {
             return;
         }
         // One target page, bounded by TargetSnapshotPerBlock (64). Charge round,
-        // page, issuance, and all three staking reads per target, including the
-        // second stash-mapping integrity read. This is a conservative bound.
+        // page, issuance, the minimum bond (QUI-2811), and all three staking reads
+        // per target, including the second stash-mapping integrity read. The own
+        // bond is the same ledger read. This is a conservative bound.
         let target_bound = u64::from(TargetSnapshotPerBlock::get());
         System::register_extra_weight_unchecked(
             Weight::from_parts(100_000_000, 5_000 + 8_000 * target_bound).saturating_add(
-                <Runtime as frame_system::Config>::DbWeight::get().reads(3 + 3 * target_bound),
+                <Runtime as frame_system::Config>::DbWeight::get().reads(4 + 3 * target_bound),
             ),
             DispatchClass::Mandatory,
         );
@@ -178,7 +187,11 @@ impl frame_support::traits::PostInherents for RestartZeroWeightSnapshot {
             return;
         };
         let weight_of = Staking::weight_of_fn();
-        if targets.iter().any(|who| weight_of(who) == 0) {
+        let min_bond = pallet_staking::MinValidatorBond::<Runtime>::get();
+        if targets
+            .iter()
+            .any(|who| weight_of(who) == 0 || Staking::slashable_balance_of(who) < min_bond)
+        {
             System::register_extra_weight_unchecked(
                 InvalidateAdmissionRound::weight(),
                 DispatchClass::Mandatory,
@@ -1802,6 +1815,157 @@ mod tests {
             <Runtime as pallet_staking::Config>::WeightInfo::rebond(32),
             pallet_staking::weights::SubstrateWeight::<Runtime>::rebond(32)
         );
+    }
+
+    // ---- QUI-2811 V3 (mythos J1): a target below the minimum at the voter snapshot ----
+
+    /// Starts a round, collects its target page, and leaves it at `Snapshot(0)`, where the
+    /// guard runs before the voter page. Returns the round.
+    fn at_the_guard() -> u32 {
+        assert_ok!(MultiBlockElection::start());
+        poll();
+        assert_eq!(
+            multi_block::CurrentPhase::<Runtime>::get(),
+            multi_block::Phase::Snapshot(0)
+        );
+        multi_block::Round::<Runtime>::get()
+    }
+
+    /// The next block as the executive runs it: the guard, then `on_poll`.
+    fn next_block_through_the_executive() {
+        System::set_block_number(System::block_number() + 1);
+        crate::Executive::inherents_applied();
+    }
+
+    fn slash(who: &AccountId, amount: Balance) {
+        let mut reward = 0;
+        let mut imbalance = pallet_staking::NegativeImbalanceOf::<Runtime>::default();
+        let era = pallet_staking::CurrentEra::<Runtime>::get().unwrap_or(0);
+        pallet_staking::slashing::do_slash::<Runtime>(
+            who,
+            amount,
+            &mut reward,
+            &mut imbalance,
+            era,
+        );
+        drop(imbalance);
+    }
+
+    fn targets(round: u32) -> Vec<AccountId> {
+        multi_block::PagedTargetSnapshot::<Runtime>::get(round, 0)
+            .map(|page| page.into_inner())
+            .unwrap_or_default()
+    }
+
+    /// Two validators: `victim` exactly at a minimum it sets, the other well above it.
+    fn victim_at_the_minimum() -> (AccountId, AccountId, Balance) {
+        let victim = Validators::<Runtime>::get()[1].clone();
+        let other = Validators::<Runtime>::get()[0].clone();
+        assert_ok!(Staking::bond_extra(
+            RuntimeOrigin::signed(other.clone()),
+            1_000 * crate::UNIT
+        ));
+        let own = Staking::slashable_balance_of(&victim);
+        pallet_staking::MinValidatorBond::<Runtime>::put(own);
+        (victim, other, own)
+    }
+
+    #[test]
+    fn a_target_slashed_below_the_minimum_restarts_the_round_without_it() {
+        validator_onboarding::tests::ext().execute_with(|| {
+            let (victim, other, own) = victim_at_the_minimum();
+            let round = at_the_guard();
+            assert!(targets(round).contains(&victim));
+            slash(&victim, 1);
+            assert_eq!(Staking::slashable_balance_of(&victim), own - 1);
+            assert!(Staking::weight_of(&victim) > 0);
+            next_block_through_the_executive();
+            let next = multi_block::Round::<Runtime>::get();
+            assert_eq!(next, round + 1);
+            assert!(multi_block::PagedTargetSnapshot::<Runtime>::get(round, 0).is_none());
+            assert_eq!(targets(next), vec![other.clone()]);
+            // No loop: the restarted round's page leaves the stash out.
+            RestartZeroWeightSnapshot::post_inherents();
+            RestartZeroWeightSnapshot::post_inherents();
+            assert_eq!(multi_block::Round::<Runtime>::get(), next);
+            poll();
+            let voters = multi_block::PagedVoterSnapshot::<Runtime>::get(next, 0).unwrap();
+            assert!(voters.iter().all(|(who, _, _)| who != &victim));
+        });
+    }
+
+    #[test]
+    fn a_target_slashed_to_exactly_the_minimum_does_not_restart() {
+        validator_onboarding::tests::ext().execute_with(|| {
+            let (victim, _, own) = victim_at_the_minimum();
+            pallet_staking::MinValidatorBond::<Runtime>::put(own - 5 * crate::UNIT);
+            let round = at_the_guard();
+            slash(&victim, 5 * crate::UNIT);
+            assert_eq!(
+                Staking::slashable_balance_of(&victim),
+                pallet_staking::MinValidatorBond::<Runtime>::get()
+            );
+            next_block_through_the_executive();
+            assert_eq!(multi_block::Round::<Runtime>::get(), round);
+            let voters = multi_block::PagedVoterSnapshot::<Runtime>::get(round, 0).unwrap();
+            assert!(voters.iter().any(|(who, _, _)| who == &victim));
+        });
+    }
+
+    #[test]
+    fn raising_the_minimum_mid_round_restarts_without_the_targets_below_it() {
+        validator_onboarding::tests::ext().execute_with(|| {
+            let (victim, other, own) = victim_at_the_minimum();
+            let round = at_the_guard();
+            pallet_staking::MinValidatorBond::<Runtime>::put(own + 1);
+            next_block_through_the_executive();
+            let next = multi_block::Round::<Runtime>::get();
+            assert_eq!(next, round + 1);
+            assert_eq!(targets(next), vec![other]);
+            assert!(!targets(next).contains(&victim));
+            RestartZeroWeightSnapshot::post_inherents();
+            assert_eq!(multi_block::Round::<Runtime>::get(), next);
+        });
+    }
+
+    /// The minimum raised above every target's bond (mythos, for the runbook): the restart
+    /// leaves no candidate, and this pins what the chain does then.
+    #[test]
+    fn raising_the_minimum_above_every_target_leaves_no_candidate() {
+        use frame_election_provider_support::ElectionDataProvider;
+        validator_onboarding::tests::ext().execute_with(|| {
+            let (_, other, _) = victim_at_the_minimum();
+            let top = Staking::slashable_balance_of(&other);
+            let round = at_the_guard();
+            pallet_staking::MinValidatorBond::<Runtime>::put(top + 1);
+            next_block_through_the_executive();
+            let next = multi_block::Round::<Runtime>::get();
+            assert_eq!(next, round + 1, "the guard restarts once");
+            assert!(
+                validator_onboarding::AdmissionData::electable_targets(Default::default(), 0)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                validator_onboarding::AdmissionData::desired_targets().unwrap(),
+                0
+            );
+            let phase = multi_block::CurrentPhase::<Runtime>::get();
+            let page = multi_block::PagedTargetSnapshot::<Runtime>::get(next, 0);
+            println!("(V3) no candidates: round {next}, phase {phase:?}, target page {page:?}");
+            // An empty target page cannot trip the guard again.
+            RestartZeroWeightSnapshot::post_inherents();
+            assert_eq!(multi_block::Round::<Runtime>::get(), next);
+            for _ in 0..4 {
+                poll();
+            }
+            let elected = AdmissionMultiBlockElection::elect(0);
+            println!(
+                "(V3) no candidates: after the round, phase {:?}, elect(0) = {elected:?}",
+                multi_block::CurrentPhase::<Runtime>::get()
+            );
+            assert!(elected.map_or(true, |supports| supports.is_empty()));
+        });
     }
 
     #[test]
