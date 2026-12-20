@@ -561,6 +561,9 @@ pub trait WeightInfo {
     fn purge_result() -> Weight;
     fn finalise_expired_orders(k: u32) -> Weight;
     fn prune_closed_orders(k: u32) -> Weight;
+    /// Reference cost for a full sweep. The hook charges the actual count
+    /// via `answer_sweep_weight`, tested against this benchmark at the cap.
+    fn sweep_answers() -> Weight;
     fn auto_close_unsolved(k: u32) -> Weight;
     /// U1: `on_initialize` finalising `k` unsolved orders (or orders it skips).
     fn finalise_unsolved_orders(k: u32) -> Weight;
@@ -619,6 +622,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             T::DbWeight::get(),
             k,
         )
+    }
+    fn sweep_answers() -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::sweep_answers()
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::auto_close_unsolved(k)
@@ -692,6 +698,9 @@ impl WeightInfo for () {
             RocksDbWeight::get(),
             k,
         )
+    }
+    fn sweep_answers() -> Weight {
+        <() as BenchmarkWeightInfo>::sweep_answers()
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <() as BenchmarkWeightInfo>::auto_close_unsolved(k)

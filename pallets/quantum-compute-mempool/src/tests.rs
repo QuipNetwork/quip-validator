@@ -7903,13 +7903,21 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
 fn full_answer_sweep_allowance_covers_the_reference_benchmark() {
     use crate::benchmark_weights::{SubstrateWeight, WeightInfo};
     use crate::types::{MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS};
+    use crate::weights::{SubstrateWeight as PublicWeight, WeightInfo as PublicWeightInfo};
 
     assert_eq!((MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS), (8, 32));
     let allowance = crate::weights::answer_sweep_weight::<Test>(MAX_ANSWER_SWEEPS_PER_BLOCK);
-    for reference in [
-        <() as WeightInfo>::sweep_answers(),
-        SubstrateWeight::<Test>::sweep_answers(),
+    for (public, reference) in [
+        (
+            <() as PublicWeightInfo>::sweep_answers(),
+            <() as WeightInfo>::sweep_answers(),
+        ),
+        (
+            PublicWeight::<Test>::sweep_answers(),
+            SubstrateWeight::<Test>::sweep_answers(),
+        ),
     ] {
+        assert_eq!(public, reference);
         assert!(
             allowance.all_gte(reference),
             "full sweep allowance {allowance:?} below benchmark {reference:?}"
@@ -7984,6 +7992,9 @@ fn an_all_unsolved_block_is_charged_at_least_the_unsolved_benches() {
         }
         fn prune_closed_orders(k: u32) -> Weight {
             <() as WeightInfo>::prune_closed_orders(k)
+        }
+        fn sweep_answers() -> Weight {
+            <() as WeightInfo>::sweep_answers()
         }
         fn auto_close_unsolved(k: u32) -> Weight {
             <() as WeightInfo>::auto_close_unsolved(k)
