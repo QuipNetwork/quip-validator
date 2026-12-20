@@ -146,7 +146,9 @@ impl pallet_staking::Config for Runtime {
     type MaxControllersInDeprecationBatch = ConstU32<32>;
     type BenchmarkingConfig = StakingBenchmarkConfig;
     type EventListeners = ();
-    type WeightInfo = pallet_staking::weights::SubstrateWeight<Runtime>;
+    // `unbond` also pays for the election-time bond hold's check (QUI-2811).
+    type WeightInfo =
+        super::election::StakingWeights<pallet_staking::weights::SubstrateWeight<Runtime>>;
     type Filter = Nothing;
 }
 

@@ -269,6 +269,142 @@ impl ElectionProvider for AdmissionMultiBlockElection {
     fn duration() -> BlockNumber {
         MultiBlockElection::duration()
     }
+    /// QUI-2811 (GregoAI 011): staking's `unbond` asks this before letting a stash's bond fall
+    /// below `MinValidatorBond`, and holds a snapshotted target at the minimum until the round
+    /// ends, so a validator cannot chill and unbond between the target and voter snapshots. The
+    /// trait's default is `false` ("no guard"), so without this forward the hold does nothing on
+    /// Quip. Staking asks only when the bond would fall below the minimum; `unbond`'s declared
+    /// weight carries the check's worst case on every unbond ([`StakingWeights`]).
+    ///
+    /// Release note: the hold lasts until the round rotates. A round stuck in `Emergency` keeps
+    /// every snapshotted target held at `MinValidatorBond` until governance resolves it.
+    fn is_snapshot_target(who: &AccountId) -> bool {
+        MultiBlockElection::is_snapshot_target(who)
+    }
+}
+
+/// The worst case of [`AdmissionMultiBlockElection::is_snapshot_target`] (QUI-2811): three reads
+/// (`CurrentPhase`, `Round`, the round's target page), with the target page at its bound of
+/// `TargetSnapshotPerBlock` accounts. Each key and the two small values are allowed 64 bytes of
+/// proof; the page is allowed its `MaxEncodedLen`.
+pub fn snapshot_target_check_weight() -> Weight {
+    use codec::MaxEncodedLen;
+    let page =
+        frame_support::BoundedVec::<AccountId, TargetSnapshotPerBlock>::max_encoded_len() as u64;
+    <Runtime as frame_system::Config>::DbWeight::get()
+        .reads(3)
+        .saturating_add(Weight::from_parts(0, page.saturating_add(3 * 64 + 2 * 64)))
+}
+
+/// Staking's generated weights, with `unbond` carrying [`snapshot_target_check_weight`]
+/// (QUI-2811). The check runs only on a staking runtime whose provider has an election in
+/// progress, which the staking benchmarks cannot reach (their provider is the on-chain one), so
+/// the generated `unbond` does not price it. The fee then covers the worst case, and upstream
+/// staking weights stay as generated. Every other call delegates unchanged.
+pub struct StakingWeights<W>(core::marker::PhantomData<W>);
+impl<W: pallet_staking::WeightInfo> pallet_staking::WeightInfo for StakingWeights<W> {
+    fn get_npos_voters(v: u32, n: u32) -> Weight {
+        W::get_npos_voters(v, n)
+    }
+    fn get_npos_targets(v: u32) -> Weight {
+        W::get_npos_targets(v)
+    }
+    fn bond() -> Weight {
+        W::bond()
+    }
+    fn bond_extra() -> Weight {
+        W::bond_extra()
+    }
+    fn unbond() -> Weight {
+        W::unbond().saturating_add(snapshot_target_check_weight())
+    }
+    fn withdraw_unbonded_update(s: u32) -> Weight {
+        W::withdraw_unbonded_update(s)
+    }
+    fn withdraw_unbonded_kill(s: u32) -> Weight {
+        W::withdraw_unbonded_kill(s)
+    }
+    fn validate() -> Weight {
+        W::validate()
+    }
+    fn kick(k: u32) -> Weight {
+        W::kick(k)
+    }
+    fn nominate(n: u32) -> Weight {
+        W::nominate(n)
+    }
+    fn chill() -> Weight {
+        W::chill()
+    }
+    fn set_payee() -> Weight {
+        W::set_payee()
+    }
+    fn update_payee() -> Weight {
+        W::update_payee()
+    }
+    fn set_controller() -> Weight {
+        W::set_controller()
+    }
+    fn set_validator_count() -> Weight {
+        W::set_validator_count()
+    }
+    fn force_no_eras() -> Weight {
+        W::force_no_eras()
+    }
+    fn force_new_era() -> Weight {
+        W::force_new_era()
+    }
+    fn force_new_era_always() -> Weight {
+        W::force_new_era_always()
+    }
+    fn set_invulnerables(v: u32) -> Weight {
+        W::set_invulnerables(v)
+    }
+    fn deprecate_controller_batch(u: u32) -> Weight {
+        W::deprecate_controller_batch(u)
+    }
+    fn force_unstake(s: u32) -> Weight {
+        W::force_unstake(s)
+    }
+    fn cancel_deferred_slash(s: u32) -> Weight {
+        W::cancel_deferred_slash(s)
+    }
+    fn payout_stakers_alive_staked(n: u32) -> Weight {
+        W::payout_stakers_alive_staked(n)
+    }
+    fn rebond(l: u32) -> Weight {
+        W::rebond(l)
+    }
+    fn reap_stash(s: u32) -> Weight {
+        W::reap_stash(s)
+    }
+    fn new_era(v: u32, n: u32) -> Weight {
+        W::new_era(v, n)
+    }
+    fn set_staking_configs_all_set() -> Weight {
+        W::set_staking_configs_all_set()
+    }
+    fn set_staking_configs_all_remove() -> Weight {
+        W::set_staking_configs_all_remove()
+    }
+    fn chill_other() -> Weight {
+        W::chill_other()
+    }
+    fn force_apply_min_commission() -> Weight {
+        W::force_apply_min_commission()
+    }
+    fn set_min_commission() -> Weight {
+        W::set_min_commission()
+    }
+    fn restore_ledger() -> Weight {
+        W::restore_ledger()
+    }
+    fn migrate_currency() -> Weight {
+        W::migrate_currency()
+    }
+    fn manual_slash() -> Weight {
+        W::manual_slash()
+    }
 }
 
 type HistoricalStaking = pallet_session::historical::NoteHistoricalRoot<Runtime, Staking>;
@@ -280,7 +416,12 @@ pub struct ElectionScheduler;
 impl ElectionScheduler {
     /// Constants only: also evaluated at compile time, including Wasm builds.
     pub const fn integrity_test() {
-        assert!(Pages::get() == 1, "classic staking only supports one page");
+        // QUI-2811 F4/F5 need it too: the verifier checks a winner's self-vote on its own page
+        // only, and the miner's self-votes-last trim works within a page.
+        assert!(
+            Pages::get() == 1,
+            "classic staking, and QUI-2811's per-page self-vote check, support one page only"
+        );
         assert!(SignedPhase::get() == 0 && SignedValidationPhase::get() == 0);
         assert!(UnsignedPhase::get() >= 2);
         // Reserve self-votes for every admitted target in addition to the
@@ -1387,6 +1528,9 @@ mod tests {
     fn executive_restarts_zero_weight_target_before_voter_snapshot() {
         validator_onboarding::tests::ext().execute_with(|| {
             let victim = Validators::<Runtime>::get()[1].clone();
+            // As in `zero_weight_guard_only_restarts_a_collected_target_page_once`: with a zero
+            // minimum, QUI-2811's hold lets the snapshotted bond go.
+            pallet_staking::MinValidatorBond::<Runtime>::put(0);
             assert_ok!(MultiBlockElection::start());
             poll();
             let old_round = multi_block::Round::<Runtime>::get();
@@ -1442,9 +1586,214 @@ mod tests {
         });
     }
 
+    // ---- QUI-2811 (GregoAI 011), through the real provider wrapper and its pinned fork ----
+
+    /// Starts a round and collects its target page (claude_reviewer's probe011 set-up).
+    fn target_page_collected(victim: &AccountId) -> u32 {
+        assert_ok!(MultiBlockElection::start());
+        poll();
+        let round = multi_block::Round::<Runtime>::get();
+        assert!(multi_block::PagedTargetSnapshot::<Runtime>::get(round, 0)
+            .unwrap()
+            .contains(victim));
+        assert!(multi_block::PagedVoterSnapshot::<Runtime>::get(round, 0).is_none());
+        round
+    }
+
+    /// GregoAI 011, first row: an approved validator chills and unbonds all but the existential
+    /// deposit between the two snapshots. The unbond is refused, and the voter page records the
+    /// full bond.
+    #[test]
+    fn a_snapshotted_target_cannot_unbond_to_the_existential_deposit() {
+        validator_onboarding::tests::ext().execute_with(|| {
+            let victim = Validators::<Runtime>::get()[1].clone();
+            // Some bond above the minimum, so the minimum itself can be shown to be allowed.
+            assert_ok!(Staking::bond_extra(
+                RuntimeOrigin::signed(victim.clone()),
+                100 * crate::UNIT
+            ));
+            let full = Staking::weight_of(&victim);
+            let round = target_page_collected(&victim);
+            assert!(AdmissionMultiBlockElection::is_snapshot_target(&victim));
+            assert_ok!(Staking::chill(RuntimeOrigin::signed(victim.clone())));
+            let active = pallet_staking::Ledger::<Runtime>::get(&victim)
+                .unwrap()
+                .active;
+            assert_noop!(
+                Staking::unbond(
+                    RuntimeOrigin::signed(victim.clone()),
+                    active - crate::EXISTENTIAL_DEPOSIT
+                ),
+                pallet_staking::Error::<Runtime>::BondLockedForElection
+            );
+            // Down to the minimum is allowed.
+            let min = pallet_staking::MinValidatorBond::<Runtime>::get();
+            assert!(active > min);
+            assert_ok!(Staking::unbond(
+                RuntimeOrigin::signed(victim.clone()),
+                active - min
+            ));
+            assert_ok!(Staking::rebond(
+                RuntimeOrigin::signed(victim.clone()),
+                Balance::MAX
+            ));
+            poll();
+            assert_eq!(multi_block::Round::<Runtime>::get(), round);
+            let voters = multi_block::PagedVoterSnapshot::<Runtime>::get(round, 0).unwrap();
+            let recorded = voters.iter().find(|v| v.0 == victim).unwrap().1;
+            assert_eq!(recorded, full);
+            // Once the round rotates the stash is free to leave.
+            assert_ok!(MultiBlockElection::elect(0));
+            assert!(!AdmissionMultiBlockElection::is_snapshot_target(&victim));
+            assert_ok!(Staking::unbond(
+                RuntimeOrigin::signed(victim.clone()),
+                active - crate::EXISTENTIAL_DEPOSIT
+            ));
+        });
+    }
+
+    /// claude_reviewer: the same in one extrinsic, `batch_all(chill, unbond)`. It is refused as a
+    /// whole, and the chill is reverted with it.
+    #[test]
+    fn batch_all_chill_and_unbond_is_refused_and_reverts_the_chill() {
+        use sp_runtime::traits::Dispatchable;
+        validator_onboarding::tests::ext().execute_with(|| {
+            let victim = Validators::<Runtime>::get()[1].clone();
+            target_page_collected(&victim);
+            let active = pallet_staking::Ledger::<Runtime>::get(&victim)
+                .unwrap()
+                .active;
+            let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                calls: vec![
+                    RuntimeCall::Staking(pallet_staking::Call::chill {}),
+                    RuntimeCall::Staking(pallet_staking::Call::unbond {
+                        value: active - crate::EXISTENTIAL_DEPOSIT,
+                    }),
+                ],
+            });
+            let result = call.dispatch(RuntimeOrigin::signed(victim.clone()));
+            assert_eq!(
+                result.map_err(|e| e.error),
+                Err(pallet_staking::Error::<Runtime>::BondLockedForElection.into())
+            );
+            assert!(pallet_staking::Validators::<Runtime>::contains_key(&victim));
+            assert_eq!(
+                pallet_staking::Ledger::<Runtime>::get(&victim)
+                    .unwrap()
+                    .active,
+                active
+            );
+        });
+    }
+
+    /// GregoAI 011, second row (mythos E1): more than `MaxBackersPerWinner` nominators back the
+    /// validator, each with more than its own bond. Truncation used to drop its self-vote, so its
+    /// exposure's own stake was zero. Now it keeps its full own stake, through the mined solution
+    /// (F3's miner trims, F4's verifier, F5) and through the on-chain fallback (F3 alone).
+    fn more_backers_than_the_bound_keep_the_self_vote(mined: bool) {
+        use frame_support::traits::fungible::Mutate;
+        validator_onboarding::tests::ext().execute_with(|| {
+            let victim = Validators::<Runtime>::get()[1].clone();
+            let own = Staking::slashable_balance_of(&victim);
+            let full = Staking::weight_of(&victim);
+            let backers = MaxBackersPerWinner::get() + 1;
+            for i in 0..backers {
+                let who = AccountId::new([200u8.wrapping_add(i as u8); 32]);
+                assert_ok!(<crate::Balances as Mutate<_>>::mint_into(
+                    &who,
+                    own + 100 * crate::UNIT
+                ));
+                assert_ok!(Staking::bond(
+                    RuntimeOrigin::signed(who.clone()),
+                    own + crate::UNIT,
+                    pallet_staking::RewardDestination::Stash
+                ));
+                assert_ok!(Staking::nominate(
+                    RuntimeOrigin::signed(who.clone()),
+                    vec![victim.clone().into()]
+                ));
+            }
+            start_and_snapshot();
+            if mined {
+                let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
+                    .expect("the miner keeps the self-vote, so the verifier accepts it");
+                assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
+                    RuntimeOrigin::none(),
+                    alloc::boxed::Box::new(solution),
+                ));
+                poll();
+                assert!(<MultiBlockElectionVerifier as Verifier>::queued_score().is_some());
+            } else {
+                // No solution: past the unsigned phase's first block, `elect` falls back.
+                poll();
+                assert!(<MultiBlockElectionVerifier as Verifier>::queued_score().is_none());
+            }
+            let supports = AdmissionMultiBlockElection::elect(0).unwrap();
+            let (_, support) = supports
+                .iter()
+                .find(|(who, _)| *who == victim)
+                .expect("the validator wins");
+            assert_eq!(support.voters.len() as u32, MaxBackersPerWinner::get());
+            let kept: Vec<_> = support
+                .voters
+                .iter()
+                .filter(|(who, _)| *who == victim)
+                .map(|(_, stake)| *stake)
+                .collect();
+            assert_eq!(kept, vec![u128::from(full)], "mined: {mined}");
+            // The 64 kept nominators each stake more than the validator.
+            assert!(support
+                .voters
+                .iter()
+                .filter(|(who, _)| *who != victim)
+                .all(|(_, stake)| *stake > u128::from(full)));
+        });
+    }
+
+    #[test]
+    fn more_backers_than_the_bound_keep_the_self_vote_mined() {
+        more_backers_than_the_bound_keep_the_self_vote(true);
+    }
+
+    #[test]
+    fn more_backers_than_the_bound_keep_the_self_vote_on_chain_fallback() {
+        more_backers_than_the_bound_keep_the_self_vote(false);
+    }
+
+    /// `unbond`'s declared weight carries the hold's check at its worst (QUI-2811).
+    #[test]
+    fn unbond_weight_carries_the_snapshot_target_check() {
+        use codec::MaxEncodedLen;
+        use pallet_staking::WeightInfo as _;
+        let generated = pallet_staking::weights::SubstrateWeight::<Runtime>::unbond();
+        let declared = <Runtime as pallet_staking::Config>::WeightInfo::unbond();
+        let page = frame_support::BoundedVec::<AccountId, TargetSnapshotPerBlock>::max_encoded_len()
+            as u64;
+        let reads = <Runtime as frame_system::Config>::DbWeight::get().reads(3);
+        assert!(declared.ref_time() >= generated.ref_time() + reads.ref_time());
+        assert!(declared.proof_size() >= generated.proof_size() + page);
+        assert_eq!(
+            declared,
+            generated.saturating_add(snapshot_target_check_weight())
+        );
+        // Every other call is the generated weight.
+        assert_eq!(
+            <Runtime as pallet_staking::Config>::WeightInfo::chill(),
+            pallet_staking::weights::SubstrateWeight::<Runtime>::chill()
+        );
+        assert_eq!(
+            <Runtime as pallet_staking::Config>::WeightInfo::rebond(32),
+            pallet_staking::weights::SubstrateWeight::<Runtime>::rebond(32)
+        );
+    }
+
     #[test]
     fn zero_weight_guard_only_restarts_a_collected_target_page_once() {
         validator_onboarding::tests::ext().execute_with(|| {
+            // QUI-2811's hold keeps a snapshotted target at `MinValidatorBond`; with a zero
+            // minimum it lets the bond go, which is the zero-weight state (also reached by a
+            // full slash) this guard is for.
+            pallet_staking::MinValidatorBond::<Runtime>::put(0);
             assert_ok!(MultiBlockElection::start());
             let round = multi_block::Round::<Runtime>::get();
             RestartZeroWeightSnapshot::post_inherents();
