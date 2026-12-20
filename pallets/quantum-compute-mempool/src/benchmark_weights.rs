@@ -762,7 +762,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
-	/// QUI-2813 placeholder pending benchmark-weights. DB only, no timing
+	/// BENCHMARK-PLACEHOLDER(QUI-2813) DB only, no timing
 	/// or proof measurement. One counter, eight queue keys and 256 payloads.
 	fn sweep_answers() -> Weight {
 		Weight::from_parts(0, 0)
@@ -1453,7 +1453,7 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
-	/// QUI-2813 placeholder pending benchmark-weights. DB only, no timing
+	/// BENCHMARK-PLACEHOLDER(QUI-2813) DB only, no timing
 	/// or proof measurement. One counter, eight queue keys and 256 payloads.
 	fn sweep_answers() -> Weight {
 		Weight::from_parts(0, 0)
