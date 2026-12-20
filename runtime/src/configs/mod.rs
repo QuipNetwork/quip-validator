@@ -551,7 +551,10 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   and its transactions stay replayable after a sweep (claude_reviewer's
 ///   control C2, `audit-evidence/2026-12-20-qui-2810/claude_reviewer/r8-fc3892c`).
 ///   Rule: governance must not `dispatch_as` a keyed account that has never
-///   signed; deploy through `ReviveRootDeployer` instead.
+///   signed; deploy through `ReviveRootDeployer` instead. If it happens anyway,
+///   the state cannot be repaired (the nonce never returns to 1): that account
+///   must never fall to zero balance, or its key must be retired for a fresh
+///   one, which is pinned at its first signature.
 /// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
 ///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
 ///   key `CheckNonce` has already touched, and on the first transaction one

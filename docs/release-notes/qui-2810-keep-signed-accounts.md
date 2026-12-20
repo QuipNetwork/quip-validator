@@ -49,4 +49,6 @@ same exposure, and mortal ones inside their era.
   a Foundation member that has never signed (directly or through a proxy added
   by a motion) raises its nonce without a signature, so that member is never
   pinned and its transactions stay replayable after a sweep. Deploy through
-  `ReviveRootDeployer` instead.
+  `ReviveRootDeployer` instead. If it happens anyway, it cannot be repaired:
+  never let that account fall to zero balance, or retire its key for a fresh
+  one, which is pinned at its first signature.
