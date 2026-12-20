@@ -635,6 +635,8 @@ mod tests {
     use sp_core::Pair as _;
     use sp_runtime::{traits::Checkable, transaction_validity::InvalidTransaction, BuildStorage};
 
+    mod signed_accounts;
+
     fn signed_test_extrinsic(
         sender: &HybridPair,
         address: Address,
@@ -1944,7 +1946,10 @@ mod tests {
             );
             assert!(!instantiated(&deployer));
             funded(&deployer);
+            assert_eq!(System::account_nonce(&deployer), 0);
+            assert_eq!(System::providers(&deployer), 1);
             assert_eq!(root_deploy(2), Ok(()));
+            assert_eq!(System::providers(&deployer), 1);
             assert!(instantiated(&deployer));
         });
     }
