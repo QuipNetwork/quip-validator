@@ -17,6 +17,14 @@
 //! into mempool storage at registration. It must be closed or explicitly
 //! accepted before mainnet launch.
 //!
+//! ## Reading answers
+//!
+//! Read each ranked solver's rows from `OrderSolutions` starting in the
+//! block that emits `OrderExpired`. Winners remain readable for 100 blocks
+//! even if the order is settled immediately or nobody claims it. The sweep
+//! starts at finalisation + 100 and processes up to eight orders per block.
+//! A backlog can extend this window. Other solvers' rows go at finalisation.
+//!
 //! ## Commit-reveal, for solvers (W3-001)
 //!
 //! A plain `submit_solution` is front-runnable by design: anyone who sees it
@@ -350,8 +358,8 @@ pub mod pallet {
     // v5 (W1-012): JobSolution and RankedSolver gain `answer: H256`. No
     // migration (owner O-B2): no in-place upgrade reaches a chain with open
     // orders (testnet reset, fresh mainnet). See `on_runtime_upgrade`.
-    // QUI-2812 adds a row index to the unshipped v6 layout. Like the
-    // ranking index it starts empty at fresh genesis.
+    // The row index and answer queue start empty with the rest of the
+    // unshipped v6 layout at fresh genesis.
     const STORAGE_VERSION: StorageVersion = StorageVersion::new(6);
 
     #[pallet::pallet]
@@ -640,6 +648,16 @@ pub mod pallet {
     #[pallet::storage]
     pub type OrderRowOwners<T: Config> =
         StorageMap<_, Blake2_128Concat, u64, RowOwnersOf<T>, ValueQuery>;
+
+    /// Solved orders in finalisation order, storing (order id, first sweep block).
+    #[pallet::storage]
+    pub type AnswerCleanupQueue<T: Config> =
+        StorageMap<_, Twox64Concat, u64, (u64, BlockNumberFor<T>)>;
+
+    /// Next insertion and removal positions for retained winner payloads.
+    #[pallet::storage]
+    pub type AnswerCleanupCounter<T: Config> =
+        StorageValue<_, types::CleanupQueueCounter, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -1131,7 +1149,6 @@ pub mod pallet {
             order.status = types::OrderStatus::Closed;
             JobOrders::<T>::insert(order_id, &order);
             OpenOrders::<T>::remove(order_id);
-            Self::prune_solutions(order_id);
             Self::release_proposer_slot(&order.proposer, order_id);
             Self::schedule_order_pruning(order_id);
             JobSpecs::<T>::mutate(order.spec_id, |maybe_spec| {
@@ -1190,7 +1207,6 @@ pub mod pallet {
             order.status = types::OrderStatus::Closed;
             JobOrders::<T>::insert(order_id, &order);
             OpenOrders::<T>::remove(order_id);
-            Self::prune_solutions(order_id);
             Self::release_proposer_slot(&order.proposer, order_id);
             Self::schedule_order_pruning(order_id);
 
@@ -1512,6 +1528,7 @@ pub mod pallet {
         }
 
         fn on_initialize(now: BlockNumberFor<T>) -> Weight {
+            let swept = Self::sweep_answers(now);
             let (finalised, buckets_visited) = Self::finalise_expired_orders(now);
             let (pruned, prune_buckets) = Self::prune_closed_orders(now);
             weights::on_initialize_weight::<T>(
@@ -1521,6 +1538,7 @@ pub mod pallet {
                 pruned.solved,
                 pruned.unsolved,
                 prune_buckets,
+                swept,
             )
         }
     }
@@ -2611,19 +2629,20 @@ pub mod pallet {
                 Self::auto_close_unsolved(order_id, order);
                 return types::FinaliseOutcome::Unsolved;
             }
-            match Self::compute_payouts(order_id, &order) {
-                Ok(payouts) => {
-                    let winners = Self::winner_summaries_from_payouts(&payouts);
-                    Self::persist_result_if_needed(order_id, &order, winners.clone());
-                    Self::emit_result_ready(order_id, &order.delivery, winners);
-                }
+            let winners = match Self::compute_payouts(order_id, &order) {
+                Ok(payouts) => Self::winner_summaries_from_payouts(&payouts),
                 Err(err) => {
-                    // solution_count > 0 implies ranking state exists; reaching
-                    // this branch means storage is inconsistent.
+                    // A solved order must have a ranking.
                     frame_support::defensive!("finalise_order: payouts unavailable", err);
+                    Default::default()
                 }
+            };
+            Self::retain_winners(order_id, &winners);
+            Self::clear_submission_indexes(order_id);
+            if !winners.is_empty() {
+                Self::persist_result_if_needed(order_id, &order, winners.clone());
+                Self::emit_result_ready(order_id, &order.delivery, winners);
             }
-            Self::prune_solutions(order_id);
             types::FinaliseOutcome::Solved
         }
 
@@ -2864,7 +2883,7 @@ pub mod pallet {
         ///
         /// Returns the orders pruned, by path (U1), and the buckets visited. An
         /// order counts as solved when its record says it had a solution
-        /// (`solution_count`, the number of `OrderSolutions` entries); an
+        /// (`solution_count`, the count at finalisation). An
         /// unsolved one, and a stale entry (no record, or not `Closed`), which
         /// does a subset of that work, counts as unsolved.
         pub(crate) fn prune_closed_orders(now: BlockNumberFor<T>) -> (types::OrderCounts, u64) {
@@ -2910,7 +2929,9 @@ pub mod pallet {
                         });
                     }
                     JobOrders::<T>::remove(order_id);
-                    Self::prune_solutions(order_id);
+                    // The answer queue owns payload deletion even when order
+                    // retention is shorter than the answer window.
+                    Self::clear_submission_indexes(order_id);
                     let _ = OrderPayees::<T>::clear_prefix(
                         order_id,
                         types::MAX_SOLVERS_PER_OPEN_ORDER,
@@ -2989,14 +3010,60 @@ pub mod pallet {
             OrderPayees::<T>::remove(order_id, solver);
         }
 
-        /// Admission caps this prefix at 32 entries, including replacements.
-        /// Expiry freezes further submissions; payouts use the retained ranking.
-        fn prune_solutions(order_id: u64) {
-            let _ = OrderSolutions::<T>::clear_prefix(
-                order_id,
-                types::MAX_SOLVERS_PER_OPEN_ORDER,
-                None,
-            );
+        /// Enumerate keys only, never the large solution values. Finish the
+        /// bounded scan before removing anything under the same prefix.
+        fn retain_winners(order_id: u64, winners: &WinnerSummariesOf<T>) {
+            let losers: Vec<_> = OrderSolutions::<T>::iter_key_prefix(order_id)
+                .take(types::MAX_SOLVERS_PER_OPEN_ORDER as usize)
+                .filter(|solver| !winners.iter().any(|winner| &winner.solver == solver))
+                .collect();
+            for solver in losers {
+                OrderSolutions::<T>::remove(order_id, solver);
+            }
+            if winners.is_empty() {
+                return;
+            }
+
+            // Only the transition out of Opened queues an order. Actual
+            // finalisation can be later than expiry, including on lazy claim.
+            let due = frame_system::Pallet::<T>::block_number()
+                .saturating_add(types::ANSWER_RETENTION_BLOCKS.into());
+            AnswerCleanupCounter::<T>::mutate(|queue| {
+                AnswerCleanupQueue::<T>::insert(queue.insert, (order_id, due));
+                queue.insert = queue.insert.wrapping_add(1);
+            });
+        }
+
+        /// All entries have the same delay, so an immature head ends the
+        /// pass. No order record, claim or ranking is needed for removal.
+        fn sweep_answers(now: BlockNumberFor<T>) -> u32 {
+            let mut queue = AnswerCleanupCounter::<T>::get();
+            let mut swept = 0;
+            while swept < types::MAX_ANSWER_SWEEPS_PER_BLOCK && queue.delete != queue.insert {
+                if let Some((id, due)) = AnswerCleanupQueue::<T>::get(queue.delete) {
+                    if now < due {
+                        break;
+                    }
+                    // Submission admission bounds this prefix to 32 entries.
+                    let _ = OrderSolutions::<T>::clear_prefix(
+                        id,
+                        types::MAX_SOLVERS_PER_OPEN_ORDER,
+                        None,
+                    );
+                    AnswerCleanupQueue::<T>::remove(queue.delete);
+                }
+                // A missing entry consumes one slot so the pass remains bounded
+                // and subsequent orders can still be swept.
+                queue.delete = queue.delete.wrapping_add(1);
+                swept += 1;
+            }
+            if swept > 0 {
+                AnswerCleanupCounter::<T>::put(queue);
+            }
+            swept
+        }
+
+        fn clear_submission_indexes(order_id: u64) {
             // The answer index holds at most one entry per solver, so the same
             // bound clears it in the same step (W1-012).
             let _ =

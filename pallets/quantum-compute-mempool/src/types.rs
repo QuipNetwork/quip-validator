@@ -22,6 +22,12 @@ pub const MAX_FINALISED_ORDERS_PER_BLOCK: u32 = 8;
 /// sustained arrivals above eight cannot have a finite global completion bound.
 pub const EXPIRY_BUCKET_SHARE: u32 = 4;
 
+/// Keep the ranked payloads for this many blocks from actual finalisation.
+pub const ANSWER_RETENTION_BLOCKS: u32 = 100;
+
+/// Maximum due orders whose retained answers are removed in one block.
+pub const MAX_ANSWER_SWEEPS_PER_BLOCK: u32 = 8;
+
 /// Maximum closed orders and expiry buckets inspected by one retention sweep.
 pub const MAX_PRUNED_ORDERS_PER_BLOCK: u32 = 8;
 

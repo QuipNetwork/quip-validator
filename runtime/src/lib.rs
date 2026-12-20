@@ -2424,7 +2424,8 @@ mod tests {
     /// `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
     /// expiry-bucket visits, each queuing its commitments, plus
     /// `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over 8 prune-bucket
-    /// visits. Since U1 each order is charged by its path, solved or
+    /// visits, plus a full independent sweep of retained answers.
+    /// Since U1 each order is charged by its path, solved or
     /// unsolved, so the worst is the largest over every split of the 8 and
     /// the 8. Every term is non-decreasing in its inputs and each visit loop
     /// stops at 8, so this is the maximum. Ref time only.
@@ -2445,6 +2446,7 @@ mod tests {
                     pruned,
                     PRUNED - pruned,
                     u64::from(PRUNED),
+                    pallet_quantum_compute_mempool::types::MAX_ANSWER_SWEEPS_PER_BLOCK,
                 )
                 .ref_time()
             })
