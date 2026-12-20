@@ -6717,6 +6717,12 @@ mod w3_001_eviction {
                 crate::Error::<Test>::DuplicateAnswer
             );
             submit(2, id, &rows(6, &[0]));
+            let owners = crate::OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.len(), 3);
+            assert_eq!(
+                owners.values().filter(|(_, _, current)| *current).count(),
+                1
+            );
             assert_noop!(
                 QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(3), id, rows(6, &[1]))
                     .map_err(|e| e.error),
@@ -6768,6 +6774,11 @@ mod w3_001_eviction {
             assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 1);
             for who in [3, 4] {
                 assert!(!OrderSolutions::<Test>::contains_key(id, who));
+            }
+            let owners = crate::OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.len(), 5);
+            for (owner, _, current) in owners.values() {
+                assert_eq!(*current, *owner == 2);
             }
             // Neither former owner can copy the other's unclaimed row.
             for (who, k) in [(3, 2), (4, 1)] {
@@ -6877,6 +6888,8 @@ mod w3_001_eviction {
             assert_eq!(owners.get(&keys[0]), Some(&(4, 3, true)));
             assert!(!owners.contains_key(&keys[2]));
             assert_eq!(owners.get(&hash(1)), Some(&(2, 1, true)));
+            run_to_block(4);
+            assert!(!OrderRowOwners::<Test>::contains_key(id));
         });
     }
 
@@ -7447,6 +7460,8 @@ mod w3_001_cap_displacement {
         assert!(OrderSolutions::<Test>::get(id, gone).is_none());
         assert!(!OrderPayees::<Test>::contains_key(id, gone));
         assert!(OrderAnswers::<Test>::get(id, gone_answer).is_none());
+        let owners = crate::OrderRowOwners::<Test>::get(id);
+        assert!(matches!(owners.get(&gone_answer), Some((owner, _, false)) if *owner == gone));
         assert!(OrderSolutions::<Test>::get(id, by).is_some());
         assert_eq!(
             JobOrders::<Test>::get(id).unwrap().solution_count as usize,
