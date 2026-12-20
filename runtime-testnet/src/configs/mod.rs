@@ -2021,33 +2021,55 @@ mod xqvm_weights {
     }
 
     /// R1 (architect, claude R8 on the final charges): every lookup's charge
-    /// follows the rule the xqvm charges were set by, not just the guard's
-    /// 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)` steps, plus
-    /// the cache margin: a one-line vec or sample read (`IntegerSample`,
-    /// `Vector`) at least 2 steps, a model descent (`ModelLine`, `ModelQuad`)
-    /// one step above the rule. Lists every row under its floor.
+    /// follows the x1.25 rule the xqvm charges were set by, not just the
+    /// guard's 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)`
+    /// steps, and a one-line vec or sample read (`IntegerSample`, `Vector`) at
+    /// least 2 steps. Lists every row under its floor.
+    ///
+    /// The cache margin's step above the rule for a model descent
+    /// (`ModelLine`, `ModelQuad`) is advisory since the owner's decision of
+    /// 2026-12-20: the test prints it for each model row, met or not, with the
+    /// lookup's share of its priced steps, and does not fail on it. The
+    /// bench-bot weights at 157a8ba put `ModelQuad`'s lookup at 123,140 ps:
+    /// x1.25 rule 6 (5.17), charged 6, 0.689x of its priced 178,764 ps
+    /// (6 x 29,794); the step above the rule would ask for 7. The hard
+    /// soundness bound stays the 1.0x guard,
+    /// `xqvm_lookup_chains_cost_at_most_their_charged_steps`, which this does
+    /// not relax.
     #[test]
     fn xqvm_lookup_charges_follow_the_rule() {
         use pallet_xqvm::lookup_chain::ChainShape;
         let per_step = XqvmWeightPerStep::get().ref_time();
-        let under: Vec<String> = lookup_chain_rows()
-            .into_iter()
-            .filter_map(|(shape, lookup, steps)| {
-                let rule = lookup
-                    .saturating_mul(5)
-                    .div_ceil(per_step.saturating_mul(4));
-                let floor = match shape {
-                    ChainShape::ModelLine | ChainShape::ModelQuad => rule + 1,
-                    ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
-                    _ => rule,
-                };
-                (steps < floor)
-                    .then(|| format!("{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"))
-            })
-            .collect();
+        let mut under: Vec<String> = Vec::new();
+        for (shape, lookup, steps) in lookup_chain_rows() {
+            let rule = lookup
+                .saturating_mul(5)
+                .div_ceil(per_step.saturating_mul(4));
+            let floor = match shape {
+                ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
+                _ => rule,
+            };
+            if steps < floor {
+                under.push(format!(
+                    "{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"
+                ));
+            }
+            // Advisory (owner, 2026-12-20): the model descent's step above
+            // the rule.
+            if matches!(shape, ChainShape::ModelLine | ChainShape::ModelQuad) {
+                let margin = rule.saturating_add(1);
+                println!(
+                    "R1 advisory: {shape:?} lookup {lookup} ps, {steps} steps charged, x1.25 rule \
+                     {rule}, rule + 1 = {margin}: {}; {:.3}x of priced ({} ps)",
+                    if steps >= margin { "met" } else { "NOT met" },
+                    lookup as f64 / per_step.saturating_mul(steps) as f64,
+                    per_step.saturating_mul(steps)
+                );
+            }
+        }
         assert!(
             under.is_empty(),
-            "lookup charges under the rule: {under:#?}"
+            "lookup charges under the x1.25 rule: {under:#?}"
         );
     }
 }
