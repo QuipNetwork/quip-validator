@@ -7897,6 +7897,26 @@ fn on_initialize_weight_pins_the_composition_it_replaced() {
     );
 }
 
+/// Check both generated providers directly so a regenerated sweep cost
+/// above the hook allowance fails in either weight dimension.
+#[test]
+fn full_answer_sweep_allowance_covers_the_reference_benchmark() {
+    use crate::benchmark_weights::{SubstrateWeight, WeightInfo};
+    use crate::types::{MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS};
+
+    assert_eq!((MAX_ANSWER_SWEEPS_PER_BLOCK, MAX_REWARD_WINNERS), (8, 32));
+    let allowance = crate::weights::answer_sweep_weight::<Test>(MAX_ANSWER_SWEEPS_PER_BLOCK);
+    for reference in [
+        <() as WeightInfo>::sweep_answers(),
+        SubstrateWeight::<Test>::sweep_answers(),
+    ] {
+        assert!(
+            allowance.all_gte(reference),
+            "full sweep allowance {allowance:?} below benchmark {reference:?}"
+        );
+    }
+}
+
 /// The expiry benchmarks cover finalisation alone. Sweeping N older
 /// orders adds the same single allowance alongside zero or N finalisations.
 #[test]

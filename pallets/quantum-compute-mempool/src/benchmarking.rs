@@ -1663,13 +1663,9 @@ mod benchmarks {
         }
     }
 
-    /// U1: `on_initialize` pruning `k` closed unsolved orders, through the
-    /// whole hook: what pruning an unsolved order touches -- the queue entry,
-    /// the maximum-size record (a full bid allow-list and `CallbackWithPoll`
-    /// with a maximum endpoint), the deposit released to its own cold
-    /// proposer, the payee requirement, and the three empty solution, answer
-    /// and payee prefix probes. Each order reaches `Closed` through `finalise_order`'s
-    /// own auto-close.
+    /// Measure only the prune pass for auto-closed orders. Each has a
+    /// maximum-size record, its own proposer and deposit, a payee requirement
+    /// and empty answer and payee indexes.
     #[benchmark]
     fn prune_unsolved_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
         let spec_id = register_spec_for::<T>(&account("builder", 0, 0));
@@ -1726,16 +1722,13 @@ mod benchmarks {
             .collect();
         let now = expiry_block.saturating_add(T::OrderRetentionBlocks::get());
         frame_system::Pallet::<T>::set_block_number(now);
-        // Nothing left to finalise; one prune bucket holds every order.
-        NextExpiryBucket::<T>::put(now.saturating_add(One::one()));
-        OldestExpiryBucket::<T>::put(now.saturating_add(One::one()));
         if k > 0 {
             assert_eq!(NextPruneBucket::<T>::get(), Some(now));
         }
 
         #[block]
         {
-            QuantumComputeMempool::<T>::on_initialize(now);
+            QuantumComputeMempool::<T>::prune_closed_orders(now);
         }
 
         for ((&id, proposer), deposit) in order_ids.iter().zip(&proposers).zip(&deposits) {
@@ -2149,6 +2142,53 @@ mod benchmarks {
             .next()
             .is_none());
         assert_eq!(CommitmentCleanupCounter::<T>::get().delete, 1);
+    }
+
+    /// One full answer sweep, independent of expiry and closed-order pruning.
+    /// Each of the eight due orders has 32 maximum-size winner payloads.
+    #[benchmark]
+    fn sweep_answers() {
+        let orders = u64::from(types::MAX_ANSWER_SWEEPS_PER_BLOCK);
+        let now = BlockNumberOf::<T>::from(types::ANSWER_RETENTION_BLOCKS);
+        frame_system::Pallet::<T>::set_block_number(now);
+        AnswerCleanupCounter::<T>::put(types::CleanupQueueCounter {
+            insert: orders,
+            delete: 0,
+        });
+        for id in 0..orders {
+            AnswerCleanupQueue::<T>::insert(id, (id, now));
+        }
+        let solutions = solutions_with_dimensions::<T>(T::MaxNodes::get(), T::MaxSolutions::get());
+        for index in 0..types::MAX_REWARD_WINNERS {
+            let solver: T::AccountId = account("winner", index, 0);
+            let payload = JobSolutionOf::<T> {
+                solver: solver.clone(),
+                solver_type: types::MinerType::Cpu,
+                solutions: solutions.clone(),
+                best_energy_milli: -1,
+                diversity_milli: 0,
+                num_valid: T::MaxSolutions::get(),
+                submitted_at: Zero::zero(),
+                answer: synthetic_answer(index),
+                effective_at: Zero::zero(),
+                seq: index,
+            };
+            for id in 0..orders {
+                OrderSolutions::<T>::insert(id, &solver, &payload);
+            }
+        }
+
+        #[block]
+        {
+            QuantumComputeMempool::<T>::sweep_answers(now);
+        }
+
+        let queue = AnswerCleanupCounter::<T>::get();
+        assert_eq!((queue.delete, queue.insert), (orders, orders));
+        for id in 0..orders {
+            assert!(!AnswerCleanupQueue::<T>::contains_key(id));
+            assert!(OrderSolutions::<T>::iter_key_prefix(id).next().is_none());
+        }
     }
 
     /// The mock's ED of 1 makes `ED - 1` zero, so a "dust" assertion holds

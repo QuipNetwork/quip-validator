@@ -76,6 +76,7 @@ pub trait WeightInfo {
 	fn reveal_solution_displacement(n: u32, e: u32, s: u32, ) -> Weight;
 	fn commit_answer() -> Weight;
 	fn cleanup_commitments(n: u32, ) -> Weight;
+	fn sweep_answers() -> Weight;
 }
 
 /// Weights for `pallet_quantum_compute_mempool` using the Substrate node and recommended hardware.
@@ -761,6 +762,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
 	}
+	/// QUI-2813 placeholder pending benchmark-weights. DB only, no timing
+	/// or proof measurement. One counter, eight queue keys and 256 payloads.
+	fn sweep_answers() -> Weight {
+		Weight::from_parts(0, 0)
+			.saturating_add(T::DbWeight::get().reads(265_u64))
+			.saturating_add(T::DbWeight::get().writes(265_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -1444,5 +1452,12 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 			.saturating_add(RocksDbWeight::get().writes((1_u64).saturating_mul(n.into())))
 			.saturating_add(Weight::from_parts(0, 2583).saturating_mul(n.into()))
+	}
+	/// QUI-2813 placeholder pending benchmark-weights. DB only, no timing
+	/// or proof measurement. One counter, eight queue keys and 256 payloads.
+	fn sweep_answers() -> Weight {
+		Weight::from_parts(0, 0)
+			.saturating_add(RocksDbWeight::get().reads(265_u64))
+			.saturating_add(RocksDbWeight::get().writes(265_u64))
 	}
 }

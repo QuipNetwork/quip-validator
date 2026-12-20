@@ -3037,7 +3037,7 @@ pub mod pallet {
 
         /// All entries have the same delay, so an immature head ends the
         /// pass. No order record, claim or ranking is needed for removal.
-        fn sweep_answers(now: BlockNumberFor<T>) -> u32 {
+        pub(crate) fn sweep_answers(now: BlockNumberFor<T>) -> u32 {
             let mut queue = AnswerCleanupCounter::<T>::get();
             let mut swept = 0;
             while swept < types::MAX_ANSWER_SWEEPS_PER_BLOCK && queue.delete != queue.insert {

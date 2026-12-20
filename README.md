@@ -324,13 +324,18 @@ queue insertion (QUIP-30). Both finalisation benchmarks measure the expiry
 pass alone. For each solved order, `finalise_expired_orders` retains 32
 maximum-size payloads and queues them for later removal. The hook charges
 the answer sweep separately based on the number of orders swept, even in
-blocks without finalisations. `prune_closed_orders` populates the settlement
-records.
-The hook uses the larger of the measured weight and the per-order and
-per-bucket allowance for each weight component. The handwritten CPU, database
-and proof allowances remain unmeasured. The automatic weight-staleness
-warning does not validate them. Regeneration must reconcile the generated measurements
-with these wrappers and mirror runtime weights before the release gate passes.
+blocks without finalisations. The dedicated `sweep_answers` benchmark clears
+eight due orders with 32 maximum-size payloads apiece. Its weight entry
+currently covers database operations only. The reference job must replace
+that placeholder before release. A test checks that the full sweep allowance
+covers both dimensions of the generated weight.
+
+Both pruning benchmarks measure the pruning pass alone. The hook uses the
+larger of the measured weight and the per-order and per-bucket allowance for
+each weight component. The handwritten CPU, database and proof allowances
+remain unmeasured. The automatic weight-staleness warning does not validate
+them. Regeneration must reconcile the generated measurements with these
+wrappers and mirror runtime weights before the release gate passes.
 
 QUIP-08 — **Accepted Low** (owner decision): a proposer freeze can prevent
 reserved-reward settlement. The attacker costs itself the entire reward it
