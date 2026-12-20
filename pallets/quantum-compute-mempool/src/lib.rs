@@ -28,9 +28,16 @@
 //!    prepays the entry's later deletion; nothing is reserved, refunded or
 //!    burned. Any number of solvers may commit to an order: there is no cap.
 //! 2. **Reveal.** `reveal_solution` in a later block submits the answer ranked
-//!    at the commitment's block, evicts another solver holding the same
-//!    answer from a later effective time (`SolutionEvicted`), and deletes the
-//!    commitment.
+//!    at the commitment's block. Every distinct valid row is reserved,
+//!    even if diversity selection leaves it out of the stored payload.
+//!    Rows already held at an earlier or equal time by another solver are
+//!    dropped before scoring the submission for ranking, count and diversity.
+//!    Taking a later owner's ranking row evicts that solver. Taking any
+//!    other row transfers only its reservation. Replaced, displaced and
+//!    evicted submissions leave their reservations in the order's history.
+//!    At 2,048 rows, new rows displace the oldest historical rows first
+//!    (effective block, then canonical hash). A forgotten row can be copied
+//!    again. Current rows never age out. Finalisation clears the registry.
 //! 3. **Expiry.** A commitment never revealed outlives its order: a reveal
 //!    is refused once the order has expired, and the order is queued for
 //!    cleanup (`CommitmentCleanupQueue`) when it is finalised, which can be
@@ -124,6 +131,8 @@
 //!
 //! Other legitimate winners change the split: the copies then take shares
 //! that would otherwise go to the original and to honest solvers.
+//! One solver can also split genuinely distinct rows across accounts.
+//! Exact row matching cannot distinguish this from independent discoveries.
 //!
 //! **Choosing a payout:**
 //! - `SingleBest` cannot be diluted;
@@ -201,6 +210,11 @@ type JobSolutionOf<T> = types::JobSolution<AccountIdOf<T>, BlockNumberOf<T>, Sol
 type SolverInfoOf<T> = types::SolverInfo<AccountIdOf<T>, BalanceOf<T>, BlockNumberOf<T>>;
 type FrontRunnerOf<T> = types::FrontRunner<AccountIdOf<T>, BlockNumberOf<T>>;
 type AnswerOwnerOf<T> = types::AnswerOwner<AccountIdOf<T>, BlockNumberOf<T>>;
+type RowOwnersOf<T> = frame_support::BoundedBTreeMap<
+    sp_core::H256,
+    (AccountIdOf<T>, BlockNumberOf<T>, bool),
+    frame_support::traits::ConstU32<{ types::MAX_ORDER_ROWS }>,
+>;
 type AnswerCommitmentOf<T> = types::AnswerCommitment<BlockNumberOf<T>>;
 type WinnerSummariesOf<T> = frame_support::pallet_prelude::BoundedVec<
     types::WinnerSummary<AccountIdOf<T>, BalanceOf<T>>,
@@ -329,6 +343,8 @@ pub mod pallet {
     // v5 (W1-012): JobSolution and RankedSolver gain `answer: H256`. No
     // migration (owner O-B2): no in-place upgrade reaches a chain with open
     // orders (testnet reset, fresh mainnet). See `on_runtime_upgrade`.
+    // QUI-2812 adds a row index to the unshipped v6 layout. Like the
+    // ranking index it starts empty at fresh genesis.
     const STORAGE_VERSION: StorageVersion = StorageVersion::new(6);
 
     #[pallet::pallet]
@@ -519,11 +535,8 @@ pub mod pallet {
         JobSolutionOf<T>,
     >;
 
-    /// Answer index (W1-012): for each order, every solver's current canonical
-    /// answer, mapped to that solver. At most one entry per solver, so at most
-    /// `MAX_SOLVERS_PER_OPEN_ORDER` per order; cleared with the order's
-    /// solutions. Makes the duplicate-answer check a single read instead of a
-    /// scan of the (large) solution payloads.
+    /// One ranking entry per accepted solver, keyed by its best canonical row.
+    /// OrderRowOwners tracks duplicates across all rows and earlier submissions.
     #[pallet::storage]
     ///
     /// The value is the answer's owner with its energy and ordering key
@@ -614,6 +627,12 @@ pub mod pallet {
     #[pallet::storage]
     pub type CommitmentCleanupCounter<T: Config> =
         StorageValue<_, types::CleanupQueueCounter, ValueQuery>;
+
+    /// Canonical row hash to (solver, earliest effective block, current).
+    /// Finalisation removes the entire bounded history in one write.
+    #[pallet::storage]
+    pub type OrderRowOwners<T: Config> =
+        StorageMap<_, Blake2_128Concat, u64, RowOwnersOf<T>, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -826,10 +845,10 @@ pub mod pallet {
         /// unavailable, frozen (for example vesting), or would leave the
         /// proposer below the existential deposit.
         RewardNotSpendable,
-        /// Another solver already submitted the same answer for this order
-        /// (identical, globally flipped, or differing only in isolated spins),
-        /// unless this is a reveal of a commitment made before that submission
-        /// was effective (see `SolutionEvicted`).
+        /// Every valid row belongs to another solver at an earlier or equal
+        /// effective block. Global flips and changes to isolated spins count
+        /// as the same row. Partial overlaps drop only the shared rows.
+        /// An earlier commitment can take over a row on reveal.
         DuplicateAnswer,
         /// The proposer cannot reserve the order's storage deposit (W3-006).
         DepositNotAvailable,
@@ -1318,11 +1337,10 @@ pub mod pallet {
         /// commitment ([`Pallet::answer_commitment`]), made in an earlier
         /// block. The commitment is consumed -- deleted -- and the solutions
         /// are submitted as `submit_solution` would, but ranked at the
-        /// commitment's block (`effective_at`). If
-        /// another solver holds the same answer from a later effective time,
-        /// the reveal takes it and that solver's submission is evicted
-        /// (`SolutionEvicted`). If the submission is refused, nothing changes:
-        /// the commitment stays as it was.
+        /// commitment's block (`effective_at`). The reveal takes each row
+        /// held from a later effective block. A solver loses its submission
+        /// only if its ranking row is taken (`SolutionEvicted`).
+        /// A refused reveal leaves its commitment intact.
         #[pallet::call_index(11)]
         #[pallet::weight(<T as Config>::WeightInfo::reveal_solution(
             T::MaxNodes::get(), T::MaxEdges::get(), T::MaxSolutions::get())
@@ -1431,6 +1449,11 @@ pub mod pallet {
         }
 
         fn integrity_test() {
+            assert!(
+                types::MAX_SOLVERS_PER_OPEN_ORDER.saturating_mul(T::MaxSolutions::get())
+                    <= types::MAX_ORDER_ROWS,
+                "every live submission must fit in the row registry"
+            );
             weights::check_claim_reward_weight::<T>();
             assert!(
                 T::OrderRetentionBlocks::get() >= T::ResultTtlBlocks::get(),
@@ -2057,13 +2080,40 @@ pub mod pallet {
                 .map_err(Self::map_validation_error)?;
             let distinct = distinct_solutions(&valid_solutions, &valid_energies, &canonicalizer)
                 .map_err(Self::map_validation_error)?;
-            let valid_energies: Vec<i64> = distinct
-                .iter()
-                .map(|&index| valid_energies[index])
-                .collect();
-            let valid_solutions: Vec<Vec<i8>> = distinct
+            // QUI-2812: reserve every distinct row, including those outside
+            // the selected subset. Decide all collisions against the same
+            // snapshot. A failed minimum, improvement or cap check changes
+            // neither reservations nor incumbent rankings.
+            let effective_at = effective_at.unwrap_or(now);
+            let owners = OrderRowOwners::<T>::get(order_id);
+            let mut evicted = alloc::collections::BTreeMap::new();
+            let mut hashes = Vec::with_capacity(distinct.len());
+            let mut available = Vec::with_capacity(distinct.len());
+            for index in distinct {
+                let canonical = canonicalizer
+                    .canonical(&valid_solutions[index])
+                    .map_err(Self::map_validation_error)?;
+                let hash = sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()));
+                if let Some((owner, since, _)) = owners.get(&hash) {
+                    if owner != &solver {
+                        if *since <= effective_at {
+                            continue;
+                        }
+                        // OrderAnswers has exactly one identity per solver.
+                        // A non-identity takeover only overwrites the row owner.
+                        if OrderAnswers::<T>::contains_key(order_id, hash) {
+                            evicted.insert(owner.clone(), hash);
+                        }
+                    }
+                }
+                hashes.push(hash);
+                available.push(index);
+            }
+            ensure!(!available.is_empty(), Error::<T>::DuplicateAnswer);
+            let valid_energies: Vec<i64> = available.iter().map(|&i| valid_energies[i]).collect();
+            let valid_solutions: Vec<Vec<i8>> = available
                 .into_iter()
-                .map(|index| core::mem::take(&mut valid_solutions[index]))
+                .map(|i| core::mem::take(&mut valid_solutions[i]))
                 .collect();
             let mut best_energy = i64::MAX;
             let mut best_index = 0;
@@ -2081,7 +2131,6 @@ pub mod pallet {
             // ranking uses (B5b3): a plain resubmission arrives after its own
             // previous one, so it still needs a lower energy, while a reveal
             // at equal energy from an earlier commitment replaces.
-            let effective_at = effective_at.unwrap_or(now);
             let seq = NextSubmissionSeq::<T>::get(order_id);
             ensure!(
                 previous.as_ref().is_none_or(|accepted| {
@@ -2147,39 +2196,7 @@ pub mod pallet {
                 .try_into()
                 .expect("selected subset cannot exceed MaxSolutions");
 
-            // W1-012: one place per distinct answer. The canonical answer of
-            // the transformed, scored best row must not belong to another
-            // solver on this order -- ranked or not -- checked before anything
-            // is written, so a duplicate never takes a slot. One read of the
-            // answer index. The same solver resubmitting the same answer falls
-            // through to the must-improve rule above.
-            // The canonicalizer built for the dedupe above: same h, j and
-            // topology, so the same bytes as canonical_answer_row, without
-            // rebuilding the isolation mask.
-            let canonical = canonicalizer
-                .canonical(valid_solutions[best_index].as_slice())
-                .map_err(Self::map_validation_error)?;
-            let answer = sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()));
-            // W3-001 eviction (E1): another solver's answer is taken only by a
-            // strictly earlier effective time -- a reveal of a commitment made
-            // before that solver's submission was effective. A plain
-            // submission is effective now, never earlier than an existing
-            // owner, so it can only be a duplicate.
-            let evicted = match OrderAnswers::<T>::get(order_id, answer) {
-                Some(owner) if owner.solver != solver => {
-                    ensure!(
-                        effective_at < owner.effective_at,
-                        Error::<T>::DuplicateAnswer
-                    );
-                    Some(owner.solver)
-                }
-                _ => None,
-            };
-            // The solver cap, after the eviction decision, which needs the
-            // answer (B5e E2). `solution_count` grows only on an account's
-            // first accepted submission; improvements reuse its slot, and an
-            // eviction takes the evicted solver's.
-            //
+            let answer = hashes[best_index];
             // W3-001 cap displacement (owner decision E2), CD1: at the cap a
             // new solver -- no previous submission, no eviction -- that ranks
             // strictly better than the worst incumbent by the full rank key
@@ -2191,7 +2208,7 @@ pub mod pallet {
             // same-solver replacement. The worst is a scan of the answer
             // index, which holds every accepted solver's key (at most 32).
             let displaced = if previous.is_none()
-                && evicted.is_none()
+                && evicted.is_empty()
                 && order.solution_count >= types::MAX_SOLVERS_PER_OPEN_ORDER
             {
                 let worst = OrderAnswers::<T>::iter_prefix(order_id).max_by_key(|(_, owner)| {
@@ -2210,19 +2227,24 @@ pub mod pallet {
                 None
             };
 
+            let owners = Self::reserve_rows(owners, &solver, effective_at, hashes, |owner| {
+                evicted.contains_key(owner)
+                    || displaced.as_ref().is_some_and(|(_, worst)| owner == worst)
+            })?;
+            OrderRowOwners::<T>::insert(order_id, owners);
             NextSubmissionSeq::<T>::insert(order_id, seq.saturating_add(1));
-
-            let is_new_solver = previous.is_none();
-            // Keep exactly one index entry per solver: its current answer.
             if let Some(previous) = previous.as_ref() {
                 OrderAnswers::<T>::remove(order_id, previous.answer);
+            } else {
+                order.solution_count = order.solution_count.saturating_add(1);
             }
-            // CD2: the displaced solver's answer-index entry, solution and
-            // payee go; its slot is the newcomer's.
-            if let Some((worst_answer, worst)) = displaced.as_ref() {
-                OrderAnswers::<T>::remove(order_id, worst_answer);
-                OrderSolutions::<T>::remove(order_id, worst);
-                OrderPayees::<T>::remove(order_id, worst);
+            for (owner, hash) in &evicted {
+                Self::remove_solver_submission(order_id, owner, *hash);
+                order.solution_count = order.solution_count.saturating_sub(1);
+            }
+            if let Some((hash, worst)) = &displaced {
+                Self::remove_solver_submission(order_id, worst, *hash);
+                order.solution_count = order.solution_count.saturating_sub(1);
             }
             OrderAnswers::<T>::insert(
                 order_id,
@@ -2250,18 +2272,6 @@ pub mod pallet {
                     seq,
                 },
             );
-
-            // E3: `solution_count += is_new_solver - evicted`; a displacement
-            // swaps one solver for another (CD3).
-            if let Some(evicted) = evicted.as_ref() {
-                OrderSolutions::<T>::remove(order_id, evicted);
-                OrderPayees::<T>::remove(order_id, evicted);
-            }
-            match (is_new_solver, evicted.is_some() || displaced.is_some()) {
-                (true, false) => order.solution_count = order.solution_count.saturating_add(1),
-                (false, true) => order.solution_count = order.solution_count.saturating_sub(1),
-                _ => {}
-            }
 
             if order.first_solution_at.is_none() {
                 order.first_solution_at = Some(now);
@@ -2291,30 +2301,8 @@ pub mod pallet {
                 });
             }
 
-            match (evicted, displaced) {
-                // N1: the evicted solver's ranking entry goes, and the next
-                // best may have been truncated away, so the ranking is rebuilt
-                // from the answer index (which already holds the evictor).
-                (Some(evicted), _) => {
-                    Self::deposit_event(Event::SolutionEvicted {
-                        order_id,
-                        evicted,
-                        by: solver.clone(),
-                        answer,
-                    });
-                    Self::recompute_ranking(order_id, &order.resolution)?;
-                }
-                // CD4: likewise for a displaced solver, which may be ranked
-                // (TopN with n = 32).
-                (None, Some((_, displaced))) => {
-                    Self::deposit_event(Event::SolutionDisplaced {
-                        order_id,
-                        displaced,
-                        by: solver.clone(),
-                    });
-                    Self::recompute_ranking(order_id, &order.resolution)?;
-                }
-                (None, None) => Self::update_ranking(
+            if evicted.is_empty() && displaced.is_none() {
+                Self::update_ranking(
                     order_id,
                     &order.resolution,
                     &solver,
@@ -2322,7 +2310,25 @@ pub mod pallet {
                     answer,
                     effective_at,
                     seq,
-                )?,
+                )?;
+            } else {
+                for (evicted, answer) in evicted {
+                    Self::deposit_event(Event::SolutionEvicted {
+                        order_id,
+                        evicted,
+                        by: solver.clone(),
+                        answer,
+                    });
+                }
+                if let Some((_, displaced)) = displaced {
+                    Self::deposit_event(Event::SolutionDisplaced {
+                        order_id,
+                        displaced,
+                        by: solver.clone(),
+                    });
+                }
+                // Restore any truncated contenders once, after all removals.
+                Self::recompute_ranking(order_id, &order.resolution)?;
             }
             if OrderPayees::<T>::get(order_id, &solver) != payee {
                 match payee {
@@ -2929,6 +2935,53 @@ pub mod pallet {
             (pruned, visits)
         }
 
+        /// Current rows always fit by the integrity check. Mark superseded
+        /// rows historical first, then protect all incoming rows before
+        /// choosing victims. A repeated row keeps its original priority.
+        fn reserve_rows(
+            owners: RowOwnersOf<T>,
+            solver: &T::AccountId,
+            effective_at: BlockNumberFor<T>,
+            hashes: Vec<sp_core::H256>,
+            removed: impl Fn(&T::AccountId) -> bool,
+        ) -> Result<RowOwnersOf<T>, Error<T>> {
+            let mut rows = owners.into_inner();
+            for (owner, _, current) in rows.values_mut() {
+                if *current && (owner == solver || removed(owner)) {
+                    *current = false;
+                }
+            }
+            for hash in hashes {
+                let since = rows
+                    .get(&hash)
+                    .map_or(effective_at, |(_, since, _)| effective_at.min(*since));
+                rows.insert(hash, (solver.clone(), since, true));
+            }
+            // At most MaxSolutions over capacity. The total key makes
+            // the set removed independent of the partition algorithm.
+            let excess = rows.len().saturating_sub(types::MAX_ORDER_ROWS as usize);
+            if excess > 0 {
+                let mut history: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(hash, (_, since, current))| {
+                        (!*current).then_some((*since, *hash))
+                    })
+                    .collect();
+                ensure!(history.len() >= excess, Error::<T>::TooManySolutions);
+                history.select_nth_unstable(excess - 1);
+                for (_, hash) in &history[..excess] {
+                    rows.remove(hash);
+                }
+            }
+            rows.try_into().map_err(|_| Error::<T>::TooManySolutions)
+        }
+
+        fn remove_solver_submission(order_id: u64, solver: &T::AccountId, answer: sp_core::H256) {
+            OrderAnswers::<T>::remove(order_id, answer);
+            OrderSolutions::<T>::remove(order_id, solver);
+            OrderPayees::<T>::remove(order_id, solver);
+        }
+
         /// Admission caps this prefix at 32 entries, including replacements.
         /// Expiry freezes further submissions; payouts use the retained ranking.
         fn prune_solutions(order_id: u64) {
@@ -2941,6 +2994,8 @@ pub mod pallet {
             // bound clears it in the same step (W1-012).
             let _ =
                 OrderAnswers::<T>::clear_prefix(order_id, types::MAX_SOLVERS_PER_OPEN_ORDER, None);
+            // This map can hold more than 32 rows, but uses one storage key.
+            OrderRowOwners::<T>::remove(order_id);
             // W3-001: the arrival counter is only needed while the order is open.
             NextSubmissionSeq::<T>::remove(order_id);
         }
