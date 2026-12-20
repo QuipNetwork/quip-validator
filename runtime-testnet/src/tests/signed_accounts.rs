@@ -427,6 +427,7 @@ fn assert_paid(
     payee: &AccountId,
     value: Balance,
     top_up: Balance,
+    nonce: Nonce,
 ) {
     let mut fee = None;
     for record in System::events() {
@@ -450,7 +451,7 @@ fn assert_paid(
     println!("value={value} top_up={top_up} fee={fee} spent={spent} rounding={rounding}");
     assert!(rounding < MICRO_UNIT, "rounding {rounding}");
     assert_eq!(Balances::free_balance(payee), top_up + value);
-    assert_eq!(System::account_nonce(payee), 1);
+    assert_eq!(System::account_nonce(payee), nonce);
     assert_eq!(System::providers(payee), 2);
 }
 
@@ -466,9 +467,47 @@ fn an_evm_payment_to_a_swept_signed_account_is_topped_up_below_the_ed() {
             let before = Balances::free_balance(&payer_id);
             let pay = eth_value(&payer, 0, payee.address(), value);
             assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-            assert_paid(&payer_id, before, &payee_id, value, top_up);
+            assert_paid(&payer_id, before, &payee_id, value, top_up, 1);
         });
     }
+}
+
+/// The case the fork's N1 condition exists for (mythos R2): the payee holds a proxy deposit, so its
+/// total balance stays above 0 after it sweeps its free balance to 0. A top-up keyed on total
+/// balance would skip it and the payment would revert.
+#[test]
+fn an_evm_payment_to_a_swept_payee_holding_a_deposit_is_topped_up() {
+    revive_ext().execute_with(|| {
+        let payee = Account::from_secret_key([1; 32]);
+        let payee_id = payee.substrate_account();
+        let payer = Account::from_secret_key([9; 32]);
+        let payer_id = payer.substrate_account();
+        deposit(&payer_id, 10 * UNIT);
+        deposit(&payee_id, 10 * UNIT);
+        let add = pallet_proxy::Call::<Runtime>::add_proxy {
+            delegate: Address::Id(AccountId::new([3; 32])),
+            proxy_type: Default::default(),
+            delay: 0,
+        };
+        assert_eq!(
+            Executive::apply_extrinsic(eth(&payee, 0, 10_000_000, add.into())),
+            Ok(Ok(()))
+        );
+        let held = Balances::reserved_balance(&payee_id);
+        assert!(held > 0);
+        let swept = eth(&payee, 1, 2_000_000, sweep(&AccountId::new([2; 32])));
+        assert_eq!(Executive::apply_extrinsic(swept), Ok(Ok(())));
+        assert_eq!(Balances::free_balance(&payee_id), 0);
+        assert_eq!(Balances::reserved_balance(&payee_id), held);
+        assert_eq!(System::providers(&payee_id), 1);
+
+        let value = EXISTENTIAL_DEPOSIT - 1;
+        let before = Balances::free_balance(&payer_id);
+        let pay = eth_value(&payer, 0, payee.address(), value);
+        assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
+        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 2);
+        assert_eq!(Balances::reserved_balance(&payee_id), held);
+    });
 }
 
 /// `CALL(gas, payee, CALLVALUE)`, reverting unless the call succeeded.
@@ -510,6 +549,6 @@ fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
         let before = Balances::free_balance(&payer_id);
         let pay = eth_value(&payer, 0, contract, value);
         assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT);
+        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 1);
     });
 }
