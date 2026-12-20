@@ -2449,6 +2449,20 @@ fn set_code_call(p: usize) -> RuntimeCall {
     frame_system::Call::<Runtime>::set_code { code: vec![0u8; p] }.into()
 }
 
+/// A weightless Operational call any signer can submit (claude_reviewer
+/// C-D4a): `utility::with_weight(system::set_code(p bytes), 0)` declares
+/// weight 0 with the inner call's class, so it fills the Operational length
+/// where Normal fillers stop at the Normal length, and where VM runs have used
+/// up the Normal weight. It is included and charged, and fails at dispatch
+/// (`BadOrigin`).
+fn op_filler_call(p: usize) -> RuntimeCall {
+    pallet_utility::Call::<Runtime>::with_weight {
+        call: Box::new(set_code_call(p)),
+        weight: frame_support::weights::Weight::zero(),
+    }
+    .into()
+}
+
 /// Block residency, measured THROUGH FINALIZE (A6h; claude_reviewer's R8 on
 /// A6c..A6f): what a VALID block -- signed with increasing nonces, admitted by
 /// the builder, imported without a trap -- makes the importer hold. The term
@@ -2476,7 +2490,11 @@ fn set_code_call(p: usize) -> RuntimeCall {
 /// - the Operational class (QUI-2548): one signed `set_code` -- included even
 ///   though it fails at dispatch (`BadOrigin`) -- swept across the same 2 MiB
 ///   cliffs up to the largest the builder admits (3.75 MiB `BlockLength`),
-///   plus Normal fillers while they still fit.
+///   plus Normal fillers while they still fit;
+/// - weightless Operational fillers (claude_reviewer C-D4a, [`op_filler_call`],
+///   2049-B bodies like the Normal ones), alone and after the remark and the
+///   `set_code` on the 2 MiB plateau: any signer can fill the Operational room
+///   past the Normal length with them.
 ///
 /// A block with VM runs is census k's combined block; its high-water is the
 /// real-block check of the whole budget.
@@ -2500,6 +2518,10 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
     let payload_for = |body: usize| body.saturating_sub(body0);
     println!("empty-remark opaque body {body0} B");
+    // C-D4a: the weightless Operational filler at the Normal filler's body.
+    let op_filler = op_filler_call(
+        2049usize.saturating_sub(opaque_body_len(&chain.sign(op_filler_call(0), 0))),
+    );
 
     // One shape: author it through the builder, check the head (`head` calls
     // that must all be included, in order) made it, import it valid, then the
@@ -2524,7 +2546,9 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
         assert!(
             applied.iter().enumerate().all(|(i, r)| match r {
                 Ok(Ok(())) => true,
-                Ok(Err(_)) => head_fails_at_dispatch && i == 0,
+                // A leading signed `set_code`, and the Operational fillers,
+                // fail at dispatch (`BadOrigin`), which is the point.
+                Ok(Err(_)) => (head_fails_at_dispatch && i == 0) || included[i] == op_filler,
                 Err(_) => false,
             }),
             "{label}: every included extrinsic applies"
@@ -2578,6 +2602,16 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
             false,
         );
     }
+    let op_wire = chain.sign(op_filler.clone(), 1).encode().len();
+    let op_count = max_len / op_wire + 16;
+    measure(
+        "Operational fillers body 2049 B".to_string(),
+        vec![op_filler.clone(); op_count],
+        1,
+        false,
+    );
+    // The 2 MiB plateau, where a big extrinsic beside fillers holds the most.
+    let plateau = [2 * MIB as usize + 768, 2 * MIB as usize + 1024];
     // One large remark plus fillers at the worst rounding. The builder admits
     // a remark up to the Normal class's share of the block length; the
     // largest admitted is measured, and a larger one must be refused.
@@ -2627,6 +2661,16 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
             1,
             false,
         );
+        if plateau.contains(&(big_body - body0)) {
+            let mut calls = vec![remark(payload_for(big_body))];
+            calls.extend(vec![op_filler.clone(); op_count]);
+            measure(
+                format!("remark {big_body} B + Operational 2049-B fillers"),
+                calls,
+                1,
+                false,
+            );
+        }
     }
     assert!(
         largest_admitted >= 2 * MIB as usize,
@@ -2680,6 +2724,16 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
             1,
             true,
         );
+        if plateau.contains(&p) {
+            let mut calls = vec![set_code_call(p)];
+            calls.extend(vec![op_filler.clone(); op_count]);
+            measure(
+                format!("signed set_code {sc_body} B (Operational) + Operational 2049-B fillers"),
+                calls,
+                1,
+                true,
+            );
+        }
         sc_measured = sc_measured.max(sc_body);
     }
     assert_eq!(
@@ -4929,10 +4983,13 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// proposal are judged on the floor (at most 96 MiB, a quarter of the 128 MiB
 /// heap free; the F42 exception). Any block breaking it lands in `failures`.
 /// The upgrade-proposal blocks between 64 and 96 MiB are pinned as an exact set
-/// (none today). The worst non-VM block at D4 is census d's remark family,
-/// 49.970 MiB (a 2,099,621 B remark + fillers), which census d holds within
-/// `VM_BLOCK_RESIDENCY` less 1 MiB; this test's worst is 45.90 MiB. Heap
-/// measurement only, no timing.
+/// (none today). The worst non-VM block at D4 is census d's, 50.972 MiB: a
+/// 2,099,621 B remark (or a signed `set_code` of that body) with weightless
+/// Operational fillers to the Operational length (claude_reviewer C-D4a;
+/// 49.970 MiB with Normal fillers), which census d holds within
+/// `VM_BLOCK_RESIDENCY` less 1 MiB. This test's worst block without VM runs is
+/// 45.90 MiB; its worst non-VM part of an XQVM block is the same C-D4a shape,
+/// 50.972 MiB, beside VM runs at 65.935 MiB. Heap measurement only, no timing.
 #[test]
 #[ignore = "QUI-2790 decode-expansion census: slow, run manually"]
 fn m_decode_expansion_family() {
@@ -5105,15 +5162,15 @@ fn m_decode_expansion_family() {
     // (label, kind, detail): D1d pins the (kind, label) pairs.
     let mut failures: Vec<Failure> = Vec::new();
     let mut upgrade_over_line: Vec<String> = Vec::new();
-    // Authors `head` then the fillers, checks every head call is included in
-    // order, imports, and returns (high-water, net, apply results in
+    // Authors `head` then `rest` (fillers), checks every head call is included
+    // in order, imports, and returns (high-water, net, apply results in
     // inclusion order).
-    let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<Failure>| {
-        let calls: Vec<RuntimeCall> = head
-            .iter()
-            .cloned()
-            .chain(fillers.iter().cloned())
-            .collect();
+    let measure_with = |label: &str,
+                        head: Vec<RuntimeCall>,
+                        rest: &[RuntimeCall],
+                        rest_name: &str,
+                        failures: &mut Vec<Failure>| {
+        let calls: Vec<RuntimeCall> = head.iter().cloned().chain(rest.iter().cloned()).collect();
         let (block, applied) = chain.author_fast(calls);
         let included: Vec<RuntimeCall> = block.extrinsics[1..]
             .iter()
@@ -5126,8 +5183,8 @@ fn m_decode_expansion_family() {
         let (ok, heap) = chain.import(&block);
         let net = heap.saturating_sub(empty_import);
         println!(
-            "(m) {label} + fillers: included {}, encoded {:.3} MiB | importer high-water {:.3} MiB \
-             (net {:.3}) | {}",
+            "(m) {label} + {rest_name}: included {}, encoded {:.3} MiB | importer high-water \
+             {:.3} MiB (net {:.3}) | {}",
             applied.len(),
             block.encode().len() as f64 / MIB as f64,
             mib(heap),
@@ -5150,6 +5207,9 @@ fn m_decode_expansion_family() {
             ));
         }
         (heap, net, applied)
+    };
+    let measure = |label: &str, head: Vec<RuntimeCall>, failures: &mut Vec<Failure>| {
+        measure_with(label, head, &fillers, "fillers", failures)
     };
 
     // 1. Each shape at the decode limit and the two orders below it.
@@ -6092,9 +6152,45 @@ fn m_decode_expansion_family() {
     //    block's non-VM content -- the same parts without the VM runs -- must
     //    keep within VM_BLOCK_RESIDENCY (64 MiB), the budget the VM runs are
     //    counted beside. D1's case (claude's M5), claude_reviewer F18's M6 and
-    //    M7, and the costliest class, each fitted beside the VM runs. Each VM
-    //    run must reach census k's designed outcome.
+    //    M7, and the costliest class, each fitted beside the VM runs; then
+    //    (claude_reviewer C-D4b) a signed `set_code`, and the same just over the
+    //    2 MiB cliff with weightless Operational fillers (C-D4a). Each VM run
+    //    must reach census k's designed outcome.
     let (vm_calls, expected, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, ms);
+    // The XQVM rule for one block: census k's VM runs, then `extra`, then
+    // `rest`; the floor on the whole block, and VM_BLOCK_RESIDENCY on its
+    // non-VM part (the same block without the VM runs). Returns how many of
+    // `rest` each block included.
+    let judge_xqvm = |label: &str,
+                      extra: Vec<RuntimeCall>,
+                      rest: &[RuntimeCall],
+                      rest_name: &str,
+                      failures: &mut Vec<Failure>|
+     -> (usize, usize) {
+        let mut head = vm_calls.clone();
+        head.extend(extra.iter().cloned());
+        let head_len = head.len();
+        let (heap, _, applied) = measure_with(label, head, rest, rest_name, failures);
+        for (r, (name, expect)) in applied.iter().zip(&expected) {
+            assert_designed_outcome(r, *expect, &format!("(m) {label}: census k {name}"));
+        }
+        judge_floor(label, heap, failures);
+        let alone = format!("{label}, without the VM runs");
+        let extra_len = extra.len();
+        let (_, net, alone_applied) = measure_with(&alone, extra, rest, rest_name, failures);
+        if u64::from(net) > residency {
+            failures.push((
+                alone,
+                XQVM_OVER_RESIDENCY,
+                format!(
+                    "non-VM part net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
+                    mib(net),
+                    residency as f64 / MIB as f64
+                ),
+            ));
+        }
+        (applied.len() - head_len, alone_applied.len() - extra_len)
+    };
     let vm_blocks: Vec<(&str, &dyn Fn(u32) -> Vec<RuntimeCall>)> = vec![
         ("census k's VM runs + BABE reports in three orders", &babe_orders),
         ("M6: census k's VM runs + claude_reviewer R9's split BABE reports", &r9),
@@ -6115,25 +6211,50 @@ fn m_decode_expansion_family() {
             head
         });
         vm_scale.insert(label, s);
-        let mut head = vm_calls.clone();
-        head.extend(extra(s));
-        let (heap, _, applied) = measure(label, head, &mut failures);
-        for (r, (name, expect)) in applied.iter().zip(&expected) {
-            assert_designed_outcome(r, *expect, &format!("(m) {label}: census k {name}"));
-        }
-        judge_floor(label, heap, &mut failures);
-        let alone = format!("{label}, without the VM runs");
-        let (_, net, _) = measure(&alone, extra(s), &mut failures);
-        if u64::from(net) > residency {
-            failures.push((
-                alone,
-                XQVM_OVER_RESIDENCY,
-                format!(
-                    "non-VM part net {:.3} MiB > VM_BLOCK_RESIDENCY {:.1} MiB",
-                    mib(net),
-                    residency as f64 / MIB as f64
-                ),
-            ));
+        judge_xqvm(label, extra(s), &fillers, "fillers", &mut failures);
+    }
+    // C-D4b: a signed `set_code` (no seat; included, fails at dispatch with
+    // BadOrigin), the largest the charged length leaves beside the VM runs --
+    // section 4's worst block without the Foundation.
+    {
+        let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH;
+        let code = chain.largest_fitting(
+            &|p| {
+                let mut calls = vm_calls.clone();
+                calls.push(set_code_call(p as usize));
+                calls
+            },
+            op,
+        );
+        judge_xqvm(
+            &format!("census k's VM runs + a signed set_code the length leaves beside them (code {code} B)"),
+            vec![set_code_call(code as usize)],
+            &fillers,
+            "fillers",
+            &mut failures,
+        );
+    }
+    // C-D4a in an XQVM block: the VM runs use up the Normal weight, so Normal
+    // fillers stop early; weightless Operational fillers fill the Operational
+    // room, beside a signed `set_code` on the 2 MiB plateau.
+    {
+        let op_filler = op_filler_call(
+            2049usize.saturating_sub(opaque_body_len(&chain.sign(op_filler_call(0), 0))),
+        );
+        let op_fillers = vec![op_filler; 5 * MIB as usize / 2049 + 16];
+        for extra in [768usize, 1024] {
+            let (with_vm, alone) = judge_xqvm(
+                &format!("census k's VM runs + a signed set_code of 2 MiB + {extra} B"),
+                vec![set_code_call(2 * MIB as usize + extra)],
+                &op_fillers,
+                "Operational fillers",
+                &mut failures,
+            );
+            assert!(
+                with_vm > 0 && alone > 0,
+                "(m) C-D4a: the Operational fillers are included ({with_vm} beside the VM runs, \
+                 {alone} without)"
+            );
         }
     }
 
@@ -7146,7 +7267,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     );
     assert!(
         mib(heap) <= line,
-        "(o) bare: {:.3} MiB is over the 64 MiB non-VM line",
+        "(o) bare: {:.3} MiB is over the {line:.1} MiB non-VM line (VM_BLOCK_RESIDENCY)",
         mib(heap)
     );
     let events = events_in(&mut peer);
@@ -7292,7 +7413,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     );
     assert!(
         mib(heap) <= line,
-        "(o) Foundation block 2 (close): {:.3} MiB is over the 64 MiB non-VM line",
+        "(o) Foundation block 2 (close): {:.3} MiB is over the {line:.1} MiB non-VM line (VM_BLOCK_RESIDENCY)",
         mib(heap)
     );
     let events = events_in(&mut peer);
