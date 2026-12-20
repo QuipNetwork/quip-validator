@@ -37,7 +37,8 @@
 //!    evicted submissions leave their reservations in the order's history.
 //!    At 2,048 rows, new rows displace the oldest historical rows first
 //!    (effective block, then canonical hash). A forgotten row can be copied
-//!    again. Current rows never age out. Finalisation clears the registry.
+//!    again. History eviction always protects each solver's ranking row
+//!    and every row it currently owns. Finalisation clears the registry.
 //! 3. **Expiry.** A commitment never revealed outlives its order: a reveal
 //!    is refused once the order has expired, and the order is queued for
 //!    cleanup (`CommitmentCleanupQueue`) when it is finalised, which can be
@@ -87,6 +88,12 @@
 //!   commitments stay until their orders are finalised and are then queued
 //!   and deleted in spare block time, best-effort, unless you register
 //!   again and reveal first.
+//! - **Taking a non-ranking row leaves the original payload intact.**
+//!   A buyer can receive the same row from two winners. The original solver
+//!   can then own fewer rows than `min_solutions`. If the taker's submission
+//!   is replaced without that row, its reservation becomes historical and
+//!   can age out. Others can then copy it while the original payload still
+//!   shows it. This cannot happen to the original solver's ranking row.
 //! - **Near-copies are not evicted.** Eviction is by canonical answer. An
 //!   answer at the same energy with a different canonical form -- a
 //!   degenerate spin, a spin coupled only through a self-loop, another
