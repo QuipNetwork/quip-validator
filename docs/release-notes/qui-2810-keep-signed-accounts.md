@@ -42,13 +42,15 @@ same exposure, and mortal ones inside their era.
 
 - **Fresh genesis only.** The pin is taken when an account's nonce becomes 1.
   Ship this runtime only with the testnet reset and the mainnet launch, never
-  by `set_code` onto a live chain: accounts already past nonce 1 there would
-  never be pinned.
+  by `set_code` onto a live chain: accounts there that have already signed
+  (nonce 1 or more) would never be pinned.
 - **Governance must not `dispatch_as` a keyed account that has never signed.**
   A Root or council `utility::dispatch_as(Signed(member), <revive deploy>)` for
   a Foundation member that has never signed (directly or through a proxy added
   by a motion) raises its nonce without a signature, so that member is never
   pinned and its transactions stay replayable after a sweep. Deploy through
   `ReviveRootDeployer` instead. If it happens anyway, it cannot be repaired:
-  never let that account fall to zero balance, or retire its key for a fresh
-  one, which is pinned at its first signature.
+  that account must never be reaped (keep its free balance at or above the
+  existential deposit, or keep a deposit reserved, for example its revive
+  mapping), or its key must be retired for a fresh one, which is pinned at its
+  first signature.

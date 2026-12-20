@@ -536,9 +536,10 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   add a second, harmless reference; nonce reuse at the wrap is a separate
 ///   issue.
 /// - The trigger assumes a fresh genesis, where every account starts at nonce
-///   0. If this runtime reached a live chain through `set_code`, accounts
-///   already past nonce 1 would never be pinned and stay replayable after a
-///   sweep. QUI-2810 ships only with the testnet reset and the mainnet launch.
+///   0. If this runtime reached a live chain through `set_code`, accounts that
+///   have already signed (nonce 1 or more) would never be pinned and stay
+///   replayable after a sweep. QUI-2810 ships only with the testnet reset and
+///   the mainnet launch.
 /// - Two SDK paths advance a nonce without a signature. pallet-revive's dry-run
 ///   API does so in a state that is never committed. pallet-revive also bumps
 ///   the caller's nonce on a substrate-origin instantiate. A keyed account
@@ -553,8 +554,10 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   Rule: governance must not `dispatch_as` a keyed account that has never
 ///   signed; deploy through `ReviveRootDeployer` instead. If it happens anyway,
 ///   the state cannot be repaired (the nonce never returns to 1): that account
-///   must never fall to zero balance, or its key must be retired for a fresh
-///   one, which is pinned at its first signature.
+///   must never be reaped (keep its free balance at or above the existential
+///   deposit, or keep a deposit reserved, for example its revive mapping), or
+///   its key must be retired for a fresh one, which is pinned at its first
+///   signature.
 /// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
 ///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
 ///   key `CheckNonce` has already touched, and on the first transaction one
