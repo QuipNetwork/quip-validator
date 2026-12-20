@@ -327,8 +327,11 @@ the answer sweep separately based on the number of orders swept, even in
 blocks without finalisations. The dedicated `sweep_answers` benchmark clears
 eight due orders with 32 maximum-size payloads apiece. Its weight entry
 currently covers database operations only. The reference job must replace
-that placeholder before release. A test checks that the full sweep allowance
-covers both dimensions of the generated weight.
+that placeholder before release. The hook scales the benchmark weight by
+the fraction of the eight orders swept, rounding up. For reference time and
+proof size separately, it charges the larger of that share and the handwritten
+allowance. The test `sweep_charge_covers_the_floor_and_the_measured_share`
+checks this rule.
 
 Both pruning benchmarks measure the pruning pass alone. The hook uses the
 larger of the measured weight and the per-order and per-bucket allowance for
