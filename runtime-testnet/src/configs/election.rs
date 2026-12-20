@@ -1603,6 +1603,8 @@ mod tests {
     /// GregoAI 011, first row: an approved validator chills and unbonds all but the existential
     /// deposit between the two snapshots. The unbond is refused, and the voter page records the
     /// full bond.
+    // Benchmark builds give staking the on-chain provider, which has no election to hold for.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn a_snapshotted_target_cannot_unbond_to_the_existential_deposit() {
         validator_onboarding::tests::ext().execute_with(|| {
@@ -1654,6 +1656,8 @@ mod tests {
 
     /// claude_reviewer: the same in one extrinsic, `batch_all(chill, unbond)`. It is refused as a
     /// whole, and the chill is reverted with it.
+    // Benchmark builds give staking the on-chain provider, which has no election to hold for.
+    #[cfg(not(feature = "runtime-benchmarks"))]
     #[test]
     fn batch_all_chill_and_unbond_is_refused_and_reverts_the_chill() {
         use sp_runtime::traits::Dispatchable;
