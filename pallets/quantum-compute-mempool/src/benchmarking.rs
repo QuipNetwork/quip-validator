@@ -1225,6 +1225,8 @@ mod benchmarks {
     /// Measures the worst-case order: maximum nodes and edges, 32 weighted
     /// winners with full-size solution vectors, and `CallbackWithPoll` with
     /// a maximum-length endpoint, including the `OrderResults` write.
+    /// Each newly finalised order coincides with a full older order due
+    /// for answer cleanup, so this still measures worst-case prefix removal.
     #[benchmark]
     fn finalise_expired_orders(k: Linear<0, { types::MAX_FINALISED_ORDERS_PER_BLOCK }>) {
         let winner_count = types::MAX_REWARD_WINNERS;
@@ -1289,14 +1291,15 @@ mod benchmarks {
                 )
                 .is_ok());
             }
-            // Pruning must measure maximum encoded payloads for every slot,
-            // not only the one-solution setup needed to establish rankings.
+            // The older retained order also has 32 maximum-size payloads.
+            let old_id = u64::MAX - u64::from(i);
             for winner in &winners {
                 OrderSolutions::<T>::mutate(order_id, winner, |entry| {
                     let entry = entry.as_mut().expect("accepted solver payload");
                     entry.solutions =
                         solutions_with_dimensions::<T>(T::MaxNodes::get(), T::MaxSolutions::get());
                     entry.num_valid = T::MaxSolutions::get();
+                    OrderSolutions::<T>::insert(old_id, winner, &*entry);
                 });
             }
             fill_row_history::<T>(order_id);
@@ -1310,18 +1313,42 @@ mod benchmarks {
         // Measure one full bucket, not the empty buckets before it.
         NextExpiryBucket::<T>::put(expiry_block);
         OldestExpiryBucket::<T>::put(expiry_block);
+        assert!(k <= types::MAX_ANSWER_SWEEPS_PER_BLOCK);
+        AnswerCleanupCounter::<T>::put(types::CleanupQueueCounter {
+            insert: u64::from(k),
+            delete: 0,
+        });
+        for i in 0..u64::from(k) {
+            AnswerCleanupQueue::<T>::insert(i, (u64::MAX - i, expiry_block));
+        }
 
         #[block]
         {
             QuantumComputeMempool::<T>::on_initialize(expiry_block);
         }
 
+        let queue = AnswerCleanupCounter::<T>::get();
+        assert_eq!(
+            (queue.delete, queue.insert),
+            (u64::from(k), 2 * u64::from(k))
+        );
+        let due = expiry_block.saturating_add(types::ANSWER_RETENTION_BLOCKS.into());
+        for i in 0..u64::from(k) {
+            assert!(!AnswerCleanupQueue::<T>::contains_key(i));
+            assert!(OrderSolutions::<T>::iter_key_prefix(u64::MAX - i)
+                .next()
+                .is_none());
+            let (id, at) = AnswerCleanupQueue::<T>::get(queue.delete + i).unwrap();
+            assert!(order_ids.contains(&id));
+            assert_eq!(at, due);
+        }
         for order_id in order_ids {
             let order = JobOrders::<T>::get(order_id).expect("order exists");
             assert_eq!(order.status, types::OrderStatus::Expired);
-            assert!(OrderSolutions::<T>::iter_key_prefix(order_id)
-                .next()
-                .is_none());
+            assert_eq!(
+                OrderSolutions::<T>::iter_key_prefix(order_id).count(),
+                winner_count as usize
+            );
             assert!(!OrderRowOwners::<T>::contains_key(order_id));
             assert!(OrderAnswers::<T>::iter_key_prefix(order_id)
                 .next()
@@ -1336,8 +1363,8 @@ mod benchmarks {
         }
     }
 
-    /// Maximum closed record and all sparse auxiliary prefixes, including
-    /// defensive cleanup of 32 maximum-size orphaned solution payloads.
+    /// Maximum closed record and all sparse auxiliary prefixes. Retained
+    /// answers belong to the separate sweep, even for the closed template.
     #[benchmark]
     fn prune_closed_orders(k: Linear<0, { types::MAX_PRUNED_ORDERS_PER_BLOCK }>) {
         let (caller, _, winners, template_id) = setup_claim_reward::<T>();
@@ -1411,25 +1438,6 @@ mod benchmarks {
                         address: sp_core::H160::repeat_byte(255),
                     },
                 );
-                OrderSolutions::<T>::insert(
-                    id,
-                    winner,
-                    types::JobSolution {
-                        solver: winner.clone(),
-                        solver_type: types::MinerType::Cpu,
-                        solutions: solutions_with_dimensions::<T>(
-                            T::MaxNodes::get(),
-                            T::MaxSolutions::get(),
-                        ),
-                        best_energy_milli: -1,
-                        diversity_milli: 0,
-                        num_valid: T::MaxSolutions::get(),
-                        submitted_at: order.created_at,
-                        answer: synthetic_answer(winner_index),
-                        effective_at: order.created_at,
-                        seq: winner_index,
-                    },
-                );
             }
         }
         frame_system::Pallet::<T>::set_block_number(now);
@@ -1445,7 +1453,6 @@ mod benchmarks {
             assert!(!OrderPayeeRequirements::<T>::contains_key(id));
             assert!(!OpenOrders::<T>::contains_key(id));
             assert!(OrderPayees::<T>::iter_key_prefix(id).next().is_none());
-            assert!(OrderSolutions::<T>::iter_key_prefix(id).next().is_none());
             assert!(OrderAnswers::<T>::iter_key_prefix(id).next().is_none());
             let (proposer, deposit) = &proposers[id as usize];
             assert!(!OrderDeposit::<T>::contains_key(id));
@@ -1460,6 +1467,10 @@ mod benchmarks {
                     }
                     .into()));
         }
+        assert_eq!(
+            AnswerCleanupQueue::<T>::get(0).map(|(id, _)| id),
+            Some(template_id)
+        );
         assert!(!NextPruneBucket::<T>::exists());
     }
 

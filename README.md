@@ -284,10 +284,16 @@ to generically define the types and parameters it depends on.
 
 ### Compute mempool audit behavior
 
-Open orders accept at most 32 distinct solvers; a solver already admitted to an
-order can still improve its submission. Expiry removes solution payloads while
-retaining ranking, destination and poll-result records for settlement. Solver
-registration reserves one existential deposit and deregistration refunds it.
+Open orders accept at most 32 distinct solvers. A solver already admitted to an
+order can still improve its submission. At finalisation, the pallet removes
+non-winners’ submissions and keeps the ranked winners’ answers. Read each
+winner’s rows from `OrderSolutions(order_id, solver)` for 100 blocks starting
+with the block that emits `OrderExpired`. A separate sweep removes answers
+for up to eight orders per block beginning at finalisation plus 100. A backlog
+can extend this window. Claiming immediately or leaving the order unpaid
+does not change when the answers become eligible for removal.
+
+Solver registration reserves one existential deposit and deregistration refunds it.
 Payouts below that deposit are skipped and their shares stay with the proposer.
 The runtime checks that the minimum reward covers the smallest 32-way weighted
 share (1,893,939,393 units versus the 1,000,000,000-unit deposit).
@@ -298,7 +304,7 @@ budget. Under overflow, the oldest bucket progresses while later due buckets
 can settle before it empties. A large or sustained backlog still delays work;
 there is no fixed wall-clock settlement guarantee independent of backlog size.
 
-Closed orders and all their per-order auxiliary records are automatically
+Closed orders and their remaining settlement records are automatically
 removed after at least 28 eras of blocks: 403,200 blocks on the main runtime and
 100,800 on the testnet runtime. This is independent of the staking unbonding
 period. The cleanup hook processes at most eight records and eight buckets per
@@ -314,15 +320,14 @@ decodes. This residual RPC cost remains part of QUIP-15/R7.
 Before release, run the reference-machine benchmarks for the 32 maximum-size
 solution deletions (QUIP-28), ED reserve/refund (QUIP-29), expiry fairness cursor
 and look-ahead reads (QUIP-27), and the eight-order closed-record sweep plus
-queue insertion (QUIP-30). `finalise_expired_orders` populates all 32 solution
-slots at maximum payload size; `prune_closed_orders` also populates every
-auxiliary prefix. The `prune_closed_orders(k)` weight-table entry uses the same handwritten
-bound at the maximum eight bucket visits; the hook keeps its actual
-order/bucket allowance as a componentwise floor. This entry is explicitly
-unmeasured and must be replaced by the reference-machine `benchmark-weights`
-job before release. The handwritten CPU, database and proof allowances are
-conservative and unmeasured, and the automatic weight-staleness warning does
-not validate them. Regeneration must reconcile the generated measurements
+queue insertion (QUIP-30). For each order finalised, `finalise_expired_orders`
+retains 32 maximum-size payloads and sweeps another 32 from an older order.
+The hook budgets the answer sweep separately so it is covered even in blocks
+without finalisations. `prune_closed_orders` populates the settlement records.
+The hook uses the larger of the measured weight and the per-order and
+per-bucket allowance for each weight component. The handwritten CPU, database
+and proof allowances remain unmeasured. The automatic weight-staleness
+warning does not validate them. Regeneration must reconcile the generated measurements
 with these wrappers and mirror runtime weights before the release gate passes.
 
 QUIP-08 — **Accepted Low** (owner decision): a proposer freeze can prevent
