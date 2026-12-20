@@ -283,17 +283,24 @@ impl ElectionProvider for AdmissionMultiBlockElection {
     }
 }
 
-/// The worst case of [`AdmissionMultiBlockElection::is_snapshot_target`] (QUI-2811): three reads
-/// (`CurrentPhase`, `Round`, the round's target page), with the target page at its bound of
-/// `TargetSnapshotPerBlock` accounts. Each key and the two small values are allowed 64 bytes of
-/// proof; the page is allowed its `MaxEncodedLen`.
+/// The worst case of the election-time bond hold's check (QUI-2811): staking reads
+/// `MinValidatorBond` before it asks the provider (kimi K1), then
+/// [`AdmissionMultiBlockElection::is_snapshot_target`] reads `CurrentPhase`, `Round` and the
+/// round's target page, at its bound of `TargetSnapshotPerBlock` accounts. Each of the four keys
+/// and the two small values are allowed 64 bytes of proof, the minimum its `MaxEncodedLen`, and
+/// the page its `MaxEncodedLen`.
 pub fn snapshot_target_check_weight() -> Weight {
     use codec::MaxEncodedLen;
     let page =
         frame_support::BoundedVec::<AccountId, TargetSnapshotPerBlock>::max_encoded_len() as u64;
+    let min_bond = Balance::max_encoded_len() as u64;
     <Runtime as frame_system::Config>::DbWeight::get()
-        .reads(3)
-        .saturating_add(Weight::from_parts(0, page.saturating_add(3 * 64 + 2 * 64)))
+        .reads(4)
+        .saturating_add(Weight::from_parts(
+            0,
+            page.saturating_add(min_bond)
+                .saturating_add(4 * 64 + 2 * 64),
+        ))
 }
 
 /// Staking's generated weights, with `unbond` carrying [`snapshot_target_check_weight`]
@@ -1773,9 +1780,15 @@ mod tests {
         let declared = <Runtime as pallet_staking::Config>::WeightInfo::unbond();
         let page = frame_support::BoundedVec::<AccountId, TargetSnapshotPerBlock>::max_encoded_len()
             as u64;
-        let reads = <Runtime as frame_system::Config>::DbWeight::get().reads(3);
+        // `MinValidatorBond` in staking, then `CurrentPhase`, `Round` and the target page.
+        let reads = <Runtime as frame_system::Config>::DbWeight::get().reads(4);
+        let min_bond = Balance::max_encoded_len() as u64;
         assert!(declared.ref_time() >= generated.ref_time() + reads.ref_time());
-        assert!(declared.proof_size() >= generated.proof_size() + page);
+        assert!(declared.proof_size() >= generated.proof_size() + page + min_bond);
+        assert_eq!(
+            snapshot_target_check_weight(),
+            reads.saturating_add(Weight::from_parts(0, page + min_bond + 6 * 64))
+        );
         assert_eq!(
             declared,
             generated.saturating_add(snapshot_target_check_weight())
