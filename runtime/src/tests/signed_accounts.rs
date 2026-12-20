@@ -1,6 +1,6 @@
 //! QUI-2810. Exercise the real nonce and payment extensions on both signing paths.
 use super::*;
-use frame_support::traits::Get;
+use frame_support::{dispatch::GetDispatchInfo, traits::Get};
 use pallet_revive::evm::{Account, Bytes, Transaction1559Unsigned, TransactionUnsigned};
 use sp_runtime::transaction_validity::TransactionSource;
 
@@ -211,5 +211,112 @@ fn validation_and_rejected_payment_do_not_pin_the_account() {
             false
         ));
         assert!(!System::account_exists(&who));
+    });
+}
+
+fn alice() -> (HybridPair, AccountId) {
+    let pair = HybridPair::from_string("//Alice", None).unwrap();
+    let who = account_id_from_public(&pair.public());
+    (pair, who)
+}
+
+fn pay(dest: &AccountId) -> RuntimeCall {
+    pallet_balances::Call::<Runtime>::transfer_keep_alive {
+        dest: dest.clone().into(),
+        value: UNIT,
+    }
+    .into()
+}
+
+// Every assertion before the replay holds with or without the pin, so with the
+// fix reverted these tests fail at the replay itself.
+#[test]
+fn an_old_threshold_1_multisig_call_cannot_be_replayed() {
+    revive_ext().execute_with(|| {
+        let (sender, who) = alice();
+        let other = AccountId::new([3; 32]);
+        let carol = AccountId::new([4; 32]);
+        let mut signatories = vec![who.clone(), other.clone()];
+        signatories.sort();
+        let multi = pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 1);
+        let call = pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
+            other_signatories: vec![other],
+            call: Box::new(pay(&carol)),
+        };
+        let xt = signed_test_extrinsic(&sender, who.clone().into(), call.into(), 0);
+        deposit(&who, 10 * UNIT);
+        deposit(&multi, 5 * UNIT);
+        assert_eq!(Executive::apply_extrinsic(xt.clone()), Ok(Ok(())));
+        // The inner transfer ran from the multisig account.
+        assert_eq!(Balances::free_balance(&carol), UNIT);
+        assert_eq!(Balances::free_balance(&multi), 4 * UNIT);
+
+        let dest = AccountId::new([2; 32]);
+        let sweep_xt = signed_test_extrinsic(&sender, who.clone().into(), sweep(&dest), 1);
+        assert_eq!(Executive::apply_extrinsic(sweep_xt), Ok(Ok(())));
+        assert_eq!(Balances::free_balance(&who), 0);
+        deposit(&who, 20 * UNIT);
+        assert_eq!(
+            Executive::apply_extrinsic(xt),
+            Err(InvalidTransaction::Stale.into())
+        );
+        assert_eq!(Balances::free_balance(&carol), UNIT);
+        assert_eq!(Balances::free_balance(&multi), 4 * UNIT);
+        assert_eq!(System::account_nonce(&who), 2);
+        assert_eq!(System::providers(&who), 2);
+    });
+}
+
+#[test]
+fn an_old_multisig_opening_cannot_be_replayed() {
+    revive_ext().execute_with(|| {
+        let (sender, who) = alice();
+        let mut others = vec![AccountId::new([3; 32]), AccountId::new([5; 32])];
+        others.sort();
+        let mut signatories = others.clone();
+        signatories.push(who.clone());
+        signatories.sort();
+        let multi = pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 2);
+        let inner = pay(&AccountId::new([4; 32]));
+        let call_hash = sp_core::hashing::blake2_256(&inner.encode());
+        let max_weight = inner.get_dispatch_info().call_weight;
+        let open = pallet_multisig::Call::<Runtime>::as_multi {
+            threshold: 2,
+            other_signatories: others.clone(),
+            maybe_timepoint: None,
+            call: Box::new(inner),
+            max_weight,
+        };
+        let open_xt = signed_test_extrinsic(&sender, who.clone().into(), open.into(), 0);
+        deposit(&who, 10 * UNIT);
+        assert_eq!(Executive::apply_extrinsic(open_xt.clone()), Ok(Ok(())));
+        let op = pallet_multisig::Multisigs::<Runtime>::get(&multi, call_hash).expect("opened");
+        assert_eq!(op.depositor, who);
+        assert!(Balances::reserved_balance(&who) > 0);
+
+        let cancel = pallet_multisig::Call::<Runtime>::cancel_as_multi {
+            threshold: 2,
+            other_signatories: others,
+            timepoint: op.when,
+            call_hash,
+        };
+        let cancel_xt = signed_test_extrinsic(&sender, who.clone().into(), cancel.into(), 1);
+        assert_eq!(Executive::apply_extrinsic(cancel_xt), Ok(Ok(())));
+        assert!(pallet_multisig::Multisigs::<Runtime>::get(&multi, call_hash).is_none());
+        assert_eq!(Balances::reserved_balance(&who), 0);
+
+        let dest = AccountId::new([2; 32]);
+        let sweep_xt = signed_test_extrinsic(&sender, who.clone().into(), sweep(&dest), 2);
+        assert_eq!(Executive::apply_extrinsic(sweep_xt), Ok(Ok(())));
+        assert_eq!(Balances::free_balance(&who), 0);
+        deposit(&who, 20 * UNIT);
+        assert_eq!(
+            Executive::apply_extrinsic(open_xt),
+            Err(InvalidTransaction::Stale.into())
+        );
+        assert!(pallet_multisig::Multisigs::<Runtime>::get(&multi, call_hash).is_none());
+        assert_eq!(Balances::reserved_balance(&who), 0);
+        assert_eq!(System::account_nonce(&who), 3);
+        assert_eq!(System::providers(&who), 2);
     });
 }
