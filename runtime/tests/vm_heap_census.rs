@@ -4992,9 +4992,9 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// Operational fillers to the Operational length (claude_reviewer C-D4a;
 /// 49.970 MiB with Normal fillers), which census d holds within
 /// `VM_BLOCK_RESIDENCY` less 1 MiB. This test's worst non-VM family block
-/// (sections 1-2) is 45.90 MiB; its worst non-VM part of an XQVM block is the
-/// same C-D4a shape, 50.972 MiB, beside VM runs at 65.939 MiB. Heap
-/// measurement only, no timing.
+/// (sections 1-2) is 45.892 MiB; its worst non-VM part of an XQVM block is the
+/// same C-D4a shape, 50.972 MiB, beside VM runs at 65.935 MiB (all net of the
+/// empty block, at 796cd56). Heap measurement only, no timing.
 #[test]
 #[ignore = "QUI-2790 decode-expansion census: slow, run manually"]
 fn m_decode_expansion_family() {
