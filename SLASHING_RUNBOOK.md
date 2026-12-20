@@ -256,6 +256,32 @@ The `InvalidateAdmissionRound` success assertion follows the SDK control flow:
 the Root `ForceRotateRound` operation succeeds and leaves the phase `Off`, so
 `start()` succeeds; `ForceNone` skips the restart.
 
+### Own bond below the minimum (QUI-2811)
+
+A validator is an election target only while its own active bond is at least
+`MinValidatorBond` (`AdmissionData::candidates()`). If a target falls below it
+after its round has collected the target page, by a slash or a raised minimum,
+`System::PostInherents` restarts the round without it, so at the voter snapshot
+every target's own bond is at least the minimum. While a round holds a stash in
+its target snapshot, `unbond` cannot take that stash below the minimum
+(`BondLockedForElection`); a round stuck in `Emergency` keeps the hold until
+governance resolves it.
+
+At genesis `VALIDATOR_BOND` equals `MinValidatorBond` (2,000 QUIP), so **any
+slash drops a validator from later elections until it tops up**. After a slash,
+call `bond_extra` to bring the own bond back to at least the minimum before the
+next election's target snapshot. Several validators slashed at once can leave
+fewer winners than `MinimumValidatorCount`. Staking then keeps the current era
+and emits `StakingElectionFailed`, as in QUIP-10; the current validators keep
+validating, and eras resume once enough of them have topped up. Verified:
+`pallet-staking`'s `try_trigger_new_era` returns no new era below
+`MinimumValidatorCount` (fork `staking/src/pallet/impls.rs:666-689`), and
+`real_babe_slash_excludes_zero_weight_and_rebond_restores_eras` holds the era
+with 2 of 3 winners and resumes it after the top-up. Raising the minimum above
+every validator's bond leaves no candidate: one restart, an empty target page
+and an empty election (`raising_the_minimum_above_every_target_leaves_no_candidate`);
+that the era is then kept the same way is inferred from the same staking path.
+
 ### Accepted key-purge limitation (QUIP-04)
 
 QUIP-04 remains an Accepted Low. A validator may purge its session keys after
