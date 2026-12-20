@@ -320,3 +320,54 @@ fn an_old_multisig_opening_cannot_be_replayed() {
         assert_eq!(System::providers(&who), 2);
     });
 }
+
+// No call in this runtime is declared Pays::No up front, so every signed
+// transaction withdraws a fee before dispatch. A collective member's first vote
+// is refunded as Pays::No after dispatch: no net fee, but the nonce is used.
+#[test]
+fn a_first_signature_refunded_as_pays_no_still_pins() {
+    use sp_runtime::traits::Hash as _;
+    revive_ext().execute_with(|| {
+        let proposer = AccountId::new([6; 32]);
+        let pair = HybridPair::from_string("//Bob", None).unwrap();
+        let voter = account_id_from_public(&pair.public());
+        pallet_collective::Members::<Runtime, pallet_collective::Instance1>::put(vec![
+            proposer.clone(),
+            voter.clone(),
+        ]);
+        let motion: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![1] }.into();
+        let len = motion.encoded_size() as u32;
+        let hash = BlakeTwo256::hash_of(&motion);
+        assert_ok!(Foundation::propose(
+            RuntimeOrigin::signed(proposer),
+            2,
+            Box::new(motion),
+            len
+        ));
+        let vote = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
+            proposal: hash,
+            index: 0,
+            approve: true,
+        };
+        let xt = signed_test_extrinsic(&pair, voter.clone().into(), vote.into(), 0);
+        deposit(&voter, 10 * UNIT);
+        assert_eq!(Executive::apply_extrinsic(xt), Ok(Ok(())));
+        assert!(System::events().iter().any(|record| matches!(
+            &record.event,
+            RuntimeEvent::Foundation(pallet_collective::Event::Voted { account, voted: true, .. })
+                if *account == voter
+        )));
+        assert_eq!(Balances::free_balance(&voter), 10 * UNIT);
+        assert_eq!(System::account_nonce(&voter), 1);
+        assert_eq!(System::providers(&voter), 2);
+
+        let sweep_xt = signed_test_extrinsic(
+            &pair,
+            voter.clone().into(),
+            sweep(&AccountId::new([2; 32])),
+            1,
+        );
+        assert_eq!(Executive::apply_extrinsic(sweep_xt), Ok(Ok(())));
+        assert_drained(&voter, 2);
+    });
+}
