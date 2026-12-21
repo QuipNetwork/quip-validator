@@ -552,15 +552,19 @@ fn submit_solution_weight<W: BenchmarkWeightInfo>(n: u32, e: u32, s: u32) -> Wei
     )
 }
 
+pub(crate) const REVEAL_WRITES_FIT_SHORTFALL: u64 = 6;
+
+/// The floor equals the generated eviction weight plus six writes
+/// (`REVEAL_WRITES_FIT_SHORTFALL`).
 /// The fit in 2e012d2 includes 43 reads and 4 + 3s writes. At s = 20 the
 /// storage trace has 43 reads and 70 writes. Keep the generated execution
 /// cost and budget ten fixed writes plus three per possible eviction.
 /// Revisit the fitted counts when the reveal benchmark is regenerated.
 fn reveal_solution_db_floor(eviction: Weight, db: RuntimeDbWeight, s: u32) -> Weight {
-    let variable_writes = 3 * u64::from(s);
+    let fitted_writes = 4 + 3 * u64::from(s);
     eviction
-        .saturating_sub(db.reads_writes(43, 4 + variable_writes))
-        .saturating_add(db.reads_writes(43, 10 + variable_writes))
+        .saturating_sub(db.reads_writes(43, fitted_writes))
+        .saturating_add(db.reads_writes(43, fitted_writes + REVEAL_WRITES_FIT_SHORTFALL))
 }
 
 /// Eviction and cap displacement are exclusive. Apply the database floor
