@@ -495,6 +495,9 @@ weights-staleness-check:
         echo "weights-staleness-check: the key-owner-proof fixture FAILED, so the advisory scan is broken and its verdict below cannot be trusted" >&2
         exit 3
       fi
+    # A refreshed table can still round down database costs. Exit 1 warns
+    # about an uncovered shortfall. A malformed table or allow-list exits 2.
+    - python3 scripts/check-weights-rw-at-max.py
     # The scan roots are test hooks for the fixtures above; a project or
     # pipeline variable must not point the real scan elsewhere (E5r). The
     # defer switch stays: the rule sets it.
