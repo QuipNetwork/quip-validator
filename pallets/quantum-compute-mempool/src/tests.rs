@@ -3029,24 +3029,49 @@ fn submission_wrapper_covers_every_full_measured_case_without_double_charging_db
     );
 }
 
-/// At the reference run's maximum, the fit in 2e012d2 includes 43 reads
-/// and 64 writes. The recorded accesses require six more writes.
+/// Reconcile the eviction correction with the generated maximum-run trace.
 #[test]
 fn reveal_solution_covers_recorded_database_cost_at_maximum() {
+    use crate::weights::REVEAL_WRITES_FIT_SHORTFALL;
     use crate::{benchmark_weights::WeightInfo as Measured, weights::WeightInfo as Public};
     use frame_support::weights::constants::RocksDbWeight;
 
-    let db = RocksDbWeight::get();
+    // Skip the trait declaration and read only this method's storage comments.
+    let (_, provider) = include_str!("benchmark_weights.rs")
+        .split_once("impl<")
+        .unwrap();
+    let (provider, _) = provider.split_once("\n}").unwrap();
+    let (before, method) = provider.split_once("fn reveal_solution(").unwrap();
+    let recorded: u64 = before
+        .trim_end()
+        .lines()
+        .rev()
+        .map(str::trim)
+        .take_while(|line| line.starts_with("///"))
+        .filter(|line| line.starts_with("/// Storage:"))
+        .map(|line| {
+            let (_, writes) = line.rsplit_once(" w:").unwrap();
+            writes.strip_suffix(')').unwrap().parse::<u64>().unwrap()
+        })
+        .sum();
     let (n, e, s) = (5_000, 50_000, 20);
-    let base = <() as Measured>::reveal_solution(n, e, s).saturating_sub(db.reads_writes(43, 64));
-    let required = base.saturating_add(db.reads_writes(43, 70));
+    let body = method.split_once('}').unwrap().0;
+    assert_eq!(body.matches(".writes(").count(), 2);
+    assert!(body.contains(".writes(4_u64)"));
+    assert!(body.contains(".writes((3_u64).saturating_mul(s.into()))"));
+    let fitted = 4 + 3 * u64::from(s);
+    assert_eq!((recorded, fitted), (70, 64));
+    assert_eq!(REVEAL_WRITES_FIT_SHORTFALL, recorded - fitted);
+
+    let required = <() as Measured>::reveal_solution(n, e, s)
+        .saturating_add(RocksDbWeight::get().writes(recorded - fitted));
     for charged in [
         <() as Public>::reveal_solution(n, e, s),
         crate::weights::SubstrateWeight::<Test>::reveal_solution(n, e, s),
     ] {
         assert!(
             charged.ref_time() >= required.ref_time(),
-            "charged {charged:?} below the recorded database floor {required:?}"
+            "charged {charged:?} below the recorded database cost {required:?}"
         );
     }
 }
