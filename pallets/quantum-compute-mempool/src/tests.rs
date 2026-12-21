@@ -3029,6 +3029,28 @@ fn submission_wrapper_covers_every_full_measured_case_without_double_charging_db
     );
 }
 
+/// At the reference run's maximum, the fit in 2e012d2 includes 43 reads
+/// and 64 writes. The recorded accesses require six more writes.
+#[test]
+fn reveal_solution_covers_recorded_database_cost_at_maximum() {
+    use crate::{benchmark_weights::WeightInfo as Measured, weights::WeightInfo as Public};
+    use frame_support::weights::constants::RocksDbWeight;
+
+    let db = RocksDbWeight::get();
+    let (n, e, s) = (5_000, 50_000, 20);
+    let base = <() as Measured>::reveal_solution(n, e, s).saturating_sub(db.reads_writes(43, 64));
+    let required = base.saturating_add(db.reads_writes(43, 70));
+    for charged in [
+        <() as Public>::reveal_solution(n, e, s),
+        crate::weights::SubstrateWeight::<Test>::reveal_solution(n, e, s),
+    ] {
+        assert!(
+            charged.ref_time() >= required.ref_time(),
+            "charged {charged:?} below the recorded database floor {required:?}"
+        );
+    }
+}
+
 /// B8b: the public submission and reveal weights cover the cap-displacement
 /// case and keep their proof floors. For a grid of dimensions including the
 /// mock's maxima: both submission calls' weight is at least
