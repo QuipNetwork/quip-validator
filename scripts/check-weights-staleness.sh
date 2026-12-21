@@ -13,7 +13,7 @@ set -euo pipefail
 # This is a path-level heuristic, not an analysis. It cannot tell a comment
 # change from a dispatch-path change, so it warns on some merge requests that
 # genuinely need nothing. That is the intended trade — it is a reminder, not a
-# gate. The calling job sets `allow_failure: true`, so a warning is yellow.
+# gate. The calling job allows exit 1 so that a stale weight warns in CI.
 #
 # Classification:
 #   touched    pallets/<name>/src/{lib,benchmarking}.rs changed
@@ -88,14 +88,14 @@ base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:?not a merge-request pipeline (needs GIT_
 
 changed="$(git diff --name-only "$base"...HEAD)"
 
-# Note the s#...# delimiter: using `|` collides with the \| alternation and
-# silently matches nothing.
+# Use extended regexes for alternation on both GNU and BSD sed.
+# Keep # as the delimiter because the patterns contain |.
 pallets_matching() {
-  printf '%s\n' "$changed" | sed -n "$1" | sed '/^$/d' | sort -u
+  printf '%s\n' "$changed" | sed -E -n "$1" | sed '/^$/d' | sort -u
 }
 
-touched_all="$(pallets_matching 's#^pallets/\([^/]*\)/src/\(lib\|benchmarking\)\.rs$#\1#p')"
-refreshed="$(pallets_matching 's#^pallets/\([^/]*\)/src/\(weights\|benchmark_weights\)\.rs$#\1#p')"
+touched_all="$(pallets_matching 's#^pallets/([^/]*)/src/(lib|benchmarking)\.rs$#\1#p')"
+refreshed="$(pallets_matching 's#^pallets/([^/]*)/src/(weights|benchmark_weights)\.rs$#\1#p')"
 
 touched=""
 unbenchmarked=""
