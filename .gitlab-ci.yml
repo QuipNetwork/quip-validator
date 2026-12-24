@@ -209,7 +209,8 @@ workflow:
 # Single test job: pulls the toolchain image once, and runs fmt → clippy →
 # test → runtime release build sequentially so they share compile artifacts
 # and registry state. The toolchain image already has clang/protoc/cmake +
-# the wasm32v1-none target.
+# the wasm32v1-none target. The node build and the live-spec smoke run in
+# live-testnet-smoke, alongside this job.
 cargo-test:
   extends: .cargo-host-cache
   stage: test
@@ -238,8 +239,6 @@ cargo-test:
     - cargo fmt --all -- --check
     - cargo clippy --workspace --lib --bins --tests -- -D warnings
     - cargo test --workspace --lib --bins --tests
-    - cargo build -p quip-network-node
-    - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
     # GregoAI 006's PoC (MR !186): an oversized equivocation key-ownership
     # proof is refused at decode by the pool, the author and a block import.
@@ -253,6 +252,40 @@ cargo-test:
     - cargo test --release --locked -p quip-testnet-runtime --test equivocation_proof_poc -- --test-threads 1
     - cargo test --release --locked -p quip-protocol-runtime --test w1002_batch_poc -- --test-threads 1
     - cargo test --release --locked -p quip-testnet-runtime --test w1002_batch_poc -- --test-threads 1
+
+# Starts a non-validator on an isolated copy of the pinned live-testnet spec
+# and restarts its genesis-only DB (scripts/smoke-live-testnet-spec.py; see
+# README "CI also starts a non-validator"). It used to be the tail of
+# cargo-test, where the node build alone took 17 minutes after the test suites
+# and pushed the job past its 90-minute timeout on loaded runners (!183,
+# pipeline 3243939994). Rules and failure handling are unchanged: it runs
+# whenever cargo-test runs and a failure still fails the pipeline.
+#
+# It builds the node itself, in its own cache slot (CARGO_TARGET_DIR is keyed
+# by job name), rather than taking a binary from cargo-test: that would keep
+# the 17-minute build inside cargo-test, and the debug binary is ~1.5 GB
+# unstripped. main does the same split in node-build. WASM_BUILD_TYPE matches
+# cargo-test, so the smoked binary embeds the same compact, compressed
+# runtime as before.
+live-testnet-smoke:
+  extends: .cargo-host-cache
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  # A cold slot builds the whole node graph, which took 49 minutes on a busy
+  # runner (!75, see browser-signer-test). The smoke bounds itself at
+  # 2 x 300 s, so a hung node cannot hold the job to this limit.
+  timeout: 90m
+  variables:
+    # Own-slot ceiling, logical bytes, ~1.3x the measured working set: a
+    # fresh `cargo build -p quip-network-node` with this WASM_BUILD_TYPE is
+    # 15.1 GB (14.1 GiB, du --apparent-size, hetz-max at f914d5e).
+    CI_CACHE_MAX_SIZE: 20GiB
+    WASM_BUILD_TYPE: release
+  script:
+    - cargo build -p quip-network-node
+    - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
   artifacts:
     when: always
     paths:
