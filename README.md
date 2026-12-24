@@ -418,6 +418,8 @@ docker compose down -v              # stop and wipe state
 
 Then connect Polkadot.js Apps to `ws://localhost:9944` (node1),
 `ws://localhost:9945` (node2), or `ws://localhost:9946` (node3).
+The Compose configuration publishes RPC and Prometheus ports only on host
+loopback (`127.0.0.1`); P2P connections remain internal to the Docker network.
 
 ## Public testnet
 

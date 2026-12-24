@@ -17,9 +17,9 @@
 #
 # --no-mdns is kept as defense-in-depth (mDNS broadcasts would also
 # leak interface lists across bridged networks under some conditions).
-# No host port mappings for 30333 — peering happens entirely inside the
-# docker network; only RPC (9944/5/6) and Prometheus (9615/6/7) are
-# exposed to the host for debugging.
+# P2P traffic stays inside the dedicated Docker network; no P2P ports are
+# published. RPC (9944/5/6) and Prometheus (9615/6/7) are published only
+# on host loopback for local debugging.
 services:
   node1:
     build:
@@ -33,9 +33,8 @@ services:
     volumes:
       - node1-data:/data
     ports:
-      - "9944:9944"
-      - "9615:9615"
-      - "30333:30333"
+      - "127.0.0.1:9944:9944"
+      - "127.0.0.1:9615:9615"
     command:
       - --chain=local3
       - --base-path=/data
@@ -62,9 +61,8 @@ services:
     volumes:
       - node2-data:/data
     ports:
-      - "9945:9944"
-      - "9616:9615"
-      - "30334:30333"
+      - "127.0.0.1:9945:9944"
+      - "127.0.0.1:9616:9615"
     command:
       - --chain=local3
       - --base-path=/data
@@ -92,9 +90,8 @@ services:
     volumes:
       - node3-data:/data
     ports:
-      - "9946:9944"
-      - "9617:9615"
-      - "30335:30333"
+      - "127.0.0.1:9946:9944"
+      - "127.0.0.1:9617:9615"
     command:
       - --chain=local3
       - --base-path=/data
