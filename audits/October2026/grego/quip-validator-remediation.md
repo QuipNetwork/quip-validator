@@ -1,8 +1,8 @@
 # Grego audit, October 2026: Remediation in `quip-validator`
 
 This file records how `quip-validator` answers each finding in
-`quip-validator-applicable.md`. Of the 26 applicable findings, 23 are fixed
-and 2 are open. W1-001 has no description in the export, and the change for
+`quip-validator-applicable.md`. Of the 26 applicable findings, 23 are fixed,
+1 is open (W1-005), and 1 is won't fix (W3-007). W1-001 has no description in the export, and the change for
 W1-003 removes the code path that its title names.
 
 ## Basis
@@ -65,7 +65,7 @@ messages name the wp-2 findings G-001 to G-003.
 | W3-004 | `421fb7a`, `c15906f` | Fixed in the fork. The `pallet-revive` dry run clamps its weight limit to one block, and the eth dry run and `trace_call` refuse a pallet call heavier than one block. Runtime tests run a looping constructor with twice the block weight and with `Weight::MAX`.<br><br>Not taken in code: the RPC deployment rules and the upstream report. These are operations work. |
 | W3-005 | `cce4933`, `63ec847`, `2c48070`, `722c9f7` | Fixed. `LengthToFee` charges 0.1 µQUIP for each byte, and a Normal block costs about 0.41 QUIP to fill. `BlockLength` is 3.5 MiB for Normal and 3.75 MiB for Operational, and `eth_transact` refuses a payload larger than 1,245,184 bytes before it decodes it.<br><br>Not taken: the rate of 1 µQUIP for each byte. The owner chose a tenth of that rate. |
 | W3-006 | `b4823d5`, `e8d88ec`, `9e96ca3`, `2c08a2d`, `14f8435` | Fixed. Each job order holds a storage deposit for its maximal record size, and the pallet releases it once when it prunes the order. Unsolved orders close themselves at expiry. `claim_reward` and `reclaim_order` finalise a due order themselves, so the expiry queue cannot delay settlement. The decode issue in `open_order_ids` is fixed by the Aeon fix for QUIP-15. |
-| W3-007 | none | Open. The relaunch testnet preset still uses `TESTNET_CHAIN_ID` (20033), and `DefaultChainId` still falls back to it. No commit on this branch gives a new genesis a new chain id. |
+| W3-007 | none | Won't fix. The owner keeps chain id 20033 for the relaunch testnet, so Ethereum transactions signed on the earlier testnet stay valid on a relaunched one. The relaunch testnet preset uses `TESTNET_CHAIN_ID` (20033), and `DefaultChainId` falls back to it.<br><br>The replay within one chain, after an account is reaped and its nonce restarts at 0, is GregoAI finding 010. QUI-2810 fixes it separately: an account that has signed a transaction is never reaped. GregoAI rates the mainnet case a "just in case" report. |
 | W3-008 | `15467cc`, `419f675`, `cea3c5f`, `7c70a44` | Fixed at source. The pinned xqvm charges a model lookup in `GETLINE` and `GETQUAD` 6 steps, and indexed vec and sample access 2 or 3 steps. The prices come from the validator's dependent-chain benchmarks. A runtime guard holds `MaxStepLimit` above the largest benchmarked chain.<br><br>Follow-up, done in `8ebc287` (!178): the stack first pinned `4f6fa85`, which lacks `97f13bf`. With the 0.7.0 release, which contains `97f13bf`, a one-cell grid scan of a model pays at least one model lookup. |
 | W3-009 | `acdbcc3`, `4c8f124`, `4388e48`, `55819bb` | Fixed. A miner gets one accepted proof in each block. After the 8-proof limit, a proof is accepted only if it beats the block's best proof. A miner that deregistered is not paid. At most 400 miners can have an accepted proof in one block. |
 
@@ -73,7 +73,7 @@ messages name the wp-2 findings G-001 to G-003.
 
 The remediation branch is not a release. These items remain:
 
-1. Fix W1-005 and W3-007, or record why each is acknowledged.
+1. Fix W1-005, or record why it is acknowledged.
 2. Run the W8 weight benchmarks on the reference machine under xqvm 0.7.0.
    The pipeline runs them only as manual jobs.
 3. Replace the polkadot-sdk and `pqhybridsign` git pins with tagged releases.
