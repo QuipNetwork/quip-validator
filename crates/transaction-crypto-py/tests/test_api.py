@@ -41,25 +41,45 @@ def test_hybrid_signer_class() -> None:
     assert signer.sign(b"x") == quip_signer.sign_payload_from_seed(seed, b"x")
 
 
-def test_from_seed_requires_32_bytes() -> None:
+def test_from_seed_accepts_component_seeds() -> None:
+    seed = quip_signer.seed_from_mnemonic(TEST_PHRASE)
+    assert len(seed) == 64
+
+    signer = quip_signer.HybridSigner.from_seed(seed)
+    assert signer.public_key == quip_signer.HybridSigner.from_mnemonic(TEST_PHRASE).public_key
+
+
+@pytest.mark.parametrize("prefix", [bytes(32), bytes([0xff]) * 32])
+def test_account_id_rejects_invalid_sr25519_key(prefix: bytes) -> None:
+    public = quip_signer.public_from_seed(bytes([7]) * 32)
+    with pytest.raises(quip_signer.QuipSignerError, match="invalid hybrid public key"):
+        quip_signer.account_id_from_public(prefix + public[32:])
+
+
+def test_from_seed_requires_a_seed_length() -> None:
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.HybridSigner.from_seed(bytes([1]) * 31)
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.public_from_seed(bytes([1]) * 31)
 
 
-@pytest.mark.parametrize("length", [0, 31, 33, 64])
+@pytest.mark.parametrize("length", [0, 31, 33, 63, 65])
 def test_from_seed_rejects_wrong_length(length: int) -> None:
-    # `from_seed` must validate the seed length before retaining it; any length
-    # other than 32 bytes (empty, short, long) raises rather than constructing a
-    # signer over a malformed seed.
+    # `from_seed` must validate the seed length before retaining it. Any length
+    # other than a 32-byte root or 64-byte component seeds raises rather than
+    # constructing a signer over a malformed seed.
     with pytest.raises(quip_signer.QuipSignerError):
         quip_signer.HybridSigner.from_seed(bytes([1]) * length)
 
 
 def test_mnemonic_rejects_derivation_junctions() -> None:
-    with pytest.raises(quip_signer.QuipSignerError):
+    with pytest.raises(quip_signer.QuipSignerError) as excinfo:
         quip_signer.seed_from_mnemonic(f"{TEST_PHRASE}//0")
+    # The message points to the 0x export and does not echo the phrase.
+    message = str(excinfo.value)
+    assert message.startswith("derivation paths"), message
+    assert "0x" in message
+    assert "bottom" not in message and "walk" not in message
 
 
 def test_invalid_mnemonic_raises() -> None:

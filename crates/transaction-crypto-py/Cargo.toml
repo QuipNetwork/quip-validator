@@ -33,3 +33,6 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+[patch.crates-io]
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "85ba5855ac6964c92c229081a064d72296287388" }

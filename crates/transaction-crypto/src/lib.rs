@@ -35,7 +35,7 @@
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
-use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};
+use quip_transaction_crypto_core::account_id_from_public_bytes;
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -158,22 +158,23 @@ impl HybridTxSignature {
     /// Signs the message with the given hybrid H4 pair and returns the full
     /// transaction signature envelope.
     ///
-    /// `message` is signed exactly as given. The H4 domain prefix is applied
-    /// intrinsically by the scheme (callers must not pre-apply it), and this
-    /// does not hash long messages — applying Substrate's `SignedPayload`
-    /// >256-byte `blake2_256` rule is the caller's responsibility.
+    /// The scheme applies the H4 domain prefix to `message`. When signing a
+    /// Substrate `SignedPayload`, the caller must apply `blake2_256` first if
+    /// the SCALE-encoded payload exceeds 256 bytes.
+    ///
+    /// Use [`Self::try_sign`] for caller-controlled payloads that can exceed the H4 frame limit.
     #[cfg(feature = "std")]
     pub fn sign(pair: &HybridPair, message: &[u8]) -> Self {
-        let envelope =
-            HybridTxSignatureBytes::new(pair.public().as_ref(), pair.sign(message).as_ref())
-                .expect("pair-produced public/signature bytes are valid");
+        Self::try_sign(pair, message).expect("legacy signing requires a supported H4 frame length")
+    }
 
-        Self {
-            public: HybridPublic::decode(&mut &envelope.public[..])
-                .expect("validated public bytes decode into runtime wrapper"),
-            signature: HybridSignatureBytes::decode(&mut &envelope.signature[..])
-                .expect("validated signature bytes decode into runtime wrapper"),
-        }
+    /// Sign a caller-supplied payload, reporting an unsupported H4 frame length.
+    #[cfg(feature = "std")]
+    pub fn try_sign(
+        pair: &HybridPair,
+        message: &[u8],
+    ) -> Result<Self, quip_crypto_primitives::SigningError> {
+        Ok(Self::new(pair.public(), pair.try_sign(message)?))
     }
 
     /// Returns the derived compact account id for the embedded public key.
@@ -215,8 +216,8 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        master_seed_from_mnemonic, master_seed_from_secret_uri, public_key_from_seed,
-        sign_payload_from_seed,
+        public_key_from_seed, seed_from_mnemonic, seed_from_secret_uri, sign_payload_from_seed,
+        HybridTxSignatureBytes,
     };
 
     const TEST_PHRASE: &str =
@@ -268,37 +269,80 @@ mod tests {
         );
     }
 
+    /// G-002 parity: the identity-half forgery (sr25519 half `A = 0`,
+    /// classical signature `R = B, s = 1`) is refused by the core envelope's
+    /// `verify` and by the runtime `Verify`, which goes through the SDK fork's
+    /// `HybridPair::verify`; the honest envelope passes both.
+    #[test]
+    fn core_and_sdk_agree_on_the_sr25519_identity_half() {
+        const RISTRETTO_BASEPOINT: &str =
+            "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76";
+        let message = b"G-002 weak classical half";
+        let pair = HybridPair::from_seed_slice(&[7u8; 32]).unwrap();
+        let honest = sign_payload_from_seed(&[7u8; 32], message).unwrap();
+
+        let mut forged = honest.clone();
+        forged.public[..32].fill(0);
+        for (index, byte) in forged.signature[..32].iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&RISTRETTO_BASEPOINT[2 * index..2 * index + 2], 16).unwrap();
+        }
+        forged.signature[32..64].fill(0);
+        forged.signature[32] = 1;
+        forged.signature[63] |= 0x80;
+
+        let runtime = |bytes: &HybridTxSignatureBytes| {
+            HybridTxSignature::new(
+                HybridPublic::decode(&mut &bytes.public[..]).unwrap(),
+                HybridSignatureBytes::decode(&mut &bytes.signature[..]).unwrap(),
+            )
+        };
+        let honest_rt = runtime(&honest);
+        assert_eq!(honest_rt.public, pair.public());
+        assert!(honest.verify(message));
+        assert!(honest_rt.verify(&message[..], &honest_rt.derived_account_id()));
+        assert!(honest_rt.public.to_suite_public().is_ok());
+
+        let forged_rt = runtime(&forged);
+        assert!(!forged.verify(message), "core accepted the identity half");
+        assert!(
+            !forged_rt.verify(&message[..], &forged_rt.derived_account_id()),
+            "the SDK accepted the identity half"
+        );
+        assert!(forged_rt.public.to_suite_public().is_err());
+    }
+
     #[test]
     fn mnemonic_seed_matches_substrate_from_phrase() {
-        let core_seed = master_seed_from_secret_uri(TEST_PHRASE).unwrap();
+        let core_seed = seed_from_secret_uri(TEST_PHRASE).unwrap();
         let (pair, substrate_seed) = HybridPair::from_phrase(TEST_PHRASE, None).unwrap();
 
-        // The browser-derived master seed must equal the node's master seed...
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        // The browser-derived component seeds must equal the node's seeds...
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
         // ...and therefore produce the same public key and account id.
-        let public = public_key_from_seed(&core_seed).unwrap();
+        let public = public_key_from_seed(&core_seed[..]).unwrap();
         assert_eq!(pair.public().encode(), public);
     }
 
     #[test]
     fn mnemonic_password_seed_matches_substrate() {
-        let core_seed = master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
+        let core_seed = seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
         let (_pair, substrate_seed) =
             HybridPair::from_phrase(TEST_PHRASE, Some("hunter2")).unwrap();
 
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
     }
 
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");
-        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let core_seed = seed_from_secret_uri(&uri).unwrap();
         let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
 
         assert_eq!(
             core_seed.to_vec(),
             substrate_seed
                 .expect("phrase without junctions yields a seed")
+                .as_ref()
                 .to_vec()
         );
     }

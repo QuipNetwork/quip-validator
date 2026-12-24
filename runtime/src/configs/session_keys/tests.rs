@@ -78,6 +78,29 @@ fn assert_closed(who: &AccountId) {
     assert_eq!(keys(who), original);
 }
 
+#[test]
+fn qpa02_set_keys_refuses_an_identity_babe_key_and_preserves_registration() {
+    use quip_crypto_primitives::substrate::sr25519_fndsa512::Public;
+    use sp_core::crypto::ByteArray;
+
+    ext().execute_with(|| {
+        at_offset(0);
+        let who = validator();
+        let original = keys(&who);
+        assert_ok!(dispatch(&who, set(original.clone())));
+
+        let mut invalid = original.clone();
+        let mut public = invalid.0.babe.to_raw_vec();
+        public[..32].fill(0);
+        invalid.0.babe = Public::from_slice(&public).unwrap().into();
+        assert_noop!(
+            dispatch(&who, set(invalid)),
+            pallet_session::Error::<Runtime>::InvalidProof
+        );
+        assert_eq!(keys(&who), original);
+    });
+}
+
 fn start_block(number: u32, slot: u64) {
     let digest = PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
         authority_index: 0,
