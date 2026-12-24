@@ -77,8 +77,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 1_474_024_000 picoseconds.
-		Weight::from_parts(1_489_182_000, 343912)
+		// Minimum execution time: 1_497_014_000 picoseconds.
+		Weight::from_parts(1_515_028_000, 343912)
 			.saturating_add(T::DbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -93,8 +93,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 2_169_137_000 picoseconds.
-		Weight::from_parts(2_189_386_000, 343912)
+		// Minimum execution time: 2_211_903_000 picoseconds.
+		Weight::from_parts(2_226_099_000, 343912)
 			.saturating_add(T::DbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -107,8 +107,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 1_425_202_000 picoseconds.
-		Weight::from_parts(1_441_763_000, 283681)
+		// Minimum execution time: 1_445_507_000 picoseconds.
+		Weight::from_parts(1_459_283_000, 283681)
 			.saturating_add(T::DbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -121,8 +121,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 2_098_864_000 picoseconds.
-		Weight::from_parts(2_123_952_000, 283681)
+		// Minimum execution time: 2_139_325_000 picoseconds.
+		Weight::from_parts(2_161_107_000, 283681)
 			.saturating_add(T::DbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -137,8 +137,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 4_969_708_000 picoseconds.
-		Weight::from_parts(5_402_264_000, 343912)
+		// Minimum execution time: 4_010_886_000 picoseconds.
+		Weight::from_parts(4_075_358_000, 343912)
 			.saturating_add(T::DbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -153,8 +153,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 5_123_338_000 picoseconds.
-		Weight::from_parts(5_874_136_000, 343912)
+		// Minimum execution time: 4_551_115_000 picoseconds.
+		Weight::from_parts(4_623_141_000, 343912)
 			.saturating_add(T::DbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -167,8 +167,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 5_004_693_000 picoseconds.
-		Weight::from_parts(5_378_700_000, 283681)
+		// Minimum execution time: 4_000_808_000 picoseconds.
+		Weight::from_parts(4_033_550_000, 283681)
 			.saturating_add(T::DbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -181,8 +181,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 5_066_811_000 picoseconds.
-		Weight::from_parts(5_804_774_000, 283681)
+		// Minimum execution time: 4_512_994_000 picoseconds.
+		Weight::from_parts(4_561_575_000, 283681)
 			.saturating_add(T::DbWeight::get().reads(66_u64))
 	}
 }
@@ -201,8 +201,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 1_474_024_000 picoseconds.
-		Weight::from_parts(1_489_182_000, 343912)
+		// Minimum execution time: 1_497_014_000 picoseconds.
+		Weight::from_parts(1_515_028_000, 343912)
 			.saturating_add(RocksDbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -217,8 +217,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 2_169_137_000 picoseconds.
-		Weight::from_parts(2_189_386_000, 343912)
+		// Minimum execution time: 2_211_903_000 picoseconds.
+		Weight::from_parts(2_226_099_000, 343912)
 			.saturating_add(RocksDbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -231,8 +231,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 1_425_202_000 picoseconds.
-		Weight::from_parts(1_441_763_000, 283681)
+		// Minimum execution time: 1_445_507_000 picoseconds.
+		Weight::from_parts(1_459_283_000, 283681)
 			.saturating_add(RocksDbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -245,8 +245,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 2_098_864_000 picoseconds.
-		Weight::from_parts(2_123_952_000, 283681)
+		// Minimum execution time: 2_139_325_000 picoseconds.
+		Weight::from_parts(2_161_107_000, 283681)
 			.saturating_add(RocksDbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -261,8 +261,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 4_969_708_000 picoseconds.
-		Weight::from_parts(5_402_264_000, 343912)
+		// Minimum execution time: 4_010_886_000 picoseconds.
+		Weight::from_parts(4_075_358_000, 343912)
 			.saturating_add(RocksDbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -277,8 +277,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `184522`
 		//  Estimated: `343912`
-		// Minimum execution time: 5_123_338_000 picoseconds.
-		Weight::from_parts(5_874_136_000, 343912)
+		// Minimum execution time: 4_551_115_000 picoseconds.
+		Weight::from_parts(4_623_141_000, 343912)
 			.saturating_add(RocksDbWeight::get().reads(67_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -291,8 +291,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 5_004_693_000 picoseconds.
-		Weight::from_parts(5_378_700_000, 283681)
+		// Minimum execution time: 4_000_808_000 picoseconds.
+		Weight::from_parts(4_033_550_000, 283681)
 			.saturating_add(RocksDbWeight::get().reads(66_u64))
 	}
 	/// Storage: `Session::CurrentIndex` (r:1 w:0)
@@ -305,8 +305,8 @@ impl WeightInfo for () {
 		// Proof Size summary in bytes:
 		//  Measured:  `124291`
 		//  Estimated: `283681`
-		// Minimum execution time: 5_066_811_000 picoseconds.
-		Weight::from_parts(5_804_774_000, 283681)
+		// Minimum execution time: 4_512_994_000 picoseconds.
+		Weight::from_parts(4_561_575_000, 283681)
 			.saturating_add(RocksDbWeight::get().reads(66_u64))
 	}
 }

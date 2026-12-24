@@ -463,9 +463,8 @@ weights-staleness-check:
   timeout: 10m
   variables:
     GIT_DEPTH: "0"
-  # Yellow must keep meaning "stale". The scanner reports stale with exit 1, so
-  # only exit 1 is an allowed failure; anything else -- including the scanner's
-  # own self-test failing, which exits 3 below -- is a broken check and goes red.
+  # Only the staleness scan can turn this job yellow (exit 1).
+  # Database shortfalls, invalid exceptions and failed self-tests block the MR.
   allow_failure:
     exit_codes: [1]
   rules:
@@ -497,16 +496,21 @@ weights-staleness-check:
         echo "weights-staleness-check: the key-owner-proof fixture FAILED, so the advisory scan is broken and its verdict below cannot be trusted" >&2
         exit 3
       fi
-    # The scan roots are test hooks for the fixtures above; a project or
-    # pipeline variable must not point the real scan elsewhere (E5r). The
-    # defer switch stays: the rule sets it.
-    - env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT ./scripts/check-weights-staleness.sh
+    # Run both scans even when weights look stale. The database check also
+    # returns 1 for a shortfall, so map its failures to a blocking exit code.
+    # Clear fixture roots for the real scan and keep the rule's defer switch.
+    - |
+      staleness_status=0
+      env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT ./scripts/check-weights-staleness.sh || staleness_status=$?
+      python3 scripts/test-weights-rw-at-max.py || exit 3
+      python3 scripts/check-weights-rw-at-max.py || exit 3
+      exit "$staleness_status"
 
 # Blocking release gate: no release ships a benchmark placeholder weight. A
 # placeholder (`BENCHMARK-PLACEHOLDER`) marks a weight that has not been measured
 # on the reference machine yet; the manual `benchmark-weights` job replaces it.
-# The advisory weights-staleness-check above only warns, so this is the check
-# that stops one reaching a release.
+# The staleness scan above only warns about placeholders. This gate stops
+# them reaching a release.
 #
 # Runs on release tags (`v*`) and on merge requests into the default branch.
 # It deliberately does not run on merge requests into other branches, such as

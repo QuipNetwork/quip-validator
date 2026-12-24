@@ -142,9 +142,11 @@ check_quantum_compute_mempool_wrapper() {
     'weight.max(Weight::from_parts(0,SUBMIT_SOLUTION_PROOF_FLOOR))' \
     'with_submit_solution_proof_floor(W::submit_solution(n,e,s).max(W::submit_solution_with_payee(n,e,s)).max(W::submit_solution_replacement(n,e,s)).max(W::submit_solution_clear_payee(n,e,s)).max(W::submit_solution_displacement(n,e,s)))' \
     'pubconstREVEAL_SOLUTION_PROOF_FLOOR:u64=4*1024*1024;' \
-    'with_reveal_solution_proof_floor(W::reveal_solution(n,e,s).max(W::reveal_solution_displacement(n,e,s)))' \
-    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
-    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<()>(n,e,s)}' \
+    'pub(crate)constREVEAL_WRITES_FIT_SHORTFALL:u64=6;' \
+    'letfitted_writes=4+3*u64::from(s);eviction.saturating_sub(db.reads_writes(43,fitted_writes)).saturating_add(db.reads_writes(43,fitted_writes+REVEAL_WRITES_FIT_SHORTFALL))' \
+    'leteviction=W::reveal_solution(n,e,s);with_reveal_solution_proof_floor(eviction.max(W::reveal_solution_displacement(n,e,s)).max(reveal_solution_db_floor(eviction,db,s)))' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s,T::DbWeight::get())}' \
+    'fnreveal_solution(n:u32,e:u32,s:u32)->Weight{reveal_solution_weight::<()>(n,e,s,RocksDbWeight::get())}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution_with_payee(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n,e,s)}' \
     'fnsubmit_solution(n:u32,e:u32,s:u32)->Weight{submit_solution_weight::<()>(n,e,s)}' \
@@ -184,7 +186,7 @@ check_wrapper_guard() {
   fi
 
   local case_name
-  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders answer_sweep_weight sweep_answers; do
+  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders answer_sweep_weight sweep_answers reveal_solution_db_floor REVEAL_WRITES_FIT_SHORTFALL; do
     sed "s/$case_name/unused_case/g" pallets/quantum-compute-mempool/src/weights.rs > "$plain_generated"
     if check_quantum_compute_mempool_wrapper "$plain_generated" >/dev/null 2>&1; then
       echo "ERROR: unconsumed $case_name passed the wrapper guard" >&2

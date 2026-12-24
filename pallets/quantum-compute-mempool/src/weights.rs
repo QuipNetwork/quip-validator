@@ -552,12 +552,34 @@ fn submit_solution_weight<W: BenchmarkWeightInfo>(n: u32, e: u32, s: u32) -> Wei
     )
 }
 
-/// The public reveal weight (B8b): the max, not the sum, of the eviction case
-/// (`reveal_solution`) and the cap-displacement case, which are exclusive,
-/// then the reveal proof floor.
-fn reveal_solution_weight<W: BenchmarkWeightInfo>(n: u32, e: u32, s: u32) -> Weight {
+pub(crate) const REVEAL_WRITES_FIT_SHORTFALL: u64 = 6;
+
+/// The floor equals the generated eviction weight plus six writes
+/// (`REVEAL_WRITES_FIT_SHORTFALL`).
+/// The fit in 2e012d2 includes 43 reads and 4 + 3s writes. At s = 20 the
+/// storage trace has 43 reads and 70 writes. Keep the generated execution
+/// cost and budget ten fixed writes plus three per possible eviction.
+/// Revisit the fitted counts when the reveal benchmark is regenerated.
+fn reveal_solution_db_floor(eviction: Weight, db: RuntimeDbWeight, s: u32) -> Weight {
+    let fitted_writes = 4 + 3 * u64::from(s);
+    eviction
+        .saturating_sub(db.reads_writes(43, fitted_writes))
+        .saturating_add(db.reads_writes(43, fitted_writes + REVEAL_WRITES_FIT_SHORTFALL))
+}
+
+/// Eviction and cap displacement are exclusive. Apply the database floor
+/// to the eviction path and keep the independent proof floor for both.
+fn reveal_solution_weight<W: BenchmarkWeightInfo>(
+    n: u32,
+    e: u32,
+    s: u32,
+    db: RuntimeDbWeight,
+) -> Weight {
+    let eviction = W::reveal_solution(n, e, s);
     with_reveal_solution_proof_floor(
-        W::reveal_solution(n, e, s).max(W::reveal_solution_displacement(n, e, s)),
+        eviction
+            .max(W::reveal_solution_displacement(n, e, s))
+            .max(reveal_solution_db_floor(eviction, db, s)),
     )
 }
 
@@ -665,7 +687,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         )
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
-        reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n, e, s)
+        reveal_solution_weight::<benchmark_weights::SubstrateWeight<T>>(n, e, s, T::DbWeight::get())
     }
 }
 impl WeightInfo for () {
@@ -737,6 +759,6 @@ impl WeightInfo for () {
         <() as BenchmarkWeightInfo>::reveal_solution_displacement(n, e, s)
     }
     fn reveal_solution(n: u32, e: u32, s: u32) -> Weight {
-        reveal_solution_weight::<()>(n, e, s)
+        reveal_solution_weight::<()>(n, e, s, RocksDbWeight::get())
     }
 }

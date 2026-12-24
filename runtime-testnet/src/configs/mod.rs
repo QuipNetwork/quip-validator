@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::{
     derive_impl,
-    dispatch::DispatchClass,
+    dispatch::{DispatchClass, DispatchInfo, PostDispatchInfo},
     parameter_types,
     traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, InstanceFilter, VariantCountOf},
     weights::{
@@ -37,9 +37,12 @@ use frame_support::{
     },
 };
 use frame_system::limits::{BlockLength, BlockWeights};
-use pallet_transaction_payment::{FungibleAdapter, Multiplier, TargetedFeeAdjustment};
+use pallet_transaction_payment::{
+    FungibleAdapter, Multiplier, OnChargeTransaction, TargetedFeeAdjustment, TxCreditHold,
+};
 use sp_runtime::{
     traits::{BlakeTwo256, ConvertInto, One, OpaqueKeys},
+    transaction_validity::TransactionValidityError,
     FixedPointNumber, FixedU128, Perbill, Perquintill,
 };
 use sp_version::RuntimeVersion;
@@ -493,9 +496,153 @@ parameter_types! {
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 
+type BalanceFees = FungibleAdapter<Balances, ()>;
+
+/// Never reap an account that has signed a transaction (QUI-2810, GregoAI 010).
+///
+/// Reaping an account deletes its nonce. If the address were funded again, its
+/// nonce would restart at 0 and anyone could replay its old signed transactions
+/// in order. Ethereum transactions are immortal, so for them the nonce is the
+/// only same-chain replay guard.
+///
+/// This wrapper delegates every method to `FungibleAdapter<Balances, ()>`. After
+/// a successful `withdraw_fee` it adds one provider reference to the signer if
+/// the signer's nonce is now 1. `CheckNonce` runs before
+/// `ChargeTransactionPayment` in `TxExtension`, for native and `eth_transact`
+/// transactions alike, so nonce 1 means this is the account's first signed
+/// transaction. The reference is never removed, so a signed account keeps its
+/// `System::Account` entry forever (80-byte key, 80-byte value), even at zero
+/// balance. Dust below the existential deposit is still burned. Accounts that
+/// never sign (keyless deployers, pure proxies) are unaffected. With the pin as
+/// a second provider, an account that holds consumer references (session keys,
+/// proxies, held deposits) can now sweep its free balance to 0; the record and
+/// the references stay.
+///
+/// EVM payments to a swept signed account: the account still exists with no
+/// free balance, so Balances would refuse a deposit below the existential
+/// deposit. The SDK fork's pallet-revive `transfer` (QUI-2810 M1/N1) tops such
+/// a recipient up exactly as it tops up one that does not exist: when free
+/// balance plus the payment stays below the existential deposit, the payer also
+/// pays the deposit.
+///
+/// Behaviour change: after an Ethereum `transfer_all`, the unused-gas refund now
+/// stays on the kept account. Before, the sweep reaped the account and the
+/// SDK skipped the refund. A refund below the existential deposit cannot be
+/// credited to an empty account, so the SDK adds it to the fee, which is burned.
+///
+/// Limits:
+/// - `CheckNonce` wraps from `u32::MAX` back to 0, so the trigger would fire
+///   again after about 4.3 billion transactions from one account. That would
+///   add a second, harmless reference; nonce reuse at the wrap is a separate
+///   issue.
+/// - The trigger assumes a fresh genesis, where every account starts at nonce
+///   0. If this runtime reached a live chain through `set_code`, accounts that
+///   have already signed (nonce 1 or more) would never be pinned and stay
+///   replayable after a sweep. QUI-2810 ships only with the testnet reset and
+///   the mainnet launch.
+/// - Two SDK paths advance a nonce without a signature. pallet-revive's dry-run
+///   API does so in a state that is never committed. pallet-revive also bumps
+///   the caller's nonce on a substrate-origin instantiate. A keyed account
+///   normally reaches that only through a call it signed, or through a proxy it
+///   set up by signing, so it is already pinned. The exception is governance:
+///   Root or a council motion running `utility::dispatch_as(Signed(member),
+///   <revive deploy>)` for a Foundation member that has never signed (directly,
+///   or through a proxy added by a motion) moves its nonce from 0 to 1 with no
+///   pin. That member's first signature then runs at nonce 1, is never pinned,
+///   and its transactions stay replayable after a sweep (claude_reviewer's
+///   control C2, `audit-evidence/2026-12-20-qui-2810/claude_reviewer/r8-fc3892c`).
+///   Rule: governance must not `dispatch_as` a keyed account that has never
+///   signed; deploy through `ReviveRootDeployer` instead. If it happens anyway,
+///   the state cannot be repaired (the nonce never returns to 1): that account
+///   must never be reaped (keep its free balance at or above the existential
+///   deposit, or keep a deposit reserved, for example its revive mapping), or
+///   its key must be retired for a fresh one, which is pinned at its first
+///   signature.
+/// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
+///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
+///   key `CheckNonce` has already touched, and on the first transaction one
+///   `inc_providers` write to the same key.
+pub struct KeepSignedAccounts;
+
+impl TxCreditHold<Runtime> for KeepSignedAccounts {
+    type Credit = <BalanceFees as TxCreditHold<Runtime>>::Credit;
+}
+
+impl OnChargeTransaction<Runtime> for KeepSignedAccounts {
+    type Balance = Balance;
+    type LiquidityInfo = <BalanceFees as OnChargeTransaction<Runtime>>::LiquidityInfo;
+
+    fn withdraw_fee(
+        who: &AccountId,
+        call: &RuntimeCall,
+        info: &DispatchInfo,
+        fee_with_tip: Balance,
+        tip: Balance,
+    ) -> Result<Self::LiquidityInfo, TransactionValidityError> {
+        let liquidity = <BalanceFees as OnChargeTransaction<Runtime>>::withdraw_fee(
+            who,
+            call,
+            info,
+            fee_with_tip,
+            tip,
+        )?;
+        // The first signature advances nonce 0 to 1. Pin before dispatch, even
+        // if the call itself fails, since that still consumes the nonce.
+        // This assumes a fresh genesis (see the type's doc): every account starts at nonce 0.
+        if System::account_nonce(who) == 1 {
+            System::inc_providers(who);
+        }
+        Ok(liquidity)
+    }
+
+    fn can_withdraw_fee(
+        who: &AccountId,
+        call: &RuntimeCall,
+        info: &DispatchInfo,
+        fee_with_tip: Balance,
+        tip: Balance,
+    ) -> Result<(), TransactionValidityError> {
+        <BalanceFees as OnChargeTransaction<Runtime>>::can_withdraw_fee(
+            who,
+            call,
+            info,
+            fee_with_tip,
+            tip,
+        )
+    }
+
+    fn correct_and_deposit_fee(
+        who: &AccountId,
+        info: &DispatchInfo,
+        post_info: &PostDispatchInfo,
+        corrected_fee_with_tip: Balance,
+        tip: Balance,
+        liquidity: Self::LiquidityInfo,
+    ) -> Result<(), TransactionValidityError> {
+        <BalanceFees as OnChargeTransaction<Runtime>>::correct_and_deposit_fee(
+            who,
+            info,
+            post_info,
+            corrected_fee_with_tip,
+            tip,
+            liquidity,
+        )
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn endow_account(who: &AccountId, amount: Balance) {
+        <BalanceFees as OnChargeTransaction<Runtime>>::endow_account(who, amount);
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn minimum_balance() -> Balance {
+        <BalanceFees as OnChargeTransaction<Runtime>>::minimum_balance()
+    }
+}
+
 impl pallet_transaction_payment::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
-    type OnChargeTransaction = FungibleAdapter<Balances, ()>;
+    type OnChargeTransaction = KeepSignedAccounts;
     type OperationalFeeMultiplier = ConstU8<5>;
     type WeightToFee = pallet_revive::evm::fees::BlockRatioFee<1, 1, Runtime, Balance>;
     type LengthToFee = ConstantMultiplier<Balance, TransactionByteFee>;
