@@ -184,7 +184,7 @@ impl pallet_babe::Config for Runtime {
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;
-    type KeyOwnerProof = sp_session::MembershipProof;
+    type KeyOwnerProof = key_owner_proof::BoundedMembershipProof;
     type EquivocationReportSystem = pallet_babe::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
@@ -201,12 +201,12 @@ impl pallet_grandpa::Config for Runtime {
     type MaxNominators = election::MaxBackersPerWinnerFinal;
     type MaxSetIdSessionEntries = validator_onboarding::SetIdSessionEntries;
 
-    type KeyOwnerProof = sp_session::MembershipProof;
+    type KeyOwnerProof = key_owner_proof::BoundedMembershipProof;
     type EquivocationReportSystem = pallet_grandpa::EquivocationReportSystem<
         Self,
         slashing::ReportOffences,
         // The GRANDPA current-session key-reassignment analogue remains accepted.
-        crate::Historical,
+        slashing::GrandpaKeyOwner,
         slashing::ReportLongevity,
     >;
 }
@@ -846,15 +846,33 @@ parameter_types! {
     /// measures it up to the cap, under the remark family's 61.97 MiB. The other extrinsic classes are small or already
     /// in a measured family: Mandatory is the timestamp inherent only;
     /// unsigned election pages are bounded by `MinerMaxLength` (128 KiB);
-    /// equivocation reports carry fixed-size proofs; signed Normal calls with
-    /// a free-length argument (`set_keys`'s proof, signed election pages) are
-    /// the remark family. So the pinned sum is an upper bound on the importer
+    /// equivocation reports carry key-ownership proofs bounded by type
+    /// ([`key_owner_proof`], GregoAI 006): a proof over
+    /// [`key_owner_proof::MAX_PROOF_NODES`] nodes, or with a node over
+    /// [`key_owner_proof::MAX_PROOF_NODE_BYTES`], fails at decode, so a
+    /// report carries at most 383 × 1,511 B of nodes (about 584 KB signed);
+    /// one over [`key_owner_proof::MAX_PROOF_BYTES`] (205,716 B) in total is
+    /// rejected by the proof systems' total-bytes guard before `Historical`
+    /// builds a trie from its nodes. A signed GRANDPA report is a free-length
+    /// signed Normal call, so it is in the remark family: census d measures a
+    /// block of six decode-max reports (all that `BlockLength` admits) at
+    /// 33.52 MiB of importer heap, and one of 17 reports just within the
+    /// total, which reach `Historical`, at 29.31 MiB, under the family's
+    /// 61.97 MiB. A BABE report is not covered by that bound: its two headers
+    /// each carry an unbounded `Vec<DigestItem>`, which expands on decode up
+    /// to the 16 MiB call-decode limit (QUI-2790); signed Normal calls with a
+    /// free-length argument (`set_keys`'s proof) are the remark family, by
+    /// encoded length. So the pinned sum is an upper bound on the importer
     /// heap for those classes -- VM runs (Σ and the fixed run), the largest
     /// non-VM dispatch, and the residency of every block the builder admits,
     /// Normal, Operational and `eth_transact` -- under the structural-gate
-    /// precondition below. It has no revive term: pallet-revive contract
-    /// execution is closed by origin instead (QUI-2549, see
-    /// [`VM_BLOCK_RESIDENCY`]).
+    /// precondition below, **except** for arguments that expand on decode
+    /// (BABE report headers' digests, nested calls such as `utility::batch`'s,
+    /// signed election pages, whose compact solution decodes a
+    /// `Vec<(Compact<u32>, Compact<u16>)>` with no voter bound): for those it
+    /// is not an upper bound until QUI-2790. It has no revive term:
+    /// pallet-revive contract execution is closed by origin instead
+    /// (QUI-2549, see [`VM_BLOCK_RESIDENCY`]).
     ///
     /// 16 MiB (the
     /// original value) put the budget past 128 MiB: five `execute` calls built
@@ -2172,6 +2190,9 @@ pub mod launch_time;
 pub mod staking_rewards;
 pub mod validator_onboarding;
 
+pub mod key_owner_proof;
+#[cfg(feature = "runtime-benchmarks")]
+pub mod key_owner_proof_benchmarking;
 pub mod session_keys;
 pub mod slashing;
 pub mod vesting;
