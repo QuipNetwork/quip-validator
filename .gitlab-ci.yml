@@ -253,6 +253,16 @@ cargo-test:
     - cargo test --release --locked -p quip-protocol-runtime --test w1002_batch_poc -- --test-threads 1
     - cargo test --release --locked -p quip-testnet-runtime --test w1002_batch_poc -- --test-threads 1
 
+# Pin the existing public network independently of current runtime builds.
+live-testnet-spec:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  script:
+    - python3 scripts/check-live-testnet-spec.py
+    - python3 scripts/test-live-testnet-spec.py
+
 # Starts a non-validator on an isolated copy of the pinned live-testnet spec
 # and restarts its genesis-only DB (scripts/smoke-live-testnet-spec.py; see
 # README "CI also starts a non-validator"). It used to be the tail of
@@ -291,15 +301,6 @@ live-testnet-smoke:
     paths:
       - live-testnet-smoke-logs/
 
-# Pin the existing public network independently of current runtime builds.
-live-testnet-spec:
-  stage: test
-  image: $TOOLCHAIN_IMAGE
-  tags: [docker, amd64]
-  interruptible: true
-  script:
-    - python3 scripts/check-live-testnet-spec.py
-    - python3 scripts/test-live-testnet-spec.py
 
 # Both runtime trees must stay identical outside the approved network values.
 runtime-parity:
