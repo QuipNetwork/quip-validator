@@ -221,7 +221,8 @@ cargo-test:
   variables:
     # Own-slot ceiling in cargo-sweep's logical bytes, ~1.3x the measured
     # working set (~88-105 GiB: fmt, clippy, tests, node, release runtimes),
-    # so the after_script sweep never evicts what the next run reuses.
+    # so the after_script sweep never evicts what the next run reuses. The
+    # node build has since moved to live-testnet-smoke; not re-measured.
     CI_CACHE_MAX_SIZE: 140GiB
     # The debug tests embed the runtime Wasm as WASM_BINARY. Built as debug it
     # is the uncompressed debug blob (~8.87 MB), over the 3.75 MiB Operational
@@ -274,9 +275,10 @@ live-testnet-spec:
 # It builds the node itself, in its own cache slot (CARGO_TARGET_DIR is keyed
 # by job name), rather than taking a binary from cargo-test: that would keep
 # the 17-minute build inside cargo-test, and the debug binary is ~1.5 GB
-# unstripped. main does the same split in node-build. WASM_BUILD_TYPE matches
-# cargo-test, so the smoked binary embeds the same compact, compressed
-# runtime as before.
+# unstripped. main moved the same build and smoke into node-build, which also
+# hands its binary to the browser and XQVM jobs; here browser-signer-test
+# still builds its own node. WASM_BUILD_TYPE matches cargo-test, so the
+# smoked binary embeds the same compact, compressed runtime as before.
 live-testnet-smoke:
   extends: .cargo-host-cache
   stage: test
@@ -288,9 +290,10 @@ live-testnet-smoke:
   # 2 x 300 s, so a hung node cannot hold the job to this limit.
   timeout: 90m
   variables:
-    # Own-slot ceiling, logical bytes, ~1.3x the measured working set: a
-    # fresh `cargo build -p quip-network-node` with this WASM_BUILD_TYPE is
-    # 15.1 GB (14.1 GiB, du --apparent-size, hetz-max at f914d5e).
+    # Own-slot ceiling, logical bytes: 1.3x the measured working set, rounded
+    # up (20 GiB = 1.42 x 14.07 GiB). A fresh `cargo build -p
+    # quip-network-node` with this WASM_BUILD_TYPE is 15,111,465,167 bytes
+    # (du --apparent-size, hetz-max at f914d5e).
     CI_CACHE_MAX_SIZE: 20GiB
     WASM_BUILD_TYPE: release
   script:
