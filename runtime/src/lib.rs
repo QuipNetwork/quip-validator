@@ -9,6 +9,8 @@ pub mod apis;
 mod benchmarks;
 pub mod configs;
 mod network_params;
+#[cfg(any(feature = "runtime-benchmarks", test))]
+mod session_benchmarking;
 pub mod weights;
 
 extern crate alloc;
