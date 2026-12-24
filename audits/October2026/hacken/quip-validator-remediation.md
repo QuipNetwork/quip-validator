@@ -59,7 +59,9 @@ messages name each finding by its Hacken identifier and a remediation number.
 
 1. Fix F-2026-20522 and F-2026-20529, or record why each is acknowledged.
 2. Replace the polkadot-sdk git pin `f54dfd9` with a tagged release. Then run
-   the benchmark-weights job again at the final head, because every weight table,
-   `pallet_session` included, was measured at `f54dfd9` with pqhybridsign 0.1.0.
+   the benchmark-weights job again at the final head, because every table the
+   job generates (the Quip pallets, `pallet_session`, `pallet_vesting`, block and
+   extrinsic weights) was measured at `f54dfd9` with pqhybridsign 0.1.0. The SDK
+   pallets that use upstream `SubstrateWeight` tables keep Parity's figures.
 3. Launch the relaunch and mainnet with fresh keys, because the BABE seal
    domain changes consensus.
