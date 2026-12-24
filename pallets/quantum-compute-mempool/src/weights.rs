@@ -13,21 +13,51 @@ use frame_support::{
     weights::{constants::RocksDbWeight, RuntimeDbWeight, Weight},
 };
 
-/// Conservative unmeasured allowance for deleting all 32 maximum-size payloads.
-/// Keep until the reference runner measures the enlarged expiry/closure paths.
+/// Independent proof allowance for 32 payloads and their submission indexes.
 pub const SOLUTION_PRUNING_PROOF_FLOOR: u64 = 4 * 1024 * 1024;
+
+/// The solved finalisation benchmark clears the answer indexes with all
+/// solvers ranked. Also budget a full payload-key scan and up to 32 loser
+/// deletions, plus the queue push and one row registry removal. Closed
+/// pruning uses the same allowance for its defensive index clear.
 pub fn solution_pruning_weight<T: crate::Config>() -> Weight {
     solution_pruning_weight_with(T::DbWeight::get())
 }
 
-/// `solution_pruning_weight` for an explicit database weight.
 fn solution_pruning_weight_with(db: RuntimeDbWeight) -> Weight {
     let cap = u64::from(crate::types::MAX_SOLVERS_PER_OPEN_ORDER);
-    // OrderSolutions and the OrderAnswers index (W1-012), each at most `cap`
-    // entries per order and cleared in the same step, and the order's
-    // NextSubmissionSeq counter and single OrderRowOwners key.
     Weight::from_parts(100_000_000, SOLUTION_PRUNING_PROOF_FLOOR)
-        .saturating_add(db.reads_writes(2 * cap + 2, 2 * cap + 2))
+        .saturating_add(db.reads_writes(cap + 2, cap + 3))
+}
+
+// One counter and one queue entry including trie overhead, checked below.
+const ANSWER_SWEEP_BASE_PROOF: u64 = 10_100;
+
+/// Read the counters and at most one future head. Each due order costs
+/// one queue read and removal plus a bounded prefix clear and its end probe.
+/// The counter is written once if the pass made progress.
+pub fn answer_sweep_weight<T: crate::Config>(swept: u32) -> Weight {
+    let cap = u64::from(crate::types::MAX_SOLVERS_PER_OPEN_ORDER);
+    let count = u64::from(swept);
+    Weight::from_parts(0, ANSWER_SWEEP_BASE_PROOF)
+        .saturating_add(
+            Weight::from_parts(100_000_000, SOLUTION_PRUNING_PROOF_FLOOR).saturating_mul(count),
+        )
+        .saturating_add(T::DbWeight::get().reads_writes(
+            2 + (cap + 2) * count,
+            u64::from(swept > 0) + (cap + 1) * count,
+        ))
+}
+
+/// Scale the full benchmark once per component. The product of a u64 and a
+/// u32 fits in u128, so rounding up precedes saturation even at u64::MAX.
+pub(crate) fn scaled_sweep(full: Weight, swept: u32) -> Weight {
+    let cap = u128::from(crate::types::MAX_ANSWER_SWEEPS_PER_BLOCK);
+    let scale = |value: u64| {
+        let share = (u128::from(value) * u128::from(swept)).div_ceil(cap);
+        u64::try_from(share).unwrap_or(u64::MAX)
+    };
+    Weight::from_parts(scale(full.ref_time()), scale(full.proof_size()))
 }
 
 /// Unmeasured registration reserve/refund allowance pending reference weights.
@@ -35,7 +65,7 @@ pub fn solver_deposit_weight<T: crate::Config>() -> Weight {
     Weight::from_parts(100_000_000, 16_000).saturating_add(T::DbWeight::get().reads_writes(4, 3))
 }
 
-/// Bound all auxiliary order records in addition to solution payload pruning.
+/// Bound auxiliary order records in addition to the submission indexes.
 pub const CLOSED_ORDER_PRUNING_PROOF_FLOOR: u64 = 2 * 1024 * 1024;
 pub fn schedule_order_pruning_weight<T: crate::Config>() -> Weight {
     Weight::from_parts(50_000_000, 10_000).saturating_add(T::DbWeight::get().reads_writes(2, 2))
@@ -74,8 +104,8 @@ pub fn commit_answer_call_weight<T: crate::Config>() -> Weight {
         .saturating_add(commitment_cleanup_per_entry::<T>())
 }
 
-/// `claim_reward`'s declared weight: the settlement, its pruning and
-/// scheduling, and a lazy finalisation.
+/// `claim_reward` covers settlement, closed-order scheduling and possible
+/// lazy finalisation, including loser removal and the answer queue push.
 pub fn claim_reward_call_weight<T: crate::Config>() -> Weight {
     <<T as crate::Config>::WeightInfo as WeightInfo>::claim_reward()
         .saturating_add(solution_pruning_weight::<T>())
@@ -113,7 +143,8 @@ fn closed_order_pruning_weight_with(db: RuntimeDbWeight, orders: u32, buckets: u
 /// `on_initialize`'s weight: `finalised` solved and `finalised_unsolved`
 /// unsolved orders finalised over `buckets_visited` expiry-bucket visits,
 /// then `pruned` solved and `pruned_unsolved` unsolved orders pruned over
-/// `prune_buckets` prune-bucket visits. This is the one composition that
+/// `prune_buckets` prune-bucket visits and `swept` retained answers removed.
+/// This is the one composition that
 /// `on_initialize` charges; the runtimes' cleanup tests price its worst case
 /// through it rather than a copy (E1c). See `on_initialize_weight_with`.
 pub fn on_initialize_weight<T: crate::Config>(
@@ -123,6 +154,7 @@ pub fn on_initialize_weight<T: crate::Config>(
     pruned: u32,
     pruned_unsolved: u32,
     prune_buckets: u64,
+    swept: u32,
 ) -> Weight {
     on_initialize_weight_with::<T, <T as crate::Config>::WeightInfo>(
         finalised,
@@ -131,6 +163,7 @@ pub fn on_initialize_weight<T: crate::Config>(
         pruned,
         pruned_unsolved,
         prune_buckets,
+        swept,
     )
 }
 
@@ -151,9 +184,13 @@ pub fn on_initialize_weight_with<T: crate::Config, W: WeightInfo>(
     pruned: u32,
     pruned_unsolved: u32,
     prune_buckets: u64,
+    swept: u32,
 ) -> Weight {
     W::finalise_expired_orders(0)
         .max(W::finalise_unsolved_orders(0))
+        .saturating_add(
+            answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(), swept)),
+        )
         .saturating_add(per_order(W::finalise_expired_orders, finalised))
         // U1: the unsolved path, auto-close and push included.
         .saturating_add(per_order(W::finalise_unsolved_orders, finalised_unsolved))
@@ -359,11 +396,19 @@ pub fn check_claim_reward_weight<T: crate::Config>() {
         "closed order pruning proof bound no longer covers configured records"
     );
     assert!(
+        storage_key_envelope::<crate::AnswerCleanupCounter<T>>()
+            .saturating_add(storage_key_envelope::<crate::AnswerCleanupQueue<T>>())
+            <= ANSWER_SWEEP_BASE_PROOF,
+        "answer sweep proof floor no longer covers the counter and queue head"
+    );
+    assert!(
         storage_key_envelope::<crate::OrderSolutions<T>>()
             .saturating_add(storage_key_envelope::<crate::OrderAnswers<T>>())
             .saturating_mul(u64::from(crate::types::MAX_SOLVERS_PER_OPEN_ORDER))
             .saturating_add(storage_key_envelope::<crate::OrderRowOwners<T>>())
-            // The arrival counter, cleared with the solutions (W3-001).
+            .saturating_add(storage_key_envelope::<crate::AnswerCleanupQueue<T>>())
+            .saturating_add(storage_key_envelope::<crate::AnswerCleanupCounter<T>>())
+            // The arrival counter is cleared at finalisation.
             .saturating_add(storage_key_envelope::<crate::NextSubmissionSeq<T>>())
             <= SOLUTION_PRUNING_PROOF_FLOOR,
         "solution pruning proof floor no longer covers the payload cap"
@@ -529,6 +574,9 @@ pub trait WeightInfo {
     fn purge_result() -> Weight;
     fn finalise_expired_orders(k: u32) -> Weight;
     fn prune_closed_orders(k: u32) -> Weight;
+    /// Reference cost for a full sweep. The hook charges the actual count
+    /// using the larger of its share of this cost and `answer_sweep_weight`.
+    fn sweep_answers() -> Weight;
     fn auto_close_unsolved(k: u32) -> Weight;
     /// U1: `on_initialize` finalising `k` unsolved orders (or orders it skips).
     fn finalise_unsolved_orders(k: u32) -> Weight;
@@ -587,6 +635,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             T::DbWeight::get(),
             k,
         )
+    }
+    fn sweep_answers() -> Weight {
+        <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::sweep_answers()
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <benchmark_weights::SubstrateWeight<T> as BenchmarkWeightInfo>::auto_close_unsolved(k)
@@ -660,6 +711,9 @@ impl WeightInfo for () {
             RocksDbWeight::get(),
             k,
         )
+    }
+    fn sweep_answers() -> Weight {
+        <() as BenchmarkWeightInfo>::sweep_answers()
     }
     fn auto_close_unsolved(k: u32) -> Weight {
         <() as BenchmarkWeightInfo>::auto_close_unsolved(k)

@@ -3224,6 +3224,43 @@ fn normalize_key_owner_proof(before: &mut Value, after: &mut Value) -> Result<()
     Ok(())
 }
 
+// QUI-2813 uses the same keys, values and counters as the commitment
+// queue. Its complete schema is checked by normalize_commitment_cleanup_queue
+// after these two additional entries have been verified and removed.
+fn normalize_answer_cleanup(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let entries = mempool_storage_entries(after)?;
+    for (name, template, docs) in [
+        (
+            "AnswerCleanupCounter",
+            "CommitmentCleanupCounter",
+            " Next insertion and removal positions for retained winner payloads.",
+        ),
+        (
+            "AnswerCleanupQueue",
+            "CommitmentCleanupQueue",
+            " Solved orders in finalisation order, storing (order id, first sweep block).",
+        ),
+    ] {
+        if mempool_storage_entries(before)?
+            .iter()
+            .any(|entry| entry["name"] == name)
+        {
+            return Err(format!("unexpected baseline {name}"));
+        }
+        let mut expected = entries
+            .iter()
+            .find(|entry| entry["name"] == template)
+            .cloned()
+            .ok_or_else(|| format!("missing {template}"))?;
+        expected["name"] = Value::from(name);
+        expected["docs"] = serde_json::json!([docs]);
+        if entries.pop() != Some(expected) {
+            return Err(format!("missing, misplaced or incorrect {name}"));
+        }
+    }
+    Ok(())
+}
+
 // QUI-2812 adds a single bounded map per order. Check both the wrapper
 // and its encoded sequence of (hash, (account, block, current)) entries.
 fn normalize_row_owners(before: &mut Value, after: &mut Value) -> Result<(), String> {
@@ -3328,6 +3365,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     }
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
+    normalize_answer_cleanup(&mut left, &mut right)?;
     normalize_row_owners(&mut left, &mut right)?;
     normalize_commitment_cleanup_queue(&mut left, &mut right)?;
     normalize_cap_displacement(&mut right)?;
@@ -4355,17 +4393,22 @@ mod tests {
     }
 
     #[test]
-    fn requires_exact_mempool_commitment_cleanup_queue() {
+    fn requires_exact_mempool_cleanup_queues() {
         let (before, after) = metadata_pair();
         check(&before, &after).unwrap();
         let mut cases: Vec<(String, Value)> = Vec::new();
-        for name in ["CommitmentCleanupQueue", "CommitmentCleanupCounter"] {
+        for name in [
+            "CommitmentCleanupQueue",
+            "CommitmentCleanupCounter",
+            "AnswerCleanupQueue",
+            "AnswerCleanupCounter",
+        ] {
             let mut wrong = after.clone();
             mempool_storage_entries(&mut wrong)
                 .unwrap()
                 .retain(|e| e["name"] != name);
             cases.push((format!("missing {name}"), wrong));
-            for field in ["docs", "modifier", "default"] {
+            for field in ["docs", "modifier", "default", "ty"] {
                 let mut wrong = after.clone();
                 mempool_storage_entries(&mut wrong)
                     .unwrap()
@@ -4401,11 +4444,16 @@ mod tests {
             ty["type"]["def"]["composite"]["fields"][1]["name"] = Value::from("remove");
         }
         cases.push(("CleanupQueueCounter.delete renamed".into(), wrong));
-        let mut misplaced = after.clone();
-        let entries = mempool_storage_entries(&mut misplaced).unwrap();
-        let len = entries.len();
-        entries.swap(len - 1, len - 2);
-        cases.push(("swapped cleanup queue storage".into(), misplaced));
+        for name in ["CommitmentCleanupQueue", "AnswerCleanupQueue"] {
+            let mut misplaced = after.clone();
+            let entries = mempool_storage_entries(&mut misplaced).unwrap();
+            let index = entries
+                .iter()
+                .position(|entry| entry["name"] == name)
+                .unwrap();
+            entries.swap(index, index + 1);
+            cases.push((format!("misplaced {name}"), misplaced));
+        }
         for (field, value) in [
             ("value", serde_json::json!([0, 8, 0, 0])),
             ("docs", serde_json::json!(["other"])),

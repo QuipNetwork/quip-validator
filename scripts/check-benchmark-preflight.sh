@@ -118,6 +118,8 @@ check_quantum_compute_mempool_wrapper() {
   normalized="$(normalize_signature < "$file")"
   for required in \
     'usecrate::benchmark_weights' \
+    '.saturating_add(answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(),swept)))' \
+    'fnsweep_answers()->Weight;' \
     'fnprune_closed_orders(k:u32)->Weight;' \
     'asBenchmarkWeightInfo>::prune_closed_orders(k)' \
     'pubconstCLAIM_REWARD_PROOF_FLOOR:u64=1024*1024;' \
@@ -182,7 +184,7 @@ check_wrapper_guard() {
   fi
 
   local case_name
-  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders; do
+  for case_name in claim_reward_dust submit_solution_replacement submit_solution_clear_payee prune_closed_orders answer_sweep_weight sweep_answers; do
     sed "s/$case_name/unused_case/g" pallets/quantum-compute-mempool/src/weights.rs > "$plain_generated"
     if check_quantum_compute_mempool_wrapper "$plain_generated" >/dev/null 2>&1; then
       echo "ERROR: unconsumed $case_name passed the wrapper guard" >&2
@@ -190,28 +192,33 @@ check_wrapper_guard() {
     fi
   done
 
-  # E1c: `on_initialize` charges the one composition in the weights module,
-  # and that composition's prune term keeps the componentwise floor.
-  if [[ "$(normalize_signature < pallets/quantum-compute-mempool/src/lib.rs)" != *'weights::on_initialize_weight::<T>(finalised.solved,finalised.unsolved,buckets_visited,pruned.solved,pruned.unsolved,prune_buckets)'* ]]; then
+  # E1c and QUI-2813: pass the actual answer sweep count to the shared hook weight.
+  local hook
+  hook="$(awk '/^[[:space:]]*fn on_initialize\(/ {f = 1} f {print} f && /^[[:space:]]*}/ {exit}' pallets/quantum-compute-mempool/src/lib.rs | normalize_signature)"
+  if [[ "$hook" != *'letswept=Self::sweep_answers(now);'* ]]; then
+    echo "ERROR: on_initialize no longer counts swept answers" >&2
+    return 1
+  fi
+  if [[ "$hook" != *'weights::on_initialize_weight::<T>(finalised.solved,finalised.unsolved,buckets_visited,pruned.solved,pruned.unsolved,prune_buckets,swept)'* ]]; then
     echo "ERROR: on_initialize no longer charges weights::on_initialize_weight" >&2
     return 1
   fi
   # E1e: anchor on the generic's `<`, so a same-prefix sibling such as
   # `on_initialize_weight_floor` defined first is not extracted instead.
   # U1: `on_initialize_weight` delegates to `on_initialize_weight_with` with
-  # the configured `WeightInfo`; the composition lives there.
+  # the configured `WeightInfo` and the same sweep count.
   local on_initialize_weight
   on_initialize_weight="$(awk '/^pub fn on_initialize_weight</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
-  if [[ "$on_initialize_weight" != *'{on_initialize_weight_with::<T,<Tascrate::Config>::WeightInfo>(finalised,finalised_unsolved,buckets_visited,pruned,pruned_unsolved,prune_buckets)}' ]]; then
+  if [[ "$on_initialize_weight" != *'{on_initialize_weight_with::<T,<Tascrate::Config>::WeightInfo>(finalised,finalised_unsolved,buckets_visited,pruned,pruned_unsolved,prune_buckets,swept)}' ]]; then
     echo "ERROR: on_initialize_weight no longer delegates to on_initialize_weight_with" >&2
     return 1
   fi
   local composition
   composition="$(awk '/^pub fn on_initialize_weight_with</ {f = 1} f {print} f && /^}/ {exit}' pallets/quantum-compute-mempool/src/weights.rs | normalize_signature)"
-  # U1: each pass's fixed cost is the larger of the two benches' intercepts,
-  # then each path's slope.
-  if [[ "$composition" != *'{W::finalise_expired_orders(0).max(W::finalise_unsolved_orders(0)).saturating_add(per_order(W::finalise_expired_orders,finalised))'* ]]; then
-    echo "ERROR: on_initialize_weight lost the finalise intercept max or the solved slope" >&2
+  # U1 and QUI-2813: after the larger finalisation intercept, charge the
+  # componentwise maximum of the hand floor and the scaled sweep benchmark.
+  if [[ "$composition" != *'{W::finalise_expired_orders(0).max(W::finalise_unsolved_orders(0)).saturating_add(answer_sweep_weight::<T>(swept).max(scaled_sweep(W::sweep_answers(),swept))).saturating_add(per_order(W::finalise_expired_orders,finalised))'* ]]; then
+    echo "ERROR: on_initialize_weight lost the finalise intercept max, answer sweep max or solved slope" >&2
     return 1
   fi
   if [[ "$composition" != *'.saturating_add(per_order(W::finalise_unsolved_orders,finalised_unsolved))'* ]]; then

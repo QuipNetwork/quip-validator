@@ -2418,33 +2418,38 @@ mod tests {
         (max_block - init, max_block - normal - init)
     }
 
-    /// The mempool's worst `on_initialize` (E1), from the runtime's own
+    type MempoolWeights = <Runtime as pallet_quantum_compute_mempool::Config>::WeightInfo;
+
+    /// The mempool's worst `on_initialize` (E1), for a given
     /// `WeightInfo`, through the composition `on_initialize` itself charges
-    /// (`weights::on_initialize_weight`, E1c): k =
+    /// (`weights::on_initialize_weight_with`, E1c): k =
     /// `MAX_FINALISED_ORDERS_PER_BLOCK` (8) orders finalised over 8
     /// expiry-bucket visits, each queuing its commitments, plus
     /// `MAX_PRUNED_ORDERS_PER_BLOCK` (8) orders pruned over 8 prune-bucket
-    /// visits. Since U1 each order is charged by its path, solved or
+    /// visits, plus a full independent sweep of retained answers.
+    /// Since U1 each order is charged by its path, solved or
     /// unsolved, so the worst is the largest over every split of the 8 and
     /// the 8. Every term is non-decreasing in its inputs and each visit loop
     /// stops at 8, so this is the maximum. Ref time only.
-    fn worst_mempool_on_initialize() -> u64 {
+    fn worst_mempool_on_initialize<W: pallet_quantum_compute_mempool::weights::WeightInfo>() -> u64
+    {
         use pallet_quantum_compute_mempool::{
             types::{
                 MAX_FINALISED_ORDERS_PER_BLOCK as FINALISED, MAX_PRUNED_ORDERS_PER_BLOCK as PRUNED,
             },
-            weights::on_initialize_weight,
+            weights::on_initialize_weight_with,
         };
         (0..=FINALISED)
             .flat_map(|solved| (0..=PRUNED).map(move |pruned| (solved, pruned)))
             .map(|(solved, pruned)| {
-                on_initialize_weight::<Runtime>(
+                on_initialize_weight_with::<Runtime, W>(
                     solved,
                     FINALISED - solved,
                     u64::from(FINALISED),
                     pruned,
                     PRUNED - pruned,
                     u64::from(PRUNED),
+                    pallet_quantum_compute_mempool::types::MAX_ANSWER_SWEEPS_PER_BLOCK,
                 )
                 .ref_time()
             })
@@ -2574,7 +2579,7 @@ mod tests {
     ///   eight solved orders' charged calls): about 1,414 to 1,712 entries of
     ///   growth in each of those two blocks an era. The owner decides whether to
     ///   price them.
-    fn worst_case_headroom() -> u64 {
+    fn worst_case_headroom<W: pallet_quantum_compute_mempool::weights::WeightInfo>() -> u64 {
         use frame_support::dispatch::DispatchClass;
         let limits = <Runtime as frame_system::Config>::BlockWeights::get();
         let normal = limits
@@ -2586,7 +2591,7 @@ mod tests {
             .max_block
             .ref_time()
             .saturating_sub(normal)
-            .saturating_sub(worst_mempool_on_initialize())
+            .saturating_sub(worst_mempool_on_initialize::<W>())
             .saturating_sub(other_pallets_on_initialize())
             .saturating_sub(timestamp_inherent())
             .saturating_sub(ordinary_post_inherents_and_on_poll())
@@ -2957,7 +2962,7 @@ mod tests {
     /// `worst_case_headroom`), so even such a block makes progress.
     #[test]
     fn commitment_cleanup_reserve_fits_the_worst_block_outside_rotations_and_snapshots() {
-        let headroom = worst_case_headroom();
+        let headroom = worst_case_headroom::<MempoolWeights>();
         assert!(
             cleanup_cost(1) <= headroom / 2,
             "{} > {}",
@@ -2991,10 +2996,10 @@ mod tests {
     /// `on_initialize`, the timestamp inherent and an ordinary block's
     /// `PostInherents` and `on_poll`, on production-like state (E1b, E1d:
     /// `worst_case_headroom`) -- the cleanup's half share of what is left
-    /// still drains at least 850 entries. It drains 949 at the
-    /// reference-machine weights (bot `0cc95c2`: `worst_case_headroom`,
-    /// `cleanup_cost`), the worst `on_initialize` being eight solved orders
-    /// finalised and eight pruned, over eight bucket visits each.
+    /// still drains at least 850 entries. It drains 936 with the generated
+    /// weights from bot `157a8ba` and the QUI-2813 database-only placeholder
+    /// for the full answer sweep. This includes eight finalisations, eight
+    /// prunes, eight bucket visits for each pass and eight answer sweeps.
     ///
     /// Why 850 (owner decision, reconfirmed 2026-12-04): a full Normal class
     /// admits at most about 2,209 commits (`commit_inflow_bound`: its maximum
@@ -3005,6 +3010,7 @@ mod tests {
     /// option (i)). The commit price cannot raise this figure: it sets what
     /// the spam costs, not what a block drains.
     ///
+    /// Historical estimates below use bot `0cc95c2` before answer sweeps.
     /// Under sustained spam, assume this block, not an ordinary one. Since U1
     /// an order is charged by the path it took, an unsolved one 14.6 entries
     /// of the cleanup's half-share drain (finalised and pruned), a solved one
@@ -3031,13 +3037,60 @@ mod tests {
     /// (1,329 at 1,024 nominators): the queue grows by about 780 (880).
     #[test]
     fn commitment_cleanup_drains_at_least_850_in_the_worst_block_outside_rotations_and_snapshots() {
-        let headroom = worst_case_headroom();
+        use pallet_quantum_compute_mempool::weights::WeightInfo;
+
+        // Only the sweep changes in this scenario. Keep every other weight
+        // tied to the runtime, including both solved and unsolved paths.
+        struct SweepScenario;
+        macro_rules! delegate {
+            ($($name:ident($($arg:ident),*)),* $(,)?) => {
+                $(fn $name($($arg: u32),*) -> Weight {
+                    MempoolWeights::$name($($arg),*)
+                })*
+            };
+        }
+        impl WeightInfo for SweepScenario {
+            delegate!(
+                propose_job_with_payee_requirement(n, e, b, t),
+                submit_solution_with_payee(n, e, s),
+                register_solver(),
+                deregister_solver(),
+                register_job_spec(),
+                propose_job(n, e, b, t),
+                submit_solution(n, e, s),
+                claim_reward(),
+                reclaim_order(),
+                purge_result(),
+                finalise_expired_orders(k),
+                prune_closed_orders(k),
+                auto_close_unsolved(k),
+                finalise_unsolved_orders(k),
+                prune_unsolved_orders(k),
+                commit_answer(),
+                cleanup_commitments(n),
+                submit_solution_displacement(n, e, s),
+                reveal_solution_displacement(n, e, s),
+                reveal_solution(n, e, s),
+            );
+
+            fn sweep_answers() -> Weight {
+                // Hypothetical 4.215 ms base plus the full sweep's database
+                // cost. Only ref time enters the headroom calculation.
+                let db = <Runtime as frame_system::Config>::DbWeight::get();
+                Weight::from_parts(4_215_000_000, 0).saturating_add(db.reads_writes(265, 265))
+            }
+        }
+
         let fixed = cleanup_cost(0);
         let per_entry = cleanup_cost(1) - fixed;
         let cap =
             <Runtime as pallet_quantum_compute_mempool::Config>::MaxCommitmentCleanupPerBlock::get(
             );
-        let drained = ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
+        let drain =
+            |headroom: u64| ((headroom / 2).saturating_sub(fixed) / per_entry).min(u64::from(cap));
+        let drained = drain(worst_case_headroom::<MempoolWeights>());
+        let scenario = drain(worst_case_headroom::<SweepScenario>());
+        println!("commitment cleanup: drained={drained}, 4.215 ms sweep base={scenario}");
         assert!(
             drained >= 850,
             "drained {drained} in the worst block outside rotations and snapshots < 850"
