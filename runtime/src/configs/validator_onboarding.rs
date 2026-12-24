@@ -146,7 +146,9 @@ impl pallet_staking::Config for Runtime {
     type MaxControllersInDeprecationBatch = ConstU32<32>;
     type BenchmarkingConfig = StakingBenchmarkConfig;
     type EventListeners = ();
-    type WeightInfo = pallet_staking::weights::SubstrateWeight<Runtime>;
+    // `unbond` also pays for the election-time bond hold's check (QUI-2811).
+    type WeightInfo =
+        super::election::StakingWeights<pallet_staking::weights::SubstrateWeight<Runtime>>;
     type Filter = Nothing;
 }
 
@@ -156,23 +158,31 @@ impl pallet_staking::Config for Runtime {
 /// restricted to these same electable targets. TargetList stays unchanged.
 pub struct AdmissionData;
 impl AdmissionData {
+    /// An approved stash is a candidate while it validates, has session keys, and its own active
+    /// bond is at least `MinValidatorBond` -- the quantity `validate` checks (QUI-2811, GregoAI
+    /// 011). `validate` checks it once; a bond that fell below the minimum since (a raised
+    /// minimum, a slash) no longer makes a candidate. A bond that falls below it after the
+    /// target page is collected restarts the round (`RestartZeroWeightSnapshot`, V3), so at the
+    /// voter snapshot every target's own bond is at least the minimum.
     fn candidates() -> Vec<AccountId> {
         System::register_extra_weight_unchecked(
-            // Approved + issuance, then intent, keys, stash mapping, ledger and its integrity check
-            // for each of the at most 64 admitted authorities.
+            // Approved + issuance + the minimum bond, then intent, keys, stash mapping, ledger
+            // and its integrity check for each of the at most 64 admitted authorities.
             Weight::from_parts(100_000_000, 512_000).saturating_add(
                 <Runtime as frame_system::Config>::DbWeight::get()
-                    .reads(2 + 5 * u64::from(MaxAdmittedAuthorities::get())),
+                    .reads(3 + 5 * u64::from(MaxAdmittedAuthorities::get())),
             ),
             DispatchClass::Mandatory,
         );
         let weight_of = Staking::weight_of_fn();
+        let min_bond = pallet_staking::MinValidatorBond::<Runtime>::get();
         pallet_validator_admission::Approved::<Runtime>::get()
             .into_iter()
             .filter(|who| {
                 pallet_staking::Validators::<Runtime>::contains_key(who)
                     && pallet_session::NextKeys::<Runtime>::contains_key(who)
                     && weight_of(who) > 0
+                    && Staking::slashable_balance_of(who) >= min_bond
             })
             .collect()
     }
@@ -780,6 +790,42 @@ pub(crate) mod tests {
             assert_eq!(AdmissionElection::elect(0).unwrap().len(), 2);
             #[cfg(feature = "try-runtime")]
             assert_ok!(<Staking as frame_support::traits::Hooks<BlockNumber>>::try_state(1));
+        });
+    }
+    #[test]
+    fn candidates_require_the_own_bond_at_the_validator_minimum() {
+        ext().execute_with(|| {
+            let who = Session::validators()[1].clone();
+            let own = Staking::slashable_balance_of(&who);
+            assert!(own > 0);
+            let electable = || {
+                AdmissionData::electable_targets(Default::default(), 0)
+                    .unwrap()
+                    .contains(&who)
+            };
+            let self_voter = || {
+                AdmissionData::electing_voters(Default::default(), 0)
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.0 == who)
+            };
+            // At the minimum: a candidate, and its self-vote is collected.
+            pallet_staking::MinValidatorBond::<Runtime>::put(own);
+            assert!(AdmissionData::candidates().contains(&who));
+            assert!(electable() && self_voter());
+            // One unit below it (a raised minimum, or a slash): neither, although the stash still
+            // validates with keys and a positive weight.
+            pallet_staking::MinValidatorBond::<Runtime>::put(own + 1);
+            assert!(pallet_staking::Validators::<Runtime>::contains_key(&who));
+            assert!(Staking::weight_of(&who) > 0);
+            assert!(!AdmissionData::candidates().contains(&who));
+            assert!(!electable() && !self_voter());
+            // The other validator is unaffected while its own bond meets the minimum.
+            let other = Session::validators()[0].clone();
+            assert_eq!(
+                AdmissionData::candidates().contains(&other),
+                Staking::slashable_balance_of(&other) > own
+            );
         });
     }
     #[test]

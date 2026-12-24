@@ -1748,6 +1748,78 @@ fn normalize_commission_error(before: &mut Value, after: &mut Value) -> Result<(
     Ok(())
 }
 
+// QUI-2811 F2 appends one staking error after QUIP-12's, changing no prior index or field. Newest
+// first: it is popped before `normalize_commission_error` checks QUIP-12's.
+pub const BOND_LOCK_ERROR_DOCS: &[&str] = &[
+    "A target of the election in progress cannot unbond below the minimum validator bond",
+    "until that election is over, even after chilling.",
+];
+
+fn normalize_bond_lock_error(after: &mut Value) -> Result<(), String> {
+    let candidate = staking_error_variants(after)?;
+    let expected = serde_json::json!({
+        "name": "BondLockedForElection",
+        "index": 35,
+        "docs": BOND_LOCK_ERROR_DOCS,
+    });
+    if candidate.len() != 36 || candidate.last() != Some(&expected) {
+        return Err("unexpected bond-lock error delta".into());
+    }
+    candidate.pop();
+    Ok(())
+}
+
+// QUI-2811 F4 appends one variant to the multi-block verifier's `FeasibilityError` (reported in
+// its `VerificationFailed` event), changing no prior index or field. The type carries no docs in
+// metadata, so the variant is its name and index.
+
+pub fn feasibility_error_variants(metadata: &mut Value) -> Result<&mut Vec<Value>, String> {
+    let path = serde_json::json!([
+        "pallet_election_provider_multi_block",
+        "verifier",
+        "FeasibilityError"
+    ]);
+    let mut found = metadata
+        .get_mut("types")
+        .and_then(|types| types.get_mut("types"))
+        .and_then(Value::as_array_mut)
+        .ok_or("missing registry")?
+        .iter_mut()
+        .filter(|ty| ty["type"]["path"] == path);
+    let ty = found.next().ok_or("missing FeasibilityError type")?;
+    if found.next().is_some() {
+        return Err("FeasibilityError type is not unique".into());
+    }
+    ty.pointer_mut("/type/def/variant/variants")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "missing FeasibilityError variants".into())
+}
+
+fn normalize_self_vote_missing(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    let baseline = feasibility_error_variants(before)?;
+    if baseline.len() != 11
+        || baseline
+            .last()
+            .is_none_or(|v| v["name"] != "Incomplete" || v["index"] != 10)
+    {
+        return Err("unexpected baseline feasibility error surface".into());
+    }
+    let candidate = feasibility_error_variants(after)?;
+    let expected = serde_json::json!({
+        "name": "SelfVoteMissing",
+        "index": 11,
+    });
+    if candidate.len() != 12 || candidate.last() != Some(&expected) {
+        return Err(format!(
+            "unexpected self-vote error delta: {} variants, last {:?}",
+            candidate.len(),
+            candidate.last()
+        ));
+    }
+    candidate.pop();
+    Ok(())
+}
+
 // Reviewed XQVM repin delta: these strings are metadata, not a blanket
 // documentation exemption. Resolve by pallet/call name so registry renumbering
 // remains valid; every other field still undergoes the full graph comparison.
@@ -3384,7 +3456,9 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     normalize_answer_index(&mut left, &mut right)?;
     normalize_reward_escrow(&mut left, &mut right)?;
     normalize_mempool(&mut left, &mut right)?;
+    normalize_bond_lock_error(&mut right)?;
     normalize_commission_error(&mut left, &mut right)?;
+    normalize_self_vote_missing(&mut left, &mut right)?;
     normalize_xqvm(&mut left, &mut right)?;
     normalize_miner_registry(&mut left, &mut right)?;
     normalize_topology_summary(&mut left, &mut right)?;

@@ -2115,11 +2115,22 @@ fn real_babe_slash_excludes_zero_weight_and_rebond_restores_eras() {
             RuntimeEvent::Staking(pallet_staking::Event::StakingElectionFailed)
         )));
 
+        // QUI-2811 V1: a positive weight is not enough; the own bond must reach the minimum.
+        let min_bond = pallet_staking::MinValidatorBond::<Runtime>::get();
+        assert_eq!(min_bond, 2_000 * crate::UNIT);
         assert_ok!(Staking::bond_extra(
             RuntimeOrigin::signed(who.clone()),
             1_000 * crate::UNIT
         ));
         assert!(Staking::weight_of(&who) > 0);
+        assert_eq!(
+            super::super::validator_onboarding::AdmissionData::desired_targets().unwrap(),
+            2
+        );
+        assert_ok!(Staking::bond_extra(
+            RuntimeOrigin::signed(who.clone()),
+            min_bond - Staking::slashable_balance_of(&who)
+        ));
         assert_eq!(
             super::super::validator_onboarding::AdmissionData::desired_targets().unwrap(),
             3

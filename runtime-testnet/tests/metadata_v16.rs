@@ -766,36 +766,96 @@ fn empty_vesting_and_removed_legacy_genesis_charge_are_only_deltas() {
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
 fn commission_error_delta_is_exact_on_both_sides() {
+    // Addressed by name: QUI-2811's `BondLockedForElection` now follows it.
+    fn commission(variants: &mut [serde_json::Value]) -> &mut serde_json::Value {
+        variants
+            .iter_mut()
+            .find(|v| v["name"] == "CommissionChangeDuringElection")
+            .unwrap()
+    }
     let before = serde_json::to_value(before_vesting_metadata()).unwrap();
     let after = serde_json::to_value(metadata_v16()).unwrap();
     vesting_metadata_delta::check(&before, &after).unwrap();
     for (field, value) in [
         ("name", serde_json::json!("Unexpected")),
-        ("index", serde_json::json!(35)),
+        ("index", serde_json::json!(36)),
         ("fields", serde_json::json!([{"type": 0}])),
         ("docs", serde_json::json!([])),
     ] {
         let mut wrong = after.clone();
-        vesting_metadata_delta::staking_error_variants(&mut wrong)
-            .unwrap()
-            .last_mut()
-            .unwrap()[field] = value;
+        commission(vesting_metadata_delta::staking_error_variants(&mut wrong).unwrap())[field] =
+            value;
         assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
     }
     let mut missing = after.clone();
     vesting_metadata_delta::staking_error_variants(&mut missing)
         .unwrap()
-        .pop();
+        .retain(|v| v["name"] != "CommissionChangeDuringElection");
     assert!(vesting_metadata_delta::check(&before, &missing).is_err());
     let mut wrong_baseline = before.clone();
     let mut candidate = after.clone();
-    let extra = vesting_metadata_delta::staking_error_variants(&mut candidate)
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
+    let extra =
+        commission(vesting_metadata_delta::staking_error_variants(&mut candidate).unwrap()).clone();
     vesting_metadata_delta::staking_error_variants(&mut wrong_baseline)
         .unwrap()
         .push(extra);
     assert!(vesting_metadata_delta::check(&wrong_baseline, &after).is_err());
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn bond_lock_and_self_vote_error_deltas_are_exact_on_both_sides() {
+    // QUI-2811: staking's appended `BondLockedForElection` (F2) and the multi-block verifier's
+    // appended `FeasibilityError::SelfVoteMissing` (F4) are the only new variants, exactly.
+    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
+    let after = serde_json::to_value(metadata_v16()).unwrap();
+    vesting_metadata_delta::check(&before, &after).unwrap();
+    let staking = vesting_metadata_delta::staking_error_variants;
+    let feasibility = vesting_metadata_delta::feasibility_error_variants;
+    assert_eq!(
+        staking(&mut after.clone()).unwrap().last().unwrap()["name"],
+        "BondLockedForElection"
+    );
+    assert_eq!(
+        feasibility(&mut after.clone()).unwrap().last().unwrap()["name"],
+        "SelfVoteMissing"
+    );
+    type Variants = fn(&mut serde_json::Value) -> Result<&mut Vec<serde_json::Value>, String>;
+    let cases: [(Variants, &[(&str, serde_json::Value)]); 2] = [
+        (
+            staking,
+            &[
+                ("name", serde_json::json!("Unexpected")),
+                ("index", serde_json::json!(36)),
+                ("fields", serde_json::json!([{"type": 0}])),
+                ("docs", serde_json::json!([])),
+            ],
+        ),
+        (
+            feasibility,
+            &[
+                ("name", serde_json::json!("Unexpected")),
+                ("index", serde_json::json!(12)),
+                ("fields", serde_json::json!([{"type": 0}])),
+                ("docs", serde_json::json!(["undocumented"])),
+            ],
+        ),
+    ];
+    for (variants, fields) in cases {
+        for (field, value) in fields {
+            let mut wrong = after.clone();
+            variants(&mut wrong).unwrap().last_mut().unwrap()[*field] = value.clone();
+            assert!(
+                vesting_metadata_delta::check(&before, &wrong).is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = after.clone();
+        variants(&mut missing).unwrap().pop();
+        assert!(vesting_metadata_delta::check(&before, &missing).is_err());
+        let mut extra = after.clone();
+        let last = variants(&mut extra).unwrap().last().unwrap().clone();
+        variants(&mut extra).unwrap().push(last);
+        assert!(vesting_metadata_delta::check(&before, &extra).is_err());
+    }
 }
