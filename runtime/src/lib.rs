@@ -526,9 +526,60 @@ impl EthExtra for EthExtraImpl {
     }
 }
 
+/// The most heap a call may count while it is decoded (QUI-2790 D3): codec's
+/// `len x size_of::<T>()` for every vector and box inside the call, checked
+/// when `UncheckedExtrinsic` decodes it, in the pool and at import. The SDK
+/// default is 16 MiB; types that expand on decode (header digests, batches of
+/// calls, vectors of vectors) reach several times their count in importer
+/// heap, so the runtime sets 4 MiB, a quarter of the default and above every
+/// legitimate maximum the census measures. The largest is the runtime upgrade:
+/// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
+/// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
+/// B under). That size was measured in a block whose header carries a BABE
+/// secondary-plain pre-digest; frame_system counts the header into the block
+/// length, so it is not a usable maximum (F40, F43, F49): a primary slot's
+/// pre-digest is 840 B against the census's 13 B, and an epoch-change block
+/// deposits BABE's `NextEpochData` for 64 hybrid keys, 60,012 B, in
+/// `on_initialize`, before any extrinsic, which leaves 3,872,013 B for the
+/// largest bare upgrade in a secondary-slot epoch-change block and about
+/// 3,871,186 B in a primary-slot one, 827 B less (F50; GRANDPA's
+/// `ScheduledChange` is deposited in `on_finalize` and takes no room). Keep
+/// upgrade blobs at or under the Operational length less 128 KiB, 3,801,088 B,
+/// about 70 KB under that. A bare upgrade too large for an epoch-change block
+/// stays valid in the pool but does not fit those blocks: each one it is tried
+/// in costs the author a skip (liveness, not consensus). One constant serves
+/// the extrinsic type and revive's fee code, which builds that type.
+pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
+
+// QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
+// code as a `Vec<u8>`, counted at its length, which is under the Operational
+// block length, behind call boxes, each counted at `size_of::<RuntimeCall>()`:
+// three for the Foundation's proposal through a proxy, and one more for every
+// batch or multisig layer around it (F38:
+// `as_multi(proxy(propose(dispatch_as_root(set_code))))` needs four). The
+// guard allows `MAX_EXTRINSIC_DEPTH` (256) boxes: 57,344 B at Wasm's 224-B
+// `RuntimeCall` (98,304 B at the native 384 B), against the 262,144 B between
+// the limit and the Operational length. That bounds every route that can be
+// included (F46): frame-executive decodes each extrinsic with
+// `decode_all_with_depth_limit(MAX_EXTRINSIC_DEPTH)` in both the pool and
+// apply, and `UncheckedExtrinsic` decodes its call through the same input
+// (`CloneBytes` forwards the depth), so a call nested 257 deep is
+// `Invalid(Call)` (claude_reviewer's probe: 256 layers included, 257
+// refused). The headroom itself covers about 1,170 boxes. Raising the
+// Operational length past it fails the build rather than stranding upgrades.
+const _: () = assert!(
+    MAX_CALL_SIZE
+        >= configs::OPERATIONAL_BLOCK_LENGTH as usize
+            + frame_support::MAX_EXTRINSIC_DEPTH as usize * core::mem::size_of::<RuntimeCall>()
+);
+
 /// Unchecked extrinsic type as expected by this runtime.
-pub type UncheckedExtrinsic =
-    pallet_revive::evm::runtime::UncheckedExtrinsic<Address, Signature, EthExtraImpl>;
+pub type UncheckedExtrinsic = pallet_revive::evm::runtime::UncheckedExtrinsic<
+    Address,
+    Signature,
+    EthExtraImpl,
+    MAX_CALL_SIZE,
+>;
 
 /// The payload being signed in transactions.
 pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
@@ -537,13 +588,41 @@ pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
 ///
 /// Runtime 120 launches from fresh genesis, so legacy migrations are removed.
 /// Future in-place upgrades add migrations normally; storage versions remain.
+///
+/// QUI-2790 E3: each extrinsic is charged at its encoded length or what its
+/// decode allocates, whichever is larger (`DecodedLength`, the SDK fork's
+/// opt-in). `CheckWeight` sums that length per block and the length fee is
+/// charged on it, so the block length bounds what a block's extrinsics take
+/// when decoded, not only their bytes: a per-call decode limit cannot, because
+/// the allocator reuses a freed block only for the same size class
+/// (claude_reviewer F48). The `()` is the deprecated `OnRuntimeUpgrade`
+/// argument, which must be written out to reach the length parameter.
 pub type Executive = frame_executive::Executive<
     Runtime,
     Block,
     frame_system::ChainContext<Runtime>,
     Runtime,
     AllPalletsWithSystem,
+    (),
+    frame_executive::DecodedLength,
 >;
+
+/// What decoding `call` allocates, as codec counts it: a call's share of the
+/// length the executive charges its extrinsic (`DecodedLength`), for the fee
+/// queries that are given a call rather than an extrinsic. The extrinsic's
+/// preamble (address, signature, extensions) counts 0 B for Quip (measured,
+/// claude_reviewer, E3): a signed expanding extrinsic is charged exactly its
+/// call's count, so a call-only quote loses nothing.
+pub fn call_decoded_len(call: &RuntimeCall) -> usize {
+    use codec::{Decode, Encode};
+    let encoded = call.encode();
+    let mut input = &encoded[..];
+    let mut counted = codec::MemTrackingInput::new(&mut input, usize::MAX);
+    match RuntimeCall::decode(&mut counted) {
+        Ok(_) => counted.used_mem(),
+        Err(_) => 0,
+    }
+}
 
 #[cfg(test)]
 mod mempool_vm_tests;
@@ -1172,6 +1251,92 @@ mod tests {
         }
     }
 
+    // QUI-2790 E3: the executive charges `max(encoded, decoded)`
+    // (`DecodedLength`), and the fee queries quote that length. Native sizes
+    // differ from Wasm's (a `RuntimeCall` is 384 B here, 224 B in Wasm), so
+    // these assert relations, not figures (mythos F53); census m measures in
+    // Wasm.
+    mod charged_length {
+        use super::*;
+        use pallet_transaction_payment_rpc_runtime_api::{
+            runtime_decl_for_transaction_payment_api::TransactionPaymentApi,
+            runtime_decl_for_transaction_payment_call_api::TransactionPaymentCallApi,
+        };
+
+        fn batch_of_remarks(n: usize) -> RuntimeCall {
+            pallet_utility::Call::<Runtime>::batch {
+                calls: vec![frame_system::Call::<Runtime>::remark { remark: vec![] }.into(); n],
+            }
+            .into()
+        }
+
+        #[test]
+        fn an_expanding_extrinsic_is_charged_and_quoted_at_its_decoded_size() {
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            // 2,000 empty remarks: 3 B each encoded, a whole `RuntimeCall` each
+            // decoded.
+            let call = batch_of_remarks(2_000);
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                let xt = signed_test_extrinsic(&sender, who.clone().into(), call.clone(), 0);
+                let transfer = signed_test_extrinsic(
+                    &sender,
+                    who.into(),
+                    pallet_balances::Call::<Runtime>::transfer_keep_alive {
+                        dest: AccountId::new([7; 32]).into(),
+                        value: UNIT,
+                    }
+                    .into(),
+                    0,
+                );
+                let encoded = xt.encode().len() as u32;
+                let charged = Executive::charged_len(&xt) as u32;
+                assert!(charged > encoded, "{charged} for {encoded} B encoded");
+                assert!(
+                    charged >= 2_000 * core::mem::size_of::<RuntimeCall>() as u32,
+                    "the batch counts a RuntimeCall per remark"
+                );
+                // The RPC passes the encoded length; the runtime quotes the
+                // charged one, which is what apply charges.
+                let quoted =
+                    <Runtime as TransactionPaymentApi<Block, Balance>>::query_info(xt.clone(), encoded);
+                assert_eq!(
+                    quoted.partial_fee,
+                    TransactionPayment::query_info(xt.clone(), charged).partial_fee
+                );
+                assert!(
+                    quoted.partial_fee > TransactionPayment::query_info(xt.clone(), encoded).partial_fee
+                );
+                let details = <Runtime as TransactionPaymentApi<Block, Balance>>::query_fee_details(
+                    xt.clone(),
+                    encoded,
+                );
+                assert_eq!(
+                    details.inclusion_fee.expect("signed").len_fee,
+                    TransactionPayment::length_to_fee(charged)
+                );
+                // The preamble counts nothing: the charge is the call's count.
+                let decoded = call_decoded_len(&call) as u32;
+                assert_eq!(charged, decoded.max(encoded));
+                // A call quote counts the call's decode the same way.
+                assert!(decoded >= 2_000 * core::mem::size_of::<RuntimeCall>() as u32);
+                assert_eq!(
+                    <Runtime as TransactionPaymentCallApi<Block, Balance, RuntimeCall>>::query_call_info(
+                        call.clone(),
+                        encoded
+                    )
+                    .partial_fee,
+                    TransactionPayment::query_call_info(call, encoded.max(decoded)).partial_fee
+                );
+                // A transfer does not expand: it is charged its encoded length.
+                assert_eq!(Executive::charged_len(&transfer), transfer.encode().len());
+            });
+        }
+    }
+
     // A10b (QUI-2548 follow-up): the `eth_transact` payload cap.
     mod eth_transact_cap {
         use super::*;
@@ -1190,7 +1355,7 @@ mod tests {
         }
 
         fn bare(payload: Vec<u8>) -> UncheckedExtrinsic {
-            generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+            generic::UncheckedExtrinsic::new_bare(
                 pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
             )
             .into()
@@ -1278,6 +1443,37 @@ mod tests {
                 assert_eq!(validate(bare(vec![0xff; CAP + 1])), Err(too_large));
                 assert_eq!(
                     validate(bare(vec![0xff; CAP])),
+                    Err(InvalidTransaction::Call.into())
+                );
+            });
+        }
+
+        /// QUI-2790 F52 (owner decision: 64 KiB): an Ethereum transaction to
+        /// `RUNTIME_PALLETS_ADDR` whose call counts exactly
+        /// `ReviveMaxRuntimePalletsCallSize` while it is decoded is valid; one
+        /// byte more is `Invalid(Call)`. A remark counts its bytes. The gas limit
+        /// is the first that admits the call at the cap, so both sides differ
+        /// only in the call.
+        #[test]
+        fn runtime_pallets_call_is_capped_at_64_kib() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                let cap = configs::ReviveMaxRuntimePalletsCallSize::get() as usize;
+                assert_eq!(cap, 65_536);
+                let to = Some(pallet_revive::RUNTIME_PALLETS_ADDR);
+                let remark = |n: usize| -> Vec<u8> {
+                    RuntimeCall::System(frame_system::Call::remark {
+                        remark: vec![0u8; n],
+                    })
+                    .encode()
+                };
+                let gas = [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
+                    .into_iter()
+                    .map(U256::from)
+                    .find(|&gas| validate(bare(payload(&eth, to, remark(cap), gas))).is_ok())
+                    .expect("some gas limit admits a call at the cap");
+                assert_eq!(
+                    validate(bare(payload(&eth, to, remark(cap + 1), gas))),
                     Err(InvalidTransaction::Call.into())
                 );
             });

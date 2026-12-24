@@ -25,8 +25,8 @@
 use codec::{Compact, Decode, Encode};
 use quip_protocol_runtime::{
     configs::key_owner_proof::BoundedMembershipProof, native_tx_extension, Address, Block, Header,
-    Runtime, RuntimeCall, RuntimeGenesisConfig, Signature, SignedPayload, TxExtension,
-    UncheckedExtrinsic, SLOT_DURATION, UNIT, WASM_BINARY,
+    Runtime, RuntimeCall, RuntimeGenesisConfig, Signature, SignedPayload, UncheckedExtrinsic,
+    SLOT_DURATION, UNIT, WASM_BINARY,
 };
 use quip_transaction_crypto::{account_id_from_public, HybridPair, HybridTxSignature};
 use sc_executor::WasmExecutor;
@@ -275,7 +275,7 @@ impl Harness {
     }
 
     fn timestamp() -> UncheckedExtrinsic {
-        generic::UncheckedExtrinsic::<Address, RuntimeCall, Signature, TxExtension>::new_bare(
+        generic::UncheckedExtrinsic::new_bare(
             pallet_timestamp::Call::<Runtime>::set { now: SLOT_DURATION }.into(),
         )
         .into()

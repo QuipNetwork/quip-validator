@@ -89,10 +89,13 @@ parameter_types! {
     /// Block length per dispatch class (QUI-2548, owner decision of
     /// 2026-11-25, `dec_20261125_205850_2d4af7ff`): Normal 3.5 MiB,
     /// Operational 3.75 MiB, Mandatory 5 MiB. `CheckWeight` admits an
-    /// extrinsic only while the block's total encoded length stays within its
-    /// class's limit, so no signed extrinsic -- Normal, or an Operational one
-    /// such as `set_code` or a council `propose` that is included even when
-    /// its dispatch fails -- carries a payload in the 8 MiB allocator order
+    /// extrinsic only while the block's total charged length stays within its
+    /// class's limit. Since QUI-2790 E3 an extrinsic is charged its encoded
+    /// length or what its decode counts, whichever is larger, so the limit
+    /// bounds a block's decoded calls as well as its bytes, and no signed
+    /// extrinsic -- Normal, or an Operational one such as `set_code` or a
+    /// council `propose` that is included even when its dispatch fails --
+    /// carries a payload in the 8 MiB allocator order
     /// (over 4 MiB), which an importer could not hold next to the VM budget
     /// (see [`VM_BLOCK_RESIDENCY`]). Operational keeps 0.25 MiB above Normal in
     /// reserve; Mandatory (inherents only) keeps the previous 5 MiB. A runtime
@@ -480,6 +483,13 @@ parameter_types! {
     ///   (Advantage2-sized order, no program) and a `reveal_solution` about
     ///   0.090, whatever the length;
     /// - an `eth_transact` at the payload cap adds about 0.125 QUIP to its gas.
+    ///
+    /// Since QUI-2790 E3 the length fee is charged on an extrinsic's charged
+    /// length, its encoded length or what its decode counts, whichever is
+    /// larger: calls that expand on decode pay for their decoded size. A
+    /// `utility::batch` of 7,688 transfers (the largest the builder includes)
+    /// counts 1,722,112 B against 278,474 B encoded, so its length fee rises
+    /// about 6.2 times; a plain transfer is unchanged.
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 
@@ -503,6 +513,16 @@ parameter_types! {
     pub const ReviveDepositPerChildTrieItem: Balance = 2 * MILLI_UNIT;
     pub ReviveCodeHashLockupDepositPercent: Perbill = Perbill::from_percent(30);
     pub const ReviveMaxEthExtrinsicWeight: FixedU128 = FixedU128::from_rational(9, 10);
+    /// QUI-2790 F52 (owner decision: 64 KiB): the most the call carried by an
+    /// Ethereum transaction to `RUNTIME_PALLETS_ADDR` may allocate while it is
+    /// decoded, in codec's counted bytes, inclusive. It applies only to such
+    /// transactions: contract calls and native extrinsics are unaffected. That
+    /// decode happens in the transaction's check, after the executive charged
+    /// its length, so nothing else counts it; 64 KiB is about 290 simple calls
+    /// in a batch. A larger pallet call can be sent as a native extrinsic,
+    /// whose decoded size the charged length covers (E1). Over the limit the
+    /// transaction is `Invalid(Call)`.
+    pub const ReviveMaxRuntimePalletsCallSize: u32 = 64 * 1024;
     /// One native 12-decimal plank equals 10^6 Ethereum 18-decimal units.
     pub const ReviveNativeToEthRatio: u32 = 1_000_000;
 }
@@ -602,8 +622,10 @@ impl pallet_revive::Config for Runtime {
     type PVFMemory = ConstU32<{ 512 * 1024 * 1024 }>;
     type ChainId = pallet_evm_chain_id::ChainId<Runtime>;
     type NativeToEthRatio = ReviveNativeToEthRatio;
-    type FeeInfo = pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl>;
+    type FeeInfo =
+        pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl, { crate::MAX_CALL_SIZE }>;
     type MaxEthExtrinsicWeight = ReviveMaxEthExtrinsicWeight;
+    type MaxRuntimePalletsCallSize = ReviveMaxRuntimePalletsCallSize;
     type DebugEnabled = ConstBool<false>;
     type GasScale = ConstU32<1_000>;
 }
@@ -1999,33 +2021,55 @@ mod xqvm_weights {
     }
 
     /// R1 (architect, claude R8 on the final charges): every lookup's charge
-    /// follows the rule the xqvm charges were set by, not just the guard's
-    /// 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)` steps, plus
-    /// the cache margin: a one-line vec or sample read (`IntegerSample`,
-    /// `Vector`) at least 2 steps, a model descent (`ModelLine`, `ModelQuad`)
-    /// one step above the rule. Lists every row under its floor.
+    /// follows the x1.25 rule the xqvm charges were set by, not just the
+    /// guard's 1.0x -- at least `ceil(1.25 * lookup / XqvmWeightPerStep)`
+    /// steps, and a one-line vec or sample read (`IntegerSample`, `Vector`) at
+    /// least 2 steps. Lists every row under its floor.
+    ///
+    /// The cache margin's step above the rule for a model descent
+    /// (`ModelLine`, `ModelQuad`) is advisory since the owner's decision of
+    /// 2026-12-20: the test prints it for each model row, met or not, with the
+    /// lookup's share of its priced steps, and does not fail on it. The
+    /// bench-bot weights at 157a8ba put `ModelQuad`'s lookup at 123,140 ps:
+    /// x1.25 rule 6 (5.17), charged 6, 0.689x of its priced 178,764 ps
+    /// (6 x 29,794); the step above the rule would ask for 7. The hard
+    /// soundness bound stays the 1.0x guard,
+    /// `xqvm_lookup_chains_cost_at_most_their_charged_steps`, which this does
+    /// not relax.
     #[test]
     fn xqvm_lookup_charges_follow_the_rule() {
         use pallet_xqvm::lookup_chain::ChainShape;
         let per_step = XqvmWeightPerStep::get().ref_time();
-        let under: Vec<String> = lookup_chain_rows()
-            .into_iter()
-            .filter_map(|(shape, lookup, steps)| {
-                let rule = lookup
-                    .saturating_mul(5)
-                    .div_ceil(per_step.saturating_mul(4));
-                let floor = match shape {
-                    ChainShape::ModelLine | ChainShape::ModelQuad => rule + 1,
-                    ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
-                    _ => rule,
-                };
-                (steps < floor)
-                    .then(|| format!("{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"))
-            })
-            .collect();
+        let mut under: Vec<String> = Vec::new();
+        for (shape, lookup, steps) in lookup_chain_rows() {
+            let rule = lookup
+                .saturating_mul(5)
+                .div_ceil(per_step.saturating_mul(4));
+            let floor = match shape {
+                ChainShape::IntegerSample | ChainShape::Vector => rule.max(2),
+                _ => rule,
+            };
+            if steps < floor {
+                under.push(format!(
+                    "{shape:?}: {steps} steps, under {floor} (x1.25 rule {rule})"
+                ));
+            }
+            // Advisory (owner, 2026-12-20): the model descent's step above
+            // the rule.
+            if matches!(shape, ChainShape::ModelLine | ChainShape::ModelQuad) {
+                let margin = rule.saturating_add(1);
+                println!(
+                    "R1 advisory: {shape:?} lookup {lookup} ps, {steps} steps charged, x1.25 rule \
+                     {rule}, rule + 1 = {margin}: {}; {:.3}x of priced ({} ps)",
+                    if steps >= margin { "met" } else { "NOT met" },
+                    lookup as f64 / per_step.saturating_mul(steps) as f64,
+                    per_step.saturating_mul(steps)
+                );
+            }
+        }
         assert!(
             under.is_empty(),
-            "lookup charges under the rule: {under:#?}"
+            "lookup charges under the x1.25 rule: {under:#?}"
         );
     }
 }

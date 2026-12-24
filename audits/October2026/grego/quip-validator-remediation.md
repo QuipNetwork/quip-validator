@@ -18,7 +18,7 @@ W1-003 removes the code path that its title names.
 | wp-3 merge | `12d8dd9`, which merges !135 at head `a16ecb0` |
 | wp-2 merge | `3c34405`, which merges !177 at head `c15906f` |
 | xqvm repin merge | `a2365db`, which merges !178 at head `8ebc287` |
-| polkadot-sdk fork pin | `6bc2115` on `gitlab.com/quip.network/polkadot-sdk`, the polkadot-sdk grego remediation head. It merges the hybrid key fixes (polkadot-sdk !17) and the revive dry-run clamp (polkadot-sdk !18) |
+| polkadot-sdk fork pin | `5b78048e828` on `gitlab.com/quip.network/polkadot-sdk`: the polkadot-sdk grego remediation head `6bc2115` plus QUI-2790 D3a, which makes the extrinsic's call decode limit a const parameter (`MAX_CALL_SIZE`) that the runtime sets. `6bc2115` merges the hybrid key fixes (polkadot-sdk !17) and the revive dry-run clamp (polkadot-sdk !18) |
 | pqhybridsign pin | `0c8eaa81`, QUIP HD v1 (pqhybridsign !44) |
 | xqvm pin | `=0.7.0` from crates.io, which contains `xquad` !256 |
 

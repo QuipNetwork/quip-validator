@@ -399,13 +399,16 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             uxt: <Block as BlockT>::Extrinsic,
             len: u32,
         ) -> pallet_transaction_payment_rpc_runtime_api::RuntimeDispatchInfo<Balance> {
-            TransactionPayment::query_info(uxt, len)
+            // QUI-2790 E3: quote the length the executive charges.
+            let charged = u32::try_from(Executive::charged_len(&uxt)).unwrap_or(u32::MAX);
+            TransactionPayment::query_info(uxt, len.max(charged))
         }
         fn query_fee_details(
             uxt: <Block as BlockT>::Extrinsic,
             len: u32,
         ) -> pallet_transaction_payment::FeeDetails<Balance> {
-            TransactionPayment::query_fee_details(uxt, len)
+            let charged = u32::try_from(Executive::charged_len(&uxt)).unwrap_or(u32::MAX);
+            TransactionPayment::query_fee_details(uxt, len.max(charged))
         }
         fn query_weight_to_fee(weight: Weight) -> Balance {
             TransactionPayment::weight_to_fee(weight)
@@ -422,13 +425,16 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             call: RuntimeCall,
             len: u32,
         ) -> pallet_transaction_payment::RuntimeDispatchInfo<Balance> {
-            TransactionPayment::query_call_info(call, len)
+            // QUI-2790 E3: at least what the call decodes to; see `call_decoded_len`.
+            let decoded = u32::try_from(super::call_decoded_len(&call)).unwrap_or(u32::MAX);
+            TransactionPayment::query_call_info(call, len.max(decoded))
         }
         fn query_call_fee_details(
             call: RuntimeCall,
             len: u32,
         ) -> pallet_transaction_payment::FeeDetails<Balance> {
-            TransactionPayment::query_call_fee_details(call, len)
+            let decoded = u32::try_from(super::call_decoded_len(&call)).unwrap_or(u32::MAX);
+            TransactionPayment::query_call_fee_details(call, len.max(decoded))
         }
         fn query_weight_to_fee(weight: Weight) -> Balance {
             TransactionPayment::weight_to_fee(weight)
