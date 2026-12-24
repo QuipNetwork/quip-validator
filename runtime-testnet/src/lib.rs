@@ -2376,7 +2376,8 @@ mod tests {
         //   + the displaced `OrderSolutions` (100,206 + 4,950)       105,156
         //   + the displaced `OrderPayees` (101 + 4,950)                5,051
         //   + 31 more `OrderAnswers` ((120 + 4,950) x 31)            157,170
-        //   = 1,076,331, over 1 MiB, under the 1.25 MiB submission floor.
+        //   + QUI-2812 row registry (2 + 2048 × 69 + 24 + 4950)     146,288
+        //   = 1,222,619, under the 1.25 MiB submission floor.
         // The others stay under their 1 MiB floors.
         assert_eq!(claim_reward_proof_envelope::<Runtime>(), 1_008_413);
         assert_eq!(
@@ -2385,7 +2386,7 @@ mod tests {
         );
         let submission =
             pallet_quantum_compute_mempool::weights::submit_solution_proof_envelope::<Runtime>();
-        assert_eq!(submission, 1_076_331);
+        assert_eq!(submission, 1_222_619);
         let proposal =
             pallet_quantum_compute_mempool::weights::propose_job_proof_envelope::<Runtime>();
         assert_eq!(proposal, 691_400);
@@ -3051,20 +3052,13 @@ mod tests {
             SUBMIT_SOLUTION_PROOF_FLOOR,
         };
         <QuantumComputeMempool as Hooks<BlockNumber>>::integrity_test();
-        // W3-001 B5d4/B8. Every touched key at `max_size` +
-        // `TRIE_OVERHEAD_PER_KEY` (4,950 B):
-        //   the submission envelope, which counts one removed solver
-        //   (displaced, or evicted by a reveal) and the answer-index scan
-        //                                                          1,076,331
-        //   + `AnswerCommitments` (108 + 4,950)                        5,058
-        //   = 1,081,389 under the 1.25 MiB reveal floor. The W3-001 rework
-        //   dropped the commitment deposit (16 B off the entry, and no
-        //   `System::Account` for an unreserve) and the per-order cap (no
-        //   `CommitmentCount`).
+        // QUI-2812 adds up to 20 identity probes and 19 more removals
+        // to the submission and commitment. Count even write-only keys.
+        // 1,222,619 + 5,058 + 20 × 5,070 + 19 × (105,156 + 5,051).
         let envelope = reveal_solution_proof_envelope::<Runtime>();
-        assert_eq!(envelope, 1_081_389);
+        assert_eq!(envelope, 3_423_010);
         assert!(envelope <= REVEAL_SOLUTION_PROOF_FLOOR);
-        assert_eq!(SUBMIT_SOLUTION_PROOF_FLOOR, REVEAL_SOLUTION_PROOF_FLOOR);
+        assert!(SUBMIT_SOLUTION_PROOF_FLOOR < REVEAL_SOLUTION_PROOF_FLOOR);
         let call: RuntimeCall = pallet_quantum_compute_mempool::Call::reveal_solution {
             order_id: 0,
             solutions: Default::default(),

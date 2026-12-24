@@ -299,10 +299,10 @@ const DUPLICATE_ANSWER_DOCS_W1_012: &[&str] = &[
     "(identical, globally flipped, or differing only in isolated spins).",
 ];
 const DUPLICATE_ANSWER_DOCS_W3_001: &[&str] = &[
-    "Another solver already submitted the same answer for this order",
-    "(identical, globally flipped, or differing only in isolated spins),",
-    "unless this is a reveal of a commitment made before that submission",
-    "was effective (see `SolutionEvicted`).",
+    "Every valid row belongs to another solver at an earlier or equal",
+    "effective block. Global flips and changes to isolated spins count",
+    "as the same row. Partial overlaps drop only the shared rows.",
+    "An earlier commitment can take over a row on reveal.",
 ];
 
 fn normalize_duplicate_answer_docs(after: &mut Value) -> Result<(), String> {
@@ -430,11 +430,10 @@ const REVEAL_SOLUTION_DOCS: &[&str] = &[
     "commitment ([`Pallet::answer_commitment`]), made in an earlier",
     "block. The commitment is consumed -- deleted -- and the solutions",
     "are submitted as `submit_solution` would, but ranked at the",
-    "commitment's block (`effective_at`). If",
-    "another solver holds the same answer from a later effective time,",
-    "the reveal takes it and that solver's submission is evicted",
-    "(`SolutionEvicted`). If the submission is refused, nothing changes:",
-    "the commitment stays as it was.",
+    "commitment's block (`effective_at`). The reveal takes each row",
+    "held from a later effective block. A solver loses its submission",
+    "only if its ranking row is taken (`SolutionEvicted`).",
+    "A refused reveal leaves its commitment intact.",
 ];
 const REVEAL_ERRORS: &[(&str, &[&str])] = &[
     (
@@ -2978,11 +2977,8 @@ fn normalize_reward_escrow(before: &mut Value, after: &mut Value) -> Result<(), 
 // directly after `OrderSolutions`, keyed (order id, answer) -> solver with the
 // same order-id, account and hasher types as `OrderSolutions`.
 const ORDER_ANSWERS_DOCS: &[&str] = &[
-    " Answer index (W1-012): for each order, every solver's current canonical",
-    " answer, mapped to that solver. At most one entry per solver, so at most",
-    " `MAX_SOLVERS_PER_OPEN_ORDER` per order; cleared with the order's",
-    " solutions. Makes the duplicate-answer check a single read instead of a",
-    " scan of the (large) solution payloads.",
+    " One ranking entry per accepted solver, keyed by its best canonical row.",
+    " OrderRowOwners tracks duplicates across all rows and earlier submissions.",
 ];
 
 fn is_h256(metadata: &Value, id: &Value) -> bool {
@@ -3228,6 +3224,77 @@ fn normalize_key_owner_proof(before: &mut Value, after: &mut Value) -> Result<()
     Ok(())
 }
 
+// QUI-2812 adds a single bounded map per order. Check both the wrapper
+// and its encoded sequence of (hash, (account, block, current)) entries.
+fn normalize_row_owners(before: &mut Value, after: &mut Value) -> Result<(), String> {
+    if mempool_storage_entries(before)?
+        .iter()
+        .any(|e| e["name"] == "OrderRowOwners")
+    {
+        return Err("unexpected baseline OrderRowOwners".into());
+    }
+    let entries = mempool_storage_entries(after)?;
+    let entry = entries.pop().ok_or("missing OrderRowOwners")?;
+    if entries
+        .last()
+        .is_none_or(|e| e["name"] != "CommitmentCleanupCounter")
+    {
+        return Err("misplaced OrderRowOwners".into());
+    }
+    let solutions = entries
+        .iter()
+        .find(|e| e["name"] == "OrderSolutions")
+        .ok_or("missing OrderSolutions")?;
+    let key_id = solutions["ty"]["Map"]["key"].clone();
+    let key = tuple_fields(after, &key_id).ok_or("invalid OrderSolutions key")?;
+    let value = &entry["ty"]["Map"]["value"];
+    let want = serde_json::json!({
+        "name": "OrderRowOwners", "modifier": "Default", "default": [0],
+        "deprecation_info": "NotDeprecated",
+        "docs": [
+            " Canonical row hash to (solver, earliest effective block, current).",
+            " Finalisation removes the entire bounded history in one write."
+        ],
+        "ty": {"Map": {"hashers":["Blake2_128Concat"], "key":key.first(), "value":value}},
+    });
+    let outer = registry_type(after, value).ok_or("missing row registry type")?;
+    let map_id = &outer["def"]["composite"]["fields"][0]["type"];
+    let map = registry_type(after, map_id).ok_or("missing row map type")?;
+    let seq_id = &map["def"]["composite"]["fields"][0]["type"];
+    let seq = registry_type(after, seq_id).ok_or("missing row sequence")?;
+    let pair = tuple_fields(after, &seq["def"]["sequence"]["type"]).ok_or("missing row pair")?;
+    let [hash, owner] = pair.as_slice() else {
+        return Err("invalid row pair".into());
+    };
+    let fields = tuple_fields(after, owner).ok_or("missing row owner tuple")?;
+    let params = serde_json::json!([{"name":"K","type": hash}, {"name":"V","type": owner}]);
+    if entry != want
+        || key.len() != 2
+        || fields.len() != 3
+        || fields[0] != key[1]
+        || !is_h256(after, hash)
+        || !is_primitive(after, &fields[1], "u32")
+        || !is_primitive(after, &fields[2], "bool")
+        || outer["path"]
+            != serde_json::json!([
+                "bounded_collections",
+                "bounded_btree_map",
+                "BoundedBTreeMap"
+            ])
+        || outer["params"] != serde_json::json!([params[0],params[1],{"name":"S","type":null}])
+        || outer["def"]["composite"]["fields"]
+            != serde_json::json!([{"type":map_id,"typeName":"BTreeMap<K, V>"}])
+        || map["path"] != serde_json::json!(["BTreeMap"])
+        || map["params"] != params
+        || map["def"]["composite"]["fields"] != serde_json::json!([{"type":seq_id}])
+    {
+        return Err(format!(
+            "invalid OrderRowOwners {entry} {outer} {map} {fields:?}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     // A stale outer clone must not satisfy the graph comparison after only
     // the pallet target was normalized (codex_rigorous_reviewer's P2 finding).
@@ -3261,6 +3328,7 @@ pub fn check(before: &Value, after: &Value) -> Result<(), String> {
     }
     // First: W3-001 then W3-006 append after every other mempool delta,
     // newest first.
+    normalize_row_owners(&mut left, &mut right)?;
     normalize_commitment_cleanup_queue(&mut left, &mut right)?;
     normalize_cap_displacement(&mut right)?;
     normalize_duplicate_answer_docs(&mut right)?;
@@ -4268,6 +4336,21 @@ mod tests {
         }
         for (name, wrong) in cases {
             assert!(check(&before, &wrong).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn requires_exact_row_registry() {
+        let (before, after) = metadata_pair();
+        for field in ["hashers", "key", "value"] {
+            let mut wrong = after.clone();
+            let entry = mempool_storage_entries(&mut wrong)
+                .unwrap()
+                .iter_mut()
+                .find(|e| e["name"] == "OrderRowOwners")
+                .unwrap();
+            entry["ty"]["Map"][field] = Value::Null;
+            assert!(check(&before, &wrong).is_err(), "accepted invalid {field}");
         }
     }
 

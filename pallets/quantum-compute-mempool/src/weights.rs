@@ -25,9 +25,9 @@ fn solution_pruning_weight_with(db: RuntimeDbWeight) -> Weight {
     let cap = u64::from(crate::types::MAX_SOLVERS_PER_OPEN_ORDER);
     // OrderSolutions and the OrderAnswers index (W1-012), each at most `cap`
     // entries per order and cleared in the same step, and the order's
-    // NextSubmissionSeq counter (W3-001).
+    // NextSubmissionSeq counter and single OrderRowOwners key.
     Weight::from_parts(100_000_000, SOLUTION_PRUNING_PROOF_FLOOR)
-        .saturating_add(db.reads_writes(2 * cap + 2, 2 * cap + 1))
+        .saturating_add(db.reads_writes(2 * cap + 2, 2 * cap + 2))
 }
 
 /// Unmeasured registration reserve/refund allowance pending reference weights.
@@ -231,11 +231,8 @@ pub const PROPOSE_JOB_PROOF_FLOOR: u64 = 1024 * 1024;
 /// envelope (see `submit_solution_proof_envelope`), which then exceeds 1 MiB:
 /// 1.25 MiB.
 pub const SUBMIT_SOLUTION_PROOF_FLOOR: u64 = 1024 * 1024 + 256 * 1024;
-/// A reveal is a submission plus the commitment (W3-001); the submission's
-/// envelope already counts one removed solver and the index scan, which
-/// covers an eviction as well as a displacement (they are exclusive):
-/// 1.25 MiB.
-pub const REVEAL_SOLUTION_PROOF_FLOOR: u64 = 1024 * 1024 + 256 * 1024;
+/// A reveal may take an identity from each of MaxSolutions solvers.
+pub const REVEAL_SOLUTION_PROOF_FLOOR: u64 = 4 * 1024 * 1024;
 
 // SDK model: largest u32 map-cardinality bucket (eight radix-16 layers),
 // plus two global trie layers, each charged separately to EVERY touched key.
@@ -310,8 +307,8 @@ pub fn submit_solution_proof_envelope<T: crate::Config>() -> u64 {
         .saturating_add(storage_key_envelope::<crate::JobSpecs<T>>())
         .saturating_add(storage_key_envelope::<crate::Solvers<T>>())
         .saturating_add(storage_key_envelope::<crate::OrderSolutions<T>>())
-        // The answer index: the duplicate read, and on improvement the old
-        // entry removed and the new one inserted (W1-012).
+        .saturating_add(storage_key_envelope::<crate::OrderRowOwners<T>>())
+        // The previous and new identity on replacement.
         .saturating_add(storage_key_envelope::<crate::OrderAnswers<T>>().saturating_mul(2))
         .saturating_add(
             storage_key_envelope::<crate::OrderTopSolvers<T>>()
@@ -340,13 +337,18 @@ pub fn submit_solution_proof_envelope<T: crate::Config>() -> u64 {
         )
 }
 
-/// A reveal (W3-001): a submission's keys -- which count one removed solver
-/// and the answer-index scan, covering a B5e eviction as well as a cap
-/// displacement -- plus the commitment entry (consumed). A commitment holds
-/// no deposit, so the reveal does not touch the solver's account.
+/// A reveal can check one identity per row, including misses, and
+/// remove as many solvers. The submission already counts one removal.
 pub fn reveal_solution_proof_envelope<T: crate::Config>() -> u64 {
+    let rows = u64::from(T::MaxSolutions::get());
     submit_solution_proof_envelope::<T>()
         .saturating_add(storage_key_envelope::<crate::AnswerCommitments<T>>())
+        .saturating_add(storage_key_envelope::<crate::OrderAnswers<T>>().saturating_mul(rows))
+        .saturating_add(
+            storage_key_envelope::<crate::OrderSolutions<T>>()
+                .saturating_add(storage_key_envelope::<crate::OrderPayees<T>>())
+                .saturating_mul(rows.saturating_sub(1)),
+        )
 }
 
 /// Fail runtime integrity validation if the fixed floor or normal call limit
@@ -360,6 +362,7 @@ pub fn check_claim_reward_weight<T: crate::Config>() {
         storage_key_envelope::<crate::OrderSolutions<T>>()
             .saturating_add(storage_key_envelope::<crate::OrderAnswers<T>>())
             .saturating_mul(u64::from(crate::types::MAX_SOLVERS_PER_OPEN_ORDER))
+            .saturating_add(storage_key_envelope::<crate::OrderRowOwners<T>>())
             // The arrival counter, cleared with the solutions (W3-001).
             .saturating_add(storage_key_envelope::<crate::NextSubmissionSeq<T>>())
             <= SOLUTION_PRUNING_PROOF_FLOOR,

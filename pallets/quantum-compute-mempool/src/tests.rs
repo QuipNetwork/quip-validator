@@ -2157,24 +2157,14 @@ fn only_strict_improvements_replace_payloads_for_every_payout_mode() {
                 .map_err(|error| error.error),
                 crate::Error::<Test>::SolutionNotImproved
             );
-            // Another solver cannot take the incumbent's answer (W1-012); in
-            // this two-spin topology every other equal-energy row is that
-            // answer. Equal energy across distinct answers is covered by
-            // w1_012::equal_energy_distinct_answer_does_not_displace_the_incumbent.
-            assert_noop!(
-                QuantumComputeMempool::submit_solution(
-                    RuntimeOrigin::signed(3),
-                    0,
-                    sample_solution()
-                )
-                .map_err(|error| error.error),
-                crate::Error::<Test>::DuplicateAnswer
-            );
-            assert_ok!(QuantumComputeMempool::submit_solution(
-                RuntimeOrigin::signed(3),
-                0,
-                alternate_solution()
-            ));
+            // Both the current and previous answer remain protected.
+            for copy in [sample_solution(), alternate_solution()] {
+                assert_noop!(
+                    QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(3), 0, copy)
+                        .map_err(|error| error.error),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+            }
             match resolution {
                 RewardResolution::SingleBest => {
                     assert_eq!(OrderFrontRunner::<Test>::get(0).unwrap().solver, 2)
@@ -2184,20 +2174,9 @@ fn only_strict_improvements_replace_payloads_for_every_payout_mode() {
                         .iter()
                         .map(|s| s.solver)
                         .collect::<Vec<_>>(),
-                    vec![2, 3]
+                    vec![2]
                 ),
             }
-            // The same solver resubmitting its own answer meets the
-            // must-improve rule, not DuplicateAnswer (W1-012).
-            assert_noop!(
-                QuantumComputeMempool::submit_solution(
-                    RuntimeOrigin::signed(3),
-                    0,
-                    alternate_solution()
-                )
-                .map_err(|error| error.error),
-                crate::Error::<Test>::SolutionNotImproved
-            );
         });
     }
 }
@@ -4369,9 +4348,14 @@ mod w1_012 {
                 submit(3, id, row(&[1, 1, 1, 1])),
                 crate::Error::<Test>::DuplicateAnswer
             );
-            // ... and neither of its other rows holds a place in the index.
-            assert_ok!(submit(3, id, row(worse)));
-            assert_ok!(submit(4, id, row(one_wall)));
+            // Only the ground state is ranked, but all three rows are reserved.
+            for (who, other) in [(3, worse), (4, one_wall)] {
+                assert_noop!(
+                    submit(who, id, row(other)),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+            }
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 1);
             assert_index_consistent(id);
         });
     }
@@ -4391,7 +4375,7 @@ mod w1_012 {
     }
 
     #[test]
-    fn improvement_frees_the_previous_answer() {
+    fn improvement_keeps_the_previous_answer_reserved() {
         new_test_ext().execute_with(|| {
             let id = propose(chain_params(4), RewardResolution::TopNEqual { n: 3 });
             for who in [2, 3] {
@@ -4405,7 +4389,7 @@ mod w1_012 {
             );
             assert_ok!(submit(2, id, chain_row(4, 0)));
             assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 1);
-            assert_ok!(submit(3, id, old));
+            assert_noop!(submit(3, id, old), crate::Error::<Test>::DuplicateAnswer);
             assert_index_consistent(id);
         });
     }
@@ -6658,6 +6642,287 @@ mod w3_001_eviction {
         ));
     }
 
+    fn rows(nodes: u32, ks: &[u32]) -> crate::SolutionsOf<Test> {
+        bounded(ks.iter().map(|&k| chain_row(nodes, k)[0].clone()).collect())
+    }
+
+    fn two_winners(params: crate::IsingParamsOf<Test>) -> u64 {
+        for who in [2, 3, 4] {
+            register(who);
+        }
+        propose(params, RewardResolution::TopNEqual { n: 2 }, 3)
+    }
+
+    // QUI-2812. On this chain 16 and 24 tie at -3000, 1 scores -1000.
+    #[test]
+    fn copying_a_tie_a_reordered_set_or_a_worse_row_cannot_split_the_reward() {
+        for copy in [&[24][..], &[24, 16, 1], &[1]] {
+            new_test_ext().execute_with(|| {
+                let id = two_winners(chain_params(6));
+                submit(2, id, &rows(6, &[16, 24, 1]));
+                assert_noop!(
+                    QuantumComputeMempool::submit_solution(
+                        RuntimeOrigin::signed(3),
+                        id,
+                        rows(6, copy)
+                    )
+                    .map_err(|e| e.error),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+                assert!(!OrderSolutions::<Test>::contains_key(id, 3));
+                run_to_block(4);
+                let before = Balances::free_balance(3);
+                assert_ok!(QuantumComputeMempool::claim_reward(
+                    RuntimeOrigin::signed(4),
+                    id
+                ));
+                assert_eq!(Balances::free_balance(3), before);
+            });
+        }
+    }
+
+    #[test]
+    fn overlapping_rows_are_dropped_before_ranking_but_a_near_copy_is_distinct() {
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            submit(2, id, &rows(6, &[16, 1]));
+            submit(3, id, &rows(6, &[16, 24]));
+            assert_eq!(
+                OrderSolutions::<Test>::get(id, 3).unwrap().solutions,
+                rows(6, &[24])
+            );
+            submit(4, id, &rows(6, &[0, 1]));
+            assert_eq!(
+                OrderSolutions::<Test>::get(id, 4).unwrap().solutions,
+                rows(6, &[0])
+            );
+            assert_eq!(ranking(id), vec![(4, -5000), (2, -3000)]);
+        });
+    }
+
+    #[test]
+    fn even_unselected_rows_stay_reserved_after_replacement() {
+        new_test_ext().execute_with(|| {
+            let mut params = chain_params(6);
+            params.min_solutions = Some(1);
+            let id = two_winners(params);
+            submit(2, id, &rows(6, &[16, 1]));
+            assert_eq!(
+                OrderSolutions::<Test>::get(id, 2).unwrap().solutions.len(),
+                1
+            );
+            assert_noop!(
+                QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(3), id, rows(6, &[1]))
+                    .map_err(|e| e.error),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+            submit(2, id, &rows(6, &[0]));
+            let owners = crate::OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.len(), 3);
+            assert_eq!(
+                owners.values().filter(|(_, _, current)| *current).count(),
+                1
+            );
+            assert_noop!(
+                QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(3), id, rows(6, &[1]))
+                    .map_err(|e| e.error),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+        });
+    }
+
+    #[test]
+    fn a_shared_row_does_not_count_toward_minimum_or_diversity() {
+        for minimum in [true, false] {
+            new_test_ext().execute_with(|| {
+                let mut params = chain_params(6);
+                let expected = if minimum {
+                    params.min_solutions = Some(2);
+                    crate::Error::<Test>::InsufficientSolutions
+                } else {
+                    params.min_diversity_milli = Some(1);
+                    crate::Error::<Test>::InsufficientDiversity
+                };
+                let id = two_winners(params);
+                submit(2, id, &rows(6, &[16, 1]));
+                assert_noop!(
+                    QuantumComputeMempool::submit_solution(
+                        RuntimeOrigin::signed(3),
+                        id,
+                        rows(6, &[0, 1])
+                    )
+                    .map_err(|e| e.error),
+                    expected
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_reveal_can_take_multiple_identities_without_releasing_unrelated_rows() {
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            let original = rows(6, &[0, 16, 24]);
+            commit(2, id, &original);
+            run_to_block(2);
+            submit(3, id, &rows(6, &[16, 1]));
+            submit(4, id, &rows(6, &[24, 2]));
+            run_to_block(3);
+            assert_ok!(reveal(2, id, &original));
+            assert_eq!(ranking(id), vec![(2, -5000)]);
+            assert_eq!(JobOrders::<Test>::get(id).unwrap().solution_count, 1);
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 1);
+            for who in [3, 4] {
+                assert!(!OrderSolutions::<Test>::contains_key(id, who));
+            }
+            let owners = crate::OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.len(), 5);
+            for (owner, _, current) in owners.values() {
+                assert_eq!(*current, *owner == 2);
+            }
+            // Neither former owner can copy the other's unclaimed row.
+            for (who, k) in [(3, 2), (4, 1)] {
+                assert_noop!(
+                    QuantumComputeMempool::submit_solution(
+                        RuntimeOrigin::signed(who),
+                        id,
+                        rows(6, &[k])
+                    )
+                    .map_err(|e| e.error),
+                    crate::Error::<Test>::DuplicateAnswer
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn taking_a_non_identity_leaves_the_owner_ranked_and_survives_its_replacement() {
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            let original = rows(6, &[1]);
+            commit(2, id, &original);
+            run_to_block(2);
+            submit(3, id, &rows(6, &[16, 1]));
+            run_to_block(3);
+            assert_ok!(reveal(2, id, &original));
+            assert_eq!(ranking(id), vec![(3, -3000), (2, -1000)]);
+            submit(3, id, &rows(6, &[0]));
+            assert_noop!(
+                QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(4), id, original)
+                    .map_err(|e| e.error),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+        });
+    }
+
+    #[test]
+    fn reusing_a_row_preserves_its_original_priority() {
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            let original = rows(6, &[1]);
+            submit(2, id, &original);
+            run_to_block(2);
+            commit(3, id, &original);
+            run_to_block(3);
+            submit(2, id, &rows(6, &[0, 1]));
+            assert_noop!(
+                reveal(3, id, &original),
+                crate::Error::<Test>::DuplicateAnswer
+            );
+            assert!(AnswerCommitments::<Test>::contains_key(id, 3));
+        });
+    }
+
+    #[test]
+    fn taking_a_historical_identity_does_not_evict_the_improved_submission() {
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            let original = rows(6, &[1]);
+            commit(2, id, &original);
+            run_to_block(2);
+            submit(3, id, &original);
+            submit(3, id, &rows(6, &[0]));
+            run_to_block(3);
+            assert_ok!(reveal(2, id, &original));
+            assert_eq!(ranking(id), vec![(3, -5000), (2, -1000)]);
+        });
+    }
+
+    #[test]
+    fn a_full_registry_drops_only_the_oldest_history_in_hash_order() {
+        use crate::OrderRowOwners;
+        use codec::Encode;
+        new_test_ext().execute_with(|| {
+            let id = two_winners(chain_params(6));
+            let hash =
+                |k| sp_core::H256(sp_core::hashing::blake2_256(&chain_row(6, k)[0].encode()));
+            // The oldest rows are both live, including an unranked row.
+            submit(2, id, &rows(6, &[0, 1]));
+            run_to_block(2);
+            let mut keys = [hash(2), hash(3), hash(4)];
+            keys.sort_unstable();
+            OrderRowOwners::<Test>::mutate(id, |owners| {
+                for key in keys {
+                    owners.try_insert(key, (99, 2, false)).unwrap();
+                }
+                for i in owners.len()..2048 {
+                    owners
+                        .try_insert(sp_core::H256::from_low_u64_be(i as u64), (99, 3, false))
+                        .unwrap();
+                }
+            });
+            run_to_block(3);
+            submit(3, id, &rows(6, &[16, 24]));
+            let owners = OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.len(), 2048);
+            for k in [0, 1] {
+                assert_eq!(owners.get(&hash(k)), Some(&(2, 1, true)));
+            }
+            assert!(!owners.contains_key(&keys[0]));
+            assert!(!owners.contains_key(&keys[1]));
+            assert_eq!(owners.get(&keys[2]), Some(&(99, 2, false)));
+            // A forgotten historical row can be submitted by another solver.
+            let forgotten = (2..=4).find(|&k| hash(k) == keys[0]).unwrap();
+            submit(4, id, &rows(6, &[forgotten]));
+            let owners = OrderRowOwners::<Test>::get(id);
+            assert_eq!(owners.get(&keys[0]), Some(&(4, 3, true)));
+            assert!(!owners.contains_key(&keys[2]));
+            assert_eq!(owners.get(&hash(1)), Some(&(2, 1, true)));
+            run_to_block(4);
+            assert!(!OrderRowOwners::<Test>::contains_key(id));
+        });
+    }
+
+    #[test]
+    fn finalisation_clears_all_256_rows_in_backend_storage() {
+        let mut ext = new_test_ext();
+        let id = ext.execute_with(|| {
+            let id = propose(chain_params(9), RewardResolution::SingleBest, 3);
+            for i in 0..32_u32 {
+                let who = 100 + AccountId::from(i);
+                register(who);
+                let ks = (8 * i..8 * i + 8).collect::<Vec<_>>();
+                submit(who, id, &rows(9, &ks));
+            }
+            assert_eq!(crate::OrderRowOwners::<Test>::get(id).len(), 256);
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 32);
+            id
+        });
+        ext.commit_all().unwrap();
+        ext.execute_with(|| {
+            run_to_block(4);
+            assert_eq!(OrderAnswers::<Test>::iter_prefix(id).count(), 0);
+            assert!(!crate::OrderRowOwners::<Test>::contains_key(id));
+            assert!(!crate::NextSubmissionSeq::<Test>::contains_key(id));
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                id
+            ));
+            run_to_block(124);
+            assert_eq!(OrderSolutions::<Test>::iter_prefix(id).count(), 0);
+        });
+    }
+
     fn ranking(id: u64) -> Vec<(AccountId, i64)> {
         OrderTopSolvers::<Test>::get(id)
             .iter()
@@ -7195,6 +7460,8 @@ mod w3_001_cap_displacement {
         assert!(OrderSolutions::<Test>::get(id, gone).is_none());
         assert!(!OrderPayees::<Test>::contains_key(id, gone));
         assert!(OrderAnswers::<Test>::get(id, gone_answer).is_none());
+        let owners = crate::OrderRowOwners::<Test>::get(id);
+        assert!(matches!(owners.get(&gone_answer), Some((owner, _, false)) if *owner == gone));
         assert!(OrderSolutions::<Test>::get(id, by).is_some());
         assert_eq!(
             JobOrders::<Test>::get(id).unwrap().solution_count as usize,
@@ -7334,6 +7601,8 @@ mod w3_001_cap_displacement {
             let (gone, gone_k) = worst(&held);
             register(2);
             assert_ok!(submit(2, id, 0));
+            register(3);
+            assert_noop!(submit(3, id, gone_k), crate::Error::<Test>::DuplicateAnswer);
             // Its old answer ties the new worst (same energy, later key).
             assert_noop!(
                 submit(gone, id, gone_k),

@@ -228,10 +228,30 @@ fn synthetic_answer(index: u32) -> sp_core::H256 {
     sp_core::H256(bytes)
 }
 
+/// Force a complete registry decode, history eviction on fresh rows, and
+/// a maximum-size write. Preserve the active rows seeded by the fixture.
+fn fill_row_history<T: Config>(order_id: u64) {
+    let owner = account::<T::AccountId>("historical", 0, 0);
+    OrderRowOwners::<T>::mutate(order_id, |rows| {
+        for index in 0..types::MAX_ORDER_ROWS {
+            if rows.len() == types::MAX_ORDER_ROWS as usize {
+                break;
+            }
+            rows.try_insert(
+                // Keep history disjoint from all synthetic current rows.
+                synthetic_answer(types::MAX_ORDER_ROWS + index),
+                (owner.clone(), Zero::zero(), false),
+            )
+            .expect("room for history");
+        }
+    });
+}
+
 /// Fill the order's answer index (W1-012) with every other solver's entry, so
 /// the duplicate read, and on improvement the remove and insert, run against a
 /// full per-order index.
 fn seed_answer_index<T: Config>(order_id: u64) {
+    fill_row_history::<T>(order_id);
     for index in 0..types::MAX_SOLVERS_PER_OPEN_ORDER.saturating_sub(1) {
         OrderAnswers::<T>::insert(
             order_id,
@@ -263,10 +283,22 @@ fn fill_order_to_cap<T: Config>(order_id: u64) -> T::AccountId {
         address: sp_core::H160::repeat_byte(2),
     };
     let mut ranked = Vec::new();
+    let mut owners = RowOwnersOf::<T>::default();
     for index in 0..cap {
         let incumbent: T::AccountId = account("incumbent", index, 0);
         let energy = 1_000_000_000_i64.saturating_add(i64::from(index));
         let answer = synthetic_answer(index);
+        // Row zero is the ranking identity. Seed all 32 × MaxSolutions
+        // current rows so reserve_rows checks every incumbent's ownership
+        // before selecting historical rows to forget.
+        for row in 0..T::MaxSolutions::get() {
+            owners
+                .try_insert(
+                    synthetic_answer(index + row * cap),
+                    (incumbent.clone(), Zero::zero(), true),
+                )
+                .expect("all current rows fit");
+        }
         OrderAnswers::<T>::insert(
             order_id,
             answer,
@@ -312,6 +344,14 @@ fn fill_order_to_cap<T: Config>(order_id: u64) -> T::AccountId {
             order.solution_count = cap;
         }
     });
+    OrderRowOwners::<T>::insert(order_id, owners);
+    fill_row_history::<T>(order_id);
+    let rows = OrderRowOwners::<T>::get(order_id);
+    assert_eq!(rows.len(), types::MAX_ORDER_ROWS as usize);
+    assert_eq!(
+        rows.values().filter(|(_, _, current)| *current).count(),
+        (cap * T::MaxSolutions::get()) as usize,
+    );
     account("incumbent", cap.saturating_sub(1), 0)
 }
 
@@ -1259,6 +1299,7 @@ mod benchmarks {
                     entry.num_valid = T::MaxSolutions::get();
                 });
             }
+            fill_row_history::<T>(order_id);
             full_index_containing::<T>(&proposer, order_id);
             order_ids.push(order_id);
         }
@@ -1281,6 +1322,7 @@ mod benchmarks {
             assert!(OrderSolutions::<T>::iter_key_prefix(order_id)
                 .next()
                 .is_none());
+            assert!(!OrderRowOwners::<T>::contains_key(order_id));
             assert!(OrderAnswers::<T>::iter_key_prefix(order_id)
                 .next()
                 .is_none());
@@ -1821,12 +1863,9 @@ mod benchmarks {
         assert!(failed.is_empty(), "with runtime-like economics: {failed:?}");
     }
 
-    /// W3-001 B5d: a reveal -- `submit_solution_with_payee`'s worst case (a
-    /// full ranking and answer index), plus reading the commitment, hashing
-    /// the submitted solutions for the preimage and consuming the commitment.
-    /// B5e: on a full order, the revealed answer was copied a block after the
-    /// commitment, so the reveal evicts the copy (its solution and payee
-    /// removed) and rebuilds the ranking from the full answer index.
+    /// One incumbent per distinct revealed row. At production
+    /// maxima the reveal evicts 20 identities, clears their payees and
+    /// rebuilds the ranking once. The displacement case adds fresh rows.
     #[benchmark]
     fn reveal_solution(
         n: Linear<2, { T::MaxNodes::get() }>,
@@ -1851,19 +1890,7 @@ mod benchmarks {
             },
             types::ResultDelivery::OnChainOnly,
         );
-        let ranked: TopSolversOf<T> = bounded(
-            (0..types::MAX_REWARD_WINNERS)
-                .map(|index| types::RankedSolver {
-                    solver: account("ranked-solver", index, 0),
-                    energy_milli: 1_000_000_000_i64.saturating_add(i64::from(index)),
-                    answer: synthetic_answer(index),
-                    effective_at: Zero::zero(),
-                    seq: index,
-                })
-                .collect(),
-        );
-        OrderTopSolvers::<T>::insert(order_id, ranked);
-        seed_answer_index::<T>(order_id);
+        fill_order_to_cap::<T>(order_id);
         OrderPayeeRequirements::<T>::insert(order_id, 20033);
         let payee = types::WinnerPayee::V1 {
             chain_id: 20033,
@@ -1887,26 +1914,31 @@ mod benchmarks {
                 commit_block: now,
             },
         );
-        // The copy, a block later: the 32nd index entry, and the order full.
-        let copier: T::AccountId = account("copier", 0, 0);
-        register_solver_for::<T>(&copier);
-        frame_system::Pallet::<T>::set_block_number(now.saturating_add(One::one()));
-        assert!(QuantumComputeMempool::<T>::submit_solution_with_payee(
-            RawOrigin::Signed(copier.clone()).into(),
-            order_id,
-            solutions.clone(),
-            payee,
-        )
-        .is_ok());
-        JobOrders::<T>::mutate(order_id, |order| {
-            if let Some(order) = order {
-                order.solution_count = types::MAX_SOLVERS_PER_OPEN_ORDER;
-            }
-        });
-        assert_eq!(
-            OrderAnswers::<T>::iter_prefix(order_id).count(),
-            types::MAX_SOLVERS_PER_OPEN_ORDER as usize
-        );
+        // Every node has a field and the first spin is positive, so each
+        // distinct row is already canonical. Replace synthetic identities.
+        use codec::Encode;
+        let copied_at = now.saturating_add(One::one());
+        let count = achievable_distinct(n, s).min(types::MAX_SOLVERS_PER_OPEN_ORDER);
+        let mut owners = OrderRowOwners::<T>::get(order_id);
+        for (index, row) in (0..count).zip(&solutions) {
+            let hash = sp_core::H256(sp_core::hashing::blake2_256(&row.encode()));
+            let mut owner = OrderAnswers::<T>::take(order_id, synthetic_answer(index)).unwrap();
+            owner.effective_at = copied_at;
+            // Replace the incumbent's current identity, preserving the
+            // number of current rows even in the multi-solver takeover.
+            let (solver, _, current) = owners.remove(&synthetic_answer(index)).unwrap();
+            assert!(current && solver == owner.solver);
+            owners
+                .try_insert(hash, (owner.solver.clone(), copied_at, true))
+                .unwrap();
+            OrderSolutions::<T>::mutate(order_id, &owner.solver, |solution| {
+                let solution = solution.as_mut().unwrap();
+                solution.answer = hash;
+                solution.effective_at = copied_at;
+            });
+            OrderAnswers::<T>::insert(order_id, hash, owner);
+        }
+        OrderRowOwners::<T>::insert(order_id, owners);
         frame_system::Pallet::<T>::set_block_number(now.saturating_add(2u32.into()));
 
         #[extrinsic_call]
@@ -1919,8 +1951,15 @@ mod benchmarks {
         );
 
         assert!(OrderSolutions::<T>::contains_key(order_id, &solver));
-        assert!(!OrderSolutions::<T>::contains_key(order_id, &copier));
-        assert!(!OrderPayees::<T>::contains_key(order_id, &copier));
+        for index in 0..count {
+            let copier: T::AccountId = account("incumbent", index, 0);
+            assert!(!OrderSolutions::<T>::contains_key(order_id, &copier));
+            assert!(!OrderPayees::<T>::contains_key(order_id, &copier));
+        }
+        assert_eq!(
+            OrderAnswers::<T>::iter_prefix(order_id).count(),
+            (types::MAX_SOLVERS_PER_OPEN_ORDER + 1 - count) as usize
+        );
         assert!(!AnswerCommitments::<T>::contains_key(order_id, &solver));
         assert_eq!(
             OrderSolutions::<T>::get(order_id, &solver)
@@ -1930,15 +1969,8 @@ mod benchmarks {
         );
     }
 
-    /// B8b (W3-001 cap displacement): a reveal by a NEW solver at the
-    /// 32-solver cap whose answer no one holds, so there is no eviction, and
-    /// which ranks strictly better than the worst incumbent: it displaces the
-    /// worst. Measured beside `reveal_solution`'s eviction case because it
-    /// does more -- the same commitment read, preimage hash and consumption,
-    /// the same removals and ranking rebuild, plus a miss on the answer index
-    /// and a scan of all 32 entries for the worst, and one more index
-    /// removal. Same worst case as `submit_solution_displacement`: a payee,
-    /// `TopNEqual { 32 }`, the worst's solution at maximum dimensions.
+    /// A new solver displaces the worst at the solver cap. This case
+    /// scans all 32 identities and makes room in a full row history.
     #[benchmark]
     fn reveal_solution_displacement(
         n: Linear<2, { T::MaxNodes::get() }>,
