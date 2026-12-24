@@ -1,8 +1,8 @@
 # Hacken audit, October 2026: Remediation in `quip-validator`
 
 This file records how `quip-validator` answers each finding in
-`quip-validator-applicable.md`. Of the 27 applicable findings, 24 have fixes in
-this repository and 3 are open.
+`quip-validator-applicable.md`. Of the 27 applicable findings, 25 have fixes in
+this repository and 2 are open.
 
 ## Basis
 
@@ -48,7 +48,7 @@ messages name each finding by its Hacken identifier and a remediation number.
 | F-2026-20545 | `e97a36d`, `7752cf0` | Fixed as recommended. Both runtimes set `DisabledValidators` to `Session`, so BABE refuses a block from a disabled validator, and a test shows it. The runbook and the README describe the change. The live testnet is not upgraded. |
 | F-2026-20546 | `6924f9d`, `094e454` | Fixed as recommended. The revert command reverts BABE before GRANDPA, as upstream does. A node test reverts across an epoch change, and the README warns operators about signing a second chain. |
 | F-2026-20585 | `91dda5a` | Fixed by removal. The node no longer serves `babe_epochAuthorship`.<br><br>Not taken: building each key once for the query. Removing the RPC removes the cost. The measurement of the slot worker cost needs the reference machine and is not done. |
-| F-2026-20514 | none | Open. The session configuration still uses the default `set_keys` weight. |
+| F-2026-20514 | `073ef20`, `b821f58` | Fixed as recommended, once the reference-machine table lands. The runtime benchmarks `set_keys` and `purge_keys` itself, with BABE and GRANDPA keys and proofs of possession computed offline for a fixed caller, because the benchmark host cannot generate hybrid keys. A test fails if the checked-in keys and proofs differ from their generator. The `set_keys` benchmark takes the worst case: the caller already has keys, so both old key owners are cleared, and both hybrid proofs are verified. Before the measured call it checks that a damaged BABE or GRANDPA proof is refused. Both runtimes take `WeightInfo` from the runtime's own `pallet_session` table, which the benchmark-weights job generates. Until that job runs on the reference machine, the table is the upstream weights. |
 | F-2026-20517 | `c18c039` | Fixed. A node test runs blocks through the import queue of the node and shows that the BABE verifier refuses forged hybrid blocks. The grinding tests are in the fork. |
 | F-2026-20519 | `d07e23a` | Fixed. The golden envelope test requires that envelopes signed with the empty nonce differ, and that each verifies only over its own message. |
 | F-2026-20544 | `c18c039`, `d9f01e5` | Fixed. The node test covers the BABE import of hybrid blocks. A runtime test shows that a primary block deposits the randomness of its hybrid VRF proof. |
@@ -57,8 +57,9 @@ messages name each finding by its Hacken identifier and a remediation number.
 
 ## Open work before a release
 
-1. Fix F-2026-20514, F-2026-20522, and F-2026-20529, or record why each is
-   acknowledged.
-2. Replace the polkadot-sdk git pin `f54dfd9` with a tagged release.
-3. Launch the relaunch and mainnet with fresh keys, because the BABE seal
+1. Fix F-2026-20522 and F-2026-20529, or record why each is acknowledged.
+2. Run the benchmark-weights job for F-2026-20514, so that the `pallet_session`
+   table holds reference-machine measurements instead of the upstream weights.
+3. Replace the polkadot-sdk git pin `f54dfd9` with a tagged release.
+4. Launch the relaunch and mainnet with fresh keys, because the BABE seal
    domain changes consensus.
