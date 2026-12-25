@@ -249,7 +249,7 @@ cargo-test:
     - cargo clippy -p quip-testnet-runtime --test vm_heap_census -- -D warnings
     - cargo test --workspace --lib --bins --tests
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
-    # Every host function the production runtimes import is upstream polkadot-stable2603 or
+    # Every host function the production runtimes import is upstream polkadot-stable2609-1 or
     # in the documented Quip allowlist (Hacken WP2 F-2026-20586); fixtures first.
     - python3 scripts/test-runtime-host-imports.py
     - python3 scripts/check-runtime-host-imports.py
