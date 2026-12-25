@@ -2,9 +2,12 @@
 //! current metadata and default genesis (architect Q1 (b+)).
 //!
 //! The audit line checked these as deltas against a pre-vesting capture; the
-//! reconciled line anchors metadata byte for byte instead (`metadata_anchor`)
-//! and keeps, here, the values and shapes the audit decided, so a re-anchor
-//! cannot silently move them. Docs are not pinned; the anchor pins them.
+//! reconciled line anchors metadata byte for byte instead (`metadata_anchor`).
+//! This file keeps, as named assertions, the decided values and the surface
+//! listed below, so a re-anchor cannot silently move them. It is not every
+//! value the delta checker held: docs, argument types other than the
+//! key-owner proof, and the weight-derived constants are pinned only by the
+//! anchor.
 use serde_json::Value;
 
 fn pallet<'a>(metadata: &'a Value, name: &str) -> &'a Value {
@@ -135,6 +138,22 @@ pub fn check_constant_values(metadata: &Value) {
         [30, 0, 0, 0],
         "SlashPolicy.BudgetWindow default (bonding duration)"
     );
+    // QUIP-30: order retention is 28 x 6 epochs of the network's epoch length.
+    let epoch = u64::from_le_bytes(
+        bytes(&constant(metadata, "Babe", "EpochDuration")["value"])
+            .try_into()
+            .expect("u64"),
+    );
+    let retention = u32::from_le_bytes(
+        bytes(&constant(metadata, "QuantumComputeMempool", "OrderRetentionBlocks")["value"])
+            .try_into()
+            .expect("u32"),
+    );
+    assert_eq!(
+        u64::from(retention),
+        28 * 6 * epoch,
+        "OrderRetentionBlocks (QUIP-30)"
+    );
     // W3-006: the order deposit rates are revive's stored-item rates, in type
     // and value.
     for (mempool, revive) in [
@@ -178,7 +197,15 @@ pub fn check_surface(metadata: &Value) {
                 "ProofLimitReached",
             ],
         ),
-        ("Xqvm", &["VmNonBinaryModel"]),
+        (
+            "Xqvm",
+            &[
+                "VerifierAnalysisBudgetExceeded",
+                "NonCanonicalProgram",
+                "VerifierJumpAcrossLoopBoundary",
+                "VmNonBinaryModel",
+            ],
+        ),
     ];
     for (pallet_name, names) in errors {
         for name in names {
