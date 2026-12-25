@@ -703,6 +703,59 @@ fn empty_vesting_and_removed_legacy_genesis_charge_are_only_deltas() {
     );
     assert!(!after.contains_key(weight_key.as_slice()));
     before.retain(|(key, _)| *key != hex::encode(weight_key));
+    // W1-009: MinerRegistry's storage version moves 2 -> 3 (the new PruneCursor;
+    // no migration). Require exactly that value change at its key.
+    let miner_version = frame_support::storage::storage_prefix(
+        b"MinerRegistry",
+        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
+    );
+    assert_eq!(
+        after.get(miner_version.as_slice()),
+        Some(&3u16.encode()),
+        "MinerRegistry genesis storage version must be 3"
+    );
+    let baseline_version = before
+        .iter_mut()
+        .find(|(key, _)| *key == hex::encode(miner_version))
+        .expect("baseline MinerRegistry storage version");
+    assert_eq!(baseline_version.1, hex::encode(2u16.encode()));
+    baseline_version.1 = hex::encode(3u16.encode());
+    // W1-007: QuantumPow's storage version moves 6 -> 7 (the new
+    // TopologySummary; no migration).
+    let pow_version = frame_support::storage::storage_prefix(
+        b"QuantumPow",
+        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
+    );
+    assert_eq!(
+        after.get(pow_version.as_slice()),
+        Some(&7u16.encode()),
+        "QuantumPow genesis storage version must be 7"
+    );
+    let baseline_pow = before
+        .iter_mut()
+        .find(|(key, _)| *key == hex::encode(pow_version))
+        .expect("baseline QuantumPow storage version");
+    assert_eq!(baseline_pow.1, hex::encode(6u16.encode()));
+    baseline_pow.1 = hex::encode(7u16.encode());
+    // W1-012 then W3-001: QuantumComputeMempool's storage version moves
+    // 4 -> 5 (the `answer` fields and the OrderAnswers index) -> 6 (the
+    // ordering key, the AnswerOwner index value and NextSubmissionSeq); no
+    // migration either time.
+    let mempool_version = frame_support::storage::storage_prefix(
+        b"QuantumComputeMempool",
+        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
+    );
+    assert_eq!(
+        after.get(mempool_version.as_slice()),
+        Some(&6u16.encode()),
+        "QuantumComputeMempool genesis storage version must be 6"
+    );
+    let baseline_mempool = before
+        .iter_mut()
+        .find(|(key, _)| *key == hex::encode(mempool_version))
+        .expect("baseline QuantumComputeMempool storage version");
+    assert_eq!(baseline_mempool.1, hex::encode(4u16.encode()));
+    baseline_mempool.1 = hex::encode(6u16.encode());
     let after: Vec<_> = after
         .iter()
         .map(|(k, v)| (hex::encode(k), hex::encode(v)))
@@ -713,36 +766,96 @@ fn empty_vesting_and_removed_legacy_genesis_charge_are_only_deltas() {
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
 fn commission_error_delta_is_exact_on_both_sides() {
+    // Addressed by name: QUI-2811's `BondLockedForElection` now follows it.
+    fn commission(variants: &mut [serde_json::Value]) -> &mut serde_json::Value {
+        variants
+            .iter_mut()
+            .find(|v| v["name"] == "CommissionChangeDuringElection")
+            .unwrap()
+    }
     let before = serde_json::to_value(before_vesting_metadata()).unwrap();
     let after = serde_json::to_value(metadata_v16()).unwrap();
     vesting_metadata_delta::check(&before, &after).unwrap();
     for (field, value) in [
         ("name", serde_json::json!("Unexpected")),
-        ("index", serde_json::json!(35)),
+        ("index", serde_json::json!(36)),
         ("fields", serde_json::json!([{"type": 0}])),
         ("docs", serde_json::json!([])),
     ] {
         let mut wrong = after.clone();
-        vesting_metadata_delta::staking_error_variants(&mut wrong)
-            .unwrap()
-            .last_mut()
-            .unwrap()[field] = value;
+        commission(vesting_metadata_delta::staking_error_variants(&mut wrong).unwrap())[field] =
+            value;
         assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
     }
     let mut missing = after.clone();
     vesting_metadata_delta::staking_error_variants(&mut missing)
         .unwrap()
-        .pop();
+        .retain(|v| v["name"] != "CommissionChangeDuringElection");
     assert!(vesting_metadata_delta::check(&before, &missing).is_err());
     let mut wrong_baseline = before.clone();
     let mut candidate = after.clone();
-    let extra = vesting_metadata_delta::staking_error_variants(&mut candidate)
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
+    let extra =
+        commission(vesting_metadata_delta::staking_error_variants(&mut candidate).unwrap()).clone();
     vesting_metadata_delta::staking_error_variants(&mut wrong_baseline)
         .unwrap()
         .push(extra);
     assert!(vesting_metadata_delta::check(&wrong_baseline, &after).is_err());
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn bond_lock_and_self_vote_error_deltas_are_exact_on_both_sides() {
+    // QUI-2811: staking's appended `BondLockedForElection` (F2) and the multi-block verifier's
+    // appended `FeasibilityError::SelfVoteMissing` (F4) are the only new variants, exactly.
+    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
+    let after = serde_json::to_value(metadata_v16()).unwrap();
+    vesting_metadata_delta::check(&before, &after).unwrap();
+    let staking = vesting_metadata_delta::staking_error_variants;
+    let feasibility = vesting_metadata_delta::feasibility_error_variants;
+    assert_eq!(
+        staking(&mut after.clone()).unwrap().last().unwrap()["name"],
+        "BondLockedForElection"
+    );
+    assert_eq!(
+        feasibility(&mut after.clone()).unwrap().last().unwrap()["name"],
+        "SelfVoteMissing"
+    );
+    type Variants = fn(&mut serde_json::Value) -> Result<&mut Vec<serde_json::Value>, String>;
+    let cases: [(Variants, &[(&str, serde_json::Value)]); 2] = [
+        (
+            staking,
+            &[
+                ("name", serde_json::json!("Unexpected")),
+                ("index", serde_json::json!(36)),
+                ("fields", serde_json::json!([{"type": 0}])),
+                ("docs", serde_json::json!([])),
+            ],
+        ),
+        (
+            feasibility,
+            &[
+                ("name", serde_json::json!("Unexpected")),
+                ("index", serde_json::json!(12)),
+                ("fields", serde_json::json!([{"type": 0}])),
+                ("docs", serde_json::json!(["undocumented"])),
+            ],
+        ),
+    ];
+    for (variants, fields) in cases {
+        for (field, value) in fields {
+            let mut wrong = after.clone();
+            variants(&mut wrong).unwrap().last_mut().unwrap()[*field] = value.clone();
+            assert!(
+                vesting_metadata_delta::check(&before, &wrong).is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = after.clone();
+        variants(&mut missing).unwrap().pop();
+        assert!(vesting_metadata_delta::check(&before, &missing).is_err());
+        let mut extra = after.clone();
+        let last = variants(&mut extra).unwrap().last().unwrap().clone();
+        variants(&mut extra).unwrap().push(last);
+        assert!(vesting_metadata_delta::check(&before, &extra).is_err());
+    }
 }

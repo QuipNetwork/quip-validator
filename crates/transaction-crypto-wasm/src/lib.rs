@@ -241,7 +241,8 @@ mod tests {
     #[test]
     fn mnemonic_rejects_derivation_junctions() {
         let error = seed_from_mnemonic_impl(&format!("{TEST_PHRASE}//0")).unwrap_err();
-        // The message points to the 0x export and does not echo the phrase.
+        // The message says what the signer takes (a phrase or a 0x seed) and
+        // does not echo the phrase.
         assert!(
             error.starts_with("invalid secret URI: derivation paths"),
             "{error}"
@@ -251,5 +252,34 @@ mod tests {
             !error.contains("bottom") && !error.contains("walk"),
             "{error}"
         );
+    }
+
+    /// The browser signer accepts only what the node accepts. These forms were
+    /// accepted before (an uppercase `0X` seed; a `///password` after a seed,
+    /// which was ignored; a tab, a no-break space, a line break or a ligature
+    /// in the phrase); the node refuses every one. transaction-crypto-core
+    /// checks the full list.
+    #[test]
+    fn mnemonic_accepts_only_what_the_node_accepts() {
+        let root = "2a".repeat(32);
+        for uri in [
+            format!("0X{root}"),
+            format!("0x{root}///"),
+            format!("0x{root}///pw"),
+            format!("{TEST_PHRASE}///pw\nx"),
+            TEST_PHRASE.replacen(' ', "\t", 1),
+            TEST_PHRASE.replacen(' ', "\u{a0}", 1),
+            format!("{TEST_PHRASE}\n"),
+            format!("\u{feff}{TEST_PHRASE}"),
+            TEST_PHRASE.replace("fit", "\u{fb01}t"),
+            String::new(),
+            String::from("//Alice"),
+        ] {
+            let error = seed_from_mnemonic_impl(&uri).expect_err(&format!("{uri:?}"));
+            assert!(
+                !error.contains("bottom") && !error.contains("walk"),
+                "{error}"
+            );
+        }
     }
 }

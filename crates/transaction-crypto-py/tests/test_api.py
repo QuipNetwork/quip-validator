@@ -75,10 +75,41 @@ def test_from_seed_rejects_wrong_length(length: int) -> None:
 def test_mnemonic_rejects_derivation_junctions() -> None:
     with pytest.raises(quip_signer.QuipSignerError) as excinfo:
         quip_signer.seed_from_mnemonic(f"{TEST_PHRASE}//0")
-    # The message points to the 0x export and does not echo the phrase.
+    # The message says what the signer takes (a phrase or a 0x seed) and does
+    # not echo the phrase.
     message = str(excinfo.value)
     assert message.startswith("derivation paths"), message
     assert "0x" in message
+    assert "bottom" not in message and "walk" not in message
+
+
+ROOT_HEX = "2a" * 32
+
+
+# The Python signer accepts only what the node accepts. These forms were
+# accepted before (an uppercase 0X seed; a ///password after a seed, which was
+# ignored; a tab, a no-break space, a line break or a ligature in the phrase);
+# the node refuses every one. transaction-crypto-core checks the full list.
+@pytest.mark.parametrize(
+    "uri",
+    [
+        f"0X{ROOT_HEX}",
+        f"0x{ROOT_HEX}///",
+        f"0x{ROOT_HEX}///pw",
+        f"{TEST_PHRASE}///pw\nx",
+        TEST_PHRASE.replace(" ", "\t", 1),
+        TEST_PHRASE.replace(" ", "\u00a0", 1),
+        f"{TEST_PHRASE}\n",
+        f"\ufeff{TEST_PHRASE}",
+        TEST_PHRASE.replace("fit", "\ufb01t"),
+        "",
+        "//Alice",
+    ],
+)
+def test_mnemonic_accepts_only_what_the_node_accepts(uri: str) -> None:
+    with pytest.raises(quip_signer.QuipSignerError) as excinfo:
+        quip_signer.seed_from_mnemonic(uri)
+    message = str(excinfo.value)
     assert "bottom" not in message and "walk" not in message
 
 

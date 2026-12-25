@@ -42,8 +42,8 @@ use sp_version::RuntimeVersion;
 
 // Local module imports
 use super::{
-    AccountId, Babe, Balance, Block, BlockNumber, Executive, Grandpa, Hash, Historical,
-    InherentDataExt, MinerRegistry, Nonce, QuantumComputeMempool, QuantumPow, Runtime, RuntimeCall,
+    AccountId, Babe, Balance, Block, BlockNumber, Executive, Grandpa, Hash, InherentDataExt,
+    MinerRegistry, Nonce, QuantumComputeMempool, QuantumPow, Runtime, RuntimeCall,
     RuntimeGenesisConfig, SessionKeys, System, TransactionPayment, BABE_GENESIS_EPOCH_CONFIG,
     VERSION,
 };
@@ -184,15 +184,19 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             {
                 return None;
             }
-            Historical::prove((sp_consensus_babe::KEY_TYPE, authority_id))
-                .map(|proof| sp_consensus_babe::OpaqueKeyOwnershipProof::new(proof.encode()))
+            <crate::configs::slashing::ActiveBabeKeyOwner as KeyOwnerProofSystem<_>>::prove((
+                sp_consensus_babe::KEY_TYPE,
+                authority_id,
+            ))
+            .map(|proof| sp_consensus_babe::OpaqueKeyOwnershipProof::new(proof.encode()))
         }
 
         fn submit_report_equivocation_unsigned_extrinsic(
             equivocation_proof: sp_consensus_babe::EquivocationProof<<Block as BlockT>::Header>,
             key_owner_proof: sp_consensus_babe::OpaqueKeyOwnershipProof,
         ) -> Option<()> {
-            let key_owner_proof: sp_session::MembershipProof = key_owner_proof.decode()?;
+            let key_owner_proof: crate::configs::key_owner_proof::BoundedMembershipProof =
+                key_owner_proof.decode()?;
             // Share has_pending_slash_bucket with the authoritative reporter; this is preflight only.
             if !crate::configs::slashing::has_pending_slash_bucket(key_owner_proof.session) {
                 return None;
@@ -229,7 +233,8 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             >,
             key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
         ) -> Option<()> {
-            let key_owner_proof: sp_session::MembershipProof = key_owner_proof.decode()?;
+            let key_owner_proof: crate::configs::key_owner_proof::BoundedMembershipProof =
+                key_owner_proof.decode()?;
             // Share has_pending_slash_bucket with the authoritative reporter; this is preflight only.
             if !crate::configs::slashing::has_pending_slash_bucket(key_owner_proof.session) {
                 return None;
@@ -241,8 +246,11 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             _set_id: sp_consensus_grandpa::SetId,
             authority_id: GrandpaId,
         ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
-            Historical::prove((sp_consensus_grandpa::KEY_TYPE, authority_id))
-                .map(|proof| sp_consensus_grandpa::OpaqueKeyOwnershipProof::new(proof.encode()))
+            <crate::configs::slashing::GrandpaKeyOwner as KeyOwnerProofSystem<_>>::prove((
+                sp_consensus_grandpa::KEY_TYPE,
+                authority_id,
+            ))
+            .map(|proof| sp_consensus_grandpa::OpaqueKeyOwnershipProof::new(proof.encode()))
         }
     }
 
@@ -256,6 +264,9 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
         fn topology_meta(
             hash: sp_core::H256,
         ) -> Option<pallet_quantum_pow::types::TopologyMeta<QuantumPowNodes, QuantumPowEdges, QuantumPowAllowedValues, BlockNumber>> {
+            // Returns, and so decodes, the full topology (up to MaxNodes /
+            // MaxEdges) by design. Weights and difficulty read the pallet's
+            // fixed-size TopologySummary instead (W1-007).
             RegisteredTopologies::<Runtime>::get(hash)
         }
 
@@ -356,7 +367,7 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 
         fn order_top_solvers(
             order_id: u64,
-        ) -> Vec<pallet_quantum_compute_mempool::types::RankedSolver<AccountId>> {
+        ) -> Vec<pallet_quantum_compute_mempool::types::RankedSolver<AccountId, BlockNumber>> {
             QuantumComputeMempool::order_top_solvers(order_id)
         }
     }
@@ -386,13 +397,16 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             uxt: <Block as BlockT>::Extrinsic,
             len: u32,
         ) -> pallet_transaction_payment_rpc_runtime_api::RuntimeDispatchInfo<Balance> {
-            TransactionPayment::query_info(uxt, len)
+            // QUI-2790 E3: quote the length the executive charges.
+            let charged = u32::try_from(Executive::charged_len(&uxt)).unwrap_or(u32::MAX);
+            TransactionPayment::query_info(uxt, len.max(charged))
         }
         fn query_fee_details(
             uxt: <Block as BlockT>::Extrinsic,
             len: u32,
         ) -> pallet_transaction_payment::FeeDetails<Balance> {
-            TransactionPayment::query_fee_details(uxt, len)
+            let charged = u32::try_from(Executive::charged_len(&uxt)).unwrap_or(u32::MAX);
+            TransactionPayment::query_fee_details(uxt, len.max(charged))
         }
         fn query_weight_to_fee(weight: Weight) -> Balance {
             TransactionPayment::weight_to_fee(weight)
@@ -409,13 +423,16 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             call: RuntimeCall,
             len: u32,
         ) -> pallet_transaction_payment::RuntimeDispatchInfo<Balance> {
-            TransactionPayment::query_call_info(call, len)
+            // QUI-2790 E3: at least what the call decodes to; see `call_decoded_len`.
+            let decoded = u32::try_from(super::call_decoded_len(&call)).unwrap_or(u32::MAX);
+            TransactionPayment::query_call_info(call, len.max(decoded))
         }
         fn query_call_fee_details(
             call: RuntimeCall,
             len: u32,
         ) -> pallet_transaction_payment::FeeDetails<Balance> {
-            TransactionPayment::query_call_fee_details(call, len)
+            let decoded = u32::try_from(super::call_decoded_len(&call)).unwrap_or(u32::MAX);
+            TransactionPayment::query_call_fee_details(call, len.max(decoded))
         }
         fn query_weight_to_fee(weight: Weight) -> Balance {
             TransactionPayment::weight_to_fee(weight)
@@ -436,6 +453,7 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             use frame_system_benchmarking::Pallet as SystemBench;
             use frame_system_benchmarking::extensions::Pallet as SystemExtensionsBench;
             use baseline::Pallet as BaselineBench;
+            use crate::configs::key_owner_proof_benchmarking::Pallet as KeyOwnerProofBench;
             use super::*;
 
             let mut list = Vec::<BenchmarkList>::new();
@@ -487,6 +505,7 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             use frame_system_benchmarking::Pallet as SystemBench;
             use frame_system_benchmarking::extensions::Pallet as SystemExtensionsBench;
             use baseline::Pallet as BaselineBench;
+            use crate::configs::key_owner_proof_benchmarking::Pallet as KeyOwnerProofBench;
             use super::*;
 
             impl frame_system_benchmarking::Config for Runtime {}

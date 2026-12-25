@@ -13,6 +13,33 @@ set -euo pipefail
 #     operator's output directory; that bundle is what to share back to the
 #     release coordinator
 #
+# Key derivation (pqhybridsign 0.2.0): the BABE key is the mnemonic's H4 key
+# and the GRANDPA key its H2 key. Each key's classical half is the mnemonic's
+# Substrate key (sr25519 for H4, ed25519 for H2), and its post-quantum half the
+# QUIP HD v1 seed at m/0x514E'/<level>'/20049'/0'/0' (levels 0x402 and 0x202,
+# provisional); the TX account comes from the BABE public key. A node from the
+# same release derives the same keys when the mnemonic is inserted with
+# `insert-hybrid-key`. Two consequences:
+#
+#   * a public bundle made with an earlier binary holds different keys for the
+#     same mnemonic. Regenerate it with this release before it goes into a
+#     genesis;
+#   * this script derives without a password. If the node's keystore has a
+#     password, the keystore derives with it on every start, so the bundle must
+#     be derived the same way: pass "<mnemonic>///<keystore password>" to the
+#     derive_genesis_keys example (step 3 below), then insert the bare mnemonic
+#     with the node's --password option (insert-hybrid-key refuses a SURI
+#     password and a keystore password together). Two caveats:
+#       - --password-filename is read verbatim, including a trailing newline,
+#         and a SURI password cannot contain a newline. So "<mnemonic>///<pw>"
+#         never matches a password file that ends in one. Write the file with
+#         printf '%s' "$pw" > file, or use --password or
+#         --password-interactive;
+#       - the TX (stash) account comes from the BABE key derived with
+#         ///<pw>. To control that account from the browser or Python signer,
+#         enter "<mnemonic>///<pw>" there too; the bare mnemonic gives a
+#         different account.
+#
 # Environment overrides:
 #   QUIP_NODE_BIN     path to the quip-network-node release binary
 #                     (default: <repo>/target/release/quip-network-node)

@@ -38,6 +38,8 @@ mod runtime {
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    // Real database weights, so the hook's charged reads are visible to tests.
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
     type AccountData = pallet_balances::AccountData<Balance>;
 }
 

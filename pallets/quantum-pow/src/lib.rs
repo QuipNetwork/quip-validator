@@ -38,6 +38,7 @@ type PackedSpinBytesOf<T> = frame_support::pallet_prelude::BoundedVec<u8, <T as 
 type PackedSolutionsOf<T> =
     frame_support::pallet_prelude::BoundedVec<PackedSpinBytesOf<T>, <T as Config>::MaxSolutions>;
 type QuantumProofOf<T> = types::QuantumProof<PackedSolutionsOf<T>>;
+type TopologySummaryInfoOf<T> = types::TopologySummaryInfo<AllowedValueSetOf<T>>;
 type TopologyMetaOf<T> =
     types::TopologyMeta<NodesOf<T>, EdgesOf<T>, AllowedValueSetOf<T>, BlockNumberOf<T>>;
 type MinerInfoOf<T> = types::MinerInfo<BalanceOf<T>, BlockNumberOf<T>>;
@@ -133,18 +134,22 @@ pub mod pallet {
     use frame_support::{
         pallet_prelude::*,
         traits::{ReservableCurrency, StorageVersion},
+        BoundedBTreeSet,
     };
     use frame_system::pallet_prelude::*;
     use quantum_validation::{
-        calculate_diversity, derive_nonce, energy_of_solution_indexed,
+        calculate_diversity, derive_nonce, distinct_solutions, energy_of_solution_indexed,
         generate_ising_model_indexed,
         packed::{packed_solution_byte_len, spin_signs, unpack_solution},
-        select_diverse, validate_topology_consistency, AllowedValueSpec, MilliValue, TopologyIndex,
+        select_diverse, validate_topology_consistency, AllowedValueSpec, AnswerCanonicalizer,
+        MilliValue, TopologyIndex,
     };
     use sp_core::H256;
     use sp_runtime::traits::{One, SaturatedConversion, Saturating, Zero};
 
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(6);
+    // v7 (W1-007): adds `TopologySummary`, written at registration. No
+    // migration (owner O-B2: the testnet is reset and mainnet launches fresh).
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(7);
 
     #[pallet::pallet]
     #[pallet::storage_version(STORAGE_VERSION)]
@@ -212,8 +217,17 @@ pub mod pallet {
 
         /// Pays from a prefunded subnet pot; never mints outside the controller.
         type RewardPayment: MiningReward<Self::AccountId, BalanceOf<Self>>;
+        /// Proofs accepted per block before only a strictly better proof is
+        /// accepted (W3-009, option (i)): past it, a proof replaces the block's
+        /// best or is refused with `ProofNotBetterThanBest`.
         #[pallet::constant]
         type MaxProofsPerBlock: Get<u32>;
+        /// Bound on the miners with an accepted proof in one block
+        /// (`BlockSubmitters`, W3-009): at least the most `submit_proof` calls
+        /// a Normal block's weight admits, so it never binds before the block
+        /// does. Must be at least `MaxProofsPerBlock`.
+        #[pallet::constant]
+        type MaxProofSubmittersPerBlock: Get<u32>;
 
         /// Per-mille `c` value for the easiest (least-negative) end of the
         /// energy curve. The difficulty curve is calibrated against the
@@ -237,6 +251,14 @@ pub mod pallet {
     #[pallet::storage]
     pub type RegisteredTopologies<T: Config> =
         StorageMap<_, Blake2_128Concat, H256, TopologyMetaOf<T>>;
+
+    /// Dimensions and h/j value specs of each registered topology (W1-007),
+    /// written with `RegisteredTopologies` and never removed. The source of
+    /// truth for registration: weights, difficulty curves and the difficulty
+    /// API read only this, so they never decode a full topology.
+    #[pallet::storage]
+    pub type TopologySummary<T: Config> =
+        StorageMap<_, Blake2_128Concat, H256, TopologySummaryInfoOf<T>>;
 
     #[pallet::storage]
     pub type DefaultTopology<T: Config> = StorageValue<_, H256>;
@@ -272,6 +294,16 @@ pub mod pallet {
     #[pallet::storage]
     pub type BlockBestProof<T: Config> = StorageValue<_, ProofRecordOf<T>>;
 
+    /// The miners that submitted an accepted proof in this block (W3-009):
+    /// one `submit_proof` per miner per block, so one miner cannot take every
+    /// slot. Each accepted proof -- below `MaxProofsPerBlock`, or past it as a
+    /// strictly better replacement -- adds its miner. Cleared in
+    /// `on_initialize`; bounded by `MaxProofSubmittersPerBlock`
+    /// (`ProofLimitReached` when full).
+    #[pallet::storage]
+    pub type BlockSubmitters<T: Config> =
+        StorageValue<_, BoundedBTreeSet<T::AccountId, T::MaxProofSubmittersPerBlock>, ValueQuery>;
+
     #[pallet::storage]
     /// Block number of the last finalized winning proof.
     ///
@@ -293,6 +325,9 @@ pub mod pallet {
     #[pallet::storage]
     pub type LastProofBlockHash<T: Config> = StorageValue<_, H256, ValueQuery>;
 
+    /// Proofs accepted in this block, replacements past `MaxProofsPerBlock`
+    /// included (W3-009): at or above `MaxProofsPerBlock`, a proof must beat
+    /// the block's best. Cleared in `on_initialize`.
     #[pallet::storage]
     pub type BlockProofCount<T: Config> = StorageValue<_, u32, ValueQuery>;
 
@@ -404,6 +439,9 @@ pub mod pallet {
         InvalidCurve,
         GraphTooSmall,
         InvalidTopology,
+        /// This block's `BlockSubmitters` is full (`MaxProofSubmittersPerBlock`
+        /// miners with an accepted proof). Past `MaxProofsPerBlock` a better
+        /// proof is still accepted until then (W3-009).
         ProofLimitReached,
         InvalidNonce,
         NoSolutionsSubmitted,
@@ -446,12 +484,20 @@ pub mod pallet {
         /// A positive diversity floor requires at least two selected
         /// solutions; diversity is defined as zero for fewer than two.
         InvalidDiversityConfig,
+        /// This miner already had a proof accepted in this block: one
+        /// `submit_proof` per miner per block (W3-009).
+        ProofAlreadySubmittedThisBlock,
+        /// The block already accepted `MaxProofsPerBlock` proofs, and this one
+        /// is valid but its energy is not strictly below the block's best
+        /// (W3-009). The validation it caused is charged in full.
+        ProofNotBetterThanBest,
     }
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(n: BlockNumberFor<T>) -> Weight {
             BlockProofCount::<T>::put(0);
+            BlockSubmitters::<T>::kill();
 
             // Capture `block_hash(LastProofBlock)` permanently as soon as it
             // becomes available. The only place this hash is freshly known
@@ -473,7 +519,13 @@ pub mod pallet {
                 LastProofBlockHash::<T>::put(H256::from(Self::hash_to_bytes_32(parent)));
             }
 
-            <T as Config>::WeightInfo::register_miner().saturating_add(T::RewardPayment::weight())
+            <T as Config>::WeightInfo::register_miner()
+                .saturating_add(T::RewardPayment::weight())
+                // `BlockSubmitters` cleared above (W3-009).
+                .saturating_add(T::DbWeight::get().writes(1))
+                // `on_finalize` reads the winner's `Miners` entry before paying
+                // (decision 13, W3-009).
+                .saturating_add(T::DbWeight::get().reads(1))
         }
 
         fn integrity_test() {
@@ -486,6 +538,10 @@ pub mod pallet {
             assert!(
                 min as u64 > crate::difficulty::FAST_PROOF_BLOCKS,
                 "MinTargetProofBlocks must exceed FAST_PROOF_BLOCKS"
+            );
+            assert!(
+                T::MaxProofSubmittersPerBlock::get() >= T::MaxProofsPerBlock::get(),
+                "MaxProofSubmittersPerBlock must be at least MaxProofsPerBlock"
             );
             assert!(
                 min <= default && default <= max,
@@ -503,7 +559,14 @@ pub mod pallet {
                 return;
             };
 
-            let reward = T::RewardPayment::pay(&record.miner, Self::block_reward());
+            // Decision 13 (W3-009): a miner that deregistered after its proof
+            // was accepted is not paid. The block reward stays in the Ising
+            // pot; the round still closes below, with a reward of zero.
+            let reward = if Miners::<T>::contains_key(&record.miner) {
+                T::RewardPayment::pay(&record.miner, Self::block_reward())
+            } else {
+                Zero::zero()
+            };
 
             if let Some(mut miner) = Miners::<T>::get(&record.miner) {
                 miner.proofs_won = miner.proofs_won.saturating_add(1);
@@ -703,10 +766,19 @@ pub mod pallet {
                 &allowed_spin_values.as_slice(),
             );
             ensure!(
-                !RegisteredTopologies::<T>::contains_key(topology_hash),
+                !TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyAlreadyRegistered
             );
 
+            TopologySummary::<T>::insert(
+                topology_hash,
+                TopologySummaryInfoOf::<T> {
+                    nodes: nodes.len() as u32,
+                    edges: edges.len() as u32,
+                    allowed_h_values: allowed_h_values.clone(),
+                    allowed_j_values: allowed_j_values.clone(),
+                },
+            );
             RegisteredTopologies::<T>::insert(
                 topology_hash,
                 TopologyMetaOf::<T> {
@@ -749,7 +821,7 @@ pub mod pallet {
         pub fn set_default_topology(origin: OriginFor<T>, topology_hash: H256) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             ensure!(
@@ -781,7 +853,7 @@ pub mod pallet {
         ) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             ensure!(
@@ -813,7 +885,7 @@ pub mod pallet {
             curve_c: crate::difficulty::CurveC,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            let topology = RegisteredTopologies::<T>::get(topology_hash)
+            let topology = TopologySummary::<T>::get(topology_hash)
                 .ok_or(Error::<T>::TopologyNotRegistered)?;
             // The `c` values must be strictly increasing easy -> knee -> hard,
             // and must yield a well-ordered energy curve for this topology.
@@ -822,8 +894,8 @@ pub mod pallet {
                 Error::<T>::InvalidCurve
             );
             let curve = crate::difficulty::EnergyCurve::new(
-                topology.nodes.len() as u32,
-                topology.edges.len() as u32,
+                topology.nodes,
+                topology.edges,
                 curve_c,
                 &topology.allowed_h_values.as_slice(),
                 &topology.allowed_j_values.as_slice(),
@@ -893,8 +965,10 @@ pub mod pallet {
             // Validation cost scales with the registered topology's dimensions and the
             // number of submitted solutions. `QuantumProof` only carries `topology_hash`
             // and `solutions`, so node/edge counts come from the same topology lookup
-            // validation performs. An unregistered hash does O(1) work before rejecting
-            // with `TopologyNotRegistered`, so it is charged the base weight (n = e = 0);
+            // validation performs, read from the fixed-size `TopologySummary` so the
+            // weight never decodes the full topology (W1-007). An unregistered hash
+            // has no summary and does O(1) work before rejecting with
+            // `TopologyNotRegistered`, so it is charged the base weight (n = e = 0);
             // every solution-scaled term multiplies by n or e, so `solutions` adds
             // nothing on that path. The base-only charge relies on all dispatch checks
             // before the topology lookup staying O(1). Conversely, a registered
@@ -907,8 +981,8 @@ pub mod pallet {
             // cost observed on node02, not a claim of literal O(n·e) complexity.
             // TopologyIndex uses BTreeMap construction and lookups, whose structural
             // behavior is closer to n·log(n) + e·log(n).
-            let (nodes, edges) = RegisteredTopologies::<T>::get(proof.topology_hash)
-                .map(|topology| (topology.nodes.len() as u32, topology.edges.len() as u32))
+            let (nodes, edges) = TopologySummary::<T>::get(proof.topology_hash)
+                .map(|summary| (summary.nodes, summary.edges))
                 .unwrap_or((0, 0));
             let solutions = proof.solutions.len() as u32;
             <T as Config>::WeightInfo::submit_proof(nodes, edges, solutions)
@@ -919,8 +993,19 @@ pub mod pallet {
                 Miners::<T>::contains_key(&who),
                 Error::<T>::MinerNotRegistered
             );
+            // One proof per miner per block (W3-009): otherwise one miner can
+            // fill every slot with proofs under different salts. The cap is
+            // not checked here: past `MaxProofsPerBlock` a proof is validated
+            // in full and accepted only if it beats the block's best, so
+            // filling the cap with weak proofs cannot lock a better one out.
+            // Only a full submitter set refuses up front.
+            let submitters = BlockSubmitters::<T>::get();
             ensure!(
-                BlockProofCount::<T>::get() < T::MaxProofsPerBlock::get(),
+                !submitters.contains(&who),
+                Error::<T>::ProofAlreadySubmittedThisBlock
+            );
+            ensure!(
+                (submitters.len() as u32) < T::MaxProofSubmittersPerBlock::get(),
                 Error::<T>::ProofLimitReached
             );
             ensure!(
@@ -928,10 +1013,17 @@ pub mod pallet {
                 Error::<T>::NoSolutionsSubmitted
             );
 
-            // Topology lookup is the source of truth for nodes, edges, and the
-            // allowed value sets. The proof's `topology_hash` is the only
-            // identity claim; there are no `proof.nodes`/`proof.edges` to
-            // cross-check.
+            // Registration is decided by the summary, before the full topology
+            // is read (W1-007). The topology lookup is then the source of truth
+            // for nodes, edges, and the allowed value sets. The proof's
+            // `topology_hash` is the only identity claim; there are no
+            // `proof.nodes`/`proof.edges` to cross-check. This is the one
+            // dispatch path that decodes the full meta, and only after the
+            // origin, miner and per-block checks above.
+            ensure!(
+                TopologySummary::<T>::contains_key(proof.topology_hash),
+                Error::<T>::TopologyNotRegistered
+            );
             let topology = RegisteredTopologies::<T>::get(proof.topology_hash)
                 .ok_or(Error::<T>::TopologyNotRegistered)?;
             ensure!(
@@ -1009,6 +1101,12 @@ pub mod pallet {
                 Some(existing) => record.energy_milli < existing.energy_milli,
                 None => true,
             };
+            // At the cap a proof is accepted only as a strictly better best
+            // (W3-009); the refusal keeps the full declared weight.
+            ensure!(
+                should_replace || BlockProofCount::<T>::get() < T::MaxProofsPerBlock::get(),
+                Error::<T>::ProofNotBetterThanBest
+            );
             if should_replace {
                 BlockBestProof::<T>::put(record);
             }
@@ -1016,6 +1114,14 @@ pub mod pallet {
             BlockProofCount::<T>::mutate(|count| {
                 *count = count.saturating_add(1);
             });
+            // Cannot be full: the set's size was checked before validation,
+            // and this miner is not in it.
+            BlockSubmitters::<T>::try_mutate(|submitters| {
+                submitters
+                    .try_insert(who.clone())
+                    .map(|_| ())
+                    .map_err(|_| Error::<T>::ProofLimitReached)
+            })?;
 
             Self::deposit_event(Event::ProofAccepted {
                 miner: who,
@@ -1033,7 +1139,7 @@ pub mod pallet {
         pub fn add_mineable_topology(origin: OriginFor<T>, topology_hash: H256) -> DispatchResult {
             ensure_root(origin)?;
             ensure!(
-                RegisteredTopologies::<T>::contains_key(topology_hash),
+                TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyNotRegistered
             );
             if !MineableTopologies::<T>::contains_key(topology_hash) {
@@ -1081,10 +1187,15 @@ pub mod pallet {
             DefaultTopology::<T>::get()
         }
 
+        /// The full registered topology. This decodes every node and edge (up
+        /// to `MaxNodes` and `MaxEdges`), by design: it backs the
+        /// `topology_meta` runtime API, which exists to return them. Anything
+        /// that needs only dimensions or value specs reads `TopologySummary`.
         pub fn topology_meta(hash: H256) -> Option<TopologyMetaOf<T>> {
             RegisteredTopologies::<T>::get(hash)
         }
 
+        /// The default topology in full; decodes it, like [`Self::topology_meta`].
         pub fn default_topology_meta() -> Option<(H256, TopologyMetaOf<T>)> {
             let topology_hash = DefaultTopology::<T>::get()?;
             let topology = RegisteredTopologies::<T>::get(topology_hash)?;
@@ -1167,7 +1278,7 @@ pub mod pallet {
         /// Per-topology live difficulty (decay applied). Returns `None` if
         /// `topology_hash` has never been registered.
         pub fn difficulty_for_api(topology_hash: H256) -> Option<types::DifficultyConfig> {
-            RegisteredTopologies::<T>::contains_key(topology_hash).then(|| {
+            TopologySummary::<T>::contains_key(topology_hash).then(|| {
                 Self::current_difficulty_for(
                     topology_hash,
                     frame_system::Pallet::<T>::block_number(),
@@ -1289,7 +1400,9 @@ pub mod pallet {
         pub(crate) fn energy_curve_for(
             topology_hash: H256,
         ) -> Option<crate::difficulty::EnergyCurve> {
-            let topology = RegisteredTopologies::<T>::get(topology_hash)?;
+            // Fixed-size summary only: on_finalize and the difficulty API run
+            // this, and must not decode the full topology (W1-007).
+            let topology = TopologySummary::<T>::get(topology_hash)?;
             // Prefer a per-topology override; fall back to the runtime
             // constants when none is set (the legacy calibration).
             let curve_c = TopologyCurveC::<T>::get(topology_hash).unwrap_or_else(|| {
@@ -1300,8 +1413,8 @@ pub mod pallet {
                 }
             });
             crate::difficulty::EnergyCurve::new(
-                topology.nodes.len() as u32,
-                topology.edges.len() as u32,
+                topology.nodes,
+                topology.edges,
                 curve_c,
                 &topology.allowed_h_values.as_slice(),
                 &topology.allowed_j_values.as_slice(),
@@ -1339,22 +1452,17 @@ pub mod pallet {
 
             let mut energies = Vec::with_capacity(decoded.len());
             for spins in decoded.iter() {
-                let energy = energy_of_solution_indexed(
-                    spins,
-                    h,
-                    topology.edges.as_slice(),
-                    j,
-                    topology_index,
-                )
-                .map_err(|err| match err {
-                    quantum_validation::ValidationError::SolutionLengthMismatch { .. } => {
-                        DispatchError::from(Error::<T>::SolutionLengthMismatch)
-                    }
-                    quantum_validation::ValidationError::InvalidSpinValue { .. } => {
-                        DispatchError::from(Error::<T>::InvalidSpinValues)
-                    }
-                    _ => DispatchError::from(Error::<T>::InvalidTopology),
-                })?;
+                let energy = energy_of_solution_indexed(spins, h, j, topology_index).map_err(
+                    |err| match err {
+                        quantum_validation::ValidationError::SolutionLengthMismatch { .. } => {
+                            DispatchError::from(Error::<T>::SolutionLengthMismatch)
+                        }
+                        quantum_validation::ValidationError::InvalidSpinValue { .. } => {
+                            DispatchError::from(Error::<T>::InvalidSpinValues)
+                        }
+                        _ => DispatchError::from(Error::<T>::InvalidTopology),
+                    },
+                )?;
                 energies.push(energy);
             }
 
@@ -1369,16 +1477,37 @@ pub mod pallet {
                 !energy_valid_indices.is_empty(),
                 Error::<T>::InsufficientEnergy
             );
-            let best_energy_milli = energy_valid_indices
-                .iter()
-                .map(|&index| energies[index])
-                .min()
-                .ok_or(Error::<T>::InsufficientEnergy)?;
 
-            let energy_valid_solutions: Vec<&[i8]> = energy_valid_indices
+            // W1-004: only distinct answers count. Rows with the same canonical
+            // form (W1-012) are one answer: identical, global spin flips (owner
+            // O-B3, regardless of energy), or differing only in isolated spins
+            // -- no field and no non-zero coupling, so no effect on the energy
+            // (owner decision 2026-11-22). Each class keeps its lowest-energy
+            // member. The best energy, the diversity target, the selection and
+            // the reported count are all taken over this distinct set.
+            // Isolation is syntactic: a spin with no field whose only couplings
+            // are a self-loop or duplicate edges that cancel stays non-isolated
+            // (owner, 2026-11-23).
+            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
+            let valid_rows: Vec<&[i8]> = energy_valid_indices
                 .iter()
                 .map(|&index| decoded[index].as_slice())
                 .collect();
+            let valid_energies: Vec<_> = energy_valid_indices
+                .iter()
+                .map(|&index| energies[index])
+                .collect();
+            let distinct = distinct_solutions(&valid_rows, &valid_energies, &canonicalizer)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
+            let best_energy_milli = distinct
+                .iter()
+                .map(|&index| valid_energies[index])
+                .min()
+                .ok_or(Error::<T>::InsufficientEnergy)?;
+
+            let energy_valid_solutions: Vec<&[i8]> =
+                distinct.iter().map(|&index| valid_rows[index]).collect();
 
             let target_count = energy_valid_solutions
                 .len()
@@ -1390,6 +1519,12 @@ pub mod pallet {
                 .map(|&index| energy_valid_solutions[index])
                 .collect();
 
+            // Diversity is measured on the raw selected rows, so spins that
+            // cannot change the energy (isolated ones, and those with no field
+            // whose only couplings are a self-loop or duplicate edges that
+            // cancel, which the canonicaliser does not treat as isolated) still
+            // count. Both accepted by the owner on
+            // 2026-11-23 (dec_20261123_074855_b6618ed7).
             let diversity_milli = calculate_diversity(&selected_solutions)
                 .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
 

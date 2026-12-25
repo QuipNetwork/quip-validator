@@ -45,13 +45,20 @@ const { accounts, provider } = await DevSeedProvider.fromMnemonics(wasm, [
 ]);
 ```
 
-Each `mnemonic` takes one of these forms:
+Each `mnemonic` is a secret URI in the node's grammar, without derivation, in
+one of these forms:
 
-- An English BIP39 phrase, optionally followed by `///<password>`.
+- An English BIP39 phrase of ASCII letters and spaces, optionally followed by
+  `///<password>` (which may contain `/` but not a line break).
 - A `0x`-prefixed hex root seed of 64 digits.
 - `0x`-prefixed hex component seeds of 128 digits.
 
-The provider rejects derivation junctions (`//hard`, `/soft`).
+A `0x` seed takes no `///<password>`, not even an empty one. Rejected:
+derivation junctions (`//hard`, `/soft`; an account derived with junctions
+can't be imported into the signer in this release), an empty phrase (there is
+no development phrase here), an uppercase `0X` prefix, and any character
+outside the phrase class (a tab, a no-break space, quotes). The node refuses
+the same inputs. Errors name the problem and never repeat the input.
 
 The underlying `wasm.seedFromMnemonic(secretUri)` export returns the 64-byte
 component seeds as hex. You can pass that value to `publicFromSeed` and

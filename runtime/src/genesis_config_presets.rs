@@ -156,6 +156,16 @@ fn assert_council_disjoint(
     }
 }
 
+/// The non-production presets: dev, local, local3, rehearsal, and the
+/// historical live-testnet policy preset. They set no emission `start_at` and
+/// self-anchor at their first accrual, so a backdated block 1 on them still
+/// backfills the emission pots from that instant (staking is capped per era
+/// by W2a, `FixedStakingPayout::payable_millis`). Only the launchable presets,
+/// `quip-mainnet` and `quip-testnet-relaunch`, anchor emission at genesis.
+/// Their guard checks that `start_at` is set, not that it is sane: a
+/// `start_at` well before the real launch mints the whole gap at the first
+/// accrual. The provisioning rule (SLASHING_RUNBOOK.md, before exporting
+/// either new network) is that it is the intended launch instant.
 fn testnet_genesis(
     initial_authorities: Vec<(AccountId, BabeId, GrandpaId)>,
     endowed_accounts: Vec<AccountId>,
@@ -1190,6 +1200,11 @@ mod tests {
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state(&bytes).expect("genesis preset builds storage without panic");
+            // F1: genesis starts congestion pricing at its floor, today's fee.
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1374,8 +1389,8 @@ mod tests {
         );
     }
     // Captured by running get_preset in both feature configurations: first on
-    // unmodified 59a095c, then again when QUIP HD v1 changed the dev keys
-    // (WP2 batch 1). Comparing serialized bytes catches drift the parity gate
+    // unmodified 59a095c, then again each time the dev keys' derivation
+    // changed (pqhybridsign 0.2.0's component seeds). Comparing serialized bytes catches drift the parity gate
     // cannot: the same accidental change in both runtime trees.
     //
     // To regenerate, run the ignored `print_legacy_preset_hashes` below, once
@@ -1434,7 +1449,7 @@ mod tests {
             council_placeholders: vec![],
             validators: (1..=5)
                 .map(|index| {
-                    let seed = format!("//QUI2083//MainnetFixture//Validator{index}");
+                    let seed = format!("//QUI2083MainnetFixture//Validator{index}");
                     MainnetValidator {
                         stash: tx_account_from_seed(&seed),
                         session_keys: Some((
@@ -1495,6 +1510,10 @@ mod tests {
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id
@@ -1871,6 +1890,92 @@ mod tests {
         assert_mainnet_network_key_collisions_rejected(0);
     }
 
+    /// G-002: a session key with a degenerate classical half is refused, by
+    /// the same SDK check every verification surface uses.
+    #[test]
+    fn genesis_refuses_session_keys_with_a_degenerate_classical_half() {
+        let authority = |seed: &str| {
+            (
+                tx_account_from_seed(seed),
+                babe_authority_from_seed(seed),
+                grandpa_authority_from_seed(seed),
+            )
+        };
+        let honest = vec![authority("//Alice"), authority("//Bob")];
+        assert_eq!(validate_session_keys(&honest), Ok(()));
+        // Every testnet operator key passes the check too.
+        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
+
+        // The sr25519 identity, and the ed25519 identity (`y = 1`), which is
+        // small-order.
+        let sr25519_identity = [0u8; 32];
+        let mut ed25519_identity = [0u8; 32];
+        ed25519_identity[0] = 1;
+        for (component, classical) in [(1, sr25519_identity), (2, ed25519_identity)] {
+            let mut authorities = honest.clone();
+            let (_, babe, grandpa) = authorities.last_mut().unwrap();
+            let kind = if component == 1 {
+                let mut bytes = babe.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+                "BABE key"
+            } else {
+                let mut bytes = grandpa.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *grandpa = HybridGrandpaPublic::from_slice(&bytes).unwrap().into();
+                "GRANDPA key"
+            };
+            assert_eq!(
+                validate_session_keys(&authorities),
+                Err(format!(
+                    "genesis blocked: Validator 2 {kind} has a degenerate classical half (G-002)"
+                ))
+            );
+        }
+    }
+
+    /// The live testnet preset's bytes are pinned on their own, so a failure
+    /// in another preset (as in `legacy_preset_bytes_match_pre_launch_base`,
+    /// which stops at the first mismatch) cannot mask a change to them.
+    #[test]
+    fn quip_testnet_preset_bytes_are_pinned() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("genesis_legacy_hashes.json")).unwrap();
+        let profile = if cfg!(feature = "runtime-benchmarks") {
+            "benchmark"
+        } else {
+            "production"
+        };
+        let bytes = get_preset(&PresetId::from("quip_testnet")).unwrap();
+        assert_eq!(
+            hex_encode(&sp_core::blake2_256(&bytes)),
+            fixture[profile]["quip_testnet"].as_str().unwrap(),
+            "the live testnet preset changed"
+        );
+    }
+
+    /// The live testnet preset runs the same guard over its operator keys: an
+    /// operator key with a degenerate classical half stops it. That valid keys
+    /// leave the preset unchanged is `quip_testnet_preset_bytes_are_pinned`.
+    #[test]
+    fn live_testnet_preset_guards_its_operator_keys() {
+        let mut authorities = quip_testnet_authorities();
+        let (_, babe, _) = authorities.last_mut().unwrap();
+        let mut bytes = babe.to_raw_vec();
+        bytes[..32].fill(0);
+        *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+        let Err(panic) = std::panic::catch_unwind(|| quip_testnet_genesis_from(authorities)) else {
+            panic!("a degenerate operator key must stop the preset");
+        };
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some(
+                "live testnet genesis blocked: an operator session key is duplicated or has \
+                 a degenerate classical half (G-002)"
+            )
+        );
+    }
+
     #[test]
     fn qpa02_genesis_checks_babe_authorities_before_writing_storage() {
         use codec::Decode;
@@ -1927,77 +2032,6 @@ mod tests {
             assert!(!Ed25519::public_key_is_valid(&prefix));
             assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
         }
-    }
-
-    /// G-002: a session key with a degenerate classical half is refused, by
-    /// the same SDK check every verification surface uses.
-    #[test]
-    fn genesis_refuses_session_keys_with_a_degenerate_classical_half() {
-        let authority = |seed: &str| {
-            (
-                tx_account_from_seed(seed),
-                babe_authority_from_seed(seed),
-                grandpa_authority_from_seed(seed),
-            )
-        };
-        let honest = vec![authority("//Alice"), authority("//Bob")];
-        assert_eq!(validate_session_keys(&honest), Ok(()));
-        // Every testnet operator key passes the check too.
-        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
-
-        // The sr25519 identity, and the ed25519 identity (`y = 1`), which is
-        // small-order.
-        let sr25519_identity = [0u8; 32];
-        let mut ed25519_identity = [0u8; 32];
-        ed25519_identity[0] = 1;
-        for (component, classical) in [(1, sr25519_identity), (2, ed25519_identity)] {
-            let mut authorities = honest.clone();
-            let (_, babe, grandpa) = authorities.last_mut().unwrap();
-            let kind = if component == 1 {
-                let mut bytes = babe.to_raw_vec();
-                bytes[..32].copy_from_slice(&classical);
-                *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
-                "BABE key"
-            } else {
-                let mut bytes = grandpa.to_raw_vec();
-                bytes[..32].copy_from_slice(&classical);
-                *grandpa = HybridGrandpaPublic::from_slice(&bytes).unwrap().into();
-                "GRANDPA key"
-            };
-            assert_eq!(
-                validate_session_keys(&authorities),
-                Err(format!(
-                    "genesis blocked: Validator 2 {kind} has a degenerate classical half (G-002)"
-                ))
-            );
-        }
-    }
-
-    /// The live testnet preset runs the same guard over its operator keys:
-    /// the real keys build exactly the preset, and an operator key with a
-    /// degenerate classical half stops it.
-    #[test]
-    fn live_testnet_preset_guards_its_operator_keys() {
-        assert_eq!(
-            quip_testnet_genesis_from(quip_testnet_authorities()),
-            quip_testnet_config_genesis()
-        );
-
-        let mut authorities = quip_testnet_authorities();
-        let (_, babe, _) = authorities.last_mut().unwrap();
-        let mut bytes = babe.to_raw_vec();
-        bytes[..32].fill(0);
-        *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
-        let Err(panic) = std::panic::catch_unwind(|| quip_testnet_genesis_from(authorities)) else {
-            panic!("a degenerate operator key must stop the preset");
-        };
-        assert_eq!(
-            panic.downcast_ref::<&str>().copied(),
-            Some(
-                "live testnet genesis blocked: an operator session key is duplicated or has \
-                 a degenerate classical half (G-002)"
-            )
-        );
     }
 
     #[test]
@@ -2297,6 +2331,34 @@ mod tests {
             assert!(testnet_relaunch_genesis(Some(council.clone()), launch_at)
                 .unwrap_err()
                 .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
+        }
+    }
+
+    /// W2c (W3-002): emission is anchored at genesis on the launchable
+    /// presets once provisioned, through their builders (their exports refuse
+    /// while unprovisioned), and on no other preset.
+    #[test]
+    fn only_the_launchable_presets_anchor_emission_at_genesis() {
+        let council = [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ];
+        let mainnet = mainnet_genesis(ready_mainnet_fixture()).unwrap();
+        let relaunch = testnet_relaunch_genesis(Some(council), Some(FIXTURE_LAUNCH_AT)).unwrap();
+        for patch in [&mainnet, &relaunch] {
+            assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
+        }
+        assert!(quip_mainnet_config_genesis().is_err());
+        assert!(quip_testnet_relaunch_config_genesis().is_err());
+        for patch in [
+            development_config_genesis(),
+            local_config_genesis(),
+            local_three_validator_config_genesis(),
+            rehearsal_config_genesis(),
+            quip_testnet_config_genesis(),
+        ] {
+            assert!(patch["emissionController"]["startAt"].is_null());
         }
     }
 

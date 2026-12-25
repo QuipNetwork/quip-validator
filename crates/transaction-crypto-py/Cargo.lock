@@ -245,12 +245,11 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fips204"
-version = "0.4.6"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+checksum = "686fa7143ab7926c3e84a2bbe09714e91c21712da1ad03797faf7d5c6ce5e16f"
 dependencies = [
  "rand_core",
- "sha2",
  "sha3",
  "zeroize",
 ]
@@ -557,7 +556,7 @@ dependencies = [
 [[package]]
 name = "pqhybridsign"
 version = "0.2.0"
-source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=85ba5855ac6964c92c229081a064d72296287388#85ba5855ac6964c92c229081a064d72296287388"
+source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=26f36921810b7d7d5c78f5071835e4a4a0e6d50b#26f36921810b7d7d5c78f5071835e4a4a0e6d50b"
 dependencies = [
  "bip39",
  "blake2",
@@ -819,6 +818,7 @@ checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest",
  "keccak",
+ "zeroize",
 ]
 
 [[package]]

@@ -189,3 +189,70 @@ fn failed_accrual_is_visible_and_does_not_consume_entitlement() {
         );
     });
 }
+
+/// EC1: `on_initialize` charges `accrue` for the routes it walked, not for
+/// `MaxSubnets`, plus the clock read (EC1b), which `accrue`'s benchmark never
+/// contains. Every early return charges `accrue(0)` plus that read.
+#[test]
+fn on_initialize_charges_accrue_for_the_routes_walked() {
+    use crate::weights::WeightInfo as _;
+    use frame_support::{traits::Get, weights::Weight};
+    type W = <Test as Config>::WeightInfo;
+    let max = <Test as Config>::MaxSubnets::get();
+    let clock = <Test as frame_system::Config>::DbWeight::get().reads(1);
+    assert!(clock.ref_time() > 0, "the mock charges database reads");
+    let charge = |walked: u32| -> Weight { W::accrue(walked).saturating_add(clock) };
+    let at_200 = |setup: &dyn Fn()| {
+        new_test_ext().execute_with(|| {
+            setup();
+            System::set_block_number(200);
+            let charged = EmissionController::on_initialize(200);
+            (
+                charged,
+                ScheduledIssued::<Test>::get(),
+                StartAt::<Test>::get(),
+            )
+        })
+    };
+    // Disabled.
+    let (charged, issued, _) = at_200(&|| Enabled::<Test>::put(false));
+    assert_eq!((charged, issued), (charge(0), 0));
+    // The first block: `StartAt` unset, so it is anchored and nothing minted.
+    let (charged, issued, start) = at_200(&|| StartAt::<Test>::kill());
+    assert_eq!((charged, issued, start), (charge(0), 0, Some(200)));
+    // An entitlement that overflows.
+    let (charged, issued, _) = at_200(&|| AnnualEmission::set(u128::MAX));
+    assert_eq!((charged, issued), (charge(0), 0));
+    // `now == 0`: the mock clock is the block number.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(0);
+        assert_eq!(EmissionController::on_initialize(0), charge(0));
+    });
+    // The genesis routes: two.
+    let (charged, issued, _) = at_200(&|| ());
+    assert_eq!(charged, charge(2));
+    assert!(issued > 0);
+    // `MaxSubnets` routes.
+    let (charged, issued, _) = at_200(&|| {
+        let share = 1_000_000_000 / max;
+        let routes: Vec<(u32, Perbill)> = (0..max)
+            .map(|id| {
+                let parts = if id == max - 1 {
+                    1_000_000_000 - share * id
+                } else {
+                    share
+                };
+                (id, Perbill::from_parts(parts))
+            })
+            .collect();
+        assert!(EmissionController::valid_routes(&routes, true));
+        Routes::<Test>::put(frame_support::BoundedVec::try_from(routes).unwrap());
+    });
+    assert_eq!(charged, charge(max));
+    assert!(issued > 0);
+    // No walk is charged more than the old flat `accrue(MaxSubnets)`.
+    for walked in 0..=max {
+        assert!(W::accrue(walked).all_lte(W::accrue(max)), "{walked}");
+    }
+    assert!(W::accrue(2).all_lt(W::accrue(max)));
+}
