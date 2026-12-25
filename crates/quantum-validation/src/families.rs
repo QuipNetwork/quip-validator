@@ -27,7 +27,9 @@ pub use ising_generators::ice::topology::zephyr_lattice;
 pub use ising_generators::instance::Instance;
 pub use ising_generators::Code;
 
+use crate::answer::AnswerCanonicalizer;
 use crate::fixed::MilliEnergy;
+use crate::validation::TopologyIndex;
 
 /// Every family revision that the validator can regenerate.
 ///
@@ -191,6 +193,11 @@ impl<'a> FamilyChallenge<'a> {
     /// archived extrinsic bytes. Preparation runs once for the entire proof.
     /// Spins retain instance node order; energies include the instance offset.
     ///
+    /// The result also carries the W1-004/W1-012 answer canonicalizer of the
+    /// same regenerated instance (see [`instance_canonicalizer`]), so a caller
+    /// never builds it from prover-supplied data or from a second
+    /// regeneration.
+    ///
     /// # Errors
     ///
     /// Returns regeneration, codec, or witness errors from this challenge.
@@ -198,17 +205,22 @@ impl<'a> FamilyChallenge<'a> {
         &self,
         nonce: [u8; 32],
         witnesses: impl IntoIterator<Item = &'b [u8]>,
-    ) -> Result<(Vec<Vec<i8>>, Vec<MilliEnergy>), FamilyError> {
+    ) -> Result<DecodedWitnesses, FamilyError> {
         let instance = self.regenerate(nonce)?;
         let codec = self.prepare_witness_codec(&instance)?;
-        let mut decoded = Vec::new();
+        let mut spins = Vec::new();
         let mut energies = Vec::new();
         for bytes in witnesses {
-            let spins = codec.decode(bytes).map_err(FamilyError::Codec)?;
-            energies.push(self.verify_witness(&instance, &spins)?);
-            decoded.push(spins);
+            let row = codec.decode(bytes).map_err(FamilyError::Codec)?;
+            energies.push(self.verify_witness(&instance, &row)?);
+            spins.push(row);
         }
-        Ok((decoded, energies))
+        let canonicalizer = instance_canonicalizer(&instance)?;
+        Ok(DecodedWitnesses {
+            spins,
+            energies,
+            canonicalizer,
+        })
     }
 
     /// Check `spins` against `instance` and return its exact energy.
@@ -239,6 +251,48 @@ impl<'a> FamilyChallenge<'a> {
         }
         instance_energy(instance, spins)
     }
+}
+
+/// The verified witnesses of one family proof, from one regeneration.
+pub struct DecodedWitnesses {
+    /// One `±1` row per witness, in instance node order.
+    pub spins: Vec<Vec<i8>>,
+    /// The exact energy of each row, offset included.
+    pub energies: Vec<MilliEnergy>,
+    /// The answer canonicalizer of the instance the rows were verified on.
+    pub canonicalizer: AnswerCanonicalizer,
+}
+
+/// The W1-004/W1-012 answer canonicalizer for `instance`: the plain path's
+/// [`AnswerCanonicalizer`] over the instance's own fields and couplings.
+///
+/// A spin is isolated when its field is 0 and none of its couplings is
+/// non-zero, and the global flip is decided by the first coupled spin,
+/// exactly as for a plain topology. Instance edges are node positions; they
+/// are mapped back to node ids for the topology index.
+///
+/// # Errors
+///
+/// [`FamilyError::InvalidTopology`] when the instance does not form a
+/// topology index or its field and coupling counts do not match it. Both are
+/// excluded by `Instance::new`.
+pub fn instance_canonicalizer(instance: &Instance) -> Result<AnswerCanonicalizer, FamilyError> {
+    let node_ids = instance.node_ids();
+    let node_at = |position: u32| {
+        usize::try_from(position)
+            .ok()
+            .and_then(|p| node_ids.get(p))
+            .copied()
+            .ok_or(FamilyError::InvalidTopology)
+    };
+    let edges = instance
+        .edges()
+        .iter()
+        .map(|&(u, v)| Ok((node_at(u)?, node_at(v)?)))
+        .collect::<Result<Vec<_>, FamilyError>>()?;
+    let index = TopologyIndex::new(node_ids, &edges).map_err(|_| FamilyError::InvalidTopology)?;
+    AnswerCanonicalizer::new(instance.h(), instance.j(), &index)
+        .map_err(|_| FamilyError::InvalidTopology)
 }
 
 /// The witness length and the `{-1, +1}` alphabet.
@@ -293,4 +347,92 @@ pub fn instance_energy(instance: &Instance, spins: &[i8]) -> Result<MilliEnergy,
             .ok_or(overflow)?;
     }
     Ok(energy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::answer::canonical_answer_row;
+    use alloc::vec;
+    use ising_generators::instance::{InstanceLimits, InstanceParts};
+
+    /// Nodes 10, 20, 30, 40 (sparse ids, so a position read as an id fails),
+    /// edges by position (0, 1) and (1, 2), node 40 with no field and no
+    /// edge, so it is isolated.
+    fn instance(h: [i32; 4], j: [i32; 2]) -> Instance {
+        Instance::new(
+            InstanceParts {
+                descriptor_digest: [0; 32],
+                topology_order_digest: [0; 32],
+                nonce: None,
+                node_ids: vec![10, 20, 30, 40],
+                edges: vec![(0, 1), (1, 2)],
+                h: h.to_vec(),
+                j: j.to_vec(),
+                offset_milli: 0,
+                // A metadata region with zero entries.
+                metadata: vec![0, 0],
+            },
+            &InstanceLimits::FAM_37,
+            &[],
+            None,
+        )
+        .expect("a well-formed instance")
+    }
+
+    /// The instance canonicalizer is the plain path's, over the instance's
+    /// own topology: the same canonical row as `canonical_answer_row` on the
+    /// equivalent plain topology, for every row.
+    #[test]
+    fn instance_canonicalizer_matches_the_plain_canonical_form() {
+        let h = [0, 0, 0, 0];
+        let j = [1_000, -1_000];
+        let canonicalizer = instance_canonicalizer(&instance(h, j)).expect("canonicalizer");
+        let plain = TopologyIndex::new(&[10, 20, 30, 40], &[(10, 20), (20, 30)]).expect("index");
+        for mask in 0u8..16 {
+            let row: Vec<i8> = (0..4)
+                .map(|i| if mask & (1 << i) == 0 { -1 } else { 1 })
+                .collect();
+            assert_eq!(
+                canonicalizer.canonical(&row).expect("row"),
+                canonical_answer_row(&row, &h, &j, &plain).expect("row"),
+                "{row:?}"
+            );
+        }
+    }
+
+    /// Isolated spin variants and global flips share a canonical form; a
+    /// change in a coupled spin does not.
+    #[test]
+    fn instance_canonicalizer_collapses_flips_and_isolated_spins_only() {
+        let canonicalizer = instance_canonicalizer(&instance([0, 0, 0, 0], [1_000, -1_000]))
+            .expect("canonicalizer");
+        let canonical = |row: &[i8]| canonicalizer.canonical(row).expect("row");
+        let base = [1, -1, 1, 1];
+        assert_eq!(
+            canonical(&base),
+            canonical(&[1, -1, 1, -1]),
+            "isolated spin"
+        );
+        assert_eq!(canonical(&base), canonical(&[-1, 1, -1, -1]), "global flip");
+        assert_ne!(canonical(&base), canonical(&[1, 1, 1, 1]), "coupled spin");
+    }
+
+    /// A field or a non-zero coupling makes a spin non-isolated, as on the
+    /// plain path; a zero coupling does not.
+    #[test]
+    fn instance_canonicalizer_reads_fields_and_couplings() {
+        let differs = |h: [i32; 4], j: [i32; 2], position: usize| {
+            let canonicalizer = instance_canonicalizer(&instance(h, j)).expect("canonicalizer");
+            let base = [1i8, 1, 1, 1];
+            let mut changed = base;
+            changed[position] = -1;
+            canonicalizer.canonical(&base).expect("row")
+                != canonicalizer.canonical(&changed).expect("row")
+        };
+        assert!(!differs([0, 0, 0, 0], [1_000, -1_000], 3), "isolated");
+        assert!(differs([0, 0, 0, 500], [1_000, -1_000], 3), "a field");
+        assert!(!differs([0, 0, 0, 0], [1_000, 0], 2), "a zero coupling");
+        assert!(differs([0, 0, 0, 0], [1_000, -1_000], 2), "a coupling");
+    }
 }

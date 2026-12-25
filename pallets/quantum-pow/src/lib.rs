@@ -1623,7 +1623,9 @@ pub mod pallet {
                 energies.push(energy);
             }
 
-            Self::score_solutions(&decoded, &energies, difficulty)
+            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
+            Self::score_solutions(&decoded, &energies, &canonicalizer, difficulty)
         }
 
         /// Verify a proof against a family topology.
@@ -1639,7 +1641,9 @@ pub mod pallet {
             difficulty: &types::DifficultyConfig,
         ) -> Result<types::ProofValidation, DispatchError> {
             let challenge = Self::admit_family(descriptor, &topology.nodes, &topology.edges)?;
-            let (decoded, energies) = challenge
+            // The canonicalizer comes from the same on-chain regeneration the
+            // witnesses were verified on, never from the proof (W1-004).
+            let witnesses = challenge
                 .decode_witnesses(
                     proof.nonce.to_big_endian(),
                     proof.solutions.iter().map(|bytes| bytes.as_slice()),
@@ -1657,7 +1661,12 @@ pub mod pallet {
                     | FamilyError::ArithmeticOverflow => Error::<T>::FamilyWitnessInvalid,
                 })?;
 
-            Self::score_solutions(&decoded, &energies, difficulty)
+            Self::score_solutions(
+                &witnesses.spins,
+                &witnesses.energies,
+                &witnesses.canonicalizer,
+                difficulty,
+            )
         }
 
         /// Unpack every submitted solution under the topology's spin spec
@@ -1688,10 +1697,14 @@ pub mod pallet {
             Ok(decoded)
         }
 
-        /// Apply the energy threshold, pick the diverse subset, and summarize.
+        /// Apply the energy threshold, keep one row per distinct answer under
+        /// `canonicalizer` (W1-004/W1-012), pick the diverse subset, and
+        /// summarize. Plain and family proofs share this rule; each passes the
+        /// canonicalizer of the instance its rows were verified on.
         fn score_solutions(
             decoded: &[Vec<i8>],
             energies: &[i64],
+            canonicalizer: &AnswerCanonicalizer,
             difficulty: &types::DifficultyConfig,
         ) -> Result<types::ProofValidation, DispatchError> {
             let energy_valid_indices: Vec<usize> = energies
@@ -1716,8 +1729,6 @@ pub mod pallet {
             // Isolation is syntactic: a spin with no field whose only couplings
             // are a self-loop or duplicate edges that cancel stays non-isolated
             // (owner, 2026-11-23).
-            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
-                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
             let valid_rows: Vec<&[i8]> = energy_valid_indices
                 .iter()
                 .map(|&index| decoded[index].as_slice())
@@ -1726,7 +1737,7 @@ pub mod pallet {
                 .iter()
                 .map(|&index| energies[index])
                 .collect();
-            let distinct = distinct_solutions(&valid_rows, &valid_energies, &canonicalizer)
+            let distinct = distinct_solutions(&valid_rows, &valid_energies, canonicalizer)
                 .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
             let best_energy_milli = distinct
                 .iter()

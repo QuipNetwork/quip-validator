@@ -459,14 +459,17 @@ fn family_proof_is_verified_against_the_regenerated_instance() {
             &AdvertisedLimits::default(),
         )
         .expect("archived descriptor");
-        let (spins, energies) = challenge
+        let witnesses = challenge
             .decode_witnesses(
                 winner.nonce.to_big_endian(),
                 archived.solutions.iter().map(|b| b.as_slice()),
             )
             .expect("archive decode");
-        assert_eq!(spins, vec![all_up]);
-        assert_eq!(energies.iter().min(), Some(&winner.solution.energy_milli));
+        assert_eq!(witnesses.spins, vec![all_up]);
+        assert_eq!(
+            witnesses.energies.iter().min(),
+            Some(&winner.solution.energy_milli)
+        );
     });
 }
 
@@ -719,17 +722,17 @@ fn family_proof_with_max_solutions_is_accepted() {
         ));
         let (salt, instance) = salt_and_instance();
         let spin_count = instance.node_ids().len();
-        let witnesses: Vec<Vec<i8>> = (0..MaxSolutions::get())
+        // MaxSolutions distinct answers (W1-004): all-up with one spin
+        // flipped, a different spin per row. The instance has no isolated
+        // spin and 24 > 2 spins, so no two rows are equal or global flips.
+        // (Parity rows `(-1)^popcount(node ^ index)` are all one row or its
+        // flip, a single answer.)
+        assert!(isolated_positions(&instance).is_empty());
+        let witnesses: Vec<Vec<i8>> = (0..MaxSolutions::get() as usize)
             .map(|index| {
-                (0..spin_count as u32)
-                    .map(|node| {
-                        if (node ^ index).count_ones() % 2 == 0 {
-                            1
-                        } else {
-                            -1
-                        }
-                    })
-                    .collect()
+                let mut row = vec![1i8; spin_count];
+                row[index] = -1;
+                row
             })
             .collect();
         let refs: Vec<&[i8]> = witnesses.iter().map(Vec::as_slice).collect();
@@ -853,5 +856,315 @@ fn family_proof_rejects_an_infeasible_hard_witness() {
         };
         assert_noop!(QuantumPow::submit_proof(RuntimeOrigin::signed(MINER), proof),
             crate::Error::<Test>::FamilyCodecInvalid);
+    });
+}
+
+/// Restores the mock's node and edge bounds when a test that widens them ends.
+struct RestoreBounds;
+impl Drop for RestoreBounds {
+    fn drop(&mut self) {
+        MaxNodes::set(32);
+        MaxEdges::set(128);
+    }
+}
+
+/// A registered, mineable `family_id` revision 1 topology on the vendored
+/// routing-small base, with the descriptor of the fixture's first case.
+/// The caller widens the mock bounds first (routing-small has 160 nodes).
+fn routing_small_family(
+    family_id: &[u8],
+    fixture: &str,
+) -> (H256, FamilyDescriptor, blob::Topology) {
+    let doc: Value = serde_json::from_str(fixture).expect("fixture");
+    let case = &doc["cases"][0];
+    let descriptor = FamilyDescriptor {
+        family_id: bounded(family_id.to_vec()),
+        revision: 1,
+        params: bounded(
+            sp_core::bytes::from_hex(case["params_hex"].as_str().expect("params")).expect("hex"),
+        ),
+    };
+    let bytes = include_bytes!(
+        "../../../crates/quantum-validation/tests/fixtures/solver-core/topologies/routing-small.bin.gz"
+    );
+    let topology = blob::decode(bytes)
+        .and_then(|body| body.topology())
+        .expect("topology");
+    assert_ok!(QuantumPow::register_topology(
+        RuntimeOrigin::root(),
+        bounded(topology.nodes.clone()),
+        bounded(topology.edges.clone()),
+        set(&[0]),
+        set(&[-SCALE, SCALE]),
+        binary_spins(),
+        Some(descriptor.clone()),
+    ));
+    let hash = registered_hash();
+    activate_family(hash);
+    assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(MINER)));
+    (hash, descriptor, topology)
+}
+
+/// The nonce `submit_proof` derives for `MINER` and `salt`.
+fn family_nonce(salt: &[u8; 32]) -> sp_core::U256 {
+    derive_nonce(
+        &LastProofBlockHash::<Test>::get().0,
+        &crate::Pallet::<Test>::account_to_bytes(&MINER),
+        salt,
+    )
+}
+
+/// A proof of `witnesses`, each compact-encoded for `instance`.
+fn encoded_proof(
+    hash: H256,
+    salt: [u8; 32],
+    challenge: &FamilyChallenge,
+    instance: &Instance,
+    witnesses: &[&[i8]],
+) -> crate::QuantumProofOf<Test> {
+    let codec = challenge.prepare_witness_codec(instance).expect("codec");
+    crate::types::QuantumProof {
+        topology_hash: hash,
+        nonce: family_nonce(&salt),
+        salt,
+        solutions: bounded(
+            witnesses
+                .iter()
+                .map(|w| bounded(codec.encode(w).expect("feasible witness")))
+                .collect(),
+        ),
+        device_access_time_us: 0,
+    }
+}
+
+/// Positions of `instance` with no field and no non-zero coupling.
+fn isolated_positions(instance: &Instance) -> Vec<usize> {
+    let mut coupled = vec![false; instance.node_ids().len()];
+    for (&(u, v), &coupling) in instance.edges().iter().zip(instance.j()) {
+        if coupling != 0 {
+            coupled[u as usize] = true;
+            coupled[v as usize] = true;
+        }
+    }
+    (0..coupled.len())
+        .filter(|&position| instance.h()[position] == 0 && !coupled[position])
+        .collect()
+}
+
+/// Submit `proof` at a `min_solutions` gate on a fresh copy of the state:
+/// `Ok` when the proof meets it.
+fn submit_at_gate(
+    hash: H256,
+    min_solutions: u32,
+    proof: crate::QuantumProofOf<Test>,
+) -> frame_support::dispatch::DispatchResult {
+    frame_support::storage::with_transaction(|| {
+        assert_ok!(QuantumPow::set_difficulty(
+            RuntimeOrigin::root(),
+            hash,
+            DifficultyConfig {
+                min_solutions,
+                ..easy()
+            }
+        ));
+        let result = QuantumPow::submit_proof(RuntimeOrigin::signed(MINER), proof);
+        frame_support::storage::TransactionOutcome::Rollback(Ok::<_, sp_runtime::DispatchError>(
+            result,
+        ))
+    })
+    .expect("rolled back")
+}
+
+/// W1-004 on the family path, on an instance with no isolated spins
+/// (ice-glass on z12): a global-flip pair is one answer, and two rows that
+/// differ in a coupled spin are two.
+#[test]
+fn family_proof_counts_a_global_flip_pair_once() {
+    new_test_ext().execute_with(|| {
+        let hash = mineable_family_topology();
+        let (salt, instance) = salt_and_instance();
+        assert!(
+            isolated_positions(&instance).is_empty(),
+            "the ice-glass instance has no isolated spin"
+        );
+        let up = vec![1i8; instance.node_ids().len()];
+        let down: Vec<i8> = up.iter().map(|s| -s).collect();
+        let mut other = up.clone();
+        other[0] = -1;
+
+        let flip_pair = proof(hash, salt, &[&up, &down]);
+        assert_eq!(
+            submit_at_gate(hash, 2, flip_pair.clone()),
+            Err(crate::Error::<Test>::InsufficientSolutions.into())
+        );
+        assert_ok!(submit_at_gate(hash, 1, flip_pair));
+
+        assert_ok!(submit_at_gate(hash, 2, proof(hash, salt, &[&up, &other])));
+    });
+}
+
+/// W1-004 on the family path with isolated spins: polariton on routing-small
+/// regenerates an instance whose isolated spins any feasible witness may set
+/// freely. Rows that differ only there are one answer; rows that differ in a
+/// coupled spin, beyond a global flip, are two.
+#[test]
+fn family_proof_counts_isolated_spin_variants_once() {
+    let _restore = RestoreBounds;
+    MaxNodes::set(160);
+    MaxEdges::set(2_000);
+    new_test_ext().execute_with(|| {
+        let (hash, descriptor, topology) = routing_small_family(
+            b"quip/polariton-static",
+            include_str!(
+                "../../../crates/quantum-validation/tests/fixtures/solver-core/families/polariton.json"
+            ),
+        );
+        let challenge = FamilyChallenge::admit(
+            CONTRACTS,
+            &descriptor.family_id,
+            1,
+            &descriptor.params,
+            &topology.nodes,
+            &topology.edges,
+            &AdvertisedLimits::default(),
+        )
+        .expect("admitted");
+        let salt = [0; 32];
+        let instance = challenge
+            .regenerate(family_nonce(&salt).to_big_endian())
+            .expect("instance");
+        let isolated = isolated_positions(&instance);
+        assert!(!isolated.is_empty(), "the polariton instance has isolated spins");
+
+        let base = vec![-1i8; instance.node_ids().len()];
+        let mut variant = base.clone();
+        variant[isolated[0]] = 1;
+        let mut all_isolated_up = base.clone();
+        for &position in &isolated {
+            all_isolated_up[position] = 1;
+        }
+        for row in [&base, &variant, &all_isolated_up] {
+            assert_eq!(
+                challenge.verify_witness(&instance, row).map(|_| ()),
+                Ok(()),
+                "each row is a valid witness on its own"
+            );
+        }
+        let variants = encoded_proof(
+            hash,
+            salt,
+            &challenge,
+            &instance,
+            &[&base, &variant, &all_isolated_up],
+        );
+        assert_eq!(
+            submit_at_gate(hash, 2, variants.clone()),
+            Err(crate::Error::<Test>::InsufficientSolutions.into())
+        );
+        assert_ok!(submit_at_gate(hash, 1, variants));
+
+        // A second answer: a feasible row whose coupled spins are neither the
+        // base's nor their flip.
+        let distinct = (0u32..(1 << instance.node_ids().len()))
+            .map(|mask| {
+                (0..instance.node_ids().len())
+                    .map(|i| if mask & (1 << i) == 0 { -1 } else { 1 })
+                    .collect::<Vec<i8>>()
+            })
+            .find(|row| {
+                let same = |sign: i8| {
+                    (0..row.len())
+                        .filter(|p| !isolated.contains(p))
+                        .all(|p| row[p] == sign * base[p])
+                };
+                challenge.verify_witness(&instance, row).is_ok() && !same(1) && !same(-1)
+            })
+            .expect("a second feasible answer");
+        assert_ok!(submit_at_gate(
+            hash,
+            2,
+            encoded_proof(hash, salt, &challenge, &instance, &[&base, &distinct])
+        ));
+    });
+}
+
+/// A row is checked on its own before W1-004 collapses it: on defects-static
+/// the global flip of a feasible witness breaks a hard constraint. The
+/// canonicalizer puts it in the witness's class, yet `verify_witness` refuses
+/// it, the codec cannot encode it, and a proof carrying bytes that decode to
+/// an infeasible configuration is refused rather than counted.
+#[test]
+fn family_proof_refuses_an_invalid_flipped_row_instead_of_collapsing_it() {
+    let _restore = RestoreBounds;
+    MaxNodes::set(160);
+    MaxEdges::set(2_000);
+    new_test_ext().execute_with(|| {
+        let (hash, descriptor, topology) = routing_small_family(
+            b"quip/defects-static",
+            include_str!(
+                "../../../crates/quantum-validation/tests/fixtures/solver-core/families/defects.json"
+            ),
+        );
+        let challenge = FamilyChallenge::admit(
+            CONTRACTS,
+            &descriptor.family_id,
+            1,
+            &descriptor.params,
+            &topology.nodes,
+            &topology.edges,
+            &AdvertisedLimits::default(),
+        )
+        .expect("admitted");
+        let salt = [0; 32];
+        let nonce = family_nonce(&salt);
+        let instance = challenge.regenerate(nonce.to_big_endian()).expect("instance");
+        let n = instance.node_ids().len();
+        let feasible = (0u32..(1 << n))
+            .map(|mask| {
+                (0..n)
+                    .map(|i| if mask & (1 << i) == 0 { -1 } else { 1 })
+                    .collect::<Vec<i8>>()
+            })
+            .find(|row| challenge.verify_witness(&instance, row).is_ok())
+            .expect("a feasible witness");
+        let flipped: Vec<i8> = feasible.iter().map(|s| -s).collect();
+
+        let canonicalizer =
+            quantum_validation::families::instance_canonicalizer(&instance).expect("canonicalizer");
+        assert_eq!(
+            canonicalizer.canonical(&flipped),
+            canonicalizer.canonical(&feasible),
+            "the canonicalizer alone would collapse the pair"
+        );
+        assert_eq!(
+            challenge.verify_witness(&instance, &flipped),
+            Err(quantum_validation::families::FamilyError::Infeasible)
+        );
+        let codec = challenge.prepare_witness_codec(&instance).expect("codec");
+        assert_eq!(
+            codec.encode(&flipped),
+            Err(quantum_validation::families::CodecError::Infeasible)
+        );
+        let infeasible_bytes = (0..=u16::MAX)
+            .map(u16::to_le_bytes)
+            .find(|bytes| {
+                codec.decode(&bytes[..codec.max_encoded_len()])
+                    == Err(quantum_validation::families::CodecError::Infeasible)
+            })
+            .expect("bytes that decode to an infeasible configuration");
+        let mut refused = encoded_proof(hash, salt, &challenge, &instance, &[&feasible]);
+        refused
+            .solutions
+            .try_push(bounded(infeasible_bytes[..codec.max_encoded_len()].to_vec()))
+            .expect("room for a second witness");
+        assert_eq!(
+            submit_at_gate(hash, 1, refused),
+            Err(crate::Error::<Test>::FamilyCodecInvalid.into())
+        );
+        assert_ok!(submit_at_gate(
+            hash,
+            1,
+            encoded_proof(hash, salt, &challenge, &instance, &[&feasible])
+        ));
     });
 }

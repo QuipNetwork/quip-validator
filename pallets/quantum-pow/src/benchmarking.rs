@@ -13,7 +13,10 @@ use frame_support::{
 use frame_system::RawOrigin;
 use quantum_validation::{
     derive_nonce,
-    families::{zephyr_lattice, AdvertisedLimits, FamilyChallenge, FamilyError, Instance},
+    families::{
+        instance_canonicalizer, zephyr_lattice, AdvertisedLimits, FamilyChallenge, FamilyError,
+        Instance,
+    },
     packed::pack_solution,
     AllowedValueSpec, MilliValue, MILLI_SCALE,
 };
@@ -590,21 +593,35 @@ fn accepted_family_proof<T: Config>(
         family_salt_for::<T>(&challenge, miner, false).expect("one of 256 salts gives an instance");
     let instance = instance.expect("the non-skip search returns the instance");
     let codec = challenge.prepare_witness_codec(&instance).expect("codec");
+    // `solution_count` distinct answers (W1-004): all-up, then all-up with
+    // one spin flipped, keeping only rows whose canonical form is new, so
+    // isolated spins and global flips never make two rows one answer.
+    let canonicalizer = instance_canonicalizer(&instance).expect("canonicalizer");
+    let all_up = vec![1i8; codec.spin_count()];
+    let mut seen = Vec::new();
     let solutions = bounded(
-        (0..solution_count)
-            .map(|index| {
-                let spins: Vec<i8> = (0..codec.spin_count())
-                    .map(|node| {
-                        if (node as u32 ^ index).count_ones().is_multiple_of(2) {
-                            1
-                        } else {
-                            -1
-                        }
-                    })
-                    .collect();
-                bounded(codec.encode(&spins).expect("soft family witness"))
+        core::iter::once(all_up.clone())
+            .chain((0..codec.spin_count()).map(|position| {
+                let mut row = all_up.clone();
+                row[position] = -1;
+                row
+            }))
+            .filter(|row| {
+                let canonical = canonicalizer.canonical(row).expect("a witness row");
+                let new = !seen.contains(&canonical);
+                if new {
+                    seen.push(canonical);
+                }
+                new
             })
+            .take(solution_count as usize)
+            .map(|spins| bounded(codec.encode(&spins).expect("soft family witness")))
             .collect(),
+    );
+    assert_eq!(
+        solutions.len(),
+        solution_count as usize,
+        "the instance has enough distinct answers"
     );
     family_proof_for::<T>(miner, topology_hash, salt, solutions)
 }
