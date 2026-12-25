@@ -16356,9 +16356,9 @@ dependencies = [
 
 [[package]]
 name = "xqvm"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d3dd2e25a80cddc3b4e6c1176f58c0b32db0fe55617f9a44cb4e1bb7edc4e04"
+checksum = "4023bc8a42918c559eb99f842aaae37184540f4be3d8359597d97d96ff5784de"
 dependencies = [
  "crc32fast",
  "hashbrown 0.15.5",
