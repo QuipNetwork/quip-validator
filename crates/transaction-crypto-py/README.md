@@ -79,8 +79,8 @@ different address now; `0x` seeds are unchanged.
 ## Payload contract (read before signing extrinsics)
 
 `sign()` / `sign_payload_from_seed()` sign the bytes you hand them **exactly as
-given**. There is no internal hashing and no length check, so two obligations
-are yours:
+given**. The signer rejects a payload whose complete H4 frame exceeds the transcript
+length limit. Callers prepare the signing payload as follows.
 
 1. **Do not apply the H4 domain prefix yourself.** The H4 scheme frames every
    message internally as

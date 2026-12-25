@@ -81,7 +81,7 @@ def sub_once(pattern, replacement, text, label):
 # everywhere they appear.
 local_node = Path("js/quip-signer/test/local-node.mjs").read_text()
 old = {
-    name: re.search(rf"name: 'Quip {name}',\s*seedHex: '(0x[0-9a-f]{{64}})'", local_node).group(1)
+    name: re.search(rf"name: 'Quip {name}',\s*seedHex: '(0x(?:[0-9a-f]{{128}}|[0-9a-f]{{64}}))'", local_node).group(1)
     for name in ("Alice", "Bob")
 }
 seed_files = [

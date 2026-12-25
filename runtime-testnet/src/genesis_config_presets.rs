@@ -480,15 +480,53 @@ fn resolved_launch_at(value: Option<u64>, name: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+fn babe_public_is_valid(babe: &BabeId) -> bool {
+    AsRef::<HybridBabePublic>::as_ref(babe)
+        .to_suite_public()
+        .is_ok()
+}
+
+/// Custom chain specs may supply active or future authorities without going
+/// through a preset or submitting a session ownership proof (QPA-02).
+pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
+    use frame_support::traits::BuildGenesisConfig;
+
+    let config: RuntimeGenesisConfig =
+        serde_json::from_slice(json).map_err(|e| format!("Invalid JSON blob: {e}"))?;
+    for (field, entries) in [
+        ("session.keys", &config.session.keys),
+        (
+            "session.nonAuthorityKeys",
+            &config.session.non_authority_keys,
+        ),
+    ] {
+        if let Some(index) = entries
+            .iter()
+            .position(|(_, _, keys)| !babe_public_is_valid(&keys.0.babe))
+        {
+            return Err(format!("Invalid BABE public key in {field}[{index}]"));
+        }
+    }
+    if let Some(index) = config
+        .babe
+        .authorities
+        .iter()
+        .position(|(key, _)| !babe_public_is_valid(key))
+    {
+        return Err(format!(
+            "Invalid BABE public key in babe.authorities[{index}]"
+        ));
+    }
+    config.build();
+    Ok(())
+}
+
 /// G-002 (GregoAI wp-2): a session key whose classical half is a degenerate
 /// point (the sr25519 identity, a small-order ed25519 point) signs for anyone,
 /// so the SDK fork's `Public::to_suite_public` refuses it, and every
 /// verification surface with it. Genesis must not commit to such a key.
 fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
-    if AsRef::<HybridBabePublic>::as_ref(babe)
-        .to_suite_public()
-        .is_err()
-    {
+    if !babe_public_is_valid(babe) {
         return Err("BABE key");
     }
     if AsRef::<HybridGrandpaPublic>::as_ref(grandpa)
@@ -1095,7 +1133,6 @@ pub fn preset_names() -> Vec<PresetId> {
 mod tests {
     use super::*;
     use codec::Encode;
-    use frame_support::genesis_builder_helper::build_state;
 
     /// Pinned hex of `tx_account_from_seed("//Alice")`. Acts as a canary for
     /// silent changes to `quip_transaction_crypto::ACCOUNT_ID_DOMAIN` or the
@@ -1103,7 +1140,7 @@ mod tests {
     /// genesis, and this constant is the cheapest grep target for catching
     /// that regression.
     const ALICE_PINNED_ACCOUNT_HEX: &str =
-        "a1d2764702d2e458c1885ae8e4604ef52550066ff7337f07cfbd7b9ffb24d3d0";
+        "ef4418c711610edc7d40fdaf369add6766083f326204aed80d4304b0c2c81c56";
 
     fn hex_encode(bytes: &[u8]) -> alloc::string::String {
         const TABLE: &[u8; 16] = b"0123456789abcdef";
@@ -1162,8 +1199,7 @@ mod tests {
         merge_json(&mut full, patch);
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(bytes)
-                .expect("genesis preset builds storage without panic");
+            build_state(&bytes).expect("genesis preset builds storage without panic");
             // F1: genesis starts congestion pricing at its floor, today's fee.
             assert_eq!(
                 pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
@@ -1473,7 +1509,7 @@ mod tests {
         assert_eq!(keys.len(), validator_count as usize);
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
             assert_eq!(
                 pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
                 pallet_transaction_payment::Multiplier::from_u32(1)
@@ -1938,6 +1974,64 @@ mod tests {
                  a degenerate classical half (G-002)"
             )
         );
+    }
+
+    #[test]
+    fn qpa02_genesis_checks_babe_authorities_before_writing_storage() {
+        use codec::Decode;
+
+        let (account, babe, grandpa) = quip_testnet_authorities().remove(0);
+        let mut public = babe.to_raw_vec();
+        for prefix in [[0; 32], [0xff; 32]] {
+            public[..32].copy_from_slice(&prefix);
+            let invalid_babe: BabeId = HybridBabePublic::from_slice(&public).unwrap().into();
+            let session = serde_json::json!([[account, account, { "babe": invalid_babe, "grandpa": grandpa }]]);
+            for (pallet, field, entries) in [
+                ("session", "keys", session.clone()),
+                ("session", "nonAuthorityKeys", session),
+                (
+                    "babe",
+                    "authorities",
+                    serde_json::json!([[invalid_babe, 1]]),
+                ),
+            ] {
+                let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+                config[pallet][field] = entries;
+                // Call the runtime API without storage. Rejection must precede any pallet writes.
+                let json = serde_json::to_vec(&config).unwrap();
+                let output =
+                    crate::apis::api::dispatch("GenesisBuilder_build_state", &json.encode())
+                        .unwrap();
+                assert_eq!(
+                    sp_genesis_builder::Result::decode(&mut output.as_slice()).unwrap(),
+                    Err(format!("Invalid BABE public key in {pallet}.{field}[0]")),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qpa01_grandpa_key_admission_agrees_with_the_pinned_library() {
+        use pqhybridsign::{classical::Ed25519, component::ClassicalScheme};
+
+        let authorities = quip_testnet_authorities();
+        for (_, babe, grandpa) in &authorities {
+            assert!(Ed25519::public_key_is_valid(&grandpa.to_raw_vec()[..32]));
+            assert_eq!(session_keys_are_valid(babe, grandpa), Ok(()));
+        }
+
+        let (_, babe, grandpa) = &authorities[0];
+        let mut public = grandpa.to_raw_vec();
+        // The order-four point with y = 0, encoded as both 0 and p under ZIP-215.
+        let mut noncanonical_zero = [0xff; 32];
+        noncanonical_zero[0] = 0xed;
+        noncanonical_zero[31] = 0x7f;
+        for prefix in [[0; 32], noncanonical_zero] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert!(!Ed25519::public_key_is_valid(&prefix));
+            assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
+        }
     }
 
     #[test]

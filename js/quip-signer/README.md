@@ -32,11 +32,9 @@ only expose the injected accounts plus the signer.
 
 ## Mnemonic Import
 
-`DevSeedProvider.fromMnemonics` derives master seeds from BIP39 phrases using
-the WASM module. A phrase selects its QUIP HD v1 key for the transaction suite
-(H4), `m/0x514E'/0x400'/20049'/0'/0'`, which is what the node and the Quip SDK's
-`Pair::from_string` give for the same phrase, so imported accounts resolve to
-the addresses the runtime recognizes:
+`DevSeedProvider.fromMnemonics` derives component seeds from BIP39 phrases using
+the WASM module, matching substrate's `Pair::from_phrase`, so imported accounts
+resolve to the same addresses the runtime recognizes:
 
 ```ts
 const { accounts, provider } = await DevSeedProvider.fromMnemonics(wasm, [
@@ -47,25 +45,17 @@ const { accounts, provider } = await DevSeedProvider.fromMnemonics(wasm, [
 ]);
 ```
 
-Each `mnemonic` is a secret URI in the node's grammar, without derivation:
+Each `mnemonic` takes one of these forms:
 
-- an English BIP39 phrase of ASCII letters and spaces, optionally followed by
-  `///<password>` (the BIP39 passphrase, which may contain `/` but not a line
-  break); or
-- `0x` followed by 64 hex digits (either case), used as the seed itself. It
-  takes no `///<password>`.
+- An English BIP39 phrase, optionally followed by `///<password>`.
+- A `0x`-prefixed hex root seed of 64 digits.
+- `0x`-prefixed hex component seeds of 128 digits.
 
-Rejected: derivation junctions (`//hard`, `/soft`; an account derived with
-junctions can't be imported into the signer in this release), an empty phrase (there is no
-development phrase here), an uppercase `0X` prefix, and any character outside
-the phrase class (a tab, a no-break space, quotes). Errors name the problem and
-never repeat the input.
+The provider rejects derivation junctions (`//hard`, `/soft`).
 
-Phrase-derived keys changed in 0.2.0 (see CHANGELOG.md): an account imported
-from a phrase with 0.1.0 has a different address now. `0x` seeds are unchanged.
-
-The underlying `wasm.seedFromMnemonic(secretUri)` export returns the master seed
-hex, which can also be passed to `publicFromSeed` / `signPayloadFromSeed`.
+The underlying `wasm.seedFromMnemonic(secretUri)` export returns the 64-byte
+component seeds as hex. You can pass that value to `publicFromSeed` and
+`signPayloadFromSeed`.
 
 ## Signer Contract
 

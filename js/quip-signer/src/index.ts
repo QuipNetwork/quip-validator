@@ -24,6 +24,10 @@ interface SignFakeProto {
 }
 
 export const QUIP_ACCOUNT_ID_LEN = 32;
+/** A root seed, which the signer splits into component seeds. */
+export const QUIP_ROOT_SEED_LEN = 32;
+/** The sr25519 seed followed by the FN-DSA-512 seed. */
+export const QUIP_COMPONENT_SEEDS_LEN = 64;
 export const QUIP_PUBLIC_KEY_LEN = 929;
 export const QUIP_SIGNATURE_LEN = 731;
 export const QUIP_ENVELOPE_LEN = QUIP_PUBLIC_KEY_LEN + QUIP_SIGNATURE_LEN;
@@ -36,18 +40,23 @@ function nextResultId (): number {
   return nextSignerId;
 }
 
-function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+/** Checks a hex string and returns its byte length without decoding it. */
+function validateHex (name: string, value: string, expectedLength?: number): number {
   if (!/^0x(?:[0-9a-f]{2})*$/iu.test(value)) {
     throw new Error(`${name} must be a 0x-prefixed, even-length hex string`);
   }
 
-  const decoded = hexToU8a(value);
-
-  if (expectedLength !== undefined && decoded.length !== expectedLength) {
-    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${decoded.length})`);
+  const length = (value.length - 2) / 2;
+  if (expectedLength !== undefined && length !== expectedLength) {
+    throw new Error(`${name} must decode to ${expectedLength} bytes (got ${length})`);
   }
 
-  return decoded;
+  return length;
+}
+
+function decodeHex (name: string, value: string, expectedLength?: number): Uint8Array {
+  validateHex(name, value, expectedLength);
+  return hexToU8a(value);
 }
 
 function accountIdFromAddress (address: string): string {
@@ -165,7 +174,8 @@ export interface QuipMnemonicAccountInput {
   name: string;
   /**
    * An English BIP39 phrase, optionally followed by `///<password>`, or a
-   * `0x`-prefixed 64-digit hex seed. Derivation junctions are not supported.
+   * `0x`-prefixed hex root seed (64 digits) or component seeds (128 digits).
+   * Derivation junctions are not supported.
    */
   mnemonic: string;
   genesisHash?: string | null;
@@ -279,7 +289,7 @@ export class DevSeedProvider implements QuipSecretProvider {
 
   /**
    * Builds a provider from BIP39 mnemonics (or `0x` seed hex) by deriving each
-   * master seed with the WASM module. The derivation matches substrate's
+   * account's component seeds with the WASM module. The derivation matches substrate's
    * `Pair::from_phrase`, so imported accounts resolve to the same addresses the
    * runtime recognizes.
    */
@@ -298,13 +308,19 @@ export class DevSeedProvider implements QuipSecretProvider {
     return { accounts, provider };
   }
 
-  /** Registers a master seed and returns the derived Quip account. */
+  /** Registers a root seed or component seeds and returns the derived Quip account. */
   public async importSeed (
     name: string,
     seedHex: string,
     genesisHash: string | null = null
   ): Promise<QuipSeedAccount> {
-    decodeHex('seed', seedHex, 32);
+    const seedLength = validateHex('seed', seedHex);
+
+    if (seedLength !== QUIP_ROOT_SEED_LEN && seedLength !== QUIP_COMPONENT_SEEDS_LEN) {
+      throw new Error(
+        `seed must decode to ${QUIP_ROOT_SEED_LEN} or ${QUIP_COMPONENT_SEEDS_LEN} bytes (got ${seedLength})`
+      );
+    }
 
     const publicHex = await this.#wasm.publicFromSeed(seedHex);
     decodeHex('H4 public key', publicHex, QUIP_PUBLIC_KEY_LEN);
@@ -320,7 +336,7 @@ export class DevSeedProvider implements QuipSecretProvider {
   }
 
   /**
-   * Derives a master seed from a BIP39 phrase (or `0x` seed hex), registers it,
+   * Derives component seeds from a BIP39 phrase (or `0x` seed hex), registers it,
    * and returns the derived Quip account. Suitable for runtime account import.
    */
   public async importMnemonic (

@@ -22,8 +22,10 @@ workspace = true
 [dependencies]
 getrandom = { features = ["js"], workspace = true }
 hex = { features = ["alloc"], workspace = true }
+js-sys = { version = "0.3", default-features = false }
 quip-transaction-crypto-core = { workspace = true, default-features = false }
 wasm-bindgen.workspace = true
+zeroize.workspace = true
 
 [features]
 default = []
