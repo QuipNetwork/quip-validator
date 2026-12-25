@@ -521,6 +521,11 @@ mod tests {
     ///   `//Alice`, `//Bob` and the bare development phrase have distinct FN-DSA halves.
     /// - Raw root seeds: a hard junction derives a new root with pqhybridsign's HKDF junction,
     ///   so `0x<root>//1` has a different FN-DSA half from `0x<root>`.
+    ///
+    /// The finding's key shape is the scalar-only child: the sr25519 HDKD seed of the SURI used
+    /// as the child's whole H4 seed, as at the audit base. For `//Alice` and `0x<root>//1` the
+    /// FN-DSA half must differ from that key's, which the inequalities above cannot show on
+    /// their own (they also hold for scalar-only children; claude_reviewer C1).
     #[test]
     fn a_hard_derived_h4_key_keeps_its_own_post_quantum_half() {
         let public = |uri: &str| {
@@ -537,12 +542,12 @@ mod tests {
         assert_ne!(
             pq_half(&alice),
             pq_half(&parent),
-            "//Alice keeps the parent's PQ half"
+            "//Alice shares the parent's PQ half"
         );
         assert_ne!(
             pq_half(&bob),
             pq_half(&parent),
-            "//Bob keeps the parent's PQ half"
+            "//Bob shares the parent's PQ half"
         );
         assert_ne!(
             pq_half(&alice),
@@ -566,9 +571,31 @@ mod tests {
         assert_ne!(
             pq_half(&child),
             pq_half(&root_key),
-            "a raw-seed hard junction keeps the parent's PQ half"
+            "a raw-seed hard junction shares the parent's PQ half"
         );
         assert_ne!(child[..32], root_key[..32]);
+
+        // Not the scalar-only child (the F-2026-20496 shape): the sr25519 HDKD seed of the
+        // same SURI, used as the whole H4 seed.
+        let scalar_only = |uri: &str| {
+            let (_, seed) = sp_core::sr25519::Pair::from_string_with_seed(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"));
+            let seed = seed.unwrap_or_else(|| panic!("{uri}: no derived seed"));
+            HybridPair::from_seed_slice(&seed)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        for (uri, encoded) in [
+            ("//Alice".to_string(), &alice),
+            (format!("{root}//1"), &child),
+        ] {
+            assert_ne!(
+                pq_half(encoded),
+                pq_half(&scalar_only(&uri)),
+                "{uri}: the PQ half is the scalar-only child's (F-2026-20496)"
+            );
+        }
     }
 
     #[test]
