@@ -17,11 +17,12 @@ Omit `--chain` to join the live public Quip Testnet (EIP-155 `20033`).
 
 Aliases for the public testnet: `quip_testnet`, `testnet`. A path argument loads that JSON file and uses the chain ID in its genesis.
 
-Runtime 117 is the H2/H4 chain-wipe relaunch. It starts from fresh genesis and
-is not an in-place upgrade of the earlier H1/H3 network. Operators must use a
-fresh chain database, re-insert the H4 BABE and H2 GRANDPA keys, and sync from
-the new genesis; old signed extrinsics are incompatible (`transaction_version`
-is 7).
+Runtime 117 was the H2/H4 chain-wipe relaunch (history): it started from fresh
+genesis rather than upgrading the earlier H1/H3 network, with fresh chain
+databases, re-inserted H4 BABE and H2 GRANDPA keys, and `transaction_version` 7.
+This line's runtime is spec 122 / `transaction_version` 8, a relaunch in the
+same sense: fresh genesis and databases, and transactions signed for 7 are
+not valid.
 
 This line is relaunch only. Its runtime starts from fresh genesis; it is never
 enacted as an in-place upgrade of the live testnet's spec 120/121 runtime, and
@@ -257,8 +258,8 @@ today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
 `sp_io::SubstrateHostFunctions`.
 
 CI checks that every host function the release runtime Wasm imports is either
-an upstream `polkadot-stable2603` host function
-([list](./scripts/host-functions/upstream-polkadot-stable2603.txt)) or in the
+an upstream `polkadot-stable2609-1` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2609-1.txt)) or in the
 documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
 
 ```sh
