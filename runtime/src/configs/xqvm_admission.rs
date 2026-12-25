@@ -1,18 +1,7 @@
-//! Pause new XQVM program admission pending a verifier update.
-use crate::RuntimeCall;
-use frame_support::traits::Contains;
-
-/// Preserve the default filter for every call except new XQVM program storage.
-/// This does not read storage. Root bypass is an accepted governance capability.
-pub struct RuntimeCallFilter;
-impl Contains<RuntimeCall> for RuntimeCallFilter {
-    fn contains(call: &RuntimeCall) -> bool {
-        !matches!(
-            call,
-            RuntimeCall::Xqvm(pallet_xqvm::Call::store_program { .. })
-        )
-    }
-}
-
+//! XQVM program admission. Runtime 121 paused it (e40cfba) with a base call
+//! filter refusing `Xqvm.store_program`; runtime 122 lifts the pause and
+//! admission is open on every dispatch path. The tests pin that: each path
+//! the pause covered reaches pallet-xqvm, which stores a structurally valid
+//! program and refuses an invalid or over-limit one with its own error.
 #[cfg(test)]
 mod tests;

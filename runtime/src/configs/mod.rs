@@ -136,13 +136,10 @@ impl frame_system::SetCode<Runtime> for NetworkIdentityGuard {
 impl frame_system::Config for Runtime {
     /// The block type for the runtime.
     type Block = Block;
-    // Both filters hold at this merge: the audit's session-key cutoff and
-    // main's XQVM admission pause (`e40cfba`). The pause is lifted in its own
-    // commit, after the xqvm 0.7.1 bump.
-    type BaseCallFilter = frame_support::traits::InsideBoth<
-        session_keys::SessionKeyCallFilter,
-        xqvm_admission::RuntimeCallFilter,
-    >;
+    // Only the session-key cutoff. Runtime 121's XQVM admission pause
+    // (`e40cfba`) is lifted: program storage is open on every path and
+    // pallet-xqvm's own admission checks decide (see `xqvm_admission`).
+    type BaseCallFilter = session_keys::SessionKeyCallFilter;
     /// Block & extrinsics weights: base values and limits.
     type BlockWeights = RuntimeBlockWeights;
     /// The maximum length of a block (in bytes).

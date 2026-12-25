@@ -28,9 +28,11 @@ enacted as an in-place upgrade of the live testnet's spec 120/121 runtime, and
 no existing chain database may be pointed at it. The runtime-121 in-place
 hotfix notes (`docs/runtime-120-compatibility.md`) are retired with that path.
 
-New XQVM program admission is currently paused: `Xqvm.store_program` returns
-`system.CallFiltered`; executing stored programs and registering mempool
-specifications referencing them remain available.
+XQVM program admission is open. Runtime 121 paused it in the base call
+filter (`Xqvm.store_program` returned `system.CallFiltered`); runtime 122 lifts
+the pause after the xqvm 0.7.1 bump, and `store_program` is decided by
+pallet-xqvm's own checks: the structural gate (W1-011), the program size,
+block and loop-depth bounds, and the deposit.
 
 ## Getting Started
 
@@ -731,8 +733,8 @@ are the VM's at `execute`, where the caller pays. The release also adds a
 run-time fault, `NonBinaryModel`, for a constraint opcode applied to a model
 that is not declared binary; the pallet reports it as `VmNonBinaryModel`.
 
-On main, program admission stays behind the runtime-121 pause (`e40cfba`);
-this branch predates it, and integration keeps it. The `store_program` weight
+Program admission was paused on main in runtime 121 (`e40cfba`); the
+reconciled line lifts that pause in runtime 122, after xqvm 0.7.1. The `store_program` weight
 still needs the reference-machine pass tracked by QUI-2353; dependency-only
 changes do not trigger the pallet source staleness warning.
 

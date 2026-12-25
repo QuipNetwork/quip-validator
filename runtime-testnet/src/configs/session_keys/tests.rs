@@ -546,3 +546,39 @@ fn session_weights_wrap_the_measured_hybrid_table_not_upstream_substrate_weight(
         "purge_keys {purge_keys:?} is below the measured table plus the filter"
     );
 }
+
+/// The cutoff holds when a signed extrinsic is applied in a block
+/// (`BlockBuilder_apply_extrinsic`), the path the XQVM admission tests pin
+/// for program storage, now that it is the only base call filter.
+#[test]
+fn block_application_dispatches_key_changes_through_the_filter() {
+    let apply = |call: RuntimeCall| {
+        let who = validator();
+        let pair = quip_transaction_crypto::HybridPair::from_string("//Alice", None).unwrap();
+        let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who);
+        let extra = crate::native_tx_extension(sp_runtime::generic::Era::Immortal, nonce, 0);
+        let payload = crate::SignedPayload::new(call.clone(), extra.clone()).unwrap();
+        let signature = payload.using_encoded(|encoded| {
+            quip_transaction_crypto::HybridTxSignature::sign(&pair, encoded)
+        });
+        let xt: crate::UncheckedExtrinsic = sp_runtime::generic::UncheckedExtrinsic::new_signed(
+            call,
+            Address::Id(who),
+            signature,
+            extra,
+        )
+        .into();
+        crate::Executive::apply_extrinsic(xt).expect("the extrinsic is valid")
+    };
+    ext().execute_with(|| {
+        let who = validator();
+        let original = keys(&who);
+        at_offset(EpochDuration::get() - 65);
+        assert_eq!(apply(set(original.clone())), Ok(()));
+        at_offset(EpochDuration::get() - 64);
+        for inner in [set(original.clone()), purge()] {
+            assert_eq!(apply(inner), Err(filtered()));
+        }
+        assert_eq!(keys(&who), original);
+    });
+}
