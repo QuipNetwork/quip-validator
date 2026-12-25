@@ -185,6 +185,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// The range of component `n` is `[16, 5000]`.
 	/// The range of component `e` is `[1, 50000]`.
 	/// The range of component `s` is `[1, 32]`.
+	/// BENCHMARK-PLACEHOLDER(reconcile) proof sizes predate TopologySummaryInfo.family_id (+66 bytes)
 	fn submit_proof(n: u32, e: u32, s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `13492 + e * (8 ±0) + n * (4 ±0)`
@@ -230,6 +231,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	}
 	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:1)
 	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// BENCHMARK-PLACEHOLDER(reconcile) measured on main, before the merge
 	fn register_family_topology() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `6`
@@ -243,6 +245,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumPow::TopologyEnergyBand` (r:0 w:1)
 	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// BENCHMARK-PLACEHOLDER(reconcile) measured on main, before the merge
 	fn set_topology_energy_band() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `390`
@@ -273,6 +276,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
 	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
 	/// The range of component `s` is `[1, 32]`.
+	/// BENCHMARK-PLACEHOLDER(reconcile) measured on main, before W1-004 on family proofs (257911a)
 	fn submit_family_proof_ice(s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `399483`
@@ -305,6 +309,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
 	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
 	/// The range of component `s` is `[1, 32]`.
+	/// BENCHMARK-PLACEHOLDER(reconcile) measured on main, before W1-004 on family proofs (257911a)
 	fn submit_family_proof_routing(s: u32, ) -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `399495`
@@ -334,6 +339,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
 	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
 	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// BENCHMARK-PLACEHOLDER(reconcile) measured on main, before W1-004 on family proofs (257911a)
 	fn submit_family_proof_square() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `165979`
