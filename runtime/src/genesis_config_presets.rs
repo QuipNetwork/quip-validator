@@ -2207,6 +2207,45 @@ mod tests {
         }
     }
 
+    /// QUI-2562 (decision 7 item 5): the pinned lists carry the dev keys of the two derivations
+    /// that were public before pqhybridsign 0.2.0. A known key of each set is pinned on its own:
+    /// `//Alice`'s account at Hacken's `218dfc0` (repin A, HKDF junctions) and at GregoAI's
+    /// `94ed81d` (QUIP HD `hybrid_leaf`), each as that head's runtime pinned it. Neither is the
+    /// current `//Alice`, which the derived entries cover.
+    #[test]
+    fn the_pinned_lists_carry_the_repin_a_and_hybrid_leaf_dev_keys() {
+        let pinned_only = ForbiddenKeys { entries: vec![] };
+        let current = tx_account_from_seed("//Alice");
+        for (head, alice) in [
+            (
+                "218dfc0",
+                "c31b8806b6d2f7f9f65cd3d0a0883c62f75249847aa9e57368638337002b4de1",
+            ),
+            (
+                "94ed81d",
+                "a1d2764702d2e458c1885ae8e4604ef52550066ff7337f07cfbd7b9ffb24d3d0",
+            ),
+        ] {
+            let account = legacy_dev_keys::LEGACY_ACCOUNTS
+                .iter()
+                .find(|bytes| hex_encode(bytes.as_slice()) == alice)
+                .map(|bytes| AccountId::from(*bytes))
+                .unwrap_or_else(|| panic!("//Alice at {head} is pinned"));
+            assert_eq!(pinned_only.account(&account), Some("pinned legacy dev key"));
+            assert_ne!(account, current, "//Alice at {head} is the current one");
+        }
+        // Each list: the audit base set (21) plus the two appended sets (20 and 21 entries that
+        // were not pinned yet), without repeats.
+        for list in [
+            legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS,
+            legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS,
+            legacy_dev_keys::LEGACY_ACCOUNTS,
+        ] {
+            assert_eq!(list.len(), 21 + 20 + 21);
+            assert_eq!(list.iter().collect::<BTreeSet<_>>().len(), list.len());
+        }
+    }
+
     /// #9's helper refuses a genesis session key with a degenerate classical half, now that SDK
     /// repin A refuses it in `to_suite_public` (Hacken WP2 F-2026-20494, decision 11 item 3).
     #[test]
