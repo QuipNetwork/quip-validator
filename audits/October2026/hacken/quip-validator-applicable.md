@@ -8,6 +8,7 @@ This file lists the 27 of 32 findings that apply to `quip-validator`.
 A finding applies when the report names a file in this repository, or when its fix changes this repository.
 For each finding the file gives the classification, the affected files, and the remediation text of the report.
 The PDF holds the description and the evidence of each finding. The PDF is the authoritative copy.
+The Assets cells of F-2026-20514, F-2026-20527 and F-2026-20545 correct the report's repository labels; the file paths are as the report gives them.
 Every finding has the status Pending Fix in the preliminary report.
 
 The report lists 32 findings. By severity, 1 is High, 6 are Medium, 16 are Low, and 9 are Info.
@@ -84,7 +85,7 @@ Derive the BABE key, the GRANDPA key, and the transaction account from separate 
 
 #### Remediation (report text)
 
-Handle the two request types separately in QuipSigner.signRaw. Apply the transaction payload rule only to payload requests. Reject bytes requests, or wrap the message in the standard <Bytes>…</Bytes> envelope. Add a dedicated message-signing function to transaction-crypto-core and transaction-crypto-wasm that uses a signing context the runtime never accepts for transactions, and use it for bytes requests. Pass the request type and the original, unhashed data to the secret provider. Hash inside the trusted boundary where the user approves the request. Support structured transaction signing, so the wallet can decode and display the call, nonce, era and target chain before approval. Add a test confirming that a bytes request containing a valid transaction payload never produces a signature the runtime accepts.
+Handle the two request types separately in QuipSigner.signRaw. Apply the transaction payload rule only to payload requests. Reject bytes requests, or wrap the message in the standard `<Bytes>…</Bytes>` envelope. Add a dedicated message-signing function to transaction-crypto-core and transaction-crypto-wasm that uses a signing context the runtime never accepts for transactions, and use it for bytes requests. Pass the request type and the original, unhashed data to the secret provider. Hash inside the trusted boundary where the user approves the request. Support structured transaction signing, so the wallet can decode and display the call, nonce, era and target chain before approval. Add a test confirming that a bytes request containing a valid transaction payload never produces a signature the runtime accepts.
 
 <a id="f-2026-20490"></a>
 
@@ -116,7 +117,7 @@ Derive the public key with the keystore password before storing it, as key inser
 
 #### Remediation (report text)
 
-In  master_seed_from_secret_uri, reject a password that contains a newline, and accept a hex seed only when the prefix is lowercase 0x. Add a test that this function rejects a trailing newline, a Windows newline, and an uppercase 0X prefix, and that an empty password derives the same seed as HybridPair::from_string.
+In master_seed_from_secret_uri, reject a password that contains a newline, and accept a hex seed only when the prefix is lowercase 0x. Add a test that this function rejects a trailing newline, a Windows newline, and an uppercase 0X prefix, and that an empty password derives the same seed as HybridPair::from_string.
 
 <a id="f-2026-20525"></a>
 
@@ -132,7 +133,7 @@ In  master_seed_from_secret_uri, reject a password that contains a newline, and 
 
 #### Remediation (report text)
 
-Sign block seals under their own context, so a signature made for a message or a transaction cannot seal a header. Sign and verify proofs of possession under their own context, rather than through the ordinary signature path. Give finality votes their own context, separate from block seals, transactions, and proofs of possession. Reject  requests in the browser signer, or wrap them so the bytes signed bytes cannot be a header pre-hash. Show the operator which role a request is asking for. Require an equivocation report to carry a valid leader-election proof for each header, and require the authority index in each header to be the reported key's index. Derive the block-production key and the transaction account from separate secrets, and do not load the block-production key into the browser signer.
+Sign block seals under their own context, so a signature made for a message or a transaction cannot seal a header. Sign and verify proofs of possession under their own context, rather than through the ordinary signature path. Give finality votes their own context, separate from block seals, transactions, and proofs of possession. Reject bytes requests in the browser signer, or wrap them so the signed bytes cannot be a header pre-hash. Show the operator which role a request is asking for. Require an equivocation report to carry a valid leader-election proof for each header, and require the authority index in each header to be the reported key's index. Derive the block-production key and the transaction account from separate secrets, and do not load the block-production key into the browser signer.
 
 <a id="f-2026-20542"></a>
 
@@ -148,7 +149,7 @@ Sign block seals under their own context, so a signature made for a message or a
 
 #### Remediation (report text)
 
-Generate a new account, block-production key, and finality key for every operator before the relaunch. Run validate_mainnet_network_keys, or the same comparison, on the relaunch preset so a key used on the live testnet is rejected at genesis. Include a chain identifier in the finality vote and the block seal, so a signature from one chain fails on another. Do not run the live testnet and the relaunch with the same block- production keys at the same time.
+Generate a new account, block-production key, and finality key for every operator before the relaunch. Run validate_mainnet_network_keys, or the same comparison, on the relaunch preset so a key used on the live testnet is rejected at genesis. Include a chain identifier in the finality vote and the block seal, so a signature from one chain fails on another. Do not run the live testnet and the relaunch with the same block-production keys at the same time.
 
 <a id="f-2026-20777"></a>
 
@@ -164,7 +165,7 @@ Generate a new account, block-production key, and finality key for every operato
 
 #### Remediation (report text)
 
-Add the development phrase with no derivation path to the forbidden set in  validate_mainnet_network_keys, in the production runtime and in the testnet runtime copy, and add that input to the collision test. Reject an empty secret and a secret with no phrase in insert-hybrid- key, in the hybrid schemes of key insert, and in the genesis derivation tool.
+Add the development phrase with no derivation path to the forbidden set in validate_mainnet_network_keys, in the production runtime and in the testnet runtime copy, and add that input to the collision test. Reject an empty secret and a secret with no phrase in insert-hybrid-key, in the hybrid schemes of key insert, and in the genesis derivation tool.
 
 <a id="f-2026-0444"></a>
 
@@ -180,7 +181,7 @@ Add the development phrase with no derivation path to the forbidden set in  vali
 
 #### Remediation (report text)
 
-Reject an empty or whitespace-only secret URI, from a file or --suri, and reject a URI whose text before the first /// is empty, in insert- hybrid-key and in the hybrid schemes of key insert. //Alice and //Alice///password stay accepted. In  validate_mainnet_network_keys, also block the BABE key, GRANDPA key and account derived from from_string("").
+Reject an empty or whitespace-only secret URI, from a file or --suri, and reject a URI whose text before the first /// is empty, in insert-hybrid-key and in the hybrid schemes of key insert. //Alice and //Alice///password stay accepted. In validate_mainnet_network_keys, also block the BABE key, GRANDPA key and account derived from from_string("").
 
 <a id="f-2026-20492"></a>
 
@@ -276,7 +277,7 @@ Derive an H4 hard junction from the master seed itself, as the finality suite al
 
 #### Remediation (report text)
 
-In  decode_envelope, reject a buffer whose length is not HYBRID_PUBLIC_LEN plus HYBRID_SIGNATURE_LEN. In  verify_envelope, return that length error to the caller. Add a test that verify_envelope rejects an envelope with one byte after a valid encoding.
+In decode_envelope, reject a buffer whose length is not HYBRID_PUBLIC_LEN plus HYBRID_SIGNATURE_LEN. In verify_envelope, return that length error to the caller. Add a test that verify_envelope rejects an envelope with one byte after a valid encoding.
 
 <a id="f-2026-20516"></a>
 
@@ -292,7 +293,7 @@ In  decode_envelope, reject a buffer whose length is not HYBRID_PUBLIC_LEN plus 
 
 #### Remediation (report text)
 
-In  account_id_from_public_bytes and the WebAssembly account export, reject input that is not 929 bytes or that does not decode as an H4 public key. In  sign_payload_from_secret, derive the public key from the secret and reject a supplied public key that differs.
+In account_id_from_public_bytes and the WebAssembly account export, reject input that is not 929 bytes or that does not decode as an H4 public key. In sign_payload_from_secret, derive the public key from the secret and reject a supplied public key that differs.
 
 <a id="f-2026-20522"></a>
 
@@ -420,7 +421,7 @@ Replace pallet_session::weights::SubstrateWeight on the session configuration wi
 
 #### Remediation (report text)
 
-In  a_second_valid_proof_has_the_same_vrf_output and grinding_many_valid_proofs_cannot_move_the_output, assert that make_bytes returns the same bytes for both proofs under the slot-score context and under RANDOMNESS_VRF_CONTEXT. Add a block-production import test that builds a hybrid authority with the on-disk keystore and rejects a primary seal after its post-quantum binding changes.
+In a_second_valid_proof_has_the_same_vrf_output and grinding_many_valid_proofs_cannot_move_the_output, assert that make_bytes returns the same bytes for both proofs under the slot-score context and under RANDOMNESS_VRF_CONTEXT. Add a block-production import test that builds a hybrid authority with the on-disk keystore and rejects a primary seal after its post-quantum binding changes.
 
 <a id="f-2026-20519"></a>
 
@@ -452,7 +453,7 @@ Add an H2 test and an H4 test that sign two different messages with the empty no
 
 #### Remediation (report text)
 
-Port the block-production client tests to a keystore that holds hybrid keys. Reject a seal whose classical half is invalid, a seal whose post- quantum half is invalid, and a verifiable-random-function proof for the wrong slot. Make the finality test helper accept a 929-byte authority id, and run the finality pallet tests in continuous integration. Add a test that the randomness deposited at the end of a block is the bytes derived from the verified hybrid proof.
+Port the block-production client tests to a keystore that holds hybrid keys. Reject a seal whose classical half is invalid, a seal whose post-quantum half is invalid, and a verifiable-random-function proof for the wrong slot. Make the finality test helper accept a 929-byte authority id, and run the finality pallet tests in continuous integration. Add a test that the randomness deposited at the end of a block is the bytes derived from the verified hybrid proof.
 
 <a id="f-2026-20584"></a>
 
