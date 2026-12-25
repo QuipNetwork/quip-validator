@@ -20,12 +20,13 @@ byte equality or compatibility; the strict runtime metadata gate remains
 the acceptance check. Deeply nested type references fall back to numeric IDs
 to bound recursion.
 
-Unit tests embed both `tests/fixtures/native-2609/*.scale` anchors with
+Unit tests embed both `tests/fixtures/metadata-anchor/*.scale` anchors with
 `include_bytes!`. Replacing or relocating those fixtures rebuilds the tests
 and may require updating their paths or expected network differences.
 
-The inputs are the checked-in `tests/fixtures/native-2609/*.scale` captures,
-produced by each runtime's `capture_native_2609_anchor` test. To reproduce a
-review, export the earlier fixture with `git show COMMIT:tests/fixtures/native-2609/quip.scale`
+The inputs are the checked-in `tests/fixtures/metadata-anchor/*.scale` captures,
+produced by each runtime's `capture_metadata_anchor` test. To reproduce a
+review, export the earlier fixture with `git show COMMIT:tests/fixtures/metadata-anchor/quip.scale`
+(`tests/fixtures/native-2609/` before the reconciled re-anchor)
 and compare it with the current fixture using the commands above. See the
 repository README for the explicit capture command and required Wasm checks.

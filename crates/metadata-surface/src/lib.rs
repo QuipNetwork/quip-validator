@@ -330,8 +330,9 @@ pub fn diff(old: &[String], new: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const QUIP: &[u8] = include_bytes!("../../../tests/fixtures/native-2609/quip.scale");
-    const TESTNET: &[u8] = include_bytes!("../../../tests/fixtures/native-2609/quip-testnet.scale");
+    const QUIP: &[u8] = include_bytes!("../../../tests/fixtures/metadata-anchor/quip.scale");
+    const TESTNET: &[u8] =
+        include_bytes!("../../../tests/fixtures/metadata-anchor/quip-testnet.scale");
 
     #[test]
     fn named_field_changes_are_visible_only_with_types() {
@@ -404,7 +405,9 @@ mod tests {
     }
 
     // The approved network differences: spec_name inside the version constant
-    // and the epoch length. Runtime crate names are normalized first.
+    // and the epoch length, plus the mempool's order retention, which the
+    // audit derives from the epoch length (QUIP-30: 28 x 6 epochs). Runtime
+    // crate names are normalized first.
     #[test]
     fn networks_differ_only_in_approved_constants() {
         let quip = surface(&decode(QUIP).unwrap(), true);
@@ -413,8 +416,12 @@ mod tests {
             .map(|line| line.replace("quip_testnet_runtime", "quip_protocol_runtime"))
             .collect();
         let delta = diff(&quip, &testnet);
-        assert_eq!(delta.len(), 4, "{delta:#?}");
-        for constant in ["System.const Version:", "Babe.const EpochDuration:"] {
+        assert_eq!(delta.len(), 6, "{delta:#?}");
+        for constant in [
+            "System.const Version:",
+            "Babe.const EpochDuration:",
+            "QuantumComputeMempool.const OrderRetentionBlocks:",
+        ] {
             assert_eq!(
                 delta.iter().filter(|line| line.contains(constant)).count(),
                 2

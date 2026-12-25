@@ -585,24 +585,25 @@ mod unchecked_upgrade_tests {
     }
 }
 
-// Native metadata captured at the stable2609 port. Future changes require a
-// deliberate re-anchor, with provenance recorded alongside the SCALE files.
+// Native metadata captured at the reconciled relaunch tree (spec 122 / tx 8).
+// Future changes require a deliberate re-anchor, with provenance recorded
+// alongside the SCALE files (tests/fixtures/metadata-anchor/manifest.json).
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[path = "support/metadata_anchor.rs"]
 mod metadata_anchor;
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_anchor_path() -> std::path::PathBuf {
+fn metadata_anchor_path() -> std::path::PathBuf {
     let spec_name = quip_protocol_runtime::VERSION.spec_name;
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tests/fixtures/native-2609")
+        .join("../tests/fixtures/metadata-anchor")
         .join(format!("{spec_name}.scale"))
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_storage_path() -> std::path::PathBuf {
+fn metadata_anchor_storage_path() -> std::path::PathBuf {
     let spec_name = quip_protocol_runtime::VERSION.spec_name;
-    native_2609_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
+    metadata_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
@@ -624,8 +625,8 @@ fn default_genesis_storage_bytes() -> Vec<u8> {
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn default_genesis_storage_matches_native_2609_anchor() {
-    let anchor = std::fs::read(native_2609_storage_path())
+fn default_genesis_storage_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_storage_path())
         .expect("checked-in default-genesis storage anchor");
     assert!(
         default_genesis_storage_bytes() == anchor,
@@ -634,15 +635,15 @@ fn default_genesis_storage_matches_native_2609_anchor() {
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_metadata() -> RuntimeMetadataV16 {
-    let bytes = std::fs::read(native_2609_anchor_path()).expect("checked-in native-2609 anchor");
+fn anchored_metadata() -> RuntimeMetadataV16 {
+    let bytes = std::fs::read(metadata_anchor_path()).expect("checked-in metadata anchor");
     decode_metadata_v16(&bytes)
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn native_2609_manifest_pins_match_anchor_files() {
-    let path = native_2609_anchor_path();
+fn metadata_anchor_manifest_pins_match_its_files() {
+    let path = metadata_anchor_path();
     let directory = path.parent().unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.join("manifest.json")).expect("anchor manifest must exist"),
@@ -659,10 +660,10 @@ fn native_2609_manifest_pins_match_anchor_files() {
 #[test]
 fn native_metadata_satisfies_anchor_invariants() {
     // Check independent invariants before requiring exact SCALE bytes.
-    let anchor = serde_json::to_value(native_2609_metadata()).unwrap();
+    let anchor = serde_json::to_value(anchored_metadata()).unwrap();
     let candidate = serde_json::to_value(metadata_v16()).unwrap();
     metadata_anchor::check_invariants(&anchor, &candidate).unwrap();
-    let anchor_bytes = std::fs::read(native_2609_anchor_path()).unwrap();
+    let anchor_bytes = std::fs::read(metadata_anchor_path()).unwrap();
     assert_metadata_bytes_match(&anchor_bytes, &metadata_v16_bytes(), "native metadata");
 }
 
@@ -684,8 +685,8 @@ fn assert_metadata_bytes_match(anchor: &[u8], bytes: &[u8], source: &str) {
 // native build. Local SKIP_WASM_BUILD iterations may skip this; CI must have Wasm.
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn wasm_metadata_matches_native_2609_anchor() {
-    let anchor = std::fs::read(native_2609_anchor_path()).unwrap();
+fn wasm_metadata_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_path()).unwrap();
     for (version, api) in [
         (None, "Metadata_metadata"),
         (Some(16), "Metadata_metadata_at_version(16)"),
@@ -707,8 +708,8 @@ fn wasm_metadata_matches_native_2609_anchor() {
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
 #[ignore = "capture only"]
-fn capture_native_2609_anchor() {
-    let path = native_2609_anchor_path();
+fn capture_metadata_anchor() {
+    let path = metadata_anchor_path();
     let bytes = metadata_v16_bytes();
     let metadata = serde_json::to_value(decode_metadata_v16(&bytes)).unwrap();
     metadata_anchor::check_invariants(&metadata, &metadata)
@@ -719,7 +720,7 @@ fn capture_native_2609_anchor() {
         &std::fs::read(&manifest_path).expect("capture provenance manifest must exist"),
     )
     .unwrap();
-    let storage_path = native_2609_storage_path();
+    let storage_path = metadata_anchor_storage_path();
     for (file, contents) in [
         (&path, bytes),
         (&storage_path, default_genesis_storage_bytes()),

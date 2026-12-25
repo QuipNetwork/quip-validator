@@ -293,8 +293,9 @@ the cost of filling an account's 28 schedule slots: at the former ED floor,
 The higher floor prices this attack; it does not prevent it. Completed schedules
 can be cleaned up with `vest`/`vest_other`; merging requires the recipient.
 
-The metadata gate is anchored at the native stable2609 state in
-[`tests/fixtures/native-2609/manifest.json`](tests/fixtures/native-2609/manifest.json).
+The metadata gate is anchored at the reconciled relaunch tree (spec 122 /
+transaction 8) in
+[`tests/fixtures/metadata-anchor/manifest.json`](tests/fixtures/metadata-anchor/manifest.json).
 It compares every metadata field exactly, including docs, paths, type names and
 registry IDs, with no historical delta allowances. Future metadata changes
 require a deliberate re-anchor. Reproduce the anchors with:
@@ -302,7 +303,7 @@ require a deliberate re-anchor. Reproduce the anchors with:
 ```bash
 env -u SKIP_WASM_BUILD cargo test --locked \
   -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 \
-  capture_native_2609_anchor -- --ignored --exact --nocapture
+  capture_metadata_anchor -- --ignored --exact --nocapture
 ```
 
 This explicit capture overwrites each runtime's SCALE metadata and sorted
@@ -314,7 +315,7 @@ storage fails until the capture format is deliberately extended.
 Normal tests only read the anchors and verify byte-for-byte reproduction from
 both native metadata and the Wasm `Metadata_metadata` and
 `Metadata_metadata_at_version(16)` APIs. Before accepting a
-new capture, run `wasm_metadata_matches_native_2609_anchor` in both runtimes
+new capture, run `wasm_metadata_matches_metadata_anchor` in both runtimes
 with `SKIP_WASM_BUILD` unset and record that result in the manifest.
 The manifest test checks all four anchor SHA-256 digests and byte sizes and fails
 on missing files or pins. The compiler and lockfile hash under `provenance`
