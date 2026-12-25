@@ -858,7 +858,9 @@ pub mod pallet {
                     edges: edges.len() as u32,
                     allowed_h_values: allowed_h_values.clone(),
                     allowed_j_values: allowed_j_values.clone(),
-                    family_id: family.as_ref().map(|descriptor| descriptor.family_id.clone()),
+                    family_id: family
+                        .as_ref()
+                        .map(|descriptor| descriptor.family_id.clone()),
                 },
             );
             RegisteredTopologies::<T>::insert(
@@ -1273,7 +1275,8 @@ pub mod pallet {
             // A family topology has no `expected_gse` curve, so the
             // controller needs the root-set band before any proof can win.
             ensure!(
-                topology.family_id.is_none() || TopologyEnergyBand::<T>::contains_key(topology_hash),
+                topology.family_id.is_none()
+                    || TopologyEnergyBand::<T>::contains_key(topology_hash),
                 Error::<T>::EnergyBandMissing
             );
             if !MineableTopologies::<T>::contains_key(topology_hash) {
