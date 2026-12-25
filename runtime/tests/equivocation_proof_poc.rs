@@ -197,11 +197,17 @@ impl Harness {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
         RUNTIME_LOG.lock().unwrap().clear();
         self.executor
-            .call(&mut state.ext(), &code, method, data, CallContext::Onchain)
+            .call(
+                &mut state.ext(),
+                &code,
+                method,
+                data,
+                CallContext::Onchain { import: false },
+            )
             .0
             .map_err(|error| {
                 let log = RUNTIME_LOG.lock().unwrap().join("\n");
@@ -229,7 +235,7 @@ impl Harness {
         });
         let payload = (Raw(call), &ext, &implicit).encode();
         let signature: Signature = if payload.len() > 256 {
-            HybridTxSignature::sign(&self.sender, &sp_core::blake2_256(&payload))
+            HybridTxSignature::sign(&self.sender, &sp_io::hashing::blake2_256(&payload))
         } else {
             HybridTxSignature::sign(&self.sender, &payload)
         };

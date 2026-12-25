@@ -1035,9 +1035,9 @@ struct DeliveryCase {
     reward: u128,
     delivery: ResultDelivery,
     endpoint: &'static [u8],
-    solvers: &'static [(u64, MinerType, bool)],
+    solvers: &'static [(AccountId, MinerType, bool)],
     /// Expected `(solver, energy_milli, amount)` per winner.
-    winners: &'static [(u64, i64, u128)],
+    winners: &'static [(AccountId, i64, u128)],
     /// `Some(true)` requires a `ResultReady` event, `None` does not check.
     event_emitted: Option<bool>,
     /// `Some(true)` requires a stored poll result, `Some(false)` forbids it.
@@ -2708,8 +2708,8 @@ fn genesis_writes_the_storage_version() {
         // Individual pallet genesis builders omit the runtime on_genesis hook.
         <QuantumComputeMempool as frame_support::traits::OnGenesis>::on_genesis();
         assert_eq!(
-            StorageVersion::get::<QuantumComputeMempool>(),
-            StorageVersion::new(6)
+            frame_support::traits::StorageVersion::get::<QuantumComputeMempool>(),
+            frame_support::traits::StorageVersion::new(6)
         );
     });
 }

@@ -32,7 +32,7 @@ fn ext() -> sp_io::TestExternalities {
 
 fn upload_call() -> RuntimeCall {
     let program = xqvm::Program::new(vec![0xff]);
-    assert!(xqvm::verifier::verify(&program).is_ok());
+    assert!(pallet_xqvm::structural_gate(&program).is_ok());
     RuntimeCall::Xqvm(pallet_xqvm::Call::store_program {
         bytecode: program.encode().try_into().unwrap(),
     })

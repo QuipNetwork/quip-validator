@@ -1673,7 +1673,7 @@ mod tests {
         };
         for name in fixture[profile].as_object().unwrap().keys() {
             let bytes = get_preset(&PresetId::from(name.clone())).unwrap();
-            let hash = hex_encode(&sp_core::blake2_256(&bytes));
+            let hash = hex_encode(&sp_io::hashing::blake2_256(&bytes));
             println!("legacy_hash {profile} {name} {hash}");
         }
     }
@@ -2464,7 +2464,7 @@ mod tests {
         };
         let bytes = get_preset(&PresetId::from("quip_testnet")).unwrap();
         assert_eq!(
-            hex_encode(&sp_core::blake2_256(&bytes)),
+            hex_encode(&sp_io::hashing::blake2_256(&bytes)),
             fixture[profile]["quip_testnet"].as_str().unwrap(),
             "the live testnet preset changed"
         );

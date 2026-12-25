@@ -505,8 +505,10 @@ pub struct EthExtraImpl;
 
 impl EthExtra for EthExtraImpl {
     type Config = Runtime;
-    type ExtensionV0 = <ReviveEthExtra as EthExtra>::ExtensionV0;
-    type ExtensionOtherVersions = <ReviveEthExtra as EthExtra>::ExtensionOtherVersions;
+    // The same types as `ReviveEthExtra`'s, named directly: the private
+    // wrapper cannot appear in this public impl.
+    type ExtensionV0 = TxExtension;
+    type ExtensionOtherVersions = sp_runtime::traits::InvalidVersion;
 
     fn get_eth_extension(nonce: u32, tip: Balance) -> Self::ExtensionV0 {
         <ReviveEthExtra as EthExtra>::get_eth_extension(nonce, tip)
@@ -1788,6 +1790,9 @@ mod tests {
     /// `to` becomes) and `eth_substrate_call` wrapping a deploy.
     // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
     #[cfg(not(feature = "runtime-benchmarks"))]
+    // stable2609 deprecates `ReviveApi::upload_code` in favour of
+    // `upload_code_versioned`, which it delegates to.
+    #[allow(deprecated)]
     #[test]
     fn revive_deployment_is_refused_to_non_members_on_every_path() {
         use frame_support::{assert_err_ignore_postinfo, assert_noop};
@@ -1888,6 +1893,9 @@ mod tests {
     /// caller's weight limit to one block. A Foundation member may deploy, so
     /// the dry run uploads the looping constructor itself: with twice the
     /// block, then `Weight::MAX`, it runs out of gas within the block.
+    // stable2609 deprecates `ReviveApi::instantiate` in favour of
+    // `instantiate_versioned`; it delegates there, where the clamp lives.
+    #[allow(deprecated)]
     #[test]
     fn a_revive_dry_run_is_clamped_to_one_block() {
         use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
@@ -1903,7 +1911,9 @@ mod tests {
                     0,
                     Some(limit),
                     None,
-                    pallet_revive::Code::Upload(LOOPING_EVM.to_vec()),
+                    pallet_revive::pallet_revive_types::runtime_api::CodeV1::Upload(
+                        LOOPING_EVM.to_vec(),
+                    ),
                     vec![],
                     None,
                 );
@@ -1952,7 +1962,7 @@ mod tests {
                 input: call.encode().into(),
                 ..Default::default()
             };
-            let result = Revive::dry_run_eth_transact(tx, Default::default());
+            let result = Revive::dry_run_eth_transact(tx, None, true, None);
             match result {
                 Err(pallet_revive::EthTransactError::Message(message)) => assert!(
                     message.starts_with("pallet-call weight") && message.contains("exceeds"),

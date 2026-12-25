@@ -175,11 +175,15 @@ impl Env {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
-        let (result, native) =
-            self.executor
-                .call(&mut state.ext(), &code, method, data, CallContext::Onchain);
+        let (result, native) = self.executor.call(
+            &mut state.ext(),
+            &code,
+            method,
+            data,
+            CallContext::Onchain { import: false },
+        );
         assert!(!native);
         result.map_err(|e| e.to_string())
     }

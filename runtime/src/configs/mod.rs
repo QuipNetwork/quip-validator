@@ -1324,7 +1324,7 @@ parameter_types! {
 /// register their worst-case fixtures from the same list. See
 /// `docs/family-activation.md`.
 pub struct QuantumPowFamilies;
-impl Get<&'static [pallet_quantum_pow::Contract]> for QuantumPowFamilies {
+impl frame_support::traits::Get<&'static [pallet_quantum_pow::Contract]> for QuantumPowFamilies {
     fn get() -> &'static [pallet_quantum_pow::Contract] {
         quantum_validation::families::CONTRACTS
     }
@@ -1828,7 +1828,7 @@ mod tests {
             .get(DispatchClass::Normal)
             .max_extrinsic
             .expect("normal class has an extrinsic limit");
-        let families = QuantumPowFamilies::get();
+        let families = <QuantumPowFamilies as frame_support::traits::Get<_>>::get();
         assert!(!families.is_empty(), "the family allowlist is empty");
         for contract in families {
             let weight = pallet_quantum_pow::weights::family_proof_weight::<
