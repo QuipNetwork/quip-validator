@@ -1018,7 +1018,7 @@ mod w1_009 {
         // twox128(item) ++ blake2_128_concat(qblock u64) ++
         // blake2_128_concat(account). Built here from primitives and from a
         // literal, so a hasher or prefix change is caught.
-        use sp_core::hashing::{blake2_128, twox_128};
+        use sp_io::hashing::{blake2_128, twox_128};
         new_test_ext().execute_with(|| {
             let (qblock, who) = (7_u64, 42_u64);
             let mut expected = Vec::new();

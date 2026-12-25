@@ -654,7 +654,7 @@ impl ForbiddenKeys {
 /// Whether `blake2_256(public)` is one of the pinned legacy key digests.
 fn pinned_digest(pinned: &[[u8; 32]], public: &[u8]) -> Option<&'static str> {
     pinned
-        .contains(&sp_core::hashing::blake2_256(public))
+        .contains(&sp_io::hashing::blake2_256(public))
         .then_some("pinned legacy dev key")
 }
 
@@ -2293,7 +2293,7 @@ mod tests {
     #[test]
     fn pinned_digest_matches_by_blake2_256() {
         let key = [7u8; 929];
-        let pinned = [sp_core::hashing::blake2_256(&key)];
+        let pinned = [sp_io::hashing::blake2_256(&key)];
         assert_eq!(pinned_digest(&pinned, &key), Some("pinned legacy dev key"));
         assert_eq!(pinned_digest(&pinned, &[8u8; 929]), None);
     }

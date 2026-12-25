@@ -4181,7 +4181,7 @@ mod w1_012 {
     /// No raw key remains under twox128(pallet) ++ twox128(OrderAnswers) ++
     /// blake2_128_concat(order), with the prefix built from literals.
     fn assert_no_answer_keys(id: u64) {
-        use sp_core::hashing::{blake2_128, twox_128};
+        use sp_io::hashing::{blake2_128, twox_128};
         let mut prefix = Vec::new();
         prefix.extend(twox_128(b"QuantumComputeMempool"));
         prefix.extend(twox_128(b"OrderAnswers"));
@@ -4196,7 +4196,7 @@ mod w1_012 {
 
     #[test]
     fn answer_index_key_layout_is_pinned() {
-        use sp_core::hashing::{blake2_128, twox_128};
+        use sp_io::hashing::{blake2_128, twox_128};
         new_test_ext().execute_with(|| {
             let (id, answer) = (7_u64, sp_core::H256::repeat_byte(0xAB));
             let mut expected = Vec::new();
@@ -4488,7 +4488,7 @@ mod w1_012 {
                 .unwrap();
                 assert_eq!(
                     entry.answer,
-                    sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()))
+                    sp_core::H256(sp_io::hashing::blake2_256(&canonical.encode()))
                 );
             }
         });
@@ -6796,7 +6796,7 @@ mod w3_001_eviction {
         new_test_ext().execute_with(|| {
             let id = two_winners(chain_params(6));
             let hash =
-                |k| sp_core::H256(sp_core::hashing::blake2_256(&chain_row(6, k)[0].encode()));
+                |k| sp_core::H256(sp_io::hashing::blake2_256(&chain_row(6, k)[0].encode()));
             // The oldest rows are both live, including an unranked row.
             submit(2, id, &rows(6, &[0, 1]));
             run_to_block(2);

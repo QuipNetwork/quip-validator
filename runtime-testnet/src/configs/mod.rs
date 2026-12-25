@@ -697,7 +697,7 @@ parameter_types! {
     /// **Governance must fund it before a Root deploy**; unfunded, the deploy
     /// fails on its storage deposit.
     pub ReviveRootDeployer: AccountId = {
-        let hash = sp_core::hashing::keccak_256(b"quip/revive-root-deployer");
+        let hash = sp_io::hashing::keccak_256(b"quip/revive-root-deployer");
         let mut bytes = [0xEE_u8; 32];
         bytes[..20].copy_from_slice(&hash[12..]);
         AccountId::new(bytes)

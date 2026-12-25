@@ -3171,7 +3171,7 @@ mod tests {
             [0x08, 0x10, 0x01, 0xff, 0x01, 0xff, 0x10, 0xff, 0xff, 0x01, 0x01]
         );
         assert_eq!(
-            hex::encode(sp_core::hashing::blake2_256(&solutions.encode())),
+            hex::encode(sp_io::hashing::blake2_256(&solutions.encode())),
             "93565f7117e49bc0cf1d84cc15e16f68d5e87cb30951b49adb0236fd35727218"
         );
         let payee = WinnerPayee::V1 {
@@ -3197,13 +3197,13 @@ mod tests {
             let mut preimage = b"quip-answer-commit-v1".to_vec();
             preimage.extend_from_slice(&7u64.to_le_bytes());
             preimage.extend_from_slice(solver.as_ref());
-            preimage.extend_from_slice(&sp_core::hashing::blake2_256(&solutions.encode()));
+            preimage.extend_from_slice(&sp_io::hashing::blake2_256(&solutions.encode()));
             preimage.extend_from_slice(&payee.encode());
             preimage.extend_from_slice(&salt);
             assert_eq!(preimage.len(), preimage_len);
             let commitment =
                 QuantumComputeMempool::answer_commitment(7, &solver, &solutions, &payee, &salt);
-            assert_eq!(commitment.0, sp_core::hashing::blake2_256(&preimage));
+            assert_eq!(commitment.0, sp_io::hashing::blake2_256(&preimage));
             assert_eq!(hex::encode(commitment.0), expected);
         }
     }

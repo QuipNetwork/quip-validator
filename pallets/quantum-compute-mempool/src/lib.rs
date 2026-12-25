@@ -2119,7 +2119,7 @@ pub mod pallet {
                 let canonical = canonicalizer
                     .canonical(&valid_solutions[index])
                     .map_err(Self::map_validation_error)?;
-                let hash = sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()));
+                let hash = sp_core::H256(sp_io::hashing::blake2_256(&canonical.encode()));
                 if let Some((owner, since, _)) = owners.get(&hash) {
                     if owner != &solver {
                         if *since <= effective_at {
@@ -2658,8 +2658,8 @@ pub mod pallet {
             payee: &Option<types::WinnerPayee>,
             salt: &[u8; 32],
         ) -> sp_core::H256 {
-            let solutions_hash = sp_core::hashing::blake2_256(&solutions.encode());
-            sp_core::H256(sp_core::hashing::blake2_256(
+            let solutions_hash = sp_io::hashing::blake2_256(&solutions.encode());
+            sp_core::H256(sp_io::hashing::blake2_256(
                 &(
                     b"quip-answer-commit-v1",
                     order_id,

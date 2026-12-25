@@ -26,6 +26,7 @@ quantum-validation.workspace = true
 scale-info = { features = ["derive"], workspace = true }
 sp-api.workspace = true
 sp-core.workspace = true
+sp-io.workspace = true
 sp-runtime.workspace = true
 # Both execution pallets share the audited verifier and VM.
 xqvm.workspace = true
@@ -47,6 +48,7 @@ std = [
   "scale-info/std",
   "sp-api/std",
   "sp-core/std",
+  "sp-io/std",
   "sp-runtime/std",
   "xqvm/std",
 ]
