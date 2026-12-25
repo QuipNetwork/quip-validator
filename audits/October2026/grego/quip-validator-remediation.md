@@ -31,7 +31,7 @@ them. "After the sync" below describes that state.
 | polkadot-sdk pin after the sync | `ec03a36` on `github.com/QuipNetwork/polkadot-sdk`, the merge of polkadot-sdk #29 into `audit-october-2026` (all 74 crates) |
 | Sync merge | `296228f`: merges `audit-october-2026` at `4ce166d` into `94ed81d`. CertiK's validator port carries rebased copies of 16 of the 31 wp-2 commits; the 24 conflicts resolve to 0.2.0's code except the `insert-hybrid-key` `InvalidPhrase` message and test and Grego's F1 fee check in the genesis tests. The `hybrid_leaf` parity tests are removed, and so are the second copies of two rebased genesis tests and Grego's `clean_suri_text`, which `SuriInput` replaces. |
 | Follow-ups | `fbca34b` makes the signers accept only the secret URIs the node accepts; `c8ee280` rewrites the docs for 0.2.0's derivation |
-| xqvm pin | `=0.7.0` from crates.io, which contains `xquad` !256 |
+| xqvm pin | `=0.7.0` from crates.io, which contains `xquad` !256; `=0.7.1` on the reconciled line (operands of EQUALITY / ATLEAST / ATLEASTW read in place) |
 
 The stack !132, !134, and !135 starts from the Aeon remediation head `c2537fe`,
 so the Aeon commits in it are the same commits as on
