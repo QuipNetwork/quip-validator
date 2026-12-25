@@ -798,6 +798,7 @@ fn submit_proof_counts_isolated_spin_variants_as_one_answer() {
                 h_spec,
                 allowed_j_spec(),
                 allowed_spin_spec(),
+                None,
             ));
             MineableTopologies::<Test>::insert(topology_hash, ());
             set_difficulty_default(DifficultyConfig {
@@ -3452,6 +3453,7 @@ fn register_ring() -> (sp_core::H256, Vec<u8>) {
         allowed_h_spec(),
         allowed_j_spec(),
         allowed_spin_spec(),
+        None,
     ));
     (hash, codec::Encode::encode(&nodes))
 }

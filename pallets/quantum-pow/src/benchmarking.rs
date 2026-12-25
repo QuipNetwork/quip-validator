@@ -1020,6 +1020,7 @@ mod generator_tests {
                         allowed_h,
                         allowed_j,
                         allowed_spin,
+                        None,
                     )
                     .is_ok());
                     let proof = valid_proof_for::<Test>(&miner, topology_hash, s);
