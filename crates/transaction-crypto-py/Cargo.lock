@@ -661,6 +661,7 @@ name = "quip-transaction-crypto-core"
 version = "0.1.0"
 dependencies = [
  "blake2",
+ "fn-dsa",
  "parity-scale-codec",
  "pqhybridsign",
  "zeroize",

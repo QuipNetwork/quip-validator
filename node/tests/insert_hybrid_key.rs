@@ -384,3 +384,127 @@ fn a_password_file_is_read_verbatim_including_its_newline() {
         "no key exists for the password without the newline"
     );
 }
+
+/// After an insert, a key that is not a genesis authority of the chain spec gets an
+/// informational line; a genesis authority's key does not (Hacken WP2 F-2026-20490, decision 3
+/// item 3). The check reads raw specs only, so the test builds the raw `--dev` spec once (one
+/// authority, Alice: `//Alice`) and inserts against that file.
+#[test]
+fn a_non_genesis_key_gets_an_informational_line() {
+    let dir = scratch_dir();
+    let spec = dir.join("dev-raw.json");
+    let built = Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
+        .args([
+            "build-spec",
+            "--chain",
+            "dev",
+            "--raw",
+            "--disable-default-bootnode",
+        ])
+        .output()
+        .expect("run build-spec");
+    assert!(
+        built.status.success(),
+        "build-spec: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    std::fs::write(&spec, &built.stdout).expect("write raw spec");
+
+    let insert_on_spec = |scheme: &str, suri: &str, base: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
+            .args([
+                "insert-hybrid-key",
+                "--scheme",
+                scheme,
+                "--suri",
+                suri,
+                "--chain",
+            ])
+            .arg(&spec)
+            .arg("--base-path")
+            .arg(base)
+            .output()
+            .expect("run quip-network-node")
+    };
+    for scheme in SCHEMES {
+        let alice = insert_on_spec(scheme, "//Alice", &dir.join(format!("alice-{scheme}")));
+        let alice_err = String::from_utf8_lossy(&alice.stderr);
+        assert!(alice.status.success(), "{scheme}: {alice_err}");
+        assert!(
+            !alice_err.contains("genesis BABE/GRANDPA authorities"),
+            "{scheme}: {alice_err}"
+        );
+
+        let charlie = insert_on_spec(scheme, "//Charlie", &dir.join(format!("charlie-{scheme}")));
+        let charlie_err = String::from_utf8_lossy(&charlie.stderr);
+        assert!(
+            charlie.status.success(),
+            "{scheme}: insert still succeeds: {charlie_err}"
+        );
+        assert!(
+            charlie_err.contains("genesis BABE/GRANDPA authorities"),
+            "{scheme}: {charlie_err}"
+        );
+    }
+}
+
+/// Each scheme lands under its own role: H444 under `babe`, H244 under `gran`
+/// (Hacken WP2 F-2026-20495, decision 12). The keystore file name starts with the
+/// key type in hex.
+#[test]
+fn each_scheme_lands_under_its_role() {
+    let dir = scratch_dir();
+    for (scheme, role_hex) in [
+        ("hybrid-babe-h444", "62616265"),
+        ("hybrid-grandpa-h244", "6772616e"),
+    ] {
+        let base = dir.join(format!("role-{scheme}"));
+        let out = insert(scheme, "//Alice", &base);
+        assert!(
+            out.status.success(),
+            "{scheme}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let entries = keystore_entries(&base);
+        assert_eq!(entries.len(), 1, "{scheme}: {entries:?}");
+        assert!(entries[0].starts_with(role_hex), "{scheme}: {entries:?}");
+    }
+}
+
+/// An empty SURI, from a file or literal, is refused and nothing is stored (Hacken WP2
+/// F-2026-0444, decision 8); `//Alice` still inserts.
+#[test]
+fn an_empty_suri_is_refused_without_storing_a_key() {
+    let dir = scratch_dir();
+    let empty = dir.join("empty");
+    let newline = dir.join("newline");
+    let spaces = dir.join("spaces");
+    std::fs::write(&empty, "").expect("write");
+    std::fs::write(&newline, "\n").expect("write");
+    std::fs::write(&spaces, "   \t\n").expect("write");
+    for scheme in SCHEMES {
+        for (label, suri) in [
+            ("empty file", empty.to_str().unwrap()),
+            ("newline-only file", newline.to_str().unwrap()),
+            ("whitespace-only file", spaces.to_str().unwrap()),
+            ("empty literal", ""),
+            ("password only", "///pw"),
+        ] {
+            let base = dir.join(format!("empty-{scheme}-{}", label.replace(' ', "-")));
+            let out = insert(scheme, suri, &base);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{scheme}, {label}: must fail");
+            assert!(
+                err.contains("the secret URI is empty"),
+                "{scheme}, {label}: {err}"
+            );
+            assert!(
+                !base.join("chains").join("dev").join("keystore").exists()
+                    || keystore_entries(&base).is_empty(),
+                "{scheme}, {label}: nothing may be stored"
+            );
+        }
+        let ok = insert(scheme, "//Alice", &dir.join(format!("alice8-{scheme}")));
+        assert!(ok.status.success(), "{scheme}: //Alice must insert");
+    }
+}

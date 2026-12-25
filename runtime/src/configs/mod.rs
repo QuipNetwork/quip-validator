@@ -53,8 +53,9 @@ use pallet_xqvm::WeightInfo as _;
 use super::{
     AccountId, Address, Babe, Balance, Balances, Block, BlockNumber, BoxedSessionKeys,
     EthExtraImpl, Hash, Nonce, OriginCaller, PalletInfo, Runtime, RuntimeCall, RuntimeEvent,
-    RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, SessionKeys, Signature,
-    System, Timestamp, EXISTENTIAL_DEPOSIT, MICRO_UNIT, MILLI_UNIT, SLOT_DURATION, UNIT, VERSION,
+    RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Session, SessionKeys,
+    Signature, System, Timestamp, EXISTENTIAL_DEPOSIT, MICRO_UNIT, MILLI_UNIT, SLOT_DURATION, UNIT,
+    VERSION,
 };
 use crate::weights::{BlockExecutionWeight, ExtrinsicBaseWeight};
 
@@ -106,6 +107,14 @@ parameter_types! {
     /// the extrinsic carrying the code is a member's Operational
     /// `Foundation::propose` of `dispatch_as_root(set_code)` (1,589,929 B with
     /// the 1,588,212-B Wasm when measured).
+    ///
+    /// Length limits with hybrid signatures (Hacken WP2 F-2026-20527): the Normal class
+    /// allows 3,670,016 bytes (`NORMAL_BLOCK_LENGTH`). A signed hybrid transfer is 1,722 bytes
+    /// (the signing fixture; its charged length is its encoded length), so about 2,131 fit one
+    /// block: block length, not weight, is the binding resource. 1,660 bytes of each
+    /// transaction are the H4 envelope (929-byte public key + 731-byte signature), a residual
+    /// of the H4 scheme. Length is priced by `TransactionByteFee`; both numbers are pinned by
+    /// tests (`length_limits_with_hybrid_signatures_are_pinned`).
     pub RuntimeBlockLength: BlockLength = BlockLength::builder()
         .max_length(MANDATORY_BLOCK_LENGTH)
         .modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |len| {
@@ -186,7 +195,9 @@ impl pallet_babe::Config for Runtime {
     type EpochDuration = EpochDuration;
     type ExpectedBlockTime = ExpectedBlockTime;
     type EpochChangeTrigger = pallet_babe::ExternalTrigger;
-    type DisabledValidators = crate::Session;
+    // Aeon QUIP-22 and Hacken WP2 F-2026-20545: BABE refuses blocks from validators that
+    // session disabled.
+    type DisabledValidators = Session;
     type WeightInfo = slashing::EquivocationWeights;
     type MaxAuthorities = ConstU32<64>;
     type MaxNominators = election::MaxBackersPerWinnerFinal;
@@ -228,6 +239,9 @@ impl pallet_session::Config for Runtime {
     type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
     type Keys = BoxedSessionKeys;
     type DisablingStrategy = pallet_session::disabling::UpToLimitWithReEnablingDisablingStrategy;
+    /// The runtime's measured table (Hacken WP2 F-2026-20514, `weights::pallet_session`)
+    /// plus the QUIP-31 key-change filter allowance (`session_keys::filter_weight`,
+    /// QUI-2353).
     type WeightInfo = session_keys::SessionWeights;
     type Currency = Balances;
     type KeyDeposit = ();
@@ -493,6 +507,8 @@ parameter_types! {
     /// `utility::batch` of 7,688 transfers (the largest the builder includes)
     /// counts 1,722,112 B against 278,474 B encoded, so its length fee rises
     /// about 6.2 times; a plain transfer is unchanged.
+    ///
+    /// Hacken WP2 F-2026-20527 asked for the same rate.
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
 }
 

@@ -96,7 +96,20 @@ The remediation branch is not a release. These items remain:
 
 ## Consensus note
 
-The pqhybridsign release candidate makes Ed25519 verification strict RFC
-8032 (F-02). That is a consensus-rule change: old and new binaries disagree
-on signatures that only ZIP-215 accepts. Deploy it only with a coordinated
-relaunch, never as a rolling upgrade.
+`audit-october-2026` with all four remediations carries three consensus-rule
+changes. Old and new binaries disagree on signatures and blocks:
+
+1. Strict RFC 8032 Ed25519 verification (pqhybridsign F-02), from the
+   pqhybridsign release candidate this branch pins. Old binaries also accept
+   signatures that only ZIP-215 accepts.
+2. The pqhybridsign 0.2.0 signature framing, from the same pin: the message
+   prefix byte is `0x02` (0.1.0: `0x01`), and the signed message commits to the
+   composite public key. Old and new binaries disagree on every hybrid
+   signature.
+3. The BABE seal domain (Hacken F-2026-20525): a seal signs
+   `"quip/babe-seal/v1" ‖ pre_hash`, not the bare pre-hash. It comes with the
+   Hacken remediation (quip-validator !193, polkadot-sdk #30), not with this
+   branch.
+
+Deploy them only with the coordinated chain-wipe relaunch (Runtime 120), with
+every validator on the new binary, never as a rolling upgrade.

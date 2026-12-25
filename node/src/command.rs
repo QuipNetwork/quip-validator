@@ -129,11 +129,10 @@ pub fn run() -> sc_cli::Result<()> {
                     backend,
                     ..
                 } = service::new_partial(&config)?;
-                let aux_revert = Box::new(|client, _, blocks| {
-                    sc_consensus_grandpa::revert(client, blocks)?;
-                    Ok(())
-                });
-                Ok((cmd.run(client, backend, Some(aux_revert)), task_manager))
+                Ok((
+                    cmd.run(client, backend, Some(Box::new(service::revert_consensus))),
+                    task_manager,
+                ))
             })
         }
         Some(Subcommand::Benchmark(cmd)) => {

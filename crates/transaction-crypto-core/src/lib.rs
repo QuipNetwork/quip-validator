@@ -155,6 +155,19 @@ fn check_sr25519_public(public: &[u8]) -> HybridResult<&[u8; HYBRID_PUBLIC_LEN]>
     Ok(key)
 }
 
+/// Check the H4 length and that both halves decode, as the SDK's hybrid
+/// `PublicKey::from_bytes` does (Hacken WP2 F-2026-20516): the sr25519 half
+/// through the pinned library, the FN-DSA-512 half with the `fn-dsa` crate
+/// the library links. Bytes that are not an H4 public key get no account id.
+fn check_h4_public(public: &[u8]) -> HybridResult<&[u8; HYBRID_PUBLIC_LEN]> {
+    use fn_dsa::VerifyingKey as _;
+    let key = check_sr25519_public(public)?;
+    if fn_dsa::VerifyingKey512::decode(&key[CLASSICAL_PUBLIC_LEN..]).is_none() {
+        return Err(HybridTxCryptoError::InvalidPublicKey);
+    }
+    Ok(key)
+}
+
 /// Bytes-level transaction signature envelope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Encode, Decode, DecodeWithMemTracking)]
 pub struct HybridTxSignatureBytes {
@@ -205,6 +218,16 @@ impl HybridTxSignatureBytes {
 
     /// Decodes a SCALE-encoded bytes-level envelope.
     pub fn decode_envelope(bytes: &[u8]) -> HybridResult<Self> {
+        // The envelope is exactly a public key and a padded signature. SCALE decodes both from
+        // the front and would ignore trailing bytes, so an off-chain caller could treat a padded
+        // envelope as valid (Hacken WP2 F-2026-20515).
+        let expected = HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN;
+        if bytes.len() != expected {
+            return Err(HybridTxCryptoError::InvalidLength {
+                expected,
+                actual: bytes.len(),
+            });
+        }
         let decoded =
             Self::decode(&mut &bytes[..]).map_err(|_| HybridTxCryptoError::InvalidLength {
                 expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
@@ -258,9 +281,11 @@ fn keypair_from_seed_bytes(
     result.map_err(|_| HybridTxCryptoError::InvalidSeed)
 }
 
-/// Derives an account id after checking the H4 length and sr25519 public key.
+/// Derives an account id after checking that the bytes are an H4 public key:
+/// the H4 length, a valid sr25519 half and an FN-DSA-512 half that decodes
+/// (CertiK QPA-02, Hacken WP2 F-2026-20516).
 pub fn checked_account_id_from_public(public: &[u8]) -> HybridResult<[u8; ACCOUNT_ID_LEN]> {
-    Ok(account_id_from_public_bytes(check_sr25519_public(public)?))
+    Ok(account_id_from_public_bytes(check_h4_public(public)?))
 }
 
 /// Derives serialized H4 public bytes from a 32-byte root seed or 64-byte component seeds.
@@ -446,8 +471,8 @@ pub fn check_payload_len(len: usize) -> HybridResult<()> {
 ///   for the raw bytes whenever the SCALE-encoded payload exceeds 256 bytes.
 ///   That is an extrinsic convention, not part of H4, so this function does not
 ///   apply it. A caller that hands a >256-byte extrinsic payload here verbatim
-///   gets a signature the runtime silently rejects. Hash first, then sign the
-///   32-byte digest.
+///   gets a signature the runtime silently rejects. Use [`sign_extrinsic_payload`] for
+///   extrinsic payloads; this function is raw-message signing.
 pub fn sign_payload_from_seed(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
     check_payload_len(payload.len())?;
     let mut secret = Zeroizing::new([0u8; HYBRID_SECRET_LEN]);
@@ -470,6 +495,39 @@ pub fn sign_payload_from_secret(
     check_payload_len(payload.len())?;
     let public = check_sr25519_public(public)?;
     sign_payload_with_arrays(exact_array(secret)?, public, payload)
+}
+
+/// Substrate's `SignedPayload::using_encoded` threshold: an encoded payload longer than this is
+/// signed as its `blake2_256` hash.
+const MAX_UNHASHED_PAYLOAD_LEN: usize = 256;
+
+/// The bytes the runtime verifies a transaction signature over: the SCALE-encoded payload,
+/// or its `blake2_256` hash when it is longer than [`MAX_UNHASHED_PAYLOAD_LEN`].
+fn extrinsic_message(payload: &[u8]) -> Vec<u8> {
+    if payload.len() <= MAX_UNHASHED_PAYLOAD_LEN {
+        return payload.to_vec();
+    }
+    let mut hasher = Blake2bVar::new(32).expect("32-byte Blake2 output is valid");
+    hasher.update(payload);
+    let mut digest = [0u8; 32];
+    hasher
+        .finalize_variable(&mut digest)
+        .expect("output length matches buffer");
+    digest.to_vec()
+}
+
+/// Signs a SCALE-encoded extrinsic payload the way the runtime verifies it: `blake2_256` above
+/// 256 bytes, verbatim otherwise (Hacken WP2 F-2026-20584). The rule lives here, once, for the
+/// WASM signer, the Python signer and `quip-signer`'s provider. `seed` is a 32-byte root seed
+/// or 64-byte component seeds, as for [`sign_payload_from_seed`].
+pub fn sign_extrinsic_payload(seed: &[u8], payload: &[u8]) -> HybridResult<HybridTxSignatureBytes> {
+    sign_payload_from_seed(seed, &extrinsic_message(payload))
+}
+
+/// Verifies an envelope over a SCALE-encoded extrinsic payload with the same rule as
+/// [`sign_extrinsic_payload`].
+pub fn verify_extrinsic_envelope(envelope: &HybridTxSignatureBytes, payload: &[u8]) -> bool {
+    envelope.verify(&extrinsic_message(payload))
 }
 
 fn sign_payload_with_arrays(
@@ -529,6 +587,39 @@ mod tests {
         assert_ne!(
             account_id_from_public_bytes(alice.as_ref()),
             account_id_from_public_bytes(bob.as_ref())
+        );
+    }
+
+    /// Bytes that are not an H4 public key get no account id (Hacken WP2 F-2026-20516).
+    #[test]
+    fn account_id_refuses_bytes_that_are_not_a_hybrid_key() {
+        let valid = public_key_from_seed(&[1u8; 32]).unwrap();
+        let mut bad_pq = valid;
+        bad_pq[CLASSICAL_PUBLIC_LEN] = 0; // FN-DSA-512 header byte
+        let mut identity = valid;
+        identity[..CLASSICAL_PUBLIC_LEN].fill(0);
+        let mut not_a_point = valid;
+        not_a_point[..CLASSICAL_PUBLIC_LEN].fill(0xff);
+        for (label, bytes) in [
+            ("empty", alloc::vec![]),
+            ("32 bytes", alloc::vec![7u8; 32]),
+            ("928 bytes", valid[..HYBRID_PUBLIC_LEN - 1].to_vec()),
+            ("929 bytes, FN-DSA half does not decode", bad_pq.to_vec()),
+            ("929 bytes, sr25519 identity", identity.to_vec()),
+            ("929 bytes, sr25519 half not a point", not_a_point.to_vec()),
+        ] {
+            assert!(checked_account_id_from_public(&bytes).is_err(), "{label}");
+        }
+    }
+
+    /// The checked API and the unchecked hash give the same account id for a
+    /// real key (vector: seed [1; 32]).
+    #[test]
+    fn checked_and_typed_account_ids_are_byte_identical() {
+        let public = public_key_from_seed(&[1u8; 32]).unwrap();
+        assert_eq!(
+            checked_account_id_from_public(&public).unwrap(),
+            account_id_from_public_bytes(&public)
         );
     }
 
@@ -734,6 +825,65 @@ mod tests {
         );
     }
 
+    /// The password follows sp-core's `AddressUri` (Hacken WP2 F-2026-20513).
+    #[test]
+    fn secret_uri_refuses_a_line_feed_in_the_password() {
+        for suffix in ["\n", "\r\n", "\nmore"] {
+            assert_eq!(
+                seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}///hunter2{suffix}"))
+                    .map(|seed| *seed),
+                Err(HybridTxCryptoError::InvalidPassword),
+                "{suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_uri_accepts_a_lone_carriage_return_in_the_password_as_upstream() {
+        let uri = alloc::format!("{TEST_PHRASE}///hunter2\r");
+        assert_eq!(
+            *seed_from_secret_uri(&uri).unwrap(),
+            *seed_from_mnemonic(TEST_PHRASE, Some("hunter2\r")).unwrap()
+        );
+    }
+
+    #[test]
+    fn secret_uri_refuses_an_upper_case_hex_prefix() {
+        assert_eq!(
+            seed_from_secret_uri(
+                "0X0707070707070707070707070707070707070707070707070707070707070707",
+            )
+            .map(|seed| *seed),
+            Err(HybridTxCryptoError::InvalidSeed)
+        );
+    }
+
+    #[test]
+    fn secret_uri_accepts_upper_case_hex_digits() {
+        let seed = seed_from_secret_uri(
+            "0xABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        )
+        .unwrap();
+        assert_eq!(
+            public_key_from_seed(&seed[..]).unwrap(),
+            public_key_from_seed(&[0xab; ROOT_SEED_LEN]).unwrap()
+        );
+    }
+
+    /// A trailing line break after the phrase is outside the node's phrase
+    /// class, so the signers refuse it as the node does (P1) instead of
+    /// trimming it.
+    #[test]
+    fn a_phrase_with_a_trailing_newline_is_refused() {
+        for suffix in ["\n", "\r\n"] {
+            assert_eq!(
+                seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}{suffix}")).map(|seed| *seed),
+                Err(HybridTxCryptoError::InvalidMnemonic),
+                "{suffix:?}"
+            );
+        }
+    }
+
     #[test]
     fn secret_uri_rejects_derivation_junctions() {
         assert_eq!(
@@ -901,6 +1051,57 @@ mod tests {
         }
         seed_from_secret_uri_into(TEST_PHRASE, &mut out).unwrap();
         assert_eq!(out, *seed_from_mnemonic(TEST_PHRASE, None).unwrap());
+    }
+
+    #[test]
+    fn an_envelope_with_a_trailing_byte_is_refused() {
+        let seed = seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        let envelope = sign_payload_from_seed(&seed[..], b"quip-message").unwrap();
+        let mut bytes = envelope.encode();
+        assert!(HybridTxSignatureBytes::decode_envelope(&bytes).is_ok());
+        bytes.push(0);
+        assert_eq!(
+            HybridTxSignatureBytes::decode_envelope(&bytes),
+            Err(HybridTxCryptoError::InvalidLength {
+                expected: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN,
+                actual: HYBRID_PUBLIC_LEN + HYBRID_SIGNATURE_LEN + 1,
+            })
+        );
+    }
+
+    /// The extrinsic rule: verbatim up to 256 bytes, `blake2_256` above (Hacken WP2
+    /// F-2026-20584).
+    #[test]
+    fn extrinsic_signing_applies_the_signed_payload_rule() {
+        let seed = seed_from_mnemonic(TEST_PHRASE, None).unwrap();
+        for length in [1usize, 255, 256] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed[..], &payload).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed[..], &payload).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+        }
+        for length in [257usize, 4096] {
+            let payload = alloc::vec![7u8; length];
+            let extrinsic = sign_extrinsic_payload(&seed[..], &payload).unwrap();
+            let mut hasher = Blake2bVar::new(32).unwrap();
+            hasher.update(&payload);
+            let mut digest = [0u8; 32];
+            hasher.finalize_variable(&mut digest).unwrap();
+            assert_eq!(
+                extrinsic,
+                sign_payload_from_seed(&seed[..], &digest).unwrap(),
+                "{length}"
+            );
+            assert!(verify_extrinsic_envelope(&extrinsic, &payload));
+            assert!(
+                !extrinsic.verify(&payload),
+                "{length}: the raw bytes are not what is signed"
+            );
+        }
     }
 
     #[test]

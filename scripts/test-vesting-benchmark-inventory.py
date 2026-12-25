@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise both real drivers with CLI fixtures; no build or measurement occurs."""
+"""Exercise both real drivers with CLI fixtures; no build or measurement occurs.
+
+Covers the two runtime-owned SDK tables: pallet_vesting and pallet_session (Hacken F-2026-20514).
+"""
 import os
 from pathlib import Path
 import runpy
@@ -10,12 +13,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 NAMES = runpy.run_path(str(ROOT / "scripts/check-vesting-weights.py"))["NAMES"]
+SESSION_NAMES = runpy.run_path(str(ROOT / "scripts/check-session-weights.py"))["NAMES"]
 DRIVERS = ("run-benchmarks.sh", "check-benchmark-preflight.sh")
 
 
 class InventoryGate(unittest.TestCase):
     def test_drivers_fail_before_measurement_on_incomplete_inventory(self):
-        valid = "pallet, benchmark\nframe_system, remark\n" + "".join(
+        session = "".join(f"pallet_session, {name}\n" for name in sorted(SESSION_NAMES))
+        valid = "pallet, benchmark\nframe_system, remark\n" + session + "".join(
             f"pallet_vesting, {name}\n" for name in sorted(NAMES)
         )
         # The CLI lists other pallets normally when Vesting registration is removed.
@@ -44,6 +49,13 @@ class InventoryGate(unittest.TestCase):
             "pallet_election_provider_multi_block::unsigned, submit_unsigned\n"
             "pallet_election_provider_multi_block::unsigned, validate_unsigned\n"
         )
+        cases["session-removed-registration"] = valid.replace(session, "")
+        cases.update({
+            f"session-missing-{name}": valid.replace(f"pallet_session, {name}\n", "")
+            for name in sorted(SESSION_NAMES)
+        })
+        cases["session-unexpected-name"] = valid + "pallet_session, new_upstream_path\n"
+        cases["session-duplicate-name"] = valid + "pallet_session, set_keys\n"
         cases["exact-inventory"] = valid
         cases["failed-list-command"] = valid
         with tempfile.TemporaryDirectory(prefix="quip-vesting-inventory-") as directory:
@@ -51,6 +63,7 @@ class InventoryGate(unittest.TestCase):
             for relative in [
                 *("scripts/" + name for name in DRIVERS),
                 "scripts/check-vesting-weights.py",
+                "scripts/check-session-weights.py",
                 "pallets/quantum-pow/src/weights.rs",
                 "pallets/quantum-compute-mempool/src/weights.rs",
             ]:
@@ -83,7 +96,7 @@ sys.exit(73)
             marker = root / "measurement"
             env.update(INVENTORY_FIXTURE=str(fixture), MEASUREMENT_MARKER=str(marker))
             for driver in DRIVERS:
-                for skip in ("", "pallet_vesting"):
+                for skip in ("", "pallet_vesting", "pallet_session"):
                     env["SKIP_PALLETS"] = skip
                     for case, inventory in cases.items():
                         with self.subTest(driver=driver, skip=skip, case=case):
@@ -99,16 +112,19 @@ sys.exit(73)
                                 self.assertEqual(result.returncode, 73, output)
                                 self.assertTrue(marker.exists(), output)
                                 self.assertIn("Vesting inventory gate: PASS", output)
+                                self.assertIn("Session inventory gate: PASS", output)
                                 if case == "exact-qualified-pallet":
                                     if driver == "run-benchmarks.sh":
-                                        self.assertIn("frame_system pallet_election_provider_multi_block::unsigned pallet_vesting", output)
+                                        self.assertIn("frame_system pallet_election_provider_multi_block::unsigned pallet_session pallet_vesting", output)
                                     else:
-                                        self.assertIn("Discovered 12 benchmarks across 3 pallets", output)
+                                        self.assertIn("Discovered 14 benchmarks across 4 pallets", output)
                             else:
                                 self.assertNotEqual(result.returncode, 0, output)
                                 self.assertFalse(marker.exists(), output)
                                 if case.startswith("format-"):
                                     self.assertIn("malformed", output)
+                                elif case.startswith("session-"):
+                                    self.assertIn("expected exactly the two pallet_session benchmarks", output)
                                 elif case != "failed-list-command":
                                     self.assertIn("expected exactly nine pallet_vesting benchmarks", output)
                             print(f"{driver}: skip={skip or 'none'}: {case}: PASS")

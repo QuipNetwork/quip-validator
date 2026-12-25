@@ -502,18 +502,47 @@ fn council_policy_covers_all_root_utility_wrappers() {
 fn session_and_council_weights_include_the_added_filter_reads() {
     use pallet_session::WeightInfo;
     type Configured = <Runtime as pallet_session::Config>::WeightInfo;
-    type Sdk = pallet_session::weights::SubstrateWeight<Runtime>;
+    // The runtime's measured table (Hacken WP2 F-2026-20514), not upstream's.
+    type Measured = crate::weights::pallet_session::WeightInfo<Runtime>;
     assert_eq!(
         Configured::set_keys(),
-        Sdk::set_keys().saturating_add(filter_weight())
+        Measured::set_keys().saturating_add(filter_weight())
     );
     assert_eq!(
         Configured::purge_keys(),
-        Sdk::purge_keys().saturating_add(filter_weight())
+        Measured::purge_keys().saturating_add(filter_weight())
     );
     assert_eq!(
         super::super::slashing::RootFilterWeight::get(),
         Weight::from_parts(50_000_000, 0).saturating_add(filter_weight())
     );
     assert!(filter_weight().proof_size() >= 8_000);
+}
+
+/// Hacken WP2 F-2026-20514 under the QUIP-31 filter charge: `SessionWeights` wraps the
+/// runtime's measured hybrid-key table, never upstream's `SubstrateWeight`, which was measured
+/// with classical session keys. Upstream's `set_keys` is about a tenth of the measured one, so
+/// the strict comparison fails if the wrapper ever goes back to the upstream table.
+#[test]
+fn session_weights_wrap_the_measured_hybrid_table_not_upstream_substrate_weight() {
+    use pallet_session::WeightInfo;
+    type Measured = crate::weights::pallet_session::WeightInfo<Runtime>;
+    type Upstream = pallet_session::weights::SubstrateWeight<Runtime>;
+
+    let set_keys = SessionWeights::set_keys();
+    assert!(
+        set_keys.all_gte(Measured::set_keys().saturating_add(filter_weight())),
+        "set_keys {set_keys:?} is below the measured table plus the filter"
+    );
+    let upstream = Upstream::set_keys().saturating_add(filter_weight());
+    assert!(
+        set_keys.ref_time() > upstream.ref_time(),
+        "set_keys {set_keys:?} is not above upstream SubstrateWeight plus the filter {upstream:?}"
+    );
+
+    let purge_keys = SessionWeights::purge_keys();
+    assert!(
+        purge_keys.all_gte(Measured::purge_keys().saturating_add(filter_weight())),
+        "purge_keys {purge_keys:?} is below the measured table plus the filter"
+    );
 }

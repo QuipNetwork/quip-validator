@@ -207,7 +207,7 @@ workflow:
     - ./scripts/prune-ci-cache.sh
 
 # Single test job: pulls the toolchain image once, and runs fmt → clippy →
-# test → runtime release build sequentially so they share compile artifacts
+# test → runtime release build → host-import gate sequentially so they share compile artifacts
 # and registry state. The toolchain image already has clang/protoc/cmake +
 # the wasm32v1-none target. The node build and the live-spec smoke run in
 # live-testnet-smoke, alongside this job.
@@ -241,6 +241,12 @@ cargo-test:
     - cargo clippy --workspace --lib --bins --tests -- -D warnings
     - cargo test --workspace --lib --bins --tests
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+    # Every host function the production runtimes import is upstream polkadot-stable2603 or
+    # in the documented Quip allowlist (Hacken WP2 F-2026-20586); fixtures first.
+    - python3 scripts/test-runtime-host-imports.py
+    - python3 scripts/check-runtime-host-imports.py
+        "$CARGO_TARGET_DIR/release/wbuild/quip-protocol-runtime/quip_protocol_runtime.compact.wasm"
+        "$CARGO_TARGET_DIR/release/wbuild/quip-testnet-runtime/quip_testnet_runtime.compact.wasm"
     # GregoAI 006's PoC (MR !186): an oversized equivocation key-ownership
     # proof is refused at decode by the pool, the author and a block import.
     # W1-002 checks that nested batches fail at native decode, in the pool,

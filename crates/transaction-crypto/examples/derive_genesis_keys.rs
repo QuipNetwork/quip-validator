@@ -43,7 +43,10 @@
 use codec::Encode;
 use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
 use quip_transaction_crypto::account_id_from_public;
-use sp_core::{crypto::Ss58Codec, Pair as _};
+use sp_core::{
+    crypto::{SecretStringError, Ss58Codec},
+    Pair as _,
+};
 use std::{io::Read, process::ExitCode};
 use zeroize::Zeroizing;
 
@@ -55,7 +58,7 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn run() -> Result<(), &'static str> {
+fn run() -> Result<(), String> {
     let arg = Zeroizing::new(
         std::env::args()
             .nth(1)
@@ -73,11 +76,18 @@ fn run() -> Result<(), &'static str> {
     } else {
         arg.as_str()
     };
+
+    // An empty phrase would silently derive the public development key (Hacken WP2 F-2026-0444).
+    check_phrase(uri)?;
+
+    // Reject a bad SURI with a fixed reason from the shared table. `SecretStringError`'s Debug
+    // and Display can carry the whole input (the mnemonic), so they are never printed (Hacken
+    // WP2 F-2026-20493).
     let babe_pub = sr25519_fndsa512::Pair::from_string(uri, None)
-        .map_err(|_| "invalid SURI for hybrid-babe-h444")?
+        .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?
         .public();
     let grandpa_pub = ed25519_fndsa512::Pair::from_string(uri, None)
-        .map_err(|_| "invalid SURI for hybrid-grandpa-h244")?
+        .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?
         .public();
     let tx_account = account_id_from_public(&babe_pub);
 
@@ -89,6 +99,20 @@ fn run() -> Result<(), &'static str> {
     println!("tx_account_ss58 = {}", tx_account.to_ss58check());
     println!("tx_account_hex  = 0x{}", hex(&tx_account.encode()));
     Ok(())
+}
+
+/// The shared empty-phrase check (`quip_transaction_crypto::secret_uri`).
+fn check_phrase(uri: &str) -> Result<(), String> {
+    quip_transaction_crypto::secret_uri::check_phrase(uri).map_err(String::from)
+}
+
+/// The error for a SURI that does not parse, with the reason from the shared fixed-wording
+/// table (`quip_transaction_crypto::secret_uri`). It never shows the SURI.
+fn invalid_suri(scheme: &str, error: &SecretStringError) -> String {
+    format!(
+        "invalid SURI for {scheme}: {}; the secret URI is not shown",
+        quip_transaction_crypto::secret_uri::rejection_reason(error)
+    )
 }
 
 fn main() -> ExitCode {

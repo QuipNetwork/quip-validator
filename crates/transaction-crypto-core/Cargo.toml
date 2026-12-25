@@ -12,6 +12,10 @@ pqhybridsign.workspace = true
 blake2.workspace = true
 codec = { features = ["derive"], workspace = true }
 zeroize.workspace = true
+# Exactly the version pqhybridsign 0.2.0 (26f3692) links, so the wasm build carries one copy
+# (Hacken WP2 F-2026-20516: the checked account id decodes the FN-DSA-512 half; the sr25519
+# half goes through pqhybridsign's `Sr25519::public_key_is_valid`).
+fn-dsa = { version = "=0.4.0", default-features = false }
 
 [features]
 default = ["std"]

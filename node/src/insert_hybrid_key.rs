@@ -6,9 +6,9 @@
 //! patch in `QuipNetwork/polkadot-sdk@v0.2`), but this subcommand exists as
 //! a more focused entry point:
 //!
-//! * it derives the correct [`KeyTypeId`] automatically from the scheme
-//!   (BABE → `babe`, GRANDPA → `gran`), removing the easy footgun of inserting
-//!   a hybrid key under the wrong key-type id;
+//! * the key type is fixed by the scheme (BABE → `babe`, GRANDPA → `gran`);
+//!   there is no `--key-type` override, so a hybrid key cannot be filed under
+//!   the wrong role;
 //! * it pulls the hybrid `Pair` types directly from `quip-crypto-primitives`,
 //!   so the code path is independent of any future drift in `sc_cli`.
 //!
@@ -22,7 +22,7 @@ use quip_crypto_primitives::substrate::{
 use sc_cli::{Error, KeystoreParams, SharedParams, SubstrateCli};
 use sc_keystore::LocalKeystore;
 use sc_service::config::{BasePath, KeystoreConfig};
-use sp_core::crypto::{ExposeSecret, KeyTypeId, SecretString, SecretStringError};
+use sp_core::crypto::{ExposeSecret, SecretString, SecretStringError};
 use sp_core::Pair;
 use sp_keystore::KeystorePtr;
 use std::{io::Read, str::FromStr};
@@ -61,11 +61,6 @@ pub struct InsertHybridKeyCmd {
     #[arg(long, value_name = "FILE", value_parser = clap::builder::StringValueParser::new().map(SecretString::new))]
     pub suri: Option<SecretString>,
 
-    /// Override the runtime key-type id. Defaults to the standard id for the
-    /// chosen scheme (`babe` for HybridBabeH444, `gran` for HybridGrandpaH244).
-    #[arg(long, value_name = "ID")]
-    pub key_type: Option<String>,
-
     /// Which hybrid post-quantum scheme to insert.
     #[arg(long, value_name = "SCHEME", value_enum, ignore_case = true)]
     pub scheme: HybridScheme,
@@ -87,6 +82,7 @@ impl InsertHybridKeyCmd {
             || rpassword::prompt_password("Secret URI (input hidden): "),
         )?;
         let suri = input.as_str();
+        reject_empty_phrase(suri)?;
 
         let base_path = self
             .shared_params
@@ -125,7 +121,7 @@ impl InsertHybridKeyCmd {
             HybridScheme::HybridBabeH444 => {
                 let pair = HybridBabePair::from_string(suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?;
-                let key_type = self.resolve_key_type(sp_consensus_babe::KEY_TYPE)?;
+                let key_type = sp_consensus_babe::KEY_TYPE;
                 let public = pair.public();
                 let bytes: &[u8] = public.as_ref();
                 (key_type, bytes.to_vec())
@@ -133,7 +129,7 @@ impl InsertHybridKeyCmd {
             HybridScheme::HybridGrandpaH244 => {
                 let pair = HybridGrandpaPair::from_string(suri, password_str)
                     .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?;
-                let key_type = self.resolve_key_type(sp_consensus_grandpa::KEY_TYPE)?;
+                let key_type = sp_consensus_grandpa::KEY_TYPE;
                 let public = pair.public();
                 let bytes: &[u8] = public.as_ref();
                 (key_type, bytes.to_vec())
@@ -152,16 +148,19 @@ impl InsertHybridKeyCmd {
                 Error::Input(format!("keystore insert failed for key_type={key_type:?}"))
             })?;
 
-        Ok(())
-    }
-
-    fn resolve_key_type(&self, default: KeyTypeId) -> sc_cli::Result<KeyTypeId> {
-        match &self.key_type {
-            Some(s) => KeyTypeId::try_from(s.as_str()).map_err(|_| {
-                Error::Input(format!("--key-type {s:?} is not a valid 4-byte KeyTypeId"))
-            }),
-            None => Ok(default),
+        // Informational only: never fails the command. Only stored specs are checked (the
+        // testnet alias and spec files; the shipped testnet and relaunch specs are raw). The
+        // code-built presets are skipped: rendering them, even as non-raw JSON, executes the
+        // runtime, about a minute per insert in a debug build.
+        let raw_spec = (!is_code_built_preset(&chain_id))
+            .then(|| chain_spec.as_json(false).ok())
+            .flatten()
+            .filter(|json| json.contains("\"raw\""));
+        if let Some(note) = genesis_note(raw_spec.as_deref(), &public_bytes) {
+            eprintln!("{note}");
         }
+
+        Ok(())
     }
 }
 
@@ -172,25 +171,55 @@ impl InsertHybridKeyCmd {
 /// (`InvalidCharacterInfo`), so its `Debug` and `Display` print the
 /// mnemonic and the password. Only the variant is used here.
 fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
-    let reason = match e {
-        SecretStringError::InvalidFormat(_) => {
-            "it contains a character that is not allowed (look for quotes, \
-             a byte-order mark or a line break)"
-        }
-        // The hybrid pairs report a character outside the phrase class as
-        // `InvalidPhrase` too, since their errors carry no input.
-        SecretStringError::InvalidPhrase => {
-            "it is not a valid BIP-39 mnemonic, or it contains a character that is not \
-             allowed (look for quotes, a byte-order mark or a line break)"
-        }
-        SecretStringError::InvalidPassword => "the password is not valid",
-        SecretStringError::InvalidSeed => "the seed is not valid",
-        SecretStringError::InvalidSeedLength => "the seed has the wrong length",
-        SecretStringError::InvalidPath => "the derivation path is not valid",
-    };
+    let reason = quip_transaction_crypto::secret_uri::rejection_reason(e);
     Error::Input(format!(
         "invalid SURI for {scheme}: {reason}; the SURI is not shown"
     ))
+}
+
+/// The chain ids `load_spec` (`command.rs`) builds from a runtime preset rather than loading
+/// stored JSON.
+fn is_code_built_preset(chain_id: &str) -> bool {
+    matches!(
+        chain_id,
+        "dev"
+            | "local"
+            | "rehearsal"
+            | "validator_rehearsal"
+            | "local3"
+            | "local-3"
+            | "local_three_validator"
+    )
+}
+
+/// Printed after a successful insert when the key is not in the chain spec's genesis.
+const NOT_IN_GENESIS_NOTE: &str =
+    "note: the inserted key is not one of this chain spec's genesis BABE/GRANDPA authorities. \
+     That is expected for a validator that registers with set_keys after inserting. For a \
+     genesis operator, the likely causes are a keystore password (the genesis key must then be \
+     derived from \"<mnemonic>///<password>\") or a different mnemonic";
+
+/// The informational line to print after inserting `public`, if any (Hacken WP2 F-2026-20490,
+/// decision 3 item 3). `spec_json` is the raw chain spec, where the genesis BABE and GRANDPA
+/// authority lists are stored; `None` (no raw spec, or it could not be rendered) prints nothing.
+///
+/// The check is a byte search for the key in the raw genesis, not a decode of the authority
+/// lists: it is informational and never fails. Comparing against on-chain session keys is the
+/// node's startup probe (QUI-2555), where state is already open.
+fn genesis_note(spec_json: Option<&str>, public: &[u8]) -> Option<&'static str> {
+    let json = spec_json?.to_ascii_lowercase();
+    let hex = sp_core::hexdisplay::HexDisplay::from(&public).to_string();
+    (!json.contains(&hex)).then_some(NOT_IN_GENESIS_NOTE)
+}
+
+/// Rejects a SURI whose text before the first `///` is empty or whitespace-only (`""`, an
+/// empty or whitespace-only file, `"///pw"`). sp-core would resolve the empty phrase to the
+/// public development phrase and store the public dev key (Hacken WP2 F-2026-0444). `//Alice`,
+/// `//Alice///pw` and `/x` have a phrase part and are accepted (dev use; mainnet genesis is
+/// guarded by #7). The error does not show the input.
+fn reject_empty_phrase(suri: &str) -> sc_cli::Result<()> {
+    quip_transaction_crypto::secret_uri::check_phrase(suri)
+        .map_err(|reason| Error::Input(reason.into()))
 }
 
 /// Whether `suri` carries an explicit `///` password, even an empty one.
@@ -365,6 +394,48 @@ mod tests {
         assert!(!suri_has_password(PHRASE));
         assert!(!suri_has_password("//Alice"));
         assert!(!suri_has_password(&format!("\"{PHRASE}\"///pw")));
+    }
+
+    #[test]
+    fn a_key_in_the_genesis_gets_no_note_and_a_key_outside_it_does() {
+        let key = [0xabu8, 0x01, 0xff];
+        let spec_with = r#"{"genesis":{"raw":{"top":{"0x01":"0x0cab01ff00"}}}}"#;
+        let spec_without = r#"{"genesis":{"raw":{"top":{"0x01":"0x0c0000"}}}}"#;
+        assert_eq!(genesis_note(Some(spec_with), &key), None);
+        assert_eq!(
+            genesis_note(Some(spec_without), &key),
+            Some(NOT_IN_GENESIS_NOTE)
+        );
+        // An upper-case spec still matches.
+        assert_eq!(genesis_note(Some(&spec_with.to_uppercase()), &key), None);
+        // No spec: no note, never an error.
+        assert_eq!(genesis_note(None, &key), None);
+    }
+
+    /// The role is fixed by the scheme: `--key-type` is not an option.
+    #[test]
+    fn the_key_type_flag_is_rejected() {
+        let parsed = InsertHybridKeyCmd::try_parse_from([
+            "insert-hybrid-key",
+            "--scheme",
+            "hybrid-babe-h444",
+            "--suri",
+            "//Alice",
+            "--key-type",
+            "gran",
+        ]);
+        assert!(parsed.is_err(), "--key-type must not parse");
+    }
+
+    #[test]
+    fn an_empty_phrase_is_rejected_and_dev_uris_are_not() {
+        for suri in ["", " ", "\n", "\t\r\n", "///pw", "  ///pw"] {
+            let err = reject_empty_phrase(suri).expect_err("empty phrase must be rejected");
+            assert!(!err.to_string().contains("pw"), "{err}");
+        }
+        for suri in ["//Alice", "//Alice///pw", "/x", PHRASE] {
+            assert!(reject_empty_phrase(suri).is_ok(), "{suri:?}");
+        }
     }
 
     #[test]

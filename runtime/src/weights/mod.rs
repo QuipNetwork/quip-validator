@@ -3,6 +3,7 @@
 mod block_weights;
 mod extrinsic_weights;
 pub mod pallet_key_owner_proof;
+pub mod pallet_session;
 pub mod pallet_vesting;
 
 pub use block_weights::BlockExecutionWeight;

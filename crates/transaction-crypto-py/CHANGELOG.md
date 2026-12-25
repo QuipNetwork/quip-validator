@@ -34,6 +34,16 @@ Ships with the first node release that includes it, which must be at least
   A `/` inside the password (`phrase///p/w`) is part of the password.
 - **Error text changed.** `QuipSignerError` messages describe the problem and
   never include the input. Before, they were the Rust error's variant name.
+- **`account_id_from_public` checks the key (Hacken WP2 F-2026-20516).** It
+  refuses bytes that are not a 929-byte H4 public key with a valid sr25519 half
+  and an FN-DSA-512 half that decodes.
+
+### Added
+
+- `sign_extrinsic_payload_from_seed`, `verify_extrinsic_envelope` and
+  `HybridSigner.sign_extrinsic_payload` apply the runtime's extrinsic rule
+  (blake2-256 above 256 bytes) in Rust (Hacken WP2 F-2026-20584). The existing
+  `sign_payload_from_seed` and `HybridSigner.sign` sign the bytes as given.
 
 ### Security
 

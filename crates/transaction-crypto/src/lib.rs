@@ -33,6 +33,8 @@
 //! resistance. Do not change [`account_id_from_public`] without preserving
 //! the property that the full pubkey bytes feed the hash.
 
+pub mod secret_uri;
+
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
 use quip_transaction_crypto_core::account_id_from_public_bytes;
@@ -216,8 +218,8 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        public_key_from_seed, seed_from_mnemonic, seed_from_secret_uri, sign_payload_from_seed,
-        HybridTxSignatureBytes,
+        checked_account_id_from_public, public_key_from_seed, seed_from_mnemonic,
+        seed_from_secret_uri, sign_payload_from_seed, HybridTxSignatureBytes,
     };
 
     const TEST_PHRASE: &str =
@@ -434,6 +436,23 @@ mod tests {
         assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
     }
 
+    /// An empty `///` password gives the same seed in core and in the SDK, and the same seed
+    /// as no password (Hacken WP2 F-2026-20513: core and node parse SURIs in parity).
+    #[test]
+    fn empty_secret_uri_password_matches_substrate_from_string() {
+        let uri = format!("{TEST_PHRASE}///");
+        let core_seed = seed_from_secret_uri(&uri).unwrap();
+        let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
+        assert_eq!(
+            core_seed.to_vec(),
+            substrate_seed
+                .expect("phrase without junctions yields a seed")
+                .as_ref()
+                .to_vec()
+        );
+        assert_eq!(*core_seed, *seed_from_secret_uri(TEST_PHRASE).unwrap());
+    }
+
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");
@@ -460,6 +479,123 @@ mod tests {
             account_id_from_public(&pair.public()).as_ref(),
             account_id_from_public_bytes(&public)
         );
+    }
+
+    /// Core's accept/reject of public key bytes equals the SDK's `to_suite_public` on the same
+    /// inputs, so the two rules cannot drift (Hacken WP2 F-2026-20516). The sr25519 identity is
+    /// compared too (F-2026-20494, CertiK QPA-02).
+    #[test]
+    fn core_account_check_matches_sdk_to_suite_public() {
+        let valid = HybridPair::from_string("//Alice", None)
+            .unwrap()
+            .public()
+            .encode();
+        let mut bad_pq = valid.clone();
+        bad_pq[32] = 0;
+        let mut not_a_point = valid.clone();
+        not_a_point[..32].fill(0xff);
+        let mut other_bad_pq = valid.clone();
+        other_bad_pq[32..].fill(0xff);
+        let mut identity = valid.clone();
+        identity[..32].fill(0);
+        for (label, bytes) in [
+            ("valid", valid),
+            ("sr25519 identity", identity),
+            ("FN-DSA header", bad_pq),
+            ("sr25519 not a point", not_a_point),
+            ("FN-DSA body", other_bad_pq),
+        ] {
+            let core = checked_account_id_from_public(&bytes).is_ok();
+            let sdk = <HybridPublic as sp_core::crypto::ByteArray>::from_slice(&bytes)
+                .map(|public| public.to_suite_public().is_ok())
+                .unwrap_or(false);
+            assert_eq!(core, sdk, "{label}");
+        }
+    }
+
+    /// Hacken WP2 F-2026-20496 / GregoAI W2-003 under pqhybridsign 0.2.0's split
+    /// derivation: a hard-derived H4 key keeps its own FN-DSA-512 half, so the child is not
+    /// fixed by the classical derivation alone.
+    /// - Phrase SURIs: the classical half is the Substrate sr25519 key of the same SURI
+    ///   (Substrate HDKD), and each junction path picks its own QUIP HD post-quantum index, so
+    ///   `//Alice`, `//Bob` and the bare development phrase have distinct FN-DSA halves.
+    /// - Raw root seeds: a hard junction derives a new root with pqhybridsign's HKDF junction,
+    ///   so `0x<root>//1` has a different FN-DSA half from `0x<root>`.
+    ///
+    /// The finding's key shape is the scalar-only child: the sr25519 HDKD seed of the SURI used
+    /// as the child's whole H4 seed, as at the audit base. For `//Alice` and `0x<root>//1` the
+    /// FN-DSA half must differ from that key's, which the inequalities above cannot show on
+    /// their own (they also hold for scalar-only children; claude_reviewer C1).
+    #[test]
+    fn a_hard_derived_h4_key_keeps_its_own_post_quantum_half() {
+        let public = |uri: &str| {
+            HybridPair::from_string(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        let pq_half = |encoded: &[u8]| encoded[32..].to_vec();
+
+        let parent = public(sp_core::crypto::DEV_PHRASE);
+        let alice = public("//Alice");
+        let bob = public("//Bob");
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&parent),
+            "//Alice shares the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&bob),
+            pq_half(&parent),
+            "//Bob shares the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&bob),
+            "//Alice and //Bob share a PQ half"
+        );
+        for (uri, encoded) in [("//Alice", &alice), ("//Bob", &bob)] {
+            let classical = sp_core::sr25519::Pair::from_string(uri, None)
+                .unwrap()
+                .public();
+            assert_eq!(
+                &encoded[..32],
+                AsRef::<[u8]>::as_ref(&classical),
+                "{uri}: the classical half is the Substrate sr25519 key"
+            );
+        }
+
+        let root = format!("0x{}", "2a".repeat(32));
+        let root_key = public(&root);
+        let child = public(&format!("{root}//1"));
+        assert_ne!(
+            pq_half(&child),
+            pq_half(&root_key),
+            "a raw-seed hard junction shares the parent's PQ half"
+        );
+        assert_ne!(child[..32], root_key[..32]);
+
+        // Not the scalar-only child (the F-2026-20496 shape): the sr25519 HDKD seed of the
+        // same SURI, used as the whole H4 seed.
+        let scalar_only = |uri: &str| {
+            let (_, seed) = sp_core::sr25519::Pair::from_string_with_seed(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"));
+            let seed = seed.unwrap_or_else(|| panic!("{uri}: no derived seed"));
+            HybridPair::from_seed_slice(&seed)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        for (uri, encoded) in [
+            ("//Alice".to_string(), &alice),
+            (format!("{root}//1"), &child),
+        ] {
+            assert_ne!(
+                pq_half(encoded),
+                pq_half(&scalar_only(&uri)),
+                "{uri}: the PQ half is the scalar-only child's (F-2026-20496)"
+            );
+        }
     }
 
     #[test]

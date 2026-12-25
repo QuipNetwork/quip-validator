@@ -263,6 +263,7 @@ check_quantum_pow_wrapper pallets/quantum-pow/src/weights.rs
 check_quantum_compute_mempool_wrapper pallets/quantum-compute-mempool/src/weights.rs
 
 python3 scripts/check-vesting-weights.py --self-test
+python3 scripts/check-session-weights.py --self-test
 
 echo "== Building debug node with runtime-benchmarks =="
 cargo build --features runtime-benchmarks -p quip-network-node
@@ -274,6 +275,7 @@ trap 'rm -rf "$OUTPUT_DIR"' EXIT
 LIST_FILE="$OUTPUT_DIR/benchmarks.csv"
 "$BIN" benchmark pallet --list > "$LIST_FILE"
 python3 scripts/check-vesting-weights.py --inventory "$LIST_FILE"
+python3 scripts/check-session-weights.py --inventory "$LIST_FILE"
 
 mapfile -t pallets < <(
   awk -F', ' '/^[a-z0-9_]+(::[a-z0-9_]+)*, / && $1 != "pallet" {print $1}' "$LIST_FILE" \
@@ -295,7 +297,7 @@ echo "== Discovered $benchmark_count benchmarks across ${#pallets[@]} pallets ==
 for pallet in "${pallets[@]}"; do
   output="$OUTPUT_DIR/$pallet.rs"
   template_args=(--template .maintain/frame-weight-template.hbs)
-  if [ "$pallet" = "pallet_vesting" ]; then
+  if [ "$pallet" = "pallet_vesting" ] || [ "$pallet" = "pallet_session" ]; then
     template_args=()
   fi
   extra_args=()
@@ -320,6 +322,13 @@ for pallet in "${pallets[@]}"; do
     # Check all nine external-trait signatures, including while the tracked
     # module still aliases explicitly provisional upstream weights.
     python3 scripts/check-vesting-weights.py "$output"
+    continue
+  fi
+
+  if [ "$pallet" = "pallet_session" ]; then
+    # Both runtime-style signatures, including while the tracked module still
+    # aliases the provisional upstream weights (Hacken F-2026-20514).
+    python3 scripts/check-session-weights.py "$output"
     continue
   fi
 

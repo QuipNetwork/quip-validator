@@ -16,8 +16,10 @@ use pyo3::types::PyBytes;
 
 use quip_transaction_crypto_core::{
     account_id_from_public_bytes, checked_account_id_from_public, public_key_from_seed,
-    seed_from_secret_uri_into, sign_payload_from_seed as core_sign_payload_from_seed,
-    HybridTxCryptoError, HybridTxSignatureBytes, COMPONENT_SEEDS_LEN, HYBRID_PUBLIC_LEN,
+    seed_from_secret_uri_into, sign_extrinsic_payload as core_sign_extrinsic_payload,
+    sign_payload_from_seed as core_sign_payload_from_seed,
+    verify_extrinsic_envelope as core_verify_extrinsic_envelope, HybridTxCryptoError,
+    HybridTxSignatureBytes, COMPONENT_SEEDS_LEN, HYBRID_PUBLIC_LEN,
 };
 use zeroize::Zeroizing;
 
@@ -82,7 +84,8 @@ fn seed_from_mnemonic<'py>(py: Python<'py>, secret_uri: &str) -> PyResult<Bound<
 /// raw bytes when the SCALE-encoded payload exceeds 256 bytes — is an extrinsic
 /// convention, not part of H4, and is therefore **the caller's responsibility**.
 /// Passing a >256-byte extrinsic payload here verbatim yields a signature the
-/// runtime silently rejects; hash it to 32 bytes first, then sign the digest.
+/// runtime silently rejects. This is raw-message signing: for extrinsic payloads use
+/// `sign_extrinsic_payload_from_seed`, which applies the rule.
 #[pyfunction]
 fn sign_payload_from_seed<'py>(
     py: Python<'py>,
@@ -95,6 +98,33 @@ fn sign_payload_from_seed<'py>(
         .allow_threads(|| core_sign_payload_from_seed(seed, payload))
         .map_err(map_err)?;
     Ok(PyBytes::new(py, &envelope.encode_envelope()))
+}
+
+/// Signs a SCALE-encoded extrinsic payload with a 32-byte root seed or 64-byte
+/// component seeds the way the runtime verifies it (`blake2_256` above 256 bytes,
+/// verbatim otherwise; Hacken WP2 F-2026-20584) and returns the SCALE-encoded
+/// envelope.
+#[pyfunction]
+fn sign_extrinsic_payload_from_seed<'py>(
+    py: Python<'py>,
+    seed: &[u8],
+    payload: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    // CPU-heavy, so release the GIL. PyO3 borrows both slices from immutable
+    // `bytes` objects for the call, so no secret copy is made.
+    let envelope = py
+        .allow_threads(|| core_sign_extrinsic_payload(seed, payload))
+        .map_err(map_err)?;
+    Ok(PyBytes::new(py, &envelope.encode_envelope()))
+}
+
+/// Verifies an envelope over a SCALE-encoded extrinsic payload with the runtime's rule, and
+/// that its public key derives `account_id`.
+#[pyfunction]
+fn verify_extrinsic_envelope(payload: &[u8], envelope: &[u8], account_id: &[u8]) -> PyResult<bool> {
+    let envelope = HybridTxSignatureBytes::decode_envelope(envelope).map_err(map_err)?;
+    Ok(envelope.derived_account_id().as_slice() == account_id
+        && core_verify_extrinsic_envelope(&envelope, payload))
 }
 
 /// Verifies a SCALE-encoded envelope for the given payload and compact account
@@ -173,6 +203,21 @@ impl HybridSigner {
             .map_err(map_err)?;
         Ok(PyBytes::new(py, &envelope.encode_envelope()))
     }
+
+    /// Signs a SCALE-encoded extrinsic payload with the runtime's rule (`blake2_256` above
+    /// 256 bytes), returning the SCALE-encoded envelope.
+    fn sign_extrinsic_payload<'py>(
+        &self,
+        py: Python<'py>,
+        payload: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        // The seed and the payload are borrowed, so no secret copy is made.
+        let seed = &self.seed;
+        let envelope = py
+            .allow_threads(|| core_sign_extrinsic_payload(seed, payload))
+            .map_err(map_err)?;
+        Ok(PyBytes::new(py, &envelope.encode_envelope()))
+    }
 }
 
 #[pymodule]
@@ -183,6 +228,8 @@ fn _quip_signer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seed_from_mnemonic, m)?)?;
     m.add_function(wrap_pyfunction!(sign_payload_from_seed, m)?)?;
     m.add_function(wrap_pyfunction!(verify_envelope, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_extrinsic_payload_from_seed, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_extrinsic_envelope, m)?)?;
     m.add_class::<HybridSigner>()?;
     Ok(())
 }

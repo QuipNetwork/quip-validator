@@ -67,16 +67,21 @@ pub(super) fn filter_weight() -> Weight {
         .saturating_add(<Runtime as frame_system::Config>::DbWeight::get().reads(5))
 }
 
-/// Charge nested key dispatches as well as direct extrinsics for the filter.
+/// The runtime's measured `pallet_session` table: `set_keys` verifies a hybrid proof of
+/// possession for each session key (Hacken WP2 F-2026-20514).
+type MeasuredSessionWeights = crate::weights::pallet_session::WeightInfo<Runtime>;
+
+/// Charge nested key dispatches as well as direct extrinsics for the filter, on top of the
+/// measured table. The benchmark calls `set_keys` and `purge_keys` past the call filter, so
+/// the table does not include it.
 pub struct SessionWeights;
 impl pallet_session::WeightInfo for SessionWeights {
     fn set_keys() -> Weight {
-        <pallet_session::weights::SubstrateWeight<Runtime> as pallet_session::WeightInfo>::set_keys(
-        )
-        .saturating_add(filter_weight())
+        <MeasuredSessionWeights as pallet_session::WeightInfo>::set_keys()
+            .saturating_add(filter_weight())
     }
     fn purge_keys() -> Weight {
-        <pallet_session::weights::SubstrateWeight<Runtime> as pallet_session::WeightInfo>::purge_keys()
+        <MeasuredSessionWeights as pallet_session::WeightInfo>::purge_keys()
             .saturating_add(filter_weight())
     }
 }

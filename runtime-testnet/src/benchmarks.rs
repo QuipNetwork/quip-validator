@@ -46,6 +46,7 @@ frame_benchmarking::define_benchmarks!(
     [pallet_quantum_compute_mempool, QuantumComputeMempool]
     [pallet_quantum_pow, QuantumPow]
     [pallet_revive, Revive]
+    [pallet_session, SessionBench::<Runtime>]
     [pallet_timestamp, Timestamp]
     [pallet_template, Template]
     [pallet_utility, Utility]

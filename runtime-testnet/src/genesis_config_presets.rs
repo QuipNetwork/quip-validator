@@ -15,6 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod legacy_dev_keys;
 pub mod mainnet_allocation;
 use mainnet_allocation::MainnetAllocation;
 
@@ -525,6 +526,10 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
 /// point (the sr25519 identity, a small-order ed25519 point) signs for anyone,
 /// so the SDK fork's `Public::to_suite_public` refuses it, and every
 /// verification surface with it. Genesis must not commit to such a key.
+///
+/// Hacken WP2 F-2026-20492 (decision 9): the same call parses both halves, so a key
+/// that does not decode for its own scheme (H4 for BABE, H2 for GRANDPA) is refused
+/// too; a length check alone accepts any 929 bytes.
 fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
     if !babe_public_is_valid(babe) {
         return Err("BABE key");
@@ -542,10 +547,23 @@ fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Resu
     for (index, (_, babe, grandpa)) in authorities.iter().enumerate() {
         session_keys_are_valid(babe, grandpa).map_err(|kind| {
             format!(
-                "genesis blocked: Validator {} {kind} has a degenerate classical half (G-002)",
+                "genesis blocked: Validator {} {kind} does not decode for its scheme or has a degenerate classical half",
                 index + 1
             )
         })?;
+    }
+    // Decoding alone does not catch scheme confusion: both keys are 929 bytes, an sr25519
+    // point can also decode as ed25519, and the FN-DSA half has one format in both suites.
+    for (index, (_, _, grandpa)) in authorities.iter().enumerate() {
+        if authorities
+            .iter()
+            .any(|(_, babe, _)| babe.as_slice() == grandpa.as_slice())
+        {
+            return Err(format!(
+                "genesis blocked: Validator {} GRANDPA key is also a BABE key",
+                index + 1
+            ));
+        }
     }
     let babe: BTreeSet<_> = authorities.iter().map(|(_, key, _)| key.encode()).collect();
     let grandpa: BTreeSet<_> = authorities.iter().map(|(_, _, key)| key.encode()).collect();
@@ -555,46 +573,166 @@ fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Resu
     Ok(())
 }
 
-/// Mainnet validators must not reuse identities from the live testnet or the
-/// public dev keyring. Consensus signatures do not bind themselves to a chain.
+/// Keys and accounts a fresh network must not reuse (Hacken WP2 F-2026-20777, decision 7):
+/// the testnet operators the repo holds, the dev keyring derived with the current derivation
+/// (`to_seed()` and `//Name`, plus the bare development phrase), and the pinned legacy dev keys
+/// (`legacy_dev_keys`, generated at the audit base). The derived entries follow a derivation
+/// change; the pinned ones keep the old, public values covered.
+struct ForbiddenKeys {
+    entries: Vec<(&'static str, AccountId, BabeId, GrandpaId)>,
+}
+
+impl ForbiddenKeys {
+    /// `relaunch` is the testnet relaunch's operator set once it is filled in: mainnet passes
+    /// it (append-only history of networks), the relaunch itself does not.
+    fn build(relaunch: Option<&[(AccountId, BabeId, GrandpaId)]>) -> Self {
+        let dev_seeds: BTreeSet<_> = Sr25519Keyring::iter()
+            .flat_map(|key| [key.to_seed(), format!("//{}", <&'static str>::from(key))])
+            .collect();
+        let derived = |source: &'static str, seed: &str| {
+            (
+                source,
+                tx_account_from_seed(seed),
+                babe_authority_from_seed(seed),
+                grandpa_authority_from_seed(seed),
+            )
+        };
+        let entries = quip_testnet_authorities()
+            .into_iter()
+            .map(|(stash, babe, grandpa)| ("testnet operator", stash, babe, grandpa))
+            .chain(
+                dev_seeds
+                    .iter()
+                    .map(|seed| derived("standard dev keyring", seed)),
+            )
+            .chain(core::iter::once(derived(
+                "bare development phrase",
+                sp_core::crypto::DEV_PHRASE,
+            )))
+            .chain(
+                relaunch
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|(stash, babe, grandpa)| ("relaunch operator", stash, babe, grandpa)),
+            )
+            .collect();
+        Self { entries }
+    }
+
+    fn account(&self, who: &AccountId) -> Option<&'static str> {
+        let bytes: &[u8] = who.as_ref();
+        self.entries
+            .iter()
+            .find(|entry| &entry.1 == who)
+            .map(|entry| entry.0)
+            .or_else(|| {
+                legacy_dev_keys::LEGACY_ACCOUNTS
+                    .iter()
+                    .any(|pinned| pinned.as_slice() == bytes)
+                    .then_some("pinned legacy dev key")
+            })
+    }
+
+    fn babe(&self, key: &BabeId) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.2 == key)
+            .map(|entry| entry.0)
+            .or_else(|| pinned_digest(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS, key.as_slice()))
+    }
+
+    fn grandpa(&self, key: &GrandpaId) -> Option<&'static str> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.3 == key)
+            .map(|entry| entry.0)
+            .or_else(|| pinned_digest(legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS, key.as_slice()))
+    }
+}
+
+/// Whether `blake2_256(public)` is one of the pinned legacy key digests.
+fn pinned_digest(pinned: &[[u8; 32]], public: &[u8]) -> Option<&'static str> {
+    pinned
+        .contains(&sp_core::hashing::blake2_256(public))
+        .then_some("pinned legacy dev key")
+}
+
+/// Rejects a privileged account that is the transaction account of a genesis BABE key (Hacken
+/// WP2 F-2026-20487, decision 1): whoever holds that BABE key's keystore also controls the
+/// account. Mainnet passes validator stashes too; the testnet relaunch does not, because there
+/// the stash is the BABE-derived account by design (accepted for the testnet).
+fn validate_no_babe_derived_accounts(
+    network: &str,
+    authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
+) -> Result<(), String> {
+    for (index, (_, babe, _)) in authorities.iter().enumerate() {
+        let babe_public = HybridBabePublic::from_slice(babe.as_slice()).map_err(|()| {
+            format!(
+                "{network} genesis blocked: BABE key {} is malformed",
+                index + 1
+            )
+        })?;
+        let derived = account_id_from_public(&babe_public);
+        if let Some((role, _)) = accounts.iter().find(|(_, who)| **who == derived) {
+            return Err(format!(
+                "{network} genesis blocked: {role} is the account of genesis BABE key {}",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a mainnet genesis that reuses a forbidden key or account in any privileged role:
+/// validator stashes and session keys, and every account in `accounts` (council seats, the
+/// custody account, the Ising spec builder and any faucet authority).
 fn validate_mainnet_network_keys(
     authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
 ) -> Result<(), String> {
-    // Legacy presets use to_seed() (e.g. //AliceStash). Also cover the SDK's
-    // canonical Pair derivation (//Alice//stash), which is a different key.
-    let dev_seeds: BTreeSet<_> = Sr25519Keyring::iter()
-        .flat_map(|key| [key.to_seed(), format!("//{}", <&'static str>::from(key))])
-        .collect();
-    let forbidden = quip_testnet_authorities()
-        .into_iter()
-        .map(|keys| ("testnet operator", keys))
-        .chain(dev_seeds.iter().map(|seed| {
-            (
-                "standard dev keyring",
-                (
-                    tx_account_from_seed(seed),
-                    babe_authority_from_seed(seed),
-                    grandpa_authority_from_seed(seed),
-                ),
-            )
-        }));
-    for (source, (forbidden_stash, forbidden_babe, forbidden_grandpa)) in forbidden {
-        for (index, (stash, babe, grandpa)) in authorities.iter().enumerate() {
-            let collision = if stash == &forbidden_stash {
-                Some("stash")
-            } else if babe == &forbidden_babe {
-                Some("BABE key")
-            } else if grandpa == &forbidden_grandpa {
-                Some("GRANDPA key")
-            } else {
-                None
-            };
-            if let Some(kind) = collision {
-                return Err(format!(
-                    "mainnet genesis blocked: Validator {} {kind} is reused from {source}",
-                    index + 1
-                ));
-            }
+    let relaunch = TESTNET_RELAUNCH_OPERATORS_TBD
+        .as_ref()
+        .map(|operators| &operators[..]);
+    check_network_keys(
+        "mainnet",
+        &ForbiddenKeys::build(relaunch),
+        authorities,
+        accounts,
+    )
+}
+
+/// The fresh-network key check shared by mainnet and the testnet relaunch (decisions 6 and 7),
+/// against a prebuilt forbidden set.
+fn check_network_keys(
+    network: &str,
+    forbidden: &ForbiddenKeys,
+    authorities: &[(AccountId, BabeId, GrandpaId)],
+    accounts: &[(String, &AccountId)],
+) -> Result<(), String> {
+    for (index, (stash, babe, grandpa)) in authorities.iter().enumerate() {
+        let collision = forbidden
+            .account(stash)
+            .map(|source| ("stash", source))
+            .or_else(|| forbidden.babe(babe).map(|source| ("BABE key", source)))
+            .or_else(|| {
+                forbidden
+                    .grandpa(grandpa)
+                    .map(|source| ("GRANDPA key", source))
+            });
+        if let Some((kind, source)) = collision {
+            return Err(format!(
+                "{network} genesis blocked: Validator {} {kind} is reused from {source}",
+                index + 1
+            ));
+        }
+    }
+    for (role, who) in accounts {
+        if let Some(source) = forbidden.account(who) {
+            return Err(format!(
+                "{network} genesis blocked: {role} is reused from {source}"
+            ));
         }
     }
     Ok(())
@@ -773,7 +911,35 @@ fn mainnet_genesis(inputs: MainnetInputs) -> Result<Value, String> {
         &inputs.allocation.custody,
         allocation_total,
     )?;
-    validate_mainnet_network_keys(&authorities)?;
+    let privileged: Vec<(String, &AccountId)> = inputs
+        .council
+        .iter()
+        .enumerate()
+        .map(|(index, who)| (format!("council seat {}", index + 1), who))
+        .chain(core::iter::once((
+            String::from("custody account"),
+            &inputs.allocation.custody,
+        )))
+        .chain(core::iter::once((
+            String::from("Ising spec builder"),
+            &inputs.spec_builder,
+        )))
+        .chain(
+            funding
+                .faucet
+                .authority
+                .as_ref()
+                .map(|who| (String::from("faucet authority"), who)),
+        )
+        .collect();
+    validate_mainnet_network_keys(&authorities, &privileged)?;
+    let with_stashes: Vec<(String, &AccountId)> = authorities
+        .iter()
+        .enumerate()
+        .map(|(index, (stash, _, _))| (format!("Validator {} stash", index + 1), stash))
+        .chain(privileged.iter().cloned())
+        .collect();
+    validate_no_babe_derived_accounts("mainnet", &authorities, &with_stashes)?;
     Ok(network_genesis(
         authorities,
         funding,
@@ -973,16 +1139,50 @@ fn quip_testnet_genesis_from(authorities: Vec<(AccountId, BabeId, GrandpaId)>) -
 pub const QUIP_TESTNET_RELAUNCH_RUNTIME_PRESET: &str = "quip-testnet-relaunch";
 /// QUI-2080 must supply three real, independently held council account IDs.
 pub const TESTNET_RELAUNCH_COUNCIL_TBD: Option<[AccountId; 3]> = None;
+/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch faucet
+/// authority is a non-operator account, chosen at release. Export is blocked until it is set.
+/// It must not be the account of any genesis BABE key.
+/// The relaunch genesis endows only the operators and the council, not this account: the
+/// council funds it right after launch. It needs a balance because `FaucetOps::mint` is a
+/// signed call. The rule is in README.md "Relaunch release inputs"; the release runbook
+/// (outside this repo, QUI-2563) must copy it. Decision 1 (amendment and correction, 2026-11-30).
+pub const TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD: Option<AccountId> = None;
+/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch Ising spec
+/// builder is a non-operator account, chosen at release. Export is blocked until it is set.
+/// It must not be the account of any genesis BABE key.
+/// The relaunch genesis endows only the operators and the council, not this account: the
+/// council funds it right after launch. It needs a balance for its own signed calls (as
+/// mainnet floats its spec builder, `MAINNET_SPEC_BUILDER_FLOAT`). The rule is in README.md
+/// "Relaunch release inputs"; the release runbook (outside this repo, QUI-2563) must copy it.
+/// Decision 1 (amendment and correction, 2026-11-30).
+pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
+
+/// The relaunch operators' authorities (stash, BABE key, GRANDPA key), supplied at release
+/// (Hacken WP2 F-2026-20542, decision 6). Export is blocked until set. They must be fresh: no
+/// key or stash of the live testnet, the dev keyring, the bare development phrase or the pinned
+/// legacy keys. Once filled in they join the forbidden set of later networks (mainnet).
+/// Append-only: a later relaunch adds a new constant (and forbids these keys too); it never
+/// overwrites this one, so the keys of every earlier network stay forbidden.
+pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
+
 /// Intended relaunch instant; the same timing and rebuild requirements as mainnet.
 pub const TESTNET_RELAUNCH_LAUNCH_AT: Option<u64> = None;
+
+/// The release-time inputs of the testnet relaunch; each blocks export while unset.
+#[derive(Clone)]
+struct RelaunchInputs {
+    council: Option<[AccountId; 3]>,
+    operators: Option<[(AccountId, BabeId, GrandpaId); 3]>,
+    faucet_authority: Option<AccountId>,
+    ising_spec_builder: Option<AccountId>,
+    /// The intended launch instant (`TESTNET_RELAUNCH_LAUNCH_AT`, Aeon QUIP-01).
+    launch_at: Option<u64>,
+}
 /// Finite test-currency budget, intentionally the same as the legacy testnet.
 pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 1_000_000_000 * crate::UNIT;
 
-fn testnet_relaunch_genesis(
-    council: Option<[AccountId; 3]>,
-    launch_at: Option<u64>,
-) -> Result<Value, String> {
-    let council = council.ok_or_else(|| String::from(
+fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
+    let council = inputs.council.ok_or_else(|| String::from(
         "testnet relaunch genesis blocked: TESTNET_RELAUNCH_COUNCIL_TBD needs three real council account IDs provisioned through QUI-2080",
     ))?.to_vec();
     if council.iter().collect::<BTreeSet<_>>().len() != 3 {
@@ -998,7 +1198,12 @@ fn testnet_relaunch_genesis(
             "testnet relaunch genesis blocked: reserved placeholder council account".into(),
         );
     }
-    let authorities = quip_testnet_authorities();
+    let authorities = inputs
+        .operators
+        .ok_or_else(|| String::from(
+            "testnet relaunch genesis blocked: TESTNET_RELAUNCH_OPERATORS_TBD needs three fresh operator authorities chosen at release",
+        ))?
+        .to_vec();
     validate_session_keys(&authorities)?;
     let operators: Vec<_> = authorities
         .iter()
@@ -1006,8 +1211,34 @@ fn testnet_relaunch_genesis(
         .collect();
     assert_council_disjoint(&council, &operators, true)
         .map_err(|reason| format!("testnet relaunch genesis blocked: {reason}"))?;
-    let op1 = operators[0].clone();
-    let launch_at = resolved_launch_at(launch_at, "TESTNET_RELAUNCH_LAUNCH_AT")?;
+    let faucet_authority = inputs.faucet_authority.ok_or_else(|| String::from(
+        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD needs a non-operator faucet authority chosen at release",
+    ))?;
+    let ising_spec_builder = inputs.ising_spec_builder.ok_or_else(|| String::from(
+        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD needs a non-operator Ising spec builder chosen at release",
+    ))?;
+    let privileged: Vec<(String, &AccountId)> = council
+        .iter()
+        .enumerate()
+        .map(|(index, who)| (format!("council seat {}", index + 1), who))
+        .chain(core::iter::once((
+            String::from("faucet authority"),
+            &faucet_authority,
+        )))
+        .chain(core::iter::once((
+            String::from("Ising spec builder"),
+            &ising_spec_builder,
+        )))
+        .collect();
+    // Fresh-network guard (decision 6): no live-testnet, dev or pinned legacy key or account.
+    check_network_keys(
+        "testnet relaunch",
+        &ForbiddenKeys::build(None),
+        &authorities,
+        &privileged,
+    )?;
+    validate_no_babe_derived_accounts("testnet relaunch", &authorities, &privileged)?;
+    let launch_at = resolved_launch_at(inputs.launch_at, "TESTNET_RELAUNCH_LAUNCH_AT")?;
     let funding = GenesisFunding {
         balances: operators
             .iter()
@@ -1017,7 +1248,7 @@ fn testnet_relaunch_genesis(
             .collect(),
         faucet: pallet_faucet_ops::GenesisConfig {
             state: pallet_faucet_ops::FaucetState::Enabled,
-            authority: Some(op1.clone()),
+            authority: Some(faucet_authority.clone()),
         },
         faucet_budget: TESTNET_RELAUNCH_FAUCET_BUDGET,
     };
@@ -1026,8 +1257,8 @@ fn testnet_relaunch_genesis(
         funding,
         GenesisRoles {
             foundation_members: council,
-            faucet_authority: op1.clone(),
-            ising_spec_builder: op1,
+            faucet_authority,
+            ising_spec_builder,
             require_council_disjoint: true,
         },
         pallet_evm_chain_id::TESTNET_CHAIN_ID,
@@ -1039,7 +1270,13 @@ fn testnet_relaunch_genesis(
 /// Refuse export until the council and intended launch instant are supplied.
 pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
     resolved_launch_at(TESTNET_RELAUNCH_LAUNCH_AT, "TESTNET_RELAUNCH_LAUNCH_AT")?;
-    testnet_relaunch_genesis(TESTNET_RELAUNCH_COUNCIL_TBD, TESTNET_RELAUNCH_LAUNCH_AT)
+    testnet_relaunch_genesis(RelaunchInputs {
+        council: TESTNET_RELAUNCH_COUNCIL_TBD,
+        operators: TESTNET_RELAUNCH_OPERATORS_TBD,
+        faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
+        ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
+        launch_at: TESTNET_RELAUNCH_LAUNCH_AT,
+    })
 }
 
 /// Four-validator rehearsal with a safety floor of four; dev seeds are not
@@ -1390,8 +1627,11 @@ mod tests {
     }
     // Captured by running get_preset in both feature configurations: first on
     // unmodified 59a095c, then again each time the dev keys' derivation
-    // changed (pqhybridsign 0.2.0's component seeds). Comparing serialized bytes catches drift the parity gate
-    // cannot: the same accidental change in both runtime trees.
+    // changed: SDK repin A's HKDF junction derivation (Hacken WP2 F-2026-20496),
+    // which changed every preset with junction-derived dev keys but not
+    // quip_testnet (operator keys), and pqhybridsign 0.2.0's component seeds.
+    // Comparing serialized bytes catches drift the parity gate cannot: the
+    // same accidental change in both runtime trees.
     //
     // To regenerate, run the ignored `print_legacy_preset_hashes` below, once
     // per profile; `scripts/regenerate-quip-hd-fixtures.sh` does this and
@@ -1451,7 +1691,9 @@ mod tests {
                 .map(|index| {
                     let seed = format!("//QUI2083MainnetFixture//Validator{index}");
                     MainnetValidator {
-                        stash: tx_account_from_seed(&seed),
+                        // A separate stash: a stash equal to the BABE-derived account is
+                        // refused on mainnet (decision 1).
+                        stash: tx_account_from_seed(&format!("{seed}//stash")),
                         session_keys: Some((
                             babe_authority_from_seed(&seed),
                             grandpa_authority_from_seed(&seed),
@@ -1885,6 +2127,301 @@ mod tests {
         }
     }
 
+    /// The pinned legacy set rejects on its own, with no derived entries: the bare development
+    /// phrase's account from the report and a legacy account are refused as "pinned legacy dev
+    /// key" (Hacken WP2 F-2026-20777, decision 7; review round 1). pqhybridsign 0.2.0 gives the
+    /// bare phrase a new FN-DSA half (its QUIP HD v1 seed), so the phrase's current keys are not
+    /// in the static pinned set; the guard's derived "bare development phrase" entry refuses
+    /// them, as it refuses the current `//Alice` (the test below).
+    #[test]
+    fn the_pinned_set_alone_rejects_the_bare_dev_phrase_and_a_legacy_account() {
+        let pinned_only = ForbiddenKeys { entries: vec![] };
+        let report = "220a8eaedde5b9f4e5ed509298ef2dbe461e8be3f55f0ad6e8d49038f6c334d5";
+        let legacy_bare_phrase = legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .find(|bytes| hex_encode(bytes.as_slice()) == report)
+            .map(|bytes| AccountId::from(*bytes))
+            .expect("the report's bare dev phrase account stays pinned");
+        assert_eq!(
+            pinned_only.account(&legacy_bare_phrase),
+            Some("pinned legacy dev key")
+        );
+        let legacy = AccountId::from(legacy_dev_keys::LEGACY_ACCOUNTS[0]);
+        assert_eq!(pinned_only.account(&legacy), Some("pinned legacy dev key"));
+
+        let phrase = sp_core::crypto::DEV_PHRASE;
+        let account = tx_account_from_seed(phrase);
+        let babe = babe_authority_from_seed(phrase);
+        let grandpa = grandpa_authority_from_seed(phrase);
+        assert_ne!(account, legacy_bare_phrase);
+        assert_eq!(pinned_only.account(&account), None);
+        assert_eq!(pinned_only.babe(&babe), None);
+        assert_eq!(pinned_only.grandpa(&grandpa), None);
+
+        let forbidden = ForbiddenKeys::build(None);
+        assert_eq!(forbidden.account(&account), Some("bare development phrase"));
+        assert_eq!(forbidden.babe(&babe), Some("bare development phrase"));
+        assert_eq!(forbidden.grandpa(&grandpa), Some("bare development phrase"));
+    }
+
+    /// SDK repin A (HKDF hard junctions, Hacken WP2 F-2026-20496) changed every junction-derived
+    /// key. The pinned legacy set is static, so it still holds the pre-change `//Alice`; the
+    /// guard derives the current `//Alice` at runtime. Both are forbidden, and they differ
+    /// (decision 7, as amended for #13: the pinned list stays byte-identical).
+    #[test]
+    fn junction_derived_alice_differs_from_its_pinned_legacy_key_and_both_are_forbidden() {
+        // `tx_account_from_seed("//Alice")` at the audit base (the pre-repin canary value).
+        const LEGACY_ALICE_ACCOUNT: &str =
+            "4de1b06b817f61f830d5b046e4fed5c124aa52ea97ba077817c225e56e757ac9";
+        let legacy = legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .find(|bytes| hex_encode(bytes.as_slice()) == LEGACY_ALICE_ACCOUNT)
+            .map(|bytes| AccountId::from(*bytes))
+            .expect("the pre-change //Alice account stays pinned");
+        let current = tx_account_from_seed("//Alice");
+        let babe = babe_authority_from_seed("//Alice");
+        let grandpa = grandpa_authority_from_seed("//Alice");
+
+        assert_ne!(current, legacy);
+        assert_eq!(
+            pinned_digest(legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS, babe.as_slice()),
+            None
+        );
+        assert_eq!(
+            pinned_digest(
+                legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS,
+                grandpa.as_slice()
+            ),
+            None
+        );
+
+        let forbidden = ForbiddenKeys::build(None);
+        assert_eq!(forbidden.account(&legacy), Some("pinned legacy dev key"));
+        for found in [
+            forbidden.account(&current),
+            forbidden.babe(&babe),
+            forbidden.grandpa(&grandpa),
+        ] {
+            let source = found.expect("the current //Alice keys are forbidden");
+            assert_ne!(source, "pinned legacy dev key");
+        }
+    }
+
+    /// QUI-2562 (decision 7 item 5): the pinned lists carry the dev keys of the two derivations
+    /// that were public before pqhybridsign 0.2.0. A known key of each set is pinned on its own:
+    /// `//Alice`'s account at Hacken's `218dfc0` (repin A, HKDF junctions) and at GregoAI's
+    /// `94ed81d` (QUIP HD `hybrid_leaf`), each as that head's runtime pinned it. Neither is the
+    /// current `//Alice`, which the derived entries cover.
+    #[test]
+    fn the_pinned_lists_carry_the_repin_a_and_hybrid_leaf_dev_keys() {
+        let pinned_only = ForbiddenKeys { entries: vec![] };
+        let current = tx_account_from_seed("//Alice");
+        for (head, alice) in [
+            (
+                "218dfc0",
+                "c31b8806b6d2f7f9f65cd3d0a0883c62f75249847aa9e57368638337002b4de1",
+            ),
+            (
+                "94ed81d",
+                "a1d2764702d2e458c1885ae8e4604ef52550066ff7337f07cfbd7b9ffb24d3d0",
+            ),
+        ] {
+            let account = legacy_dev_keys::LEGACY_ACCOUNTS
+                .iter()
+                .find(|bytes| hex_encode(bytes.as_slice()) == alice)
+                .map(|bytes| AccountId::from(*bytes))
+                .unwrap_or_else(|| panic!("//Alice at {head} is pinned"));
+            assert_eq!(pinned_only.account(&account), Some("pinned legacy dev key"));
+            assert_ne!(account, current, "//Alice at {head} is the current one");
+        }
+        // Each list: the audit base set (21) plus the two appended sets (20 and 21 entries that
+        // were not pinned yet), without repeats.
+        for list in [
+            legacy_dev_keys::LEGACY_BABE_KEY_DIGESTS,
+            legacy_dev_keys::LEGACY_GRANDPA_KEY_DIGESTS,
+            legacy_dev_keys::LEGACY_ACCOUNTS,
+        ] {
+            assert_eq!(list.len(), 21 + 20 + 21);
+            assert_eq!(list.iter().collect::<BTreeSet<_>>().len(), list.len());
+        }
+    }
+
+    /// #9's helper refuses a genesis session key with a degenerate classical half, now that SDK
+    /// repin A refuses it in `to_suite_public` (Hacken WP2 F-2026-20494, decision 11 item 3).
+    #[test]
+    fn genesis_refuses_a_degenerate_classical_half() {
+        use sp_core::crypto::ByteArray;
+        let babe = babe_authority_from_seed("//Alice");
+        let grandpa = grandpa_authority_from_seed("//Alice");
+        let with_classical = |key: &[u8], classical: [u8; 32]| {
+            let mut bytes = key.to_vec();
+            bytes[..32].copy_from_slice(&classical);
+            bytes
+        };
+        let grandpa_with = |classical: [u8; 32]| {
+            GrandpaId::from_slice(&with_classical(grandpa.as_slice(), classical)).unwrap()
+        };
+        assert_eq!(session_keys_are_valid(&babe, &grandpa), Ok(()));
+
+        // H4: the sr25519 half is the Ristretto identity (32 zero bytes).
+        let babe_identity = BabeId::from_slice(&with_classical(babe.as_slice(), [0; 32])).unwrap();
+        assert_eq!(
+            session_keys_are_valid(&babe_identity, &grandpa),
+            Err("BABE key")
+        );
+        let alice = tx_account_from_seed("//Alice");
+        let refused = validate_session_keys(&[(alice, babe_identity, grandpa.clone())]);
+        assert_eq!(
+            refused,
+            Err("genesis blocked: Validator 1 BABE key does not decode for its scheme or has a degenerate classical half".into())
+        );
+
+        // H2: the ed25519 identity (y = 1), a small-order point.
+        let mut ed25519_identity = [0u8; 32];
+        ed25519_identity[0] = 1;
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(ed25519_identity)),
+            Err("GRANDPA key")
+        );
+
+        // H2: y = p + 3 is a non-canonical encoding of a point that is not small-order
+        // (ZIP-215 decodes it); its canonical twin y = 3 is accepted.
+        let mut canonical = [0u8; 32];
+        canonical[0] = 3;
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[0] = 0xf0;
+        non_canonical[31] = 0x7f;
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(canonical)),
+            Ok(())
+        );
+        assert_eq!(
+            session_keys_are_valid(&babe, &grandpa_with(non_canonical)),
+            Err("GRANDPA key")
+        );
+    }
+
+    /// The bare development phrase's account from the report is pinned.
+    #[test]
+    fn the_reports_bare_dev_phrase_account_is_pinned() {
+        let report = "220a8eaedde5b9f4e5ed509298ef2dbe461e8be3f55f0ad6e8d49038f6c334d5";
+        assert!(legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .any(|account| hex_encode(account) == report));
+    }
+
+    /// A key matches the pinned set by its `blake2_256` digest, and only then.
+    #[test]
+    fn pinned_digest_matches_by_blake2_256() {
+        let key = [7u8; 929];
+        let pinned = [sp_core::hashing::blake2_256(&key)];
+        assert_eq!(pinned_digest(&pinned, &key), Some("pinned legacy dev key"));
+        assert_eq!(pinned_digest(&pinned, &[8u8; 929]), None);
+    }
+
+    /// Every privileged account role rejects every forbidden account: each pinned legacy
+    /// account, a derived dev keyring account, the bare development phrase and a testnet
+    /// operator, in each of council seat, custody account, Ising spec builder and faucet
+    /// authority. Checked against one prebuilt forbidden set (building it derives the dev
+    /// keyring, which is slow in a debug build).
+    #[test]
+    fn every_forbidden_account_is_rejected_in_every_privileged_role() {
+        let forbidden = ForbiddenKeys::build(None);
+        let source_of = |who: &AccountId| {
+            forbidden
+                .entries
+                .iter()
+                .find(|entry| &entry.1 == who)
+                .map(|entry| entry.0)
+                .unwrap_or("pinned legacy dev key")
+        };
+        let accounts: Vec<AccountId> = [
+            tx_account_from_seed("//Alice"),
+            tx_account_from_seed(sp_core::crypto::DEV_PHRASE),
+            quip_testnet_authorities()[0].0.clone(),
+        ]
+        .into_iter()
+        .chain(
+            legacy_dev_keys::LEGACY_ACCOUNTS
+                .iter()
+                .map(|bytes| AccountId::from(*bytes)),
+        )
+        .collect();
+        for who in &accounts {
+            for role in [
+                "council seat 1",
+                "custody account",
+                "Ising spec builder",
+                "faucet authority",
+            ] {
+                let expected = format!(
+                    "mainnet genesis blocked: {role} is reused from {}",
+                    source_of(who)
+                );
+                assert_eq!(
+                    check_network_keys("mainnet", &forbidden, &[], &[(role.into(), who)])
+                        .err()
+                        .as_deref(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+        // A fresh account passes.
+        let fresh = tx_account_from_seed("//Hacken7FreshAccount");
+        assert_eq!(
+            check_network_keys(
+                "mainnet",
+                &forbidden,
+                &[],
+                &[("council seat 1".into(), &fresh)]
+            ),
+            Ok(())
+        );
+    }
+
+    /// The wiring: mainnet_genesis passes council seats, the custody account and the Ising
+    /// spec builder to the guard.
+    #[test]
+    fn mainnet_genesis_checks_council_custody_and_spec_builder() {
+        let who = tx_account_from_seed(sp_core::crypto::DEV_PHRASE);
+        for role in ["council seat 1", "custody account", "Ising spec builder"] {
+            let mut inputs = ready_mainnet_fixture();
+            match role {
+                "council seat 1" => inputs.council[0] = who.clone(),
+                "custody account" => inputs.allocation.custody = who.clone(),
+                _ => inputs.spec_builder = who.clone(),
+            }
+            let expected =
+                format!("mainnet genesis blocked: {role} is reused from bare development phrase");
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// The bare development phrase is rejected as a validator stash, BABE key and GRANDPA key.
+    #[test]
+    fn mainnet_rejects_bare_dev_phrase_validator_keys() {
+        let seed = sp_core::crypto::DEV_PHRASE;
+        for (component, kind) in [(0, "stash"), (1, "BABE key"), (2, "GRANDPA key")] {
+            let mut inputs = ready_mainnet_fixture();
+            let validator = inputs.validators.last_mut().unwrap();
+            match component {
+                0 => validator.stash = tx_account_from_seed(seed),
+                1 => validator.session_keys.as_mut().unwrap().0 = babe_authority_from_seed(seed),
+                _ => validator.session_keys.as_mut().unwrap().1 = grandpa_authority_from_seed(seed),
+            }
+            let expected = format!(
+                "mainnet genesis blocked: Validator 5 {kind} is reused from bare development phrase"
+            );
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
     #[test]
     fn mainnet_rejects_cross_network_stash() {
         assert_mainnet_network_key_collisions_rejected(0);
@@ -1928,7 +2465,7 @@ mod tests {
             assert_eq!(
                 validate_session_keys(&authorities),
                 Err(format!(
-                    "genesis blocked: Validator 2 {kind} has a degenerate classical half (G-002)"
+                    "genesis blocked: Validator 2 {kind} does not decode for its scheme or has a degenerate classical half"
                 ))
             );
         }
@@ -2032,6 +2569,27 @@ mod tests {
             assert!(!Ed25519::public_key_is_valid(&prefix));
             assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
         }
+
+        // A non-canonical encoding of a point that is not small-order: y = p + 3 encodes
+        // the point of y = 3. Genesis admission (the fork's `to_suite_public`) and the
+        // pinned library's key check must agree on both encodings, because both decide
+        // which GRANDPA keys are valid (strict RFC 8032 refuses a non-canonical A).
+        let mut canonical = [0u8; 32];
+        canonical[0] = 3;
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[0] = 0xf0;
+        non_canonical[31] = 0x7f;
+        for (prefix, encoding) in [(canonical, "y = 3"), (non_canonical, "y = p + 3")] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert_eq!(
+                session_keys_are_valid(babe, &key).is_ok(),
+                Ed25519::public_key_is_valid(&prefix),
+                "genesis admission and pqhybridsign disagree on {encoding}"
+            );
+        }
+        assert!(Ed25519::public_key_is_valid(&canonical));
+        assert!(!Ed25519::public_key_is_valid(&non_canonical));
     }
 
     #[test]
@@ -2312,6 +2870,361 @@ mod tests {
         assert_eq!(panic.downcast_ref::<String>().unwrap(), &reason);
     }
 
+    /// Fixture-only non-operator accounts for the relaunch release inputs.
+    fn relaunch_faucet_authority() -> AccountId {
+        AccountId::new([53; 32])
+    }
+
+    fn relaunch_spec_builder() -> AccountId {
+        AccountId::new([54; 32])
+    }
+
+    /// Fixture-only fresh relaunch operators (stash = BABE-derived account, the accepted
+    /// testnet design), not a claim of provisioned keys.
+    fn fresh_relaunch_operators() -> [(AccountId, BabeId, GrandpaId); 3] {
+        core::array::from_fn(|index| {
+            let seed = format!("//QUI2080//RelaunchFixture//Operator{index}");
+            (
+                tx_account_from_seed(&seed),
+                babe_authority_from_seed(&seed),
+                grandpa_authority_from_seed(&seed),
+            )
+        })
+    }
+
+    fn relaunch_inputs(council: [AccountId; 3]) -> RelaunchInputs {
+        RelaunchInputs {
+            council: Some(council),
+            operators: Some(fresh_relaunch_operators()),
+            faucet_authority: Some(relaunch_faucet_authority()),
+            ising_spec_builder: Some(relaunch_spec_builder()),
+            launch_at: Some(FIXTURE_LAUNCH_AT),
+        }
+    }
+
+    fn fixture_council() -> [AccountId; 3] {
+        [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ]
+    }
+
+    fn session_key_fixture(seed: &str) -> (AccountId, BabeId, GrandpaId) {
+        (
+            tx_account_from_seed(seed),
+            babe_authority_from_seed(seed),
+            grandpa_authority_from_seed(seed),
+        )
+    }
+
+    /// The live testnet's committed keys, and the dev keyring, pass the scheme check.
+    #[test]
+    fn committed_and_dev_session_keys_decode_for_their_schemes() {
+        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
+        assert_eq!(
+            validate_session_keys(&[session_key_fixture("//Alice"), session_key_fixture("//Bob")]),
+            Ok(())
+        );
+    }
+
+    /// A malformed FN-DSA half or a classical half that is not a curve point is refused, for
+    /// each key (decision 9 item 1). The degenerate-classical-half case is #11's test.
+    #[test]
+    fn session_keys_that_do_not_decode_are_refused() {
+        let corrupt = |bytes: &[u8], at: core::ops::Range<usize>, value: u8| {
+            let mut bytes = bytes.to_vec();
+            bytes[at].fill(value);
+            bytes
+        };
+        let valid = session_key_fixture("//Hacken9Valid");
+        // Byte 32 is the FN-DSA-512 verifying key's header (logn); 0 is not a valid header.
+        let bad_pq_babe = corrupt(valid.1.as_slice(), 32..33, 0x00);
+        let bad_point_babe = corrupt(valid.1.as_slice(), 0..32, 0xff);
+        let bad_pq_grandpa = corrupt(valid.2.as_slice(), 32..33, 0x00);
+        // Not 0xff x 32 for ed25519: that `y >= p` is non-canonical but reduces to a curve point
+        // (ZIP-215 accepts it; the canonical rule is #11). Use a small `y` that is off the curve.
+        let bad_point_grandpa = (2u8..=255)
+            .map(|y| {
+                let mut bytes = valid.2.to_raw_vec();
+                bytes[..32].fill(0);
+                bytes[0] = y;
+                bytes
+            })
+            .find(|bytes| {
+                let key = GrandpaId::from_slice(bytes).unwrap();
+                AsRef::<HybridGrandpaPublic>::as_ref(&key)
+                    .to_suite_public()
+                    .is_err()
+            })
+            .expect("some small y is off the curve");
+        for (babe, grandpa, kind) in [
+            (bad_pq_babe, valid.2.to_raw_vec(), "BABE key"),
+            (bad_point_babe, valid.2.to_raw_vec(), "BABE key"),
+            (valid.1.to_raw_vec(), bad_pq_grandpa, "GRANDPA key"),
+            (valid.1.to_raw_vec(), bad_point_grandpa, "GRANDPA key"),
+        ] {
+            let authority = (
+                valid.0.clone(),
+                BabeId::from_slice(&babe).unwrap(),
+                GrandpaId::from_slice(&grandpa).unwrap(),
+            );
+            let expected =
+                format!("genesis blocked: Validator 1 {kind} does not decode for its scheme or has a degenerate classical half");
+            assert_eq!(
+                validate_session_keys(&[authority]).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// A BABE key in a GRANDPA slot (its own, or another validator's) is refused even when
+    /// it decodes as an H2 key, which only the equality check catches (decision 9 item 1).
+    #[test]
+    fn a_babe_key_in_a_grandpa_slot_is_refused() {
+        // Find a seed whose BABE key also decodes as H2, so the decode check passes and the
+        // refusal must come from the equality check.
+        let swapped = (0..256)
+            .map(|i| session_key_fixture(&format!("//Hacken9Swap{i}")))
+            .find(|(_, babe, _)| {
+                let as_grandpa = GrandpaId::from_slice(babe.as_slice()).unwrap();
+                AsRef::<HybridGrandpaPublic>::as_ref(&as_grandpa)
+                    .to_suite_public()
+                    .is_ok()
+            })
+            .expect("some BABE key decodes as an H2 key");
+        let second = session_key_fixture("//Hacken9Second");
+        let own = GrandpaId::from_slice(swapped.1.as_slice()).unwrap();
+        let mut other_babe = second.clone();
+        other_babe.1 = swapped.1.clone();
+        // Own BABE key in its own GRANDPA slot.
+        let authorities = [
+            (swapped.0.clone(), swapped.1.clone(), own.clone()),
+            second.clone(),
+        ];
+        assert_eq!(
+            validate_session_keys(&authorities).err().as_deref(),
+            Some("genesis blocked: Validator 1 GRANDPA key is also a BABE key")
+        );
+        // Validator 2's BABE key used as validator 1's GRANDPA key.
+        let first = session_key_fixture("//Hacken9First");
+        let authorities = [(first.0.clone(), first.1.clone(), own), other_babe];
+        assert_eq!(
+            validate_session_keys(&authorities).err().as_deref(),
+            Some("genesis blocked: Validator 1 GRANDPA key is also a BABE key")
+        );
+    }
+
+    /// Raw-spec test (decision 9 item 3): build the genesis storage from the preset, read the
+    /// BABE and GRANDPA authorities back, and check they equal the preset's keys and pass the
+    /// scheme check. Run for the relaunch fixture (fresh keys) and the dev preset.
+    #[test]
+    fn built_genesis_authorities_equal_the_preset_keys_and_decode() {
+        let cases: [(Value, Vec<(AccountId, BabeId, GrandpaId)>); 2] = [
+            (
+                testnet_relaunch_genesis(relaunch_inputs(fixture_council())).unwrap(),
+                fresh_relaunch_operators().to_vec(),
+            ),
+            (
+                development_config_genesis(),
+                vec![(
+                    tx_account_from_seed(&Sr25519Keyring::Alice.to_seed()),
+                    babe_authority_from_seed(&Sr25519Keyring::Alice.to_seed()),
+                    grandpa_authority_from_seed(&Ed25519Keyring::Alice.to_seed()),
+                )],
+            ),
+        ];
+        for (patch, preset) in cases {
+            let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+            merge_json(&mut full, patch);
+            sp_io::TestExternalities::new_empty().execute_with(|| {
+                build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
+                let babe: Vec<BabeId> = pallet_babe::Authorities::<crate::Runtime>::get()
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect();
+                let grandpa: Vec<GrandpaId> =
+                    pallet_grandpa::Pallet::<crate::Runtime>::grandpa_authorities()
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect();
+                let expected_babe: Vec<BabeId> = preset.iter().map(|(_, b, _)| b.clone()).collect();
+                let expected_grandpa: Vec<GrandpaId> =
+                    preset.iter().map(|(_, _, g)| g.clone()).collect();
+                assert_eq!(babe, expected_babe);
+                assert_eq!(grandpa, expected_grandpa);
+                let rebuilt: Vec<_> = preset
+                    .iter()
+                    .zip(babe.into_iter().zip(grandpa))
+                    .map(|((stash, _, _), (b, g))| (stash.clone(), b, g))
+                    .collect();
+                assert_eq!(validate_session_keys(&rebuilt), Ok(()));
+            });
+        }
+    }
+
+    /// The relaunch operators are a release input that blocks export (decision 6 item 1).
+    #[test]
+    fn relaunch_operators_block_export_until_set() {
+        assert!(TESTNET_RELAUNCH_OPERATORS_TBD.is_none());
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.operators = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_OPERATORS_TBD"));
+    }
+
+    /// The relaunch runs the fresh-network guard (decision 6 items 2 and 4, inverted pin): a
+    /// stash, BABE key or GRANDPA key of the live testnet, the dev keyring or the bare
+    /// development phrase is refused in an operator slot; fresh keys pass (other tests).
+    #[test]
+    fn relaunch_rejects_live_testnet_and_dev_keys() {
+        let live = quip_testnet_authorities()[0].clone();
+        let alice = (
+            tx_account_from_seed("//Alice"),
+            babe_authority_from_seed("//Alice"),
+            grandpa_authority_from_seed("//Alice"),
+        );
+        let bare = sp_core::crypto::DEV_PHRASE;
+        let bare = (
+            tx_account_from_seed(bare),
+            babe_authority_from_seed(bare),
+            grandpa_authority_from_seed(bare),
+        );
+        for (source, keys) in [
+            ("testnet operator", live),
+            ("standard dev keyring", alice),
+            ("bare development phrase", bare),
+        ] {
+            for (component, kind) in [(0, "stash"), (1, "BABE key"), (2, "GRANDPA key")] {
+                let mut operators = fresh_relaunch_operators();
+                match component {
+                    0 => operators[0].0 = keys.0.clone(),
+                    1 => operators[0].1 = keys.1.clone(),
+                    _ => operators[0].2 = keys.2.clone(),
+                }
+                let mut inputs = relaunch_inputs(fixture_council());
+                inputs.operators = Some(operators);
+                let expected = format!(
+                    "testnet relaunch genesis blocked: Validator 1 {kind} is reused from {source}"
+                );
+                assert_eq!(
+                    testnet_relaunch_genesis(inputs).err().as_deref(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+    }
+
+    /// Append-only history: once the relaunch operators are filled in, mainnet refuses them.
+    #[test]
+    fn mainnet_forbids_the_relaunch_operators_once_set() {
+        let relaunch = fresh_relaunch_operators();
+        let forbidden = ForbiddenKeys::build(Some(&relaunch[..]));
+        let expected =
+            "mainnet genesis blocked: Validator 1 BABE key is reused from relaunch operator";
+        let candidate = [(
+            tx_account_from_seed("//Hacken6FreshStash"),
+            relaunch[0].1.clone(),
+            grandpa_authority_from_seed("//Hacken6Fresh"),
+        )];
+        assert_eq!(
+            check_network_keys("mainnet", &forbidden, &candidate, &[])
+                .err()
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            check_network_keys("mainnet", &ForbiddenKeys::build(None), &candidate, &[]),
+            Ok(())
+        );
+    }
+
+    /// The faucet authority and the Ising spec builder are release inputs that block export
+    /// (decision 1 item 2), like the council.
+    #[test]
+    fn relaunch_faucet_authority_and_spec_builder_block_export_until_set() {
+        assert_eq!(TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD, None);
+        assert_eq!(TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD, None);
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.faucet_authority = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD"));
+        let mut inputs = relaunch_inputs(fixture_council());
+        inputs.ising_spec_builder = None;
+        assert!(testnet_relaunch_genesis(inputs)
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD"));
+    }
+
+    /// The relaunch refuses a faucet authority or spec builder that is the account of a
+    /// genesis BABE key (decision 1 item 1); operator 1's account is one.
+    #[test]
+    fn relaunch_rejects_babe_derived_faucet_authority_and_spec_builder() {
+        let operator = fresh_relaunch_operators()[0].0.clone();
+        for role in ["faucet authority", "Ising spec builder"] {
+            let mut inputs = relaunch_inputs(fixture_council());
+            match role {
+                "faucet authority" => inputs.faucet_authority = Some(operator.clone()),
+                _ => inputs.ising_spec_builder = Some(operator.clone()),
+            }
+            let expected = format!(
+                "testnet relaunch genesis blocked: {role} is the account of genesis BABE key 1"
+            );
+            assert_eq!(
+                testnet_relaunch_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    /// The relaunch keeps the accepted testnet design: an operator's stash is its
+    /// BABE-derived account, and that is not refused.
+    #[test]
+    fn relaunch_accepts_stashes_equal_to_babe_derived_accounts() {
+        for (stash, babe, _) in fresh_relaunch_operators() {
+            let public = HybridBabePublic::from_slice(babe.as_slice()).unwrap();
+            assert_eq!(account_id_from_public(&public), stash);
+        }
+        assert!(testnet_relaunch_genesis(relaunch_inputs(fixture_council())).is_ok());
+    }
+
+    /// Mainnet refuses the account of a genesis BABE key as a validator stash, a council
+    /// seat, the custody account or the Ising spec builder (decision 1 item 1). The fixture
+    /// with separate accounts passes (other tests build it).
+    #[test]
+    fn mainnet_rejects_babe_derived_account_in_every_role() {
+        for role in [
+            "Validator 1 stash",
+            "council seat 1",
+            "custody account",
+            "Ising spec builder",
+        ] {
+            let mut inputs = ready_mainnet_fixture();
+            let babe = inputs.validators[0]
+                .session_keys
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            let derived =
+                account_id_from_public(&HybridBabePublic::from_slice(babe.as_slice()).unwrap());
+            match role {
+                "Validator 1 stash" => inputs.validators[0].stash = derived,
+                "council seat 1" => inputs.council[0] = derived,
+                "custody account" => inputs.allocation.custody = derived,
+                _ => inputs.spec_builder = derived,
+            }
+            let expected =
+                format!("mainnet genesis blocked: {role} is the account of genesis BABE key 1");
+            assert_eq!(
+                mainnet_genesis(inputs).err().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
     #[test]
     fn launch_presets_require_an_explicit_representable_epoch() {
         assert_eq!(MAINNET_LAUNCH_AT, None);
@@ -2328,9 +3241,12 @@ mod tests {
             assert!(mainnet_genesis(input)
                 .unwrap_err()
                 .contains("MAINNET_LAUNCH_AT"));
-            assert!(testnet_relaunch_genesis(Some(council.clone()), launch_at)
-                .unwrap_err()
-                .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
+            assert!(testnet_relaunch_genesis(RelaunchInputs {
+                launch_at,
+                ..relaunch_inputs(council.clone())
+            })
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
         }
     }
 
@@ -2345,7 +3261,7 @@ mod tests {
             AccountId::new([52; 32]),
         ];
         let mainnet = mainnet_genesis(ready_mainnet_fixture()).unwrap();
-        let relaunch = testnet_relaunch_genesis(Some(council), Some(FIXTURE_LAUNCH_AT)).unwrap();
+        let relaunch = testnet_relaunch_genesis(relaunch_inputs(council)).unwrap();
         for patch in [&mainnet, &relaunch] {
             assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
         }
@@ -2363,30 +3279,26 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_fixture_builds_disjoint_council_and_preserves_operators() {
+    fn relaunch_fixture_builds_disjoint_council_with_fresh_operators() {
         // Fixture-only account IDs, not a claim of provisioned council keys.
         let council = [
             AccountId::new([50; 32]),
             AccountId::new([51; 32]),
             AccountId::new([52; 32]),
         ];
-        let patch =
-            testnet_relaunch_genesis(Some(council.clone()), Some(FIXTURE_LAUNCH_AT)).unwrap();
+        let patch = testnet_relaunch_genesis(relaunch_inputs(council.clone())).unwrap();
         let legacy = quip_testnet_config_genesis();
-        let expected_operators: Vec<AccountId> = [
-            "c5c1e685e181d2939fddaf43e61455c0f00a99d2716d59b1f90674e5c0292510",
-            "40f5f2aeab073dfa95c96e48eba57b4afbdd2d118ff4acf60987a8c8bf8bf32b",
-            "d88854de054c7534450cddace65332a98d12ba06ff3adb39f9ad40f129b37aa7",
-        ]
-        .iter()
-        .map(|hex| tx_account_from_hex(hex, "pinned testnet operator"))
-        .collect();
+        let expected_operators: Vec<AccountId> = fresh_relaunch_operators()
+            .into_iter()
+            .map(|(stash, _, _)| stash)
+            .collect();
         assert_eq!(
             patch["validatorAdmission"]["approved"],
             serde_json::to_value(&expected_operators).unwrap()
         );
-        assert_eq!(patch["session"], legacy["session"]);
-        assert_eq!(patch["staking"], legacy["staking"]);
+        // Inverted (decision 6 item 4): the relaunch no longer reuses the live keys.
+        assert_ne!(patch["session"], legacy["session"]);
+        assert_ne!(patch["staking"], legacy["staking"]);
         assert_eq!(
             patch["foundationMembership"]["members"],
             serde_json::to_value(&council).unwrap()
@@ -2409,14 +3321,11 @@ mod tests {
             funding.faucet.state,
             pallet_faucet_ops::FaucetState::Enabled
         );
-        assert_eq!(
-            funding.faucet.authority,
-            Some(expected_operators[0].clone())
-        );
+        assert_eq!(funding.faucet.authority, Some(relaunch_faucet_authority()));
         assert_eq!(funding.faucet_budget, 1_000_000_000 * crate::UNIT);
         assert_eq!(
             patch["quantumComputeMempool"]["defaultIsingSpecBuilder"],
-            serde_json::to_value(&expected_operators[0]).unwrap()
+            serde_json::to_value(relaunch_spec_builder()).unwrap()
         );
         assert_launch_storage(patch, 20_033, 3, 3);
     }
@@ -2430,28 +3339,22 @@ mod tests {
         ];
         let mut duplicate = council.clone();
         duplicate[1] = duplicate[0].clone();
-        assert!(
-            testnet_relaunch_genesis(Some(duplicate), Some(FIXTURE_LAUNCH_AT))
-                .unwrap_err()
-                .contains("distinct council seats")
-        );
-        for (operator, _, _) in quip_testnet_authorities() {
+        assert!(testnet_relaunch_genesis(relaunch_inputs(duplicate))
+            .unwrap_err()
+            .contains("distinct council seats"));
+        for (operator, _, _) in fresh_relaunch_operators() {
             let mut overlapping = council.clone();
             overlapping[0] = operator;
-            assert!(
-                testnet_relaunch_genesis(Some(overlapping), Some(FIXTURE_LAUNCH_AT))
-                    .unwrap_err()
-                    .contains("also a validator operator")
-            );
+            assert!(testnet_relaunch_genesis(relaunch_inputs(overlapping))
+                .unwrap_err()
+                .contains("also a validator operator"));
         }
         for sentinel in reserved_mainnet_accounts() {
             let mut unresolved = council.clone();
             unresolved[0] = sentinel;
-            assert!(
-                testnet_relaunch_genesis(Some(unresolved), Some(FIXTURE_LAUNCH_AT))
-                    .unwrap_err()
-                    .contains("reserved placeholder council account")
-            );
+            assert!(testnet_relaunch_genesis(relaunch_inputs(unresolved))
+                .unwrap_err()
+                .contains("reserved placeholder council account"));
         }
     }
 }

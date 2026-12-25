@@ -31,6 +31,17 @@ build.
   A `/` inside the password (`phrase///p/w`) is part of the password.
 - **Error text changed.** WASM errors describe the problem and never include
   the input. `seedFromMnemonic` errors start with `invalid secret URI:`.
+- **Signing requests carry their kind (Hacken WP2 F-2026-20489, F-2026-20525).**
+  `QuipSecretProvider.signPayload(address, payloadHex)` is replaced by
+  `sign({ address, dataHex, kind })`. `QuipSigner.signRaw` requires `type`:
+  `payload` is a transaction payload, and one of 64 bytes or less is refused;
+  `bytes` is a message, wrapped as `<Bytes>…</Bytes>` (an Ethereum-prefixed
+  message too) and never signed as a transaction. A missing or unknown `type`
+  is refused. `messageToSign` and `verifySignedPayload` are removed.
+- **The WASM module needs the extrinsic exports (F-2026-20584).**
+  `QuipWasmCrypto` requires `signExtrinsicPayloadFromSeed` and
+  `verifyExtrinsicEnvelope`, which apply the runtime's rule (blake2-256 above
+  256 bytes) in Rust; `signPayloadFromSeed` signs a message as given.
 
 ### Security
 
