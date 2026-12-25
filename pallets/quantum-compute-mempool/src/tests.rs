@@ -6795,8 +6795,7 @@ mod w3_001_eviction {
         use codec::Encode;
         new_test_ext().execute_with(|| {
             let id = two_winners(chain_params(6));
-            let hash =
-                |k| sp_core::H256(sp_io::hashing::blake2_256(&chain_row(6, k)[0].encode()));
+            let hash = |k| sp_core::H256(sp_io::hashing::blake2_256(&chain_row(6, k)[0].encode()));
             // The oldest rows are both live, including an unranked row.
             submit(2, id, &rows(6, &[0, 1]));
             run_to_block(2);
