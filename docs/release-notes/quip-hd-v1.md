@@ -67,7 +67,7 @@ own record is in that repository under `audits/October2026/grego/`.
 - `transaction-crypto-core`:
   - a phrase gives the H4 component seeds as above;
   - secret URIs follow the SDK fork's grammar without junctions, and the
-    signer accepts exactly the junction-free inputs the node accepts;
+    signer accepts only junction-free inputs that the node accepts;
   - the envelope `verify` refuses an sr25519 identity public key (G-002);
   - errors carry no input.
 - Operator tooling: `scripts/derive-operator-keys.sh` and the
@@ -88,11 +88,13 @@ own record is in that repository under `audits/October2026/grego/`.
 
 - `from_phrase` and `from_string`/`from_string_with_seed` for all four hybrid
   suites use the split derivation above. A pair's seed is the 64-byte
-  component seeds. In a phrase SURI, junctions apply to the classical half as
-  in Substrate and pick the QUIP HD index of the post-quantum half: none is
+  component seeds. In a phrase SURI, hard junctions apply to the classical
+  half as in Substrate and pick the QUIP HD index of the post-quantum half
+  (a soft junction is refused): none is
   index 0, one canonical number below 2^31 is that index, and any other path
   (`//Alice`, `//01`, more than one junction) is the low 31 bits of the
-  `blake2_256` of its junction chain codes.
+  `blake2_256` of its junction chain codes. A password that is not in
+  Unicode NFC is refused, by the node and the signers alike.
 - On a raw `0x` root seed, a hard junction applies pqhybridsign's HKDF
   junction, replacing sr25519/ed25519 hierarchical derivation (G-003). Soft
   junctions are refused. `0X` is read as a phrase and refused, any `///` after

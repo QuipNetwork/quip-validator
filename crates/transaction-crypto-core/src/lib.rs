@@ -271,8 +271,10 @@ pub fn public_key_from_seed(seed: &[u8]) -> HybridResult<[u8; HYBRID_PUBLIC_LEN]
     Ok(public)
 }
 
-/// Derives the H4 component seeds from a secret URI, accepting exactly the
-/// junction-free subset of what the node's hybrid `Pair::from_string` accepts.
+/// Derives the H4 component seeds from a secret URI, accepting only inputs
+/// that the node's hybrid `Pair::from_string` also accepts, without junctions.
+/// (The node also takes `0x0x<hex>`, because its hex decoder strips a second
+/// prefix; the signers refuse it.)
 ///
 /// The grammar is the SDK's `AddressUri`, character for character: a phrase of
 /// ASCII letters, digits and spaces, then an optional `///password` that runs
