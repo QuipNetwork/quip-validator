@@ -357,6 +357,15 @@ fn too_many_blocks() -> Vec<u8> {
     container(code)
 }
 
+/// W1-011: a back-edge from inside a RANGE body to a TARGET before the loop
+/// opener (pallet-xqvm's `store_rejects_a_jump_across_a_loop_boundary`):
+/// `TARGET; PUSH1 0; PUSH1 1; RANGE; PUSH1 1; JUMPI1 0; NEXT; HALT`.
+fn jump_across_loop_boundary() -> Vec<u8> {
+    container(vec![
+        TARGET, PUSH1, 0, PUSH1, 1, RANGE, PUSH1, 1, JUMPI1, 0, NEXT, HALT,
+    ])
+}
+
 #[test]
 fn the_base_call_filter_admits_program_storage() {
     for bytecode in [benign(), vec![0xff]] {
@@ -398,7 +407,7 @@ fn a_valid_program_is_stored_on_every_path() {
 
 #[test]
 fn a_refused_program_reports_the_pallet_error_on_every_path() {
-    let cases: [(&str, fn() -> Vec<u8>, DispatchError); 3] = [
+    let cases: [(&str, fn() -> Vec<u8>, DispatchError); 4] = [
         (
             "not an XQBC container",
             || vec![0xff],
@@ -413,6 +422,11 @@ fn a_refused_program_reports_the_pallet_error_on_every_path() {
             "blocks past MaxProgramBlocks",
             too_many_blocks,
             pallet_xqvm::Error::<Runtime>::TooManyBlocks.into(),
+        ),
+        (
+            "a jump across a loop boundary (W1-011)",
+            jump_across_loop_boundary,
+            pallet_xqvm::Error::<Runtime>::VerifierJumpAcrossLoopBoundary.into(),
         ),
     ];
     for path in PATHS {

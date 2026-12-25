@@ -152,6 +152,15 @@ try {
   console.log('== node liveness ==');
   const runtime = api.runtimeVersion;
   console.log(`    chain: ${await api.rpc.system.chain()}  runtime: ${runtime.specName}/${runtime.specVersion}`);
+  // The signed uploads below are built for this runtime identity: the
+  // reconciled relaunch, spec 122 / transaction 8 (pqhybridsign 0.2.0 framing).
+  if (runtime.specName.toString() !== 'quip'
+    || runtime.specVersion.toNumber() !== 122
+    || runtime.transactionVersion.toNumber() !== 8) {
+    throw new Error(
+      `expected the quip 122/8 dev runtime, got ${runtime.specName}/${runtime.specVersion}/${runtime.transactionVersion}`
+    );
+  }
 
   const startHead = await api.rpc.chain.getHeader();
   const start = startHead.number.toNumber();
