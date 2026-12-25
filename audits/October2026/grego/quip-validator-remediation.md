@@ -6,6 +6,13 @@ This file records how `quip-validator` answers each finding in
 description in the export, and the change for W1-003 removes the code path
 that its title names.
 
+Status: on 2026-12-25, on the project owner's decision and ahead of
+Grego's retest, this branch was synced with `audit-october-2026` (Aeon and
+CertiK) and moved to the merged polkadot-sdk fork and the pqhybridsign
+release candidate. The hybrid key code is now pqhybridsign 0.2.0's
+(CertiK's); Grego's tests and checks were kept or ported where 0.2.0 lacked
+them. "After the sync" below describes that state.
+
 ## Basis
 
 | Item | Value |
@@ -20,7 +27,10 @@ that its title names.
 | wp-2 merge | `3c34405`, which merges !177 at head `c15906f` |
 | xqvm repin merge | `a2365db`, which merges !178 at head `8ebc287` |
 | polkadot-sdk fork pin | `5b78048e828` on `gitlab.com/quip.network/polkadot-sdk`: the polkadot-sdk grego remediation head `6bc2115` plus QUI-2790 D3a, which makes the extrinsic's call decode limit a const parameter (`MAX_CALL_SIZE`) that the runtime sets. `6bc2115` merges the hybrid key fixes (polkadot-sdk !17) and the revive dry-run clamp (polkadot-sdk !18) |
-| pqhybridsign pin | `0c8eaa81`, QUIP HD v1 (pqhybridsign !44) |
+| pqhybridsign pin | `0c8eaa81`, QUIP HD v1 (pqhybridsign !44), at the remediation head. After the sync: the release candidate `26f3692` (pqhybridsign `audit-october-2026`, version 0.2.0), in the root and in `crates/transaction-crypto-py` |
+| polkadot-sdk pin after the sync | `ec03a36` on `github.com/QuipNetwork/polkadot-sdk`, the merge of polkadot-sdk #29 into `audit-october-2026` (all 74 crates) |
+| Sync merge | `296228f`: merges `audit-october-2026` at `4ce166d` into `94ed81d`. CertiK's validator port carries rebased copies of 16 of the 31 wp-2 commits; the 24 conflicts resolve to 0.2.0's code except the `insert-hybrid-key` `InvalidPhrase` message and test and Grego's F1 fee check in the genesis tests. The `hybrid_leaf` parity tests are removed. |
+| Follow-ups | `fbca34b` makes the signers accept only the secret URIs the node accepts; `c8ee280` rewrites the docs for 0.2.0's derivation |
 | xqvm pin | `=0.7.0` from crates.io, which contains `xquad` !256 |
 
 The stack !132, !134, and !135 starts from the Aeon remediation head `c2537fe`,
@@ -57,9 +67,9 @@ messages name the wp-2 findings G-001 to G-003.
 | W1-012 | `f8805a0`, `04342d5`, `cee6bd5` | Fixed. A ranking place belongs to an answer, not to an account. For the best row the pallet stores the hash of its canonical form. An `OrderAnswers` index then refuses a second solver with the same answer. Solver registration holds a deposit since the Aeon fix for QUIP-29. |
 | W1-013 | `6dff087`, `4d95e79` | Fixed. The pinned xqvm reads the `ENERGY` sample in place, with no clone (`xquad` !248). The heap census re-measured the VM budget under that version. |
 | W1-014 | `1385766`, `73a2e86` | Fixed. `store_program` no longer runs the register checks, and the pinned xqvm skips dead blocks in them (`xquad` !249). |
-| W2-001 | `5407141`, `f01d378`, `ce1b784`, `b7be219`, `960ac29`, `bccc958`, `796c179` | Fixed as recommended. `insert-hybrid-key` asks for the secret URI on the terminal when `--suri` is omitted. Its errors use fixed text with no secret, and it strips a UTF-8 BOM from a file. The fork pin adds the same rule to the `sc-cli` key commands. |
-| W2-002 | `feaef1d`, `99c4f4f`, `6e2578f`, `c15906f` | Fixed. The envelope verify refuses the sr25519 identity as the classical half, and genesis refuses session keys with a degenerate classical half. The fork pin makes the H1 to H4 suites refuse small-order ed25519 halves and the sr25519 identity. The check applies to signatures and to VRF output.<br><br>Not on this branch: the same checks inside `pqhybridsign` itself. The CertiK MRs !26 and !27 in `pqhybridsign` add them. |
-| W2-003 | `c59a47f`, `75db76e`, `fd0cc05`, `4b3ba64`, `93e938e` | Fixed. The fork and `pqhybridsign` derive hard junctions with the QUIP HD construction, so a derived H4 key keeps its FN-DSA half. The signers use the same derivation, a golden parity file checks them, and the fixtures that hold derived keys are regenerated. Every key derived from a phrase changes, so the release notes (`93e938e`) list the testnet key rotation as a release blocker. |
+| W2-001 | `5407141`, `f01d378`, `ce1b784`, `b7be219`, `960ac29`, `bccc958`, `796c179` | Fixed as recommended. `insert-hybrid-key` asks for the secret URI on the terminal when `--suri` is omitted. Its errors use fixed text with no secret, and it strips a UTF-8 BOM from a file. The fork pin adds the same rule to the `sc-cli` key commands.<br><br>After the sync: the fork's hybrid pairs return input-free errors too (polkadot-sdk `9335d0b`), so a quoted secret URI is `InvalidPhrase`. The browser, Python and core signers accept exactly the junction-free secret URIs the node accepts (`fbca34b`); before that commit they accepted an uppercase `0X` seed, a `///password` after a `0x` seed (and ignored it), and tabs, no-break spaces, line breaks or a ligature in the phrase. |
+| W2-002 | `feaef1d`, `99c4f4f`, `6e2578f`, `c15906f` | Fixed. The envelope verify refuses the sr25519 identity as the classical half, and genesis refuses session keys with a degenerate classical half. The fork pin makes the H1 to H4 suites refuse small-order ed25519 halves and the sr25519 identity. The check applies to signatures and to VRF output.<br><br>After the sync: the checks inside `pqhybridsign` are in the pinned release candidate (CertiK QPA-01 and QPA-02; F-02 makes Ed25519 strict RFC 8032), and genesis keeps CertiK's QPA-02 check of every BABE authority before it writes storage. |
+| W2-003 | `c59a47f`, `75db76e`, `fd0cc05`, `4b3ba64`, `93e938e` | Fixed. The fork and `pqhybridsign` derive hard junctions with the QUIP HD construction, so a derived H4 key keeps its FN-DSA half. The signers use the same derivation, a golden parity file checks them, and the fixtures that hold derived keys are regenerated. Every key derived from a phrase changes, so the release notes (`93e938e`) list the testnet key rotation as a release blocker.<br><br>After the sync: **Grego's `hybrid_leaf` does not ship.** pqhybridsign 0.2.0 derives a phrase key's halves on separate paths: the classical half is the Substrate key of the same secret URI, and the post-quantum half is QUIP HD v1 (`mnemonic::pq_seed`) at account 0 and an index taken from the junctions. A derived H4 key still keeps its FN-DSA half: a phrase junction picks the post-quantum index, and a raw root seed derives hard junctions with pqhybridsign's HKDF junction. The golden parity file is removed with `hybrid_leaf` (its generator was deleted in pqhybridsign `1091d98`); a test in `transaction-crypto` checks instead that every secret URI the signers take gives the node's component seeds and public key. `scripts/regenerate-quip-hd-fixtures.sh` at the new pins reproduces every checked-in derived key with no change, and `docs/release-notes/quip-hd-v1.md` is rewritten for 0.2.0 (`c8ee280`). |
 | W3-001 | `3d6b823`, `d4554a1`, `ee2e13b`, `646172d`, `1800a13`, `4e501d9`, `782bf78`, `fedcb33` | Fixed with commit-reveal. Each solver commits to a hash of its answer and a salt, then reveals in a later block. Reveals rank at the block of their commitment. The ranking key orders by energy first, with ties broken by commitment block and then by arrival order. A copied commitment cannot be revealed by another solver. `MinBlockWait` is 4 blocks.<br><br>Not taken: a commitment deposit, and a separate commit phase that closes before reveals start. The owner removed the deposit on 2026-12-01. A commitment pays only its transaction fee. |
 | W3-002 | `6a330ec` | Fixed by the Aeon fix for QUIP-01, which this branch contains. A `TimestampFloor` hook rejects a block whose timestamp is earlier than the explicit launch time. The mainnet and relaunch-testnet presets refuse to export until that time is set.<br><br>Not taken: the fixed floor inside `accrue`. The hook runs before staking anchors its first era, so one check covers both paths. |
 | W3-003 | `fa4f45f` | Fixed as recommended. The weight annotation of `dispatch_as_root` reads the inner dispatch info once, so the estimate grows linearly with depth. Tests in both runtimes validate a 60-deep nest under a 10-second watchdog.<br><br>Not taken: the depth check before the weight computation. The depth limit still runs at dispatch. |
@@ -77,8 +87,16 @@ The remediation branch is not a release. These items remain:
 1. Fix W1-005, or record why it is acknowledged.
 2. Run the W8 weight benchmarks on the reference machine under xqvm 0.7.0.
    The pipeline runs them only as manual jobs.
-3. Replace the polkadot-sdk and `pqhybridsign` git pins with tagged releases.
+3. Replace the polkadot-sdk and `pqhybridsign` git pins (`ec03a36`, `26f3692`)
+   with tagged releases.
 4. Rotate the testnet keys that were derived from a phrase, as the QUIP HD
    release notes require.
 5. Calibrate the `UNMEASURED` weights on the reference machine. QUI-2353
    tracks this work.
+
+## Consensus note
+
+The pqhybridsign release candidate makes Ed25519 verification strict RFC
+8032 (F-02). That is a consensus-rule change: old and new binaries disagree
+on signatures that only ZIP-215 accepts. Deploy it only with a coordinated
+relaunch, never as a rolling upgrade.
