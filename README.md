@@ -611,19 +611,27 @@ other reuse is something only the operator can prevent: generate fresh keys for
 every network. The relaunch release runbook (outside this repo) must carry this
 rule (QUI-2563).
 
-#### Junction-derived hybrid keys changed (release note)
+#### Hybrid key derivation changed (release note)
 
-Junction-derived hybrid keys change, in all suites (Hacken WP2 F-2026-20496).
-A hard junction (`//name`) is now applied to the parent's hybrid master seed
-with HKDF (`pqhybridsign::derive::derive_hard_junction`) for every suite,
-including the H2 GRANDPA suite. Before, H3/H4 ran sr25519 HDKD on the
-classical scalar alone and H1/H2 used ed25519 HDKD. Bare mnemonics and raw
-seeds derive the same keys as before; any key written as `phrase//junction`
-(including `//Alice`-style dev keys) is a different key now. The dev presets,
-fixtures and test seeds are regenerated; the pre-change dev keys stay
-forbidden at mainnet genesis (pinned legacy list). Insert keys with the new
-derivation; a keystore entry from before this change derives a different key
-and does not match its registered public key.
+Every hybrid key derived from a phrase or a junction path changes (Hacken WP2
+F-2026-20496, GregoAI W2-003, CertiK QPA-01 to QPA-03). The hybrid key code is
+pqhybridsign 0.2.0's, with CertiK's split derivation:
+- **A phrase secret URI.** The classical half is the Substrate key of the same
+  secret URI, as `subkey` derives it, junctions included. The FN-DSA-512 half
+  is the QUIP HD v1 seed of the phrase, at the index that the junction path
+  selects.
+- **A raw seed with a hard junction** (`0x<seed>//name`). This derives a new
+  root with pqhybridsign's HKDF junction (`pqhybridsign::derive::derive_hard_junction`).
+
+So `//Alice`-style development keys, and any key written as `phrase//junction`,
+differ from the keys of earlier releases, and a derived H4 key keeps its own
+FN-DSA half. The details are in `docs/release-notes/quip-hd-v1.md`.
+
+The development presets, fixtures and test seeds are regenerated. The
+pre-change development keys stay forbidden at mainnet genesis (the pinned
+legacy list). Insert keys with the new derivation: a keystore entry from
+before this change derives a different key, and it does not match its
+registered public key.
 
 #### BABE seals are domain-separated (release note, consensus-breaking)
 
