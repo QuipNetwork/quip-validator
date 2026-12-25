@@ -112,6 +112,24 @@ pub fn check_constant_values(metadata: &Value) {
             "{pallet_name}.{name} ({finding})"
         );
     }
+    // W1-009: participation retention 5040 qblocks (u64) and at most 1000
+    // participation entries pruned per block (u32).
+    assert_eq!(
+        bytes(&constant(metadata, "MinerRegistry", "ParticipationRetention")["value"]),
+        [0xb0, 0x13, 0, 0, 0, 0, 0, 0],
+        "MinerRegistry.ParticipationRetention (W1-009)"
+    );
+    assert_eq!(
+        bytes(&constant(metadata, "MinerRegistry", "MaxParticipationPrunePerBlock")["value"]),
+        [0xe8, 0x03, 0, 0],
+        "MinerRegistry.MaxParticipationPrunePerBlock (W1-009)"
+    );
+    // W3-009: at most 400 proof submitters per block (u32 little-endian).
+    assert_eq!(
+        bytes(&constant(metadata, "QuantumPow", "MaxProofSubmittersPerBlock")["value"]),
+        [0x90, 0x01, 0, 0],
+        "QuantumPow.MaxProofSubmittersPerBlock (W3-009)"
+    );
     assert_eq!(
         bytes(&storage_entry(metadata, "SlashPolicy", "BudgetWindow")["default"]),
         [30, 0, 0, 0],
@@ -154,7 +172,11 @@ pub fn check_surface(metadata: &Value) {
         ),
         (
             "QuantumPow",
-            &["ProofAlreadySubmittedThisBlock", "ProofLimitReached"],
+            &[
+                "ProofAlreadySubmittedThisBlock",
+                "ProofNotBetterThanBest",
+                "ProofLimitReached",
+            ],
         ),
         ("Xqvm", &["VmNonBinaryModel"]),
     ];
@@ -163,7 +185,14 @@ pub fn check_surface(metadata: &Value) {
             variant(metadata, pallet_name, "error", name);
         }
     }
-    // W3-001: commit, then reveal.
+    // W3-001: commit, then reveal, at the call indices clients sign.
+    for (name, index) in [("commit_answer", 10), ("reveal_solution", 11)] {
+        assert_eq!(
+            variant(metadata, "QuantumComputeMempool", "calls", name)["index"],
+            index,
+            "{name} call index"
+        );
+    }
     assert_eq!(
         field_names(variant(
             metadata,
@@ -182,7 +211,12 @@ pub fn check_surface(metadata: &Value) {
         )),
         ["order_id", "solutions", "payee", "salt"]
     );
-    for name in ["AnswerCommitted", "OrderDepositReleased"] {
+    for name in [
+        "AnswerCommitted",
+        "OrderDepositReleased",
+        "SolutionEvicted",
+        "SolutionDisplaced",
+    ] {
         variant(metadata, "QuantumComputeMempool", "event", name);
     }
     let storage: [(&str, &[&str]); 3] = [
@@ -195,6 +229,9 @@ pub fn check_surface(metadata: &Value) {
                 "OrderAnswers",
                 "OrderDeposit",
                 "NextSubmissionSeq",
+                "OrderRowOwners",
+                "AnswerCleanupQueue",
+                "AnswerCleanupCounter",
             ],
         ),
         ("QuantumPow", &["TopologySummary", "BlockSubmitters"]),
@@ -203,6 +240,38 @@ pub fn check_surface(metadata: &Value) {
     for (pallet_name, names) in storage {
         for name in names {
             storage_entry(metadata, pallet_name, name);
+        }
+    }
+    // W1-009: the paged participants API is version 2.
+    let api = metadata["apis"]
+        .as_array()
+        .and_then(|apis| apis.iter().find(|api| api["name"] == "MinerRegistryApi"))
+        .expect("MinerRegistryApi");
+    assert_eq!(api["version"], 2, "MinerRegistryApi version (W1-009)");
+    // GregoAI 006 / F-2026-20514: both equivocation reports take the bounded
+    // key-owner proof, not the unbounded sp_session::MembershipProof.
+    for pallet_name in ["Babe", "Grandpa"] {
+        for call in ["report_equivocation", "report_equivocation_unsigned"] {
+            let field = variant(metadata, pallet_name, "calls", call)["fields"]
+                .as_array()
+                .expect("fields")
+                .iter()
+                .find(|f| f["name"] == "key_owner_proof")
+                .unwrap_or_else(|| panic!("{pallet_name}.{call} key_owner_proof"));
+            let path = metadata["types"]["types"]
+                .as_array()
+                .and_then(|types| {
+                    types
+                        .iter()
+                        .find(|ty| ty["id"] == field["type"])
+                        .map(|ty| ty["type"]["path"].clone())
+                })
+                .expect("key_owner_proof type");
+            assert_eq!(
+                path.as_array().and_then(|segments| segments.last()),
+                Some(&serde_json::json!("BoundedMembershipProof")),
+                "{pallet_name}.{call}: {path}"
+            );
         }
     }
     // QUI-2811's self-vote check in the multi-block verifier.
