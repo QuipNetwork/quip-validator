@@ -2530,6 +2530,27 @@ mod tests {
             assert!(!Ed25519::public_key_is_valid(&prefix));
             assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
         }
+
+        // A non-canonical encoding of a point that is not small-order: y = p + 3 encodes
+        // the point of y = 3. Genesis admission (the fork's `to_suite_public`) and the
+        // pinned library's key check must agree on both encodings, because both decide
+        // which GRANDPA keys are valid (strict RFC 8032 refuses a non-canonical A).
+        let mut canonical = [0u8; 32];
+        canonical[0] = 3;
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[0] = 0xf0;
+        non_canonical[31] = 0x7f;
+        for (prefix, encoding) in [(canonical, "y = 3"), (non_canonical, "y = p + 3")] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert_eq!(
+                session_keys_are_valid(babe, &key).is_ok(),
+                Ed25519::public_key_is_valid(&prefix),
+                "genesis admission and pqhybridsign disagree on {encoding}"
+            );
+        }
+        assert!(Ed25519::public_key_is_valid(&canonical));
+        assert!(!Ed25519::public_key_is_valid(&non_canonical));
     }
 
     #[test]
