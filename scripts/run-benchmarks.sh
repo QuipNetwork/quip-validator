@@ -22,6 +22,9 @@ set -euo pipefail
 #      runtime-owned tables are generated with the CLI runtime template and
 #      mirrored into both runtimes. pallet_session is benchmarked by the runtime
 #      itself (runtime/src/session_benchmarking.rs, precomputed hybrid keys).
+#      pallet_key_owner_proof (GregoAI 006) is a runtime-local benchmark with
+#      no crate, generated with the repo template into runtime/src/weights/
+#      and mirrored the same way.
 #   4. Measures the runtime-specific empty-block and System::remark overhead
 #      into runtime/src/weights/ using compiled Wasm, then mirrors those
 #      measurements into runtime-testnet/src/weights/ for runtime parity.
@@ -96,7 +99,7 @@ verify_regenerated_mempool_weights() {
   fi
   # The repository template emits one trait declaration and two implementations.
   # Catch incomplete/stale regeneration even if an old composition still compiles.
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
     count="$(awk -v name="$name" '$0 ~ "fn[[:space:]]+" name "[[:space:]]*\\(" {n++} END {print n+0}' "$file")"
     if [ "$count" -ne 3 ]; then
       echo "ERROR: regenerated $name must have a trait declaration and both implementations" >&2
@@ -114,6 +117,7 @@ check_regenerated_mempool_guard() {
   local valid
   local invalid
   local name
+  local occurrence
 
   temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/quip-regenerated-guard.XXXXXX")"
   trap 'rm -rf "$temp_dir"' RETURN
@@ -121,16 +125,18 @@ check_regenerated_mempool_guard() {
   invalid="$temp_dir/incomplete.rs"
   # Synthetic syntax fixture only; these are not benchmark measurements.
   : > "$valid"
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
     printf 'fn %s() -> Weight;\nfn %s() -> Weight {}\nfn %s() -> Weight {}\n' "$name" "$name" "$name" >> "$valid"
   done
   verify_regenerated_mempool_weights "$valid"
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
-    awk -v name="$name" '$0 ~ "fn " name && !removed {removed=1; next} {print}' "$valid" > "$invalid"
-    if verify_regenerated_mempool_weights "$invalid" >/dev/null 2>&1; then
-      echo "ERROR: incomplete $name passed regeneration guard" >&2
-      return 1
-    fi
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
+    for occurrence in 1 2 3; do
+      awk -v name="$name" -v occurrence="$occurrence" '$0 ~ "fn " name "\\(" {seen++; if (seen == occurrence) next} {print}' "$valid" > "$invalid"
+      if verify_regenerated_mempool_weights "$invalid" >/dev/null 2>&1; then
+        echo "ERROR: missing declaration/implementation $occurrence of $name passed regeneration guard" >&2
+        return 1
+      fi
+    done
   done
   cp "$valid" "$invalid"
   printf '%s\n' '// Provisional composition, timing pending regeneration.' >> "$invalid"
@@ -227,6 +233,21 @@ for pallet in "${pallets[@]}"; do
     continue
   fi
 
+  if [ "$pallet" = "pallet_key_owner_proof" ]; then
+    # Runtime-local benchmark (configs/key_owner_proof_benchmarking.rs). The
+    # CLI's runtime template would emit `pallet_key_owner_proof::WeightInfo`,
+    # a crate path that does not exist; the repo template defines the trait
+    # in the generated file. Overwriting the file drops its placeholder.
+    output="runtime/src/weights/pallet_key_owner_proof.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" \
+      --template .maintain/frame-weight-template.hbs --output "$output"
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/pallet_key_owner_proof.rs
+    continue
+  fi
+
   dir="pallets/$(echo "${pallet#pallet_}" | tr '_' '-')"
   if [ ! -d "$dir" ]; then
     echo "-- $pallet: no in-repo crate at $dir, skipping (upstream weights)"
@@ -291,4 +312,6 @@ git diff --stat -- \
   'runtime/src/weights/pallet_vesting.rs' \
   'runtime-testnet/src/weights/pallet_vesting.rs' \
   'runtime/src/weights/pallet_session.rs' \
-  'runtime-testnet/src/weights/pallet_session.rs' || true
+  'runtime-testnet/src/weights/pallet_session.rs' \
+  'runtime/src/weights/pallet_key_owner_proof.rs' \
+  'runtime-testnet/src/weights/pallet_key_owner_proof.rs' || true

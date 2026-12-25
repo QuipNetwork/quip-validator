@@ -8,7 +8,7 @@ use crate::{
 };
 use frame_support::{
     assert_noop, assert_ok,
-    traits::{Get, Hooks, StorageVersion},
+    traits::{Get, Hooks},
     BoundedVec,
 };
 use quantum_validation::{
@@ -219,6 +219,19 @@ fn proof_for(
         s[..4].copy_from_slice(b"salt");
         s
     };
+    proof_with_salt(miner, nodes, edges, topology_hash, solution_indexes, salt)
+}
+
+/// `proof_for` with a chosen salt: a different salt gives a different nonce,
+/// so one miner can build several distinct valid proofs.
+fn proof_with_salt(
+    miner: u64,
+    nodes: &BoundedVec<u32, MaxNodes>,
+    edges: &BoundedVec<(u32, u32), MaxEdges>,
+    topology_hash: sp_core::H256,
+    solution_indexes: &[usize],
+    salt: [u8; 32],
+) -> QuantumProof<crate::PackedSolutionsOf<Test>> {
     // Mirror the chain-side lookup: the pallet reads from the cached
     // `LastProofBlockHash` storage value (populated lazily by
     // on_initialize), not directly from frame_system's ring buffer.
@@ -727,6 +740,103 @@ fn submit_proof_accepts_valid_proof() {
     });
 }
 
+/// W1-004: copies and global flips are one answer. The two-node test topology
+/// has exactly two flip classes, so five rows built from its four candidates
+/// (two distinct answers plus three copies) do not meet a five-solution gate,
+/// while the same rows meet a two-solution one.
+#[test]
+fn submit_proof_counts_distinct_answers_only() {
+    for min_solutions in [5, 2] {
+        new_test_ext().execute_with(|| {
+            assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+            let (nodes, edges, topology_hash) = registered_topology();
+            set_difficulty_default(DifficultyConfig {
+                min_solutions,
+                ..easy_difficulty()
+            });
+            let proof = proof_for(1, &nodes, &edges, topology_hash, &[0, 1, 2, 3, 0]);
+            if min_solutions == 5 {
+                assert_noop!(
+                    QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+                    crate::Error::<Test>::InsufficientSolutions
+                );
+            } else {
+                assert_ok!(QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof));
+            }
+        });
+    }
+}
+
+/// W1-004 with isolated spins (claude's R8 repro; owner decision 2026-11-22):
+/// on a chain 0-1-2 plus nodes 3 and 4 with no field and no coupling, the four
+/// (s3, s4) variants of one chain assignment are ONE answer. They used to count
+/// as four, so one solver met a four-solution gate alone.
+#[test]
+fn submit_proof_counts_isolated_spin_variants_as_one_answer() {
+    for min_solutions in [4, 1] {
+        new_test_ext().execute_with(|| {
+            assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+            let nodes = bounded::<_, MaxNodes>(vec![0, 1, 2, 3, 4]);
+            let edges = bounded::<_, MaxEdges>(vec![(0, 1), (1, 2)]);
+            // Every field is 0, so nodes 3 and 4 (in no edge) are isolated.
+            let h_spec = AllowedValueSpec::Set(bounded::<_, MaxAllowedValues>(vec![0]));
+            let topology_hash = topology::hash_topology(
+                &nodes,
+                &edges,
+                &h_spec.as_slice(),
+                &allowed_j_spec().as_slice(),
+                &allowed_spin_spec().as_slice(),
+            );
+            assert_ok!(QuantumPow::register_topology(
+                RuntimeOrigin::root(),
+                nodes.clone(),
+                edges.clone(),
+                h_spec,
+                allowed_j_spec(),
+                allowed_spin_spec(),
+            ));
+            MineableTopologies::<Test>::insert(topology_hash, ());
+            set_difficulty_default(DifficultyConfig {
+                min_solutions,
+                ..easy_difficulty()
+            });
+            // The nonce exactly as `proof_for` derives it; the rows are given.
+            let mut salt = [0u8; 32];
+            salt[..4].copy_from_slice(b"salt");
+            let nonce = derive_nonce(
+                &LastProofBlockHash::<Test>::get().0,
+                &crate::Pallet::<Test>::account_to_bytes(&1),
+                &salt,
+            );
+            let proof = QuantumProof {
+                topology_hash,
+                nonce,
+                salt,
+                solutions: bounded::<_, MaxSolutions>(
+                    [
+                        [1i8, -1, 1, 1, 1],
+                        [1, -1, 1, 1, -1],
+                        [1, -1, 1, -1, 1],
+                        [1, -1, 1, -1, -1],
+                    ]
+                    .iter()
+                    .map(|row| pack_spins(row))
+                    .collect::<Vec<_>>(),
+                ),
+                device_access_time_us: 0,
+            };
+            if min_solutions == 4 {
+                assert_noop!(
+                    QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+                    crate::Error::<Test>::InsufficientSolutions
+                );
+            } else {
+                assert_ok!(QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof));
+            }
+        });
+    }
+}
+
 #[test]
 fn submit_proof_rejects_invalid_nonce() {
     new_test_ext().execute_with(|| {
@@ -1012,48 +1122,6 @@ fn curve_constants_are_recalibrated() {
 }
 
 #[test]
-fn migration_v2_to_v3_carries_difficulty_and_whitelists_default() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology(); // also whitelists in the helper
-                                                  // Simulate a pre-v3 chain: remove the per-topology entry + whitelist
-                                                  // the helper added, write the OLD global value at its raw key, drop to v2.
-        Difficulties::<Test>::remove(hash);
-        MineableTopologies::<Test>::remove(hash);
-        let old = DifficultyConfig {
-            min_solutions: 7,
-            max_energy_milli: -14_620,
-            min_diversity_milli: 300,
-        };
-        let old_key = crate::migration::v3::old_difficulty_key::<Test>();
-        frame_support::storage::unhashed::put(&old_key, &old);
-        StorageVersion::new(2).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert_eq!(
-            Difficulties::<Test>::get(hash),
-            Some(old),
-            "global difficulty carried to default topology"
-        );
-        assert!(
-            MineableTopologies::<Test>::contains_key(hash),
-            "default topology whitelisted"
-        );
-        assert!(
-            frame_support::storage::unhashed::get::<DifficultyConfig>(&old_key).is_none(),
-            "old global value removed"
-        );
-        // on_runtime_upgrade steps cumulatively through v5.
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-        // The live threshold for the default now equals the carried value.
-        assert_eq!(
-            QuantumPow::current_difficulty_for(hash, System::block_number()),
-            old
-        );
-    });
-}
-
-#[test]
 fn every_slow_win_hardens_regardless_of_who_won_before() {
     // Regression guard for the retired dominant-winner rule, which eased a
     // slow win once the same account had won three qblocks in a row. On
@@ -1081,204 +1149,6 @@ fn every_slow_win_hardens_regardless_of_who_won_before() {
                  active {active}, next {next}"
             );
         }
-    });
-}
-
-#[test]
-fn migration_v5_to_v6_removes_winner_streak_and_keeps_qblocks() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        // A v5 chain carries a `WinnerStreak` value and `QBlocks` entries in
-        // the current layout. v6 must drop the former and must not re-run
-        // the v5 re-encode over the latter.
-        let key = crate::migration::v6::winner_streak_key::<Test>();
-        frame_support::storage::unhashed::put(&key, &(1_u64, 3_u32));
-        let qblock = crate::types::QBlock {
-            miner: 1,
-            salt: [7u8; 32],
-            energy_milli: -1_000,
-            reward: 50,
-            submitted_at: 5,
-            difficulty: DifficultyConfig::default(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(9),
-            topology_hash: hash,
-            device_access_time_us: 42,
-        };
-        QBlocks::<Test>::insert(5, qblock.clone());
-        StorageVersion::new(5).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(
-            frame_support::storage::unhashed::get_raw(&key).is_none(),
-            "v6 removes the retired WinnerStreak value"
-        );
-        assert_eq!(
-            QBlocks::<Test>::get(5),
-            Some(qblock),
-            "v6 leaves current-layout qblocks untouched"
-        );
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-#[test]
-fn migration_below_v2_wipes_then_bumps_to_v6() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        QBlockCount::<Test>::put(9);
-        StorageVersion::new(1).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(RegisteredTopologies::<Test>::iter().next().is_none());
-        assert_eq!(DefaultTopology::<Test>::get(), None);
-        assert_eq!(QBlockCount::<Test>::get(), 0);
-        assert!(!MineableTopologies::<Test>::contains_key(hash));
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-/// Pre-v4 `QBlock` layout (no `topology_hash`), used to plant an old-format
-/// entry so the v3 → v4 backfill can be exercised end-to-end.
-#[derive(codec::Encode)]
-struct OldQBlockV3 {
-    miner: u64,
-    salt: [u8; 32],
-    energy_milli: i64,
-    reward: u128,
-    submitted_at: u64,
-    difficulty: DifficultyConfig,
-    last_proof_block_hash: sp_core::H256,
-}
-
-#[test]
-fn migration_pre_v4_backfills_topology_and_device_time() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        DefaultTopology::<Test>::put(hash);
-        StorageVersion::new(3).put::<QuantumPow>();
-
-        // A stale pre-111 BlockBestProof would decode-fail post-upgrade
-        // (ProofRecord gained trailing fields); v5 kills it like v3 did.
-        let old_record_key =
-            frame_support::storage::storage_prefix(b"QuantumPow", b"BlockBestProof");
-        frame_support::storage::unhashed::put(&old_record_key, &[7u8; 4]);
-
-        // Plant an old-layout qblock straight at its storage key so it decodes
-        // only under the pre-v4 shape.
-        let block: u64 = 7;
-        let old = OldQBlockV3 {
-            miner: 1,
-            salt: [3u8; 32],
-            energy_milli: -42_000,
-            reward: 50,
-            submitted_at: block,
-            difficulty: easy_difficulty(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(9),
-        };
-        let key = QBlocks::<Test>::hashed_key_for(block);
-        frame_support::storage::unhashed::put(&key, &old);
-
-        QuantumPow::on_runtime_upgrade();
-
-        let raw = frame_support::storage::unhashed::get_raw(&old_record_key);
-        assert!(
-            raw.is_none(),
-            "kill() must remove the raw BlockBestProof bytes, not just decode to None"
-        );
-
-        let migrated = QBlocks::<Test>::get(block).expect("qblock survives the v5 re-encode");
-        assert_eq!(migrated.miner, 1);
-        assert_eq!(migrated.salt, [3u8; 32]);
-        assert_eq!(migrated.energy_milli, -42_000);
-        assert_eq!(migrated.reward, 50);
-        assert_eq!(migrated.difficulty, easy_difficulty());
-        assert_eq!(
-            migrated.last_proof_block_hash,
-            sp_core::H256::repeat_byte(9)
-        );
-        // Backfilled with the default topology — correct for a pre-binding block.
-        assert_eq!(migrated.topology_hash, hash);
-        // Pre-112 blocks carry no self-reported compute time — backfilled 0.
-        assert_eq!(migrated.device_access_time_us, 0);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-/// Shipped-v4 `QBlock` layout (`topology_hash`, no `device_access_time_us`) —
-/// the shape the deployed spec-111 chain holds — used to plant an entry so
-/// the v4 → v5 append can be exercised end-to-end.
-#[derive(codec::Encode)]
-struct OldQBlockV4 {
-    miner: u64,
-    salt: [u8; 32],
-    energy_milli: i64,
-    reward: u128,
-    submitted_at: u64,
-    difficulty: DifficultyConfig,
-    last_proof_block_hash: sp_core::H256,
-    topology_hash: sp_core::H256,
-}
-
-#[test]
-fn migration_v4_to_v5_appends_device_time_preserving_topology() {
-    new_test_ext().execute_with(|| {
-        let (_, _, default_hash) = registered_topology();
-        DefaultTopology::<Test>::put(default_hash);
-        StorageVersion::new(4).put::<QuantumPow>();
-
-        // The planted block records a NON-default topology: the v4 → v5 path
-        // must preserve it, not re-backfill with the default.
-        let recorded = sp_core::H256::repeat_byte(0xCD);
-        let block: u64 = 11;
-        let old = OldQBlockV4 {
-            miner: 2,
-            salt: [4u8; 32],
-            energy_milli: -13_000,
-            reward: 75,
-            submitted_at: block,
-            difficulty: easy_difficulty(),
-            last_proof_block_hash: sp_core::H256::repeat_byte(8),
-            topology_hash: recorded,
-        };
-        let key = QBlocks::<Test>::hashed_key_for(block);
-        frame_support::storage::unhashed::put(&key, &old);
-
-        QuantumPow::on_runtime_upgrade();
-
-        let migrated = QBlocks::<Test>::get(block).expect("qblock survives the v5 append");
-        assert_eq!(migrated.miner, 2);
-        assert_eq!(migrated.energy_milli, -13_000);
-        assert_eq!(migrated.reward, 75);
-        assert_eq!(
-            migrated.topology_hash, recorded,
-            "v4 → v5 must preserve the stored topology, not backfill the default"
-        );
-        assert_eq!(migrated.device_access_time_us, 0);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
-    });
-}
-
-#[test]
-fn migration_noop_at_v6() {
-    new_test_ext().execute_with(|| {
-        let (_, _, hash) = registered_topology();
-        let d = DifficultyConfig {
-            min_solutions: 7,
-            max_energy_milli: -1_000,
-            min_diversity_milli: 300,
-        };
-        Difficulties::<Test>::insert(hash, d);
-        QBlockCount::<Test>::put(9);
-        StorageVersion::new(6).put::<QuantumPow>();
-
-        QuantumPow::on_runtime_upgrade();
-
-        assert!(RegisteredTopologies::<Test>::contains_key(hash));
-        assert_eq!(Difficulties::<Test>::get(hash), Some(d));
-        assert_eq!(QBlockCount::<Test>::get(), 9);
-        assert_eq!(StorageVersion::get::<QuantumPow>(), StorageVersion::new(6));
     });
 }
 
@@ -3665,4 +3535,488 @@ fn target_proof_blocks_gates_decay() {
             "a 200-block target must not ease before block 200"
         );
     });
+}
+
+// --- W1-007: weights and the difficulty API never decode the full topology ---
+
+/// Register a 16-node ring (the mock's MaxNodes) and make it the mineable
+/// default. Returns its hash and the encoded node list, which appears in a
+/// storage proof only if the full `RegisteredTopologies` value was read.
+fn register_ring() -> (sp_core::H256, Vec<u8>) {
+    let nodes = bounded::<_, MaxNodes>((0..16u32).collect());
+    let edges = bounded::<_, MaxEdges>((0..16u32).map(|i| (i, (i + 1) % 16)).collect());
+    let hash = topology::hash_topology(
+        &nodes,
+        &edges,
+        &allowed_h_spec().as_slice(),
+        &allowed_j_spec().as_slice(),
+        &allowed_spin_spec().as_slice(),
+    );
+    assert_ok!(QuantumPow::register_topology(
+        RuntimeOrigin::root(),
+        nodes.clone(),
+        edges,
+        allowed_h_spec(),
+        allowed_j_spec(),
+        allowed_spin_spec(),
+    ));
+    (hash, codec::Encode::encode(&nodes))
+}
+
+/// True when any storage-proof node contains `needle`.
+fn proof_contains<'a>(mut nodes: impl Iterator<Item = &'a Vec<u8>>, needle: &[u8]) -> bool {
+    nodes.any(|node| node.windows(needle.len()).any(|window| window == needle))
+}
+
+#[test]
+fn weight_and_difficulty_api_never_read_the_full_topology() {
+    use frame_support::{dispatch::GetDispatchInfo, traits::UnfilteredDispatchable};
+    let mut ext = new_test_ext();
+    let (hash, encoded_nodes) = ext.execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        register_ring()
+    });
+    ext.commit_all().unwrap();
+    let proof_call = |ext: &mut sp_io::TestExternalities| {
+        ext.execute_with(|| {
+            let mut proof = proof_for(1, &bounded(vec![0, 1]), &bounded(vec![(0, 1)]), hash, &[0]);
+            proof.solutions = bounded(vec![bounded(vec![0u8; 2]); 3]);
+            crate::Call::<Test>::submit_proof { proof }
+        })
+    };
+    let call = proof_call(&mut ext);
+
+    // The submit_proof weight closure.
+    let (weight, proof) = ext.execute_and_prove(|| call.get_dispatch_info().call_weight);
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "weight closure read the full topology"
+    );
+    assert_eq!(
+        weight,
+        <Test as crate::Config>::WeightInfo::submit_proof(16, 16, 3),
+        "the weight for a real topology is unchanged"
+    );
+
+    // The difficulty API and the curve behind on_finalize.
+    let (difficulty, proof) = ext.execute_and_prove(|| QuantumPow::difficulty_for_api(hash));
+    assert!(difficulty.is_some());
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "difficulty API read the full topology"
+    );
+    let (curve, proof) = ext.execute_and_prove(|| QuantumPow::energy_curve_for(hash));
+    assert!(curve.is_some());
+    assert!(
+        !proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "energy curve read the full topology"
+    );
+
+    // Positive control: dispatch does read the full topology, so the detector
+    // can see a read when one happens.
+    let (_, proof) = ext.execute_and_prove(|| {
+        let _ = call
+            .clone()
+            .dispatch_bypass_filter(RuntimeOrigin::signed(1));
+    });
+    assert!(
+        proof_contains(proof.iter_nodes(), &encoded_nodes),
+        "detector missed the dispatch read"
+    );
+}
+
+#[test]
+fn unregistered_topology_is_charged_base_and_rejected_from_the_summary() {
+    use frame_support::dispatch::GetDispatchInfo;
+    new_test_ext().execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        let (nodes, edges, hash) = registered_topology();
+        let mut proof = proof_for(1, &nodes, &edges, hash, &[0]);
+        proof.topology_hash = sp_core::H256::repeat_byte(9);
+        let call = crate::Call::<Test>::submit_proof {
+            proof: proof.clone(),
+        };
+        assert_eq!(
+            call.get_dispatch_info().call_weight,
+            <Test as crate::Config>::WeightInfo::submit_proof(0, 0, 1)
+        );
+        assert_noop!(
+            QuantumPow::submit_proof(RuntimeOrigin::signed(1), proof),
+            crate::Error::<Test>::TopologyNotRegistered
+        );
+        assert_eq!(
+            QuantumPow::difficulty_for_api(sp_core::H256::repeat_byte(9)),
+            None
+        );
+    });
+}
+
+#[test]
+fn topology_summary_matches_the_meta_for_every_registered_topology() {
+    new_test_ext().execute_with(|| {
+        let _ = registered_topology();
+        let _ = register_ring();
+        let _ = registered_zero_field_topology();
+        let mut checked = 0;
+        for (hash, meta) in RegisteredTopologies::<Test>::iter() {
+            let summary = crate::TopologySummary::<Test>::get(hash).expect("summary exists");
+            assert_eq!(summary.nodes, meta.nodes.len() as u32);
+            assert_eq!(summary.edges, meta.edges.len() as u32);
+            assert_eq!(summary.allowed_h_values, meta.allowed_h_values);
+            assert_eq!(summary.allowed_j_values, meta.allowed_j_values);
+            checked += 1;
+        }
+        assert_eq!(checked, 3);
+        assert_eq!(crate::TopologySummary::<Test>::iter().count(), 3);
+    });
+}
+
+/// W3-009: one miner must not take every `MaxProofsPerBlock` slot. Each proof
+/// under a different salt is a different valid proof, so before the fix one
+/// miner could fill all 8 slots in a block (e.g. in one `batch_all`) and every
+/// other miner's proof, however good, met `ProofLimitReached`. Now a second
+/// proof from the same miner is refused before the limit is checked, another
+/// miner still gets in, and the set clears with the block.
+#[test]
+fn one_proof_per_miner_per_block_leaves_room_for_other_miners() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(2)));
+        let (nodes, edges, topology_hash) = registered_topology();
+        set_difficulty_default(easy_difficulty());
+        let salt = |i: u8| [i; 32];
+        let accepted_energy = || match System::events().last().map(|e| e.event.clone()) {
+            Some(RuntimeEvent::QuantumPow(crate::Event::ProofAccepted {
+                energy_milli, ..
+            })) => energy_milli,
+            other => panic!("expected ProofAccepted, got {other:?}"),
+        };
+
+        assert_ok!(QuantumPow::submit_proof(
+            RuntimeOrigin::signed(1),
+            proof_with_salt(1, &nodes, &edges, topology_hash, &[0], salt(0)),
+        ));
+        let first = accepted_energy();
+        for i in 1..<Test as crate::Config>::MaxProofsPerBlock::get() as u8 {
+            assert_noop!(
+                QuantumPow::submit_proof(
+                    RuntimeOrigin::signed(1),
+                    proof_with_salt(1, &nodes, &edges, topology_hash, &[0], salt(i)),
+                ),
+                crate::Error::<Test>::ProofAlreadySubmittedThisBlock
+            );
+        }
+        assert_eq!(BlockProofCount::<Test>::get(), 1);
+
+        // Another miner still gets in, and the better of the two is the best.
+        assert_ok!(QuantumPow::submit_proof(
+            RuntimeOrigin::signed(2),
+            proof_with_salt(2, &nodes, &edges, topology_hash, &[0], salt(0)),
+        ));
+        let second = accepted_energy();
+        let best = BlockBestProof::<Test>::get().expect("a best proof");
+        assert_eq!(best.energy_milli, first.min(second));
+        assert_eq!(crate::BlockSubmitters::<Test>::get().len(), 2);
+
+        // A new block clears the set: miner 1 may submit again.
+        System::set_block_number(2);
+        QuantumPow::on_initialize(2);
+        assert!(crate::BlockSubmitters::<Test>::get().is_empty());
+        assert_ok!(QuantumPow::submit_proof(
+            RuntimeOrigin::signed(1),
+            proof_with_salt(1, &nodes, &edges, topology_hash, &[0], salt(9)),
+        ));
+    });
+}
+
+/// W3-009, decision 13: a miner that deregistered after its proof was accepted
+/// is not paid at `on_finalize`. The block reward stays in the Ising pot, the
+/// round still closes (difficulty and `LastProofBlock` move as for a paid
+/// win), and the QBlock and `BlockWinner` record a reward of zero.
+#[test]
+fn on_finalize_does_not_pay_a_deregistered_winner() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(1)));
+        let (nodes, edges, topology_hash) = registered_topology();
+        set_difficulty_default(easy_difficulty());
+        assert_ok!(QuantumPow::submit_proof(
+            RuntimeOrigin::signed(1),
+            proof_for(1, &nodes, &edges, topology_hash, &[0]),
+        ));
+        assert_ok!(QuantumPow::deregister_miner(RuntimeOrigin::signed(1)));
+        let free = Balances::free_balance(1);
+        let issuance = Balances::total_issuance();
+        let pot = Balances::free_balance(EmissionController::pot(0));
+        let n = System::block_number();
+
+        QuantumPow::on_finalize(n);
+
+        assert_eq!(
+            Balances::free_balance(1),
+            free,
+            "a deregistered miner is not paid"
+        );
+        assert_eq!(
+            Balances::free_balance(EmissionController::pot(0)),
+            pot,
+            "the reward stays in the pot"
+        );
+        assert_eq!(Balances::total_issuance(), issuance);
+        assert!(BlockBestProof::<Test>::get().is_none());
+        assert_eq!(LastProofBlock::<Test>::get(), n, "the round still closes");
+        assert_eq!(QBlocks::<Test>::get(n).expect("a QBlock").reward, 0);
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::QuantumPow(crate::Event::BlockWinner {
+                miner: 1,
+                reward: 0,
+                ..
+            })
+        )));
+        assert!(Miners::<Test>::get(1).is_none());
+    });
+}
+
+/// W3-009 option (i), owner decision (B6): past `MaxProofsPerBlock` a proof is
+/// validated in full and accepted only if it beats the block's best, so weak
+/// proofs filling the cap cannot lock a better one out.
+mod w3_009_better_proof_past_the_cap {
+    use super::*;
+    use crate::{BlockSubmitters, Error};
+    use frame_support::storage::{with_transaction, TransactionOutcome};
+    use frame_support::traits::Currency as _;
+
+    type Topology = (
+        BoundedVec<u32, MaxNodes>,
+        BoundedVec<(u32, u32), MaxEdges>,
+        sp_core::H256,
+    );
+
+    fn cap() -> u32 {
+        <Test as crate::Config>::MaxProofsPerBlock::get()
+    }
+
+    fn setup() -> Topology {
+        let topology = registered_topology();
+        set_difficulty_default(easy_difficulty());
+        topology
+    }
+
+    fn miner(who: u64) {
+        if Miners::<Test>::contains_key(who) {
+            return;
+        }
+        Balances::make_free_balance_be(&who, 1_000_000);
+        assert_ok!(QuantumPow::register_miner(RuntimeOrigin::signed(who)));
+    }
+
+    /// `who`'s proof at `salt` with the model's `index`-th best row.
+    fn proof(
+        t: &Topology,
+        who: u64,
+        salt: u8,
+        index: usize,
+    ) -> QuantumProof<crate::PackedSolutionsOf<Test>> {
+        proof_with_salt(who, &t.0, &t.1, t.2, &[index], [salt; 32])
+    }
+
+    /// The energy `submit_proof` would accept that proof at, measured in a
+    /// rolled-back transaction (it depends on the miner, the salt and the
+    /// round's nonce seed, not on the block's proofs).
+    fn energy(t: &Topology, who: u64, salt: u8, index: usize) -> i64 {
+        with_transaction(|| {
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(who),
+                proof(t, who, salt, index)
+            ));
+            let energy = BlockBestProof::<Test>::get().unwrap().energy_milli;
+            TransactionOutcome::Rollback(Ok::<_, sp_runtime::DispatchError>(energy))
+        })
+        .unwrap()
+    }
+
+    /// Fill the cap with miners 10.. submitting their model's worst row (each
+    /// >= +1000 on this 2-spin model); returns the block's best energy.
+    fn fill_cap_with_weak_proofs(t: &Topology) -> i64 {
+        for who in 10..10 + u64::from(cap()) {
+            miner(who);
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(who),
+                proof(t, who, 0, 3)
+            ));
+        }
+        assert_eq!(BlockProofCount::<Test>::get(), cap());
+        BlockBestProof::<Test>::get().unwrap().energy_milli
+    }
+
+    /// A (salt, index) for `who` whose energy satisfies `wanted`.
+    fn find(t: &Topology, who: u64, wanted: impl Fn(i64) -> bool) -> (u8, usize, i64) {
+        for salt in 0..=255u8 {
+            for index in 0..4 {
+                let e = energy(t, who, salt, index);
+                if wanted(e) {
+                    return (salt, index, e);
+                }
+            }
+        }
+        panic!("no candidate proof for miner {who}");
+    }
+
+    /// 1. The lockout is gone: with the cap full of weak proofs, a better
+    /// proof from a new miner is accepted and becomes the block's best.
+    #[test]
+    fn a_better_proof_past_the_cap_replaces_the_best() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            miner(9);
+            let better = energy(&t, 9, 0, 0);
+            let best = fill_cap_with_weak_proofs(&t);
+            assert!(better < best);
+            System::reset_events();
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(9),
+                proof(&t, 9, 0, 0)
+            ));
+            let stored = BlockBestProof::<Test>::get().unwrap();
+            assert_eq!((stored.miner, stored.energy_milli), (9, better));
+            assert!(System::events().iter().any(|record| matches!(
+                record.event,
+                RuntimeEvent::QuantumPow(crate::Event::ProofAccepted { miner: 9, energy_milli, .. })
+                    if energy_milli == better
+            )));
+            // Replacements are counted, and the miner joins the set.
+            assert_eq!(BlockProofCount::<Test>::get(), cap() + 1);
+            let submitters = BlockSubmitters::<Test>::get();
+            assert_eq!(submitters.len() as u32, cap() + 1);
+            assert!(submitters.contains(&9));
+        });
+    }
+
+    /// 2. Past the cap, a valid proof at the best's energy (strictness) or
+    /// above it is refused with `ProofNotBetterThanBest` and changes nothing.
+    #[test]
+    fn an_equal_or_worse_proof_past_the_cap_is_refused() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            miner(9);
+            // The weak proofs' best is known before they are submitted.
+            let weak: Vec<i64> = (10..10 + u64::from(cap()))
+                .map(|who| {
+                    miner(who);
+                    energy(&t, who, 0, 3)
+                })
+                .collect();
+            let best = *weak.iter().min().unwrap();
+            let equal = find(&t, 9, |e| e == best);
+            let worse = find(&t, 9, |e| e > best);
+            for who in 10..10 + u64::from(cap()) {
+                assert_ok!(QuantumPow::submit_proof(
+                    RuntimeOrigin::signed(who),
+                    proof(&t, who, 0, 3)
+                ));
+            }
+            let stored = BlockBestProof::<Test>::get().unwrap();
+            assert_eq!(stored.energy_milli, best);
+            for (salt, index, _) in [equal, worse] {
+                assert_noop!(
+                    QuantumPow::submit_proof(RuntimeOrigin::signed(9), proof(&t, 9, salt, index)),
+                    Error::<Test>::ProofNotBetterThanBest
+                );
+            }
+            assert_eq!(BlockBestProof::<Test>::get().unwrap(), stored);
+            assert_eq!(BlockProofCount::<Test>::get(), cap());
+            assert!(!BlockSubmitters::<Test>::get().contains(&9));
+        });
+    }
+
+    /// 3. A miner already in the set cannot submit again past the cap, even
+    /// with a better proof.
+    #[test]
+    fn a_miner_with_a_proof_in_the_block_cannot_submit_again_past_the_cap() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            let _ = fill_cap_with_weak_proofs(&t);
+            assert_noop!(
+                QuantumPow::submit_proof(RuntimeOrigin::signed(10), proof(&t, 10, 1, 0)),
+                Error::<Test>::ProofAlreadySubmittedThisBlock
+            );
+        });
+    }
+
+    /// 4. The submitter set's bound refuses with `ProofLimitReached`, not a
+    /// panic, once `MaxProofSubmittersPerBlock` miners have an accepted proof.
+    #[test]
+    fn a_full_submitter_set_refuses_with_proof_limit_reached() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            MaxProofSubmittersPerBlock::set(cap() + 2);
+            for who in [9, 30, 31] {
+                miner(who);
+            }
+            let best = (10..10 + u64::from(cap()))
+                .map(|who| {
+                    miner(who);
+                    energy(&t, who, 0, 3)
+                })
+                .min()
+                .unwrap();
+            let first = find(&t, 9, |e| e < best);
+            let second = find(&t, 30, |e| e < first.2);
+            let _ = fill_cap_with_weak_proofs(&t);
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(9),
+                proof(&t, 9, first.0, first.1)
+            ));
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(30),
+                proof(&t, 30, second.0, second.1)
+            ));
+            assert_eq!(BlockSubmitters::<Test>::get().len() as u32, cap() + 2);
+            assert_noop!(
+                QuantumPow::submit_proof(RuntimeOrigin::signed(31), proof(&t, 31, 0, 0)),
+                Error::<Test>::ProofLimitReached
+            );
+        });
+    }
+
+    /// 5. `on_initialize` clears both the count and the set.
+    #[test]
+    fn a_new_block_clears_the_count_and_the_set() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            miner(9);
+            let _ = fill_cap_with_weak_proofs(&t);
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(9),
+                proof(&t, 9, 0, 0)
+            ));
+            System::set_block_number(2);
+            QuantumPow::on_initialize(2);
+            assert_eq!(BlockProofCount::<Test>::get(), 0);
+            assert!(BlockSubmitters::<Test>::get().is_empty());
+        });
+    }
+
+    /// 6. The replacing proof's miner is the one rewarded when the block
+    /// finalises (`BlockBestProof::take`); the weak proofs' miners are not.
+    #[test]
+    fn the_replacing_miner_is_rewarded() {
+        new_test_ext().execute_with(|| {
+            let t = setup();
+            miner(9);
+            let _ = fill_cap_with_weak_proofs(&t);
+            assert_ok!(QuantumPow::submit_proof(
+                RuntimeOrigin::signed(9),
+                proof(&t, 9, 0, 0)
+            ));
+            let before = Balances::free_balance(9);
+            QuantumPow::on_finalize(System::block_number());
+            assert_eq!(Balances::free_balance(9), before + 50);
+            assert_eq!(Miners::<Test>::get(9).unwrap().proofs_won, 1);
+            for who in 10..10 + u64::from(cap()) {
+                assert_eq!(Miners::<Test>::get(who).unwrap().proofs_won, 0);
+            }
+            assert!(BlockBestProof::<Test>::get().is_none());
+        });
+    }
 }

@@ -318,6 +318,77 @@ A FRAME pallet is comprised of a number of blockchain primitives, including:
 Each pallet has its own `Config` trait which serves as a configuration interface
 to generically define the types and parameters it depends on.
 
+### Compute mempool audit behavior
+
+Open orders accept at most 32 distinct solvers. A solver already admitted to an
+order can still improve its submission. At finalisation, the pallet removes
+non-winners’ submissions and keeps the ranked winners’ answers. Read each
+winner’s rows from `OrderSolutions(order_id, solver)` for 100 blocks starting
+with the block that emits `OrderExpired`. A separate sweep removes answers
+for up to eight orders per block beginning at finalisation plus 100. A backlog
+can extend this window. Claiming immediately or leaving the order unpaid
+does not change when the answers become eligible for removal.
+
+Solver registration reserves one existential deposit and deregistration refunds it.
+Payouts below that deposit are skipped and their shares stay with the proposer.
+The runtime checks that the minimum reward covers the smallest 32-way weighted
+share (1,893,939,393 units versus the 1,000,000,000-unit deposit).
+
+Expiry processes at most eight orders and eight buckets per block. The oldest
+bucket receives the first four-order share; later due buckets share the remaining
+budget. Under overflow, the oldest bucket progresses while later due buckets
+can settle before it empties. A large or sustained backlog still delays work;
+there is no fixed wall-clock settlement guarantee independent of backlog size.
+
+Closed orders and their remaining settlement records are automatically
+removed after at least 28 eras of blocks: 403,200 blocks on the main runtime and
+100,800 on the testnet runtime. This is independent of the staking unbonding
+period. The cleanup hook processes at most eight records and eight buckets per
+block, so backlog can extend retention. Unpaid expired orders retain their
+records and escrow until settlement or reclaim. Poll results survive at least
+their TTL, and order IDs are never reused. Archive consumers must retain closed
+order history off chain before this window ends.
+
+Open-order pagination decodes only the records needed to fill a page, but still
+visits O(N) keys and sorts them in O(N log N); stale index entries can cause extra
+decodes. This residual RPC cost remains part of QUIP-15/R7.
+
+Before release, run the reference-machine benchmarks for the 32 maximum-size
+solution deletions (QUIP-28), ED reserve/refund (QUIP-29), expiry fairness cursor
+and look-ahead reads (QUIP-27), and the eight-order closed-record sweep plus
+queue insertion (QUIP-30). Both finalisation benchmarks measure the expiry
+pass alone. For each solved order, `finalise_expired_orders` retains 32
+maximum-size payloads and queues them for later removal. The hook charges
+the answer sweep separately based on the number of orders swept, even in
+blocks without finalisations. The dedicated `sweep_answers` benchmark clears
+eight due orders with 32 maximum-size payloads apiece. The hook scales the
+measured weight by the fraction of the eight orders swept, rounding up.
+For reference time and proof size separately, it charges the larger of that
+share and the handwritten allowance. The test
+`sweep_charge_covers_the_floor_and_the_measured_share` checks this rule.
+
+Both pruning benchmarks measure the pruning pass alone. The hook uses the
+larger of the measured weight and the per-order and per-bucket allowance for
+each weight component. The handwritten CPU, database and proof allowances
+remain unmeasured. The automatic weight-staleness warning does not validate
+them. Regeneration must reconcile the generated measurements with these
+wrappers and mirror runtime weights before the release gate passes.
+
+QUIP-08 — **Accepted Low** (owner decision): a proposer freeze can prevent
+reserved-reward settlement. The attacker costs itself the entire reward it
+denies: `reclaim_order` is closed once a solution exists, so no funds reach the
+attacker and the solver loses its expected payment. `claim_reward` retains
+`unreserve` followed by `transfer`.
+
+The evaluated `repatriate_reserved` replacement does not solve this at SDK
+`d511a17`: `balances/src/impl_currency.rs` lines 725-733 call
+`do_transfer_reserved` with `BestEffort, Polite`, which cannot move frozen
+funds; `balances/src/lib.rs` line 1298 also rejects a new beneficiary with
+`DeadAccount`. `slash_reserved` plus `resolve_creating` was rejected because
+it emits a misleading `Balances::Slashed` event on every settlement
+(`impl_currency.rs` lines 703-708). Escrow based on holds was rejected as
+disproportionate for a Low finding.
+
 ## Alternatives Installations
 
 Instead of installing dependencies and building this source directly, consider
@@ -581,3 +652,158 @@ After a revert, a validator must not sign a different block or vote for a
 range it already signed. Its keys may have sealed the reverted blocks, and a second,
 conflicting seal for the same slot (or a conflicting GRANDPA vote) is an
 equivocation, which is reported and slashed.
+
+### XQVM pin
+
+The workspace depends on the published crates.io release `xqvm = "=0.6.0"`
+(QUI-2525). It replaces the temporary audit pin, xquad git commit
+`ade13e6e6876ee49e9a6159ef6493842c78bc22d`, whose fixes are all in the release.
+The published crate's `.cargo_vcs_info.json` names xquad tag `v0.6.0`, commit
+`34f2b6aa259dc874369f9a87fcee8bc588b1d4bc`, and its `src/` is identical to that
+tag's `xqvm/src`. Both execution pallets and both runtime test dependencies
+inherit the same workspace dependency. The lockfile and resolved graph must
+contain exactly one XQVM package, to prevent QUIP-19/O8 version drift.
+
+0.6.0 renames the bytecode verifier to a checker (`xqvm::checker::check`,
+`CheckerError`). Since QUI-2516, `store_program` runs the structural gate
+(`pallet_xqvm::structural_gate`) instead of the full check: every instruction
+decodes, every jump names an existing `TARGET`, loop nesting balances, and no
+jump crosses a loop-body boundary (W1-011). Register, type and stack faults
+are the VM's at `execute`, where the caller pays. The release also adds a
+run-time fault, `NonBinaryModel`, for a constraint opcode applied to a model
+that is not declared binary; the pallet reports it as `VmNonBinaryModel`.
+
+On main, program admission stays behind the runtime-121 pause (`e40cfba`);
+this branch predates it, and integration keeps it. The `store_program` weight
+still needs the reference-machine pass tracked by QUI-2353; dependency-only
+changes do not trigger the pallet source staleness warning.
+
+The dependency fixes QUIP-02/16/17 and O3/O7; its newer instruction and fault
+handling also closes the version drift behind QUIP-19/O8. Signed regressions
+store the audit programs -- the all-register cycle, unreachable reads and
+transient stack peaks, including the 8192/8193 boundary -- and show that
+`execute` faults within its step budget with the caller paying; the W1-011
+jump across a loop boundary is still refused at store. The two-second
+watchdog catches nontermination; it is not a benchmark or a weight estimate.
+
+The on-chain xqvm conformance suite resolves the locked Cargo package graph.
+For the registry release it fetches tag `v0.6.0` and checks the checkout
+against the commit in the published crate's `.cargo_vcs_info.json`, so no
+hard-coded commit has to be carried forward across a version bump. A git
+dependency, if one is ever pinned again, fetches its exact commit. The
+`XQUAD_DIR` override must match the same resolved source identity.
+
+The on-chain replay uses the pinned `xqasm` library and `xqvm/tests/vectors`.
+It compares every output slot in the pallet event format (unset slots become
+zero), and checks memory rejection against the same native VM at the chain's
+actual allocation limit. Vectors with unset calldata slots are reported as
+outside the pallet's integer-only calldata API; they are not counted as
+on-chain passes. Native conformance remains responsible for those host-only
+inputs. This distinction also avoids treating upstream vectors with a 64 GiB
+allocation budget as successful executions under the chain's 1 MiB bound
+(`MaxVmMemory`; the replay reads the value from the runtime metadata).
+
+### Audit SDK commission guard (QUIP-12)
+
+SDK revision `3e74664a56c75e56ece2b894b989717d2ecd9a46` adds an increase-only commission guard for asynchronous election
+providers. Active and ready rounds retain their snapshot commission; equal or
+lower commission remains valid. Synchronous, zero-duration providers are
+unchanged. During an active round an account with no current `Validators`
+entry may only register at zero commission, subject to `MinCommission`.
+Nonzero registration is accepted between rounds. This deliberately covers
+re-entry after `chill` or `nominate`, including atomic batches, without changing
+those exit calls or adding a per-round preference snapshot.
+
+`CommissionChangeDuringElection` is appended at error index 34. The metadata
+gate checks this exact addition on both sides of the immutable baseline;
+previous errors, calls, storage and signed extensions are unchanged. Runtime
+reward regressions cover direct raises and both batched re-entry paths, and
+prove that a chilled nominator still receives its snapshotted reward share.
+
+The additional phase read, 3,500 proof bytes and 5,000,000 picoseconds registered
+for `validate` are conservative, unmeasured allowances. The SDK retains the
+new-validator benchmark and adds `validate_commission_increase`; both require
+a reference-machine pass before release. The manually registered allowance
+is not detected by generated-weight staleness checks.
+
+### Audit BABE randomness fix (QUIP-31 F1)
+
+SDK revision `8fcc7e2d686806c0f104e768dd5c17f743704754` consumes the actively
+filling randomness segment at epoch rotation, including an exactly full
+256-output segment. Every segment is removed after consumption, so partial
+outputs cannot carry over. The pinned revision is now
+`744f1864921d26d5cf1feb90ea6387b7a38843e3`, which adds the revive dry-run
+bounds (QUI-2541) on top of it. All SDK requirements use the pinned revision
+and the committed lockfile contains one SDK source.
+
+The fork includes separate test-harness and equivocation-fixture repairs. Five
+regressions fail on the original `d511a17` production code and pass with F1:
+one output, two outputs, 256 outputs, 257 outputs, and consecutive epochs.
+There is no storage-layout, client or genesis change.
+
+Runtime 120 also rejects session `set_keys` and `purge_keys` in the last
+64 BABE slots of each epoch: 384 seconds, or 64/2400 (about 2.67%) of a
+mainnet/dev epoch and 64/600 (about 10.67%) of a testnet epoch. The window
+starts exactly at `epoch_start + epoch_duration - 64` and ends when the
+next epoch begins. This reduces the final-primary-author key-selection
+residual. Under the independent-slot model, let `α` be the honest-and-online
+share of BABE weight and `c_h = 1 - (1 - c)^α` the probability of an honest,
+online primary in a slot. The probability of a 64-slot tail with no such
+primary is `(1 - c_h)^64 = (1 - c)^(64α)`. At the genesis configuration
+`c = 1/4`, the approximately `1e-8` figure assumes **all validators are honest
+and online** (`α = 1`):
+
+| Honest-and-online share `α` | 1 | 4/5 | 2/3 | 3/5 | 1/2 |
+|---|---:|---:|---:|---:|---:|
+| Per-epoch tail probability | 1.0e-8 | 4.0e-7 | 4.7e-6 | 1.6e-5 | 1.0e-4 |
+
+This is a probabilistic bound, not elimination of the residual. It does not
+cover a coalition publishing or withholding its own tail primaries, whose
+VRF outputs it knows in advance; that grinding opportunity is intrinsic to
+BABE. Offline honest validators, network partitions or denial of service
+against authors near epoch end reduce the honest-and-online share.
+Equivocation adds no randomness. QUI-2352 tracks the separate deterministic
+fix, a one-session key commitment delay, outside runtime 120. The residual
+risk requires an explicit release decision until that fix lands.
+
+Compile-time assertions pin the **genesis configuration**, not the live
+configuration: raw Root can still call `plan_config_change`. Changing `c`
+or the slot mode requires reviewing the cutoff. The council dispatcher rejects `Babe::plan_config_change`
+at every epoch offset, including requests that repeat the current configuration.
+Changing the primary probability or slot mode therefore requires a governed
+runtime code upgrade that reviews this bound; the SDK Root-only API itself
+remains present.
+
+Operators see `system.CallFiltered` for either key call during the window;
+retry after the next epoch boundary. Transaction-pool validation does not
+apply `BaseCallFilter`, so a key call included during the window fails with
+`CallFiltered` and still pays its transaction fee. Wrapped calls report that inner error
+through their usual result/event (for example `utility.BatchInterrupted`
+or `proxy.ProxyExecuted`; Revive emits `EthExtrinsicRevert` while its outer
+extrinsic succeeds). Genesis session keys are installed normally,
+and block 1 at epoch offset zero accepts key changes. No repository
+onboarding script submits `set_keys` automatically, so no retry loop changes
+are required here. This statement covers this repository only;
+`quip-node-manager` has not been verified.
+
+Raw Root dispatch bypasses the base call filter, but validators cannot
+obtain Root on their own. The council's two-thirds `dispatch_as_root` path
+also checks the window recursively, including utility calls that change
+the dispatch origin, and rejects a blocked motion with `RootCallDenied`.
+Governance can still replace runtime code through its existing upgrade
+powers. The cutoff changes no storage layout, signed extensions, or call
+indices; the unshipped runtime remains spec 120 / transaction version 7.
+
+Session call weights add a conservative allowance for the filter's five
+storage reads, 8,000 proof bytes and 5,000,000 picoseconds of arithmetic.
+The council filter reads the window once per call tree and charges the same
+allowance once on every governed Root dispatch; BABE storage reads occur
+only if the tree contains a matching key call. These allowances are
+**UNMEASURED**, tracked by QUI-2353, and require reference-machine weight
+validation before release; no generated weights were replaced.
+
+The pinned SDK is a linear stack: the four F1 commits are replayed on the
+reviewed QUIP-12 commission guard at `3e74664a`. Both fixes are present in this
+one revision. The validator pin includes the reviewed commission metadata
+gates and economic regressions. The original QUIP-12 and isolated F1 branches
+remain available at their reviewed heads.

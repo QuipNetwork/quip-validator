@@ -1,0 +1,5 @@
+# Benchmark   fitted reads/writes   recorded reads/writes   compensation
+# Pin both pairs so a changed fit or storage trace requires fresh review.
+pallet_quantum_compute_mempool::finalise_unsolved_orders 52 67 53 68 on_initialize_weight_with charges the expiry cursor read and write.
+pallet_quantum_compute_mempool::prune_unsolved_orders    42 89 43 89 on_initialize_weight_with charges reads for prune-bucket visits.
+pallet_quantum_compute_mempool::reveal_solution          43 64 43 70 reveal_solution_db_floor charges 43 reads and 10 + 3s writes.

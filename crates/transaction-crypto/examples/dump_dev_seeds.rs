@@ -1,4 +1,4 @@
-//! One-shot helper: print the 32-byte master seeds for the well-known
+//! One-shot helper: print the 64-byte component seeds for the well-known
 //! `//Alice` and `//Bob` dev URIs alongside the derived HybridTxSignature
 //! public bytes and AccountId. Used by quip-miner's Python parity tests to
 //! pin the hybrid keystore against chain-genesis-funded accounts.
@@ -31,7 +31,7 @@ fn dump(name: &str, uri: &str) {
     let public_bytes: &[u8] = public.as_ref();
 
     println!("// {} ({})", name, uri);
-    println!("master_seed_hex   = {:?}", hex(&seed));
+    println!("seed_hex          = {:?} (len={})", hex(&seed), seed.len());
     println!(
         "public_bytes_hex  = {:?} (len={})",
         hex(public_bytes),

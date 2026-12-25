@@ -157,6 +157,16 @@ fn assert_council_disjoint(
     }
 }
 
+/// The non-production presets: dev, local, local3, rehearsal, and the
+/// historical live-testnet policy preset. They set no emission `start_at` and
+/// self-anchor at their first accrual, so a backdated block 1 on them still
+/// backfills the emission pots from that instant (staking is capped per era
+/// by W2a, `FixedStakingPayout::payable_millis`). Only the launchable presets,
+/// `quip-mainnet` and `quip-testnet-relaunch`, anchor emission at genesis.
+/// Their guard checks that `start_at` is set, not that it is sane: a
+/// `start_at` well before the real launch mints the whole gap at the first
+/// accrual. The provisioning rule (SLASHING_RUNBOOK.md, before exporting
+/// either new network) is that it is the intended launch instant.
 fn testnet_genesis(
     initial_authorities: Vec<(AccountId, BabeId, GrandpaId)>,
     endowed_accounts: Vec<AccountId>,
@@ -181,6 +191,7 @@ fn testnet_genesis(
         roles,
         chain_id,
         minimum_validator_count,
+        None,
     )
 }
 
@@ -196,6 +207,7 @@ fn network_genesis(
     roles: GenesisRoles,
     chain_id: u64,
     minimum_validator_count: u32,
+    start_at: Option<u64>,
 ) -> Value {
     assert!(
         !initial_authorities.is_empty() && initial_authorities.len() <= 32,
@@ -319,14 +331,14 @@ fn network_genesis(
                 .collect::<Vec<_>>(),
             ..Default::default()
         },
-        // Must match QUANTUM_DEFAULT_JOB_SPEC_BUILDER_SS58 on the canonical testnet
+        // Attribute the genesis default spec to this preset's configured builder.
         quantum_compute_mempool: QuantumComputeMempoolConfig {
             default_ising_spec_builder: Some(roles.ising_spec_builder),
         },
         faucet_ops: funding.faucet,
         emission_controller: pallet_emission_controller::GenesisConfig {
             enabled: true,
-            start_at: None,
+            start_at: start_at,
             // Split the controller's 30M QUIP/year equally between these pots.
             // Staking mints its separate 10M share on claims; adding a staking
             // route here would double-count that share of the 40M envelope.
@@ -349,6 +361,11 @@ fn network_genesis(
 /// Mainnet export remains blocked until QUI-2080 provisions real accounts and session keys.
 pub const QUIP_MAINNET_RUNTIME_PRESET: &str = "quip-mainnet";
 pub const MAINNET_CHAIN_ID: u64 = 20_049;
+/// Intended launch instant in Unix seconds, provisioned with the real launch inputs.
+/// Earlier backfills emissions and era-one rewards; later blocks authoring until
+/// then. A launch slip requires rebuilding the Wasm and regenerating/pinning the
+/// raw spec. Never substitute the wall clock or a placeholder timestamp.
+pub const MAINNET_LAUNCH_AT: Option<u64> = None;
 const VALIDATOR_BOND: crate::Balance = 2_000 * crate::UNIT;
 const TEST_CURRENCY_ENDOWMENT: crate::Balance = 1u128 << 60;
 
@@ -393,6 +410,7 @@ struct MainnetInputs {
     council_float: Option<crate::Balance>,
     spec_builder_float: Option<crate::Balance>,
     allocation: MainnetAllocation,
+    launch_at: Option<u64>,
 }
 
 /// Hash an account ID, not a signing seed. No key pair is generated or provisioned.
@@ -438,6 +456,7 @@ fn mainnet_inputs() -> MainnetInputs {
         council_float: MAINNET_COUNCIL_FLOAT,
         spec_builder_float: MAINNET_SPEC_BUILDER_FLOAT,
         allocation: MainnetAllocation::unresolved(),
+        launch_at: MAINNET_LAUNCH_AT,
     }
 }
 
@@ -451,14 +470,68 @@ fn resolved_float(value: Option<crate::Balance>, name: &str) -> Result<crate::Ba
     Ok(value)
 }
 
-/// Whether a validator's BABE and GRANDPA keys decode for their own schemes (H4 and H2):
-/// `to_suite_public` parses both halves (Hacken WP2 F-2026-20492, decision 9). A length check
-/// alone accepts any 929 bytes. Helper from WP2 99c4f4f.
-fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
-    if AsRef::<HybridBabePublic>::as_ref(babe)
+fn resolved_launch_at(value: Option<u64>, name: &str) -> Result<u64, String> {
+    let value =
+        value.ok_or_else(|| format!("genesis blocked: {name} intended launch instant is TBD"))?;
+    if value == 0 || value > u64::MAX / 1_000 {
+        return Err(format!(
+            "genesis blocked: {name} must be a nonzero Unix second representable by Timestamp"
+        ));
+    }
+    Ok(value)
+}
+
+fn babe_public_is_valid(babe: &BabeId) -> bool {
+    AsRef::<HybridBabePublic>::as_ref(babe)
         .to_suite_public()
-        .is_err()
+        .is_ok()
+}
+
+/// Custom chain specs may supply active or future authorities without going
+/// through a preset or submitting a session ownership proof (QPA-02).
+pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
+    use frame_support::traits::BuildGenesisConfig;
+
+    let config: RuntimeGenesisConfig =
+        serde_json::from_slice(json).map_err(|e| format!("Invalid JSON blob: {e}"))?;
+    for (field, entries) in [
+        ("session.keys", &config.session.keys),
+        (
+            "session.nonAuthorityKeys",
+            &config.session.non_authority_keys,
+        ),
+    ] {
+        if let Some(index) = entries
+            .iter()
+            .position(|(_, _, keys)| !babe_public_is_valid(&keys.0.babe))
+        {
+            return Err(format!("Invalid BABE public key in {field}[{index}]"));
+        }
+    }
+    if let Some(index) = config
+        .babe
+        .authorities
+        .iter()
+        .position(|(key, _)| !babe_public_is_valid(key))
     {
+        return Err(format!(
+            "Invalid BABE public key in babe.authorities[{index}]"
+        ));
+    }
+    config.build();
+    Ok(())
+}
+
+/// G-002 (GregoAI wp-2): a session key whose classical half is a degenerate
+/// point (the sr25519 identity, a small-order ed25519 point) signs for anyone,
+/// so the SDK fork's `Public::to_suite_public` refuses it, and every
+/// verification surface with it. Genesis must not commit to such a key.
+///
+/// Hacken WP2 F-2026-20492 (decision 9): the same call parses both halves, so a key
+/// that does not decode for its own scheme (H4 for BABE, H2 for GRANDPA) is refused
+/// too; a length check alone accepts any 929 bytes.
+fn session_keys_are_valid(babe: &BabeId, grandpa: &GrandpaId) -> Result<(), &'static str> {
+    if !babe_public_is_valid(babe) {
         return Err("BABE key");
     }
     if AsRef::<HybridGrandpaPublic>::as_ref(grandpa)
@@ -474,7 +547,7 @@ fn validate_session_keys(authorities: &[(AccountId, BabeId, GrandpaId)]) -> Resu
     for (index, (_, babe, grandpa)) in authorities.iter().enumerate() {
         session_keys_are_valid(babe, grandpa).map_err(|kind| {
             format!(
-                "genesis blocked: Validator {} {kind} does not decode for its scheme",
+                "genesis blocked: Validator {} {kind} does not decode for its scheme or has a degenerate classical half",
                 index + 1
             )
         })?;
@@ -794,6 +867,7 @@ fn mainnet_genesis(inputs: MainnetInputs) -> Result<Value, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     validate_session_keys(&authorities)?;
+    let launch_at = resolved_launch_at(inputs.launch_at, "MAINNET_LAUNCH_AT")?;
     let validator_float = resolved_float(inputs.validator_float, "MAINNET_VALIDATOR_FLOAT")?;
     let council_float = resolved_float(inputs.council_float, "MAINNET_COUNCIL_FLOAT")?;
     let spec_builder_float =
@@ -877,12 +951,14 @@ fn mainnet_genesis(inputs: MainnetInputs) -> Result<Value, String> {
         },
         MAINNET_CHAIN_ID,
         3,
+        Some(launch_at),
     ))
 }
 
 /// Build mainnet only after all launch inputs are resolved. Raw-spec provenance
 /// and proof of key possession are separate QUI-2080 launch gates.
 pub fn quip_mainnet_config_genesis() -> Result<Value, String> {
+    resolved_launch_at(MAINNET_LAUNCH_AT, "MAINNET_LAUNCH_AT")?;
     mainnet_genesis(mainnet_inputs())
 }
 
@@ -1024,7 +1100,20 @@ fn quip_testnet_authorities() -> Vec<(AccountId, BabeId, GrandpaId)> {
 /// council reaches Root through `ValidatorAdmission::dispatch_as_root` behind a
 /// 2/3 collective motion instead of a single-key escape hatch.
 pub fn quip_testnet_config_genesis() -> Value {
-    let authorities = quip_testnet_authorities();
+    quip_testnet_genesis_from(quip_testnet_authorities())
+}
+
+/// The live testnet preset over the given operator authorities. The operator
+/// keys are committed as raw public bytes, so they go through the same
+/// [`validate_session_keys`] guard as the mainnet and relaunch inputs; valid
+/// keys pass through unchanged.
+fn quip_testnet_genesis_from(authorities: Vec<(AccountId, BabeId, GrandpaId)>) -> Value {
+    if validate_session_keys(&authorities).is_err() {
+        panic!(
+            "live testnet genesis blocked: an operator session key is duplicated or has \
+             a degenerate classical half (G-002)"
+        );
+    }
     let accounts: Vec<_> = authorities
         .iter()
         .map(|(account, _, _)| account.clone())
@@ -1076,6 +1165,9 @@ pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
 /// overwrites this one, so the keys of every earlier network stay forbidden.
 pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
 
+/// Intended relaunch instant; the same timing and rebuild requirements as mainnet.
+pub const TESTNET_RELAUNCH_LAUNCH_AT: Option<u64> = None;
+
 /// The release-time inputs of the testnet relaunch; each blocks export while unset.
 #[derive(Clone)]
 struct RelaunchInputs {
@@ -1083,6 +1175,8 @@ struct RelaunchInputs {
     operators: Option<[(AccountId, BabeId, GrandpaId); 3]>,
     faucet_authority: Option<AccountId>,
     ising_spec_builder: Option<AccountId>,
+    /// The intended launch instant (`TESTNET_RELAUNCH_LAUNCH_AT`, Aeon QUIP-01).
+    launch_at: Option<u64>,
 }
 /// Finite test-currency budget, intentionally the same as the legacy testnet.
 pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 1_000_000_000 * crate::UNIT;
@@ -1144,6 +1238,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
         &privileged,
     )?;
     validate_no_babe_derived_accounts("testnet relaunch", &authorities, &privileged)?;
+    let launch_at = resolved_launch_at(inputs.launch_at, "TESTNET_RELAUNCH_LAUNCH_AT")?;
     let funding = GenesisFunding {
         balances: operators
             .iter()
@@ -1168,16 +1263,19 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
         },
         pallet_evm_chain_id::TESTNET_CHAIN_ID,
         3,
+        Some(launch_at),
     ))
 }
 
-/// Refuse export until the deferred council is supplied; no placeholder fallback.
+/// Refuse export until the council and intended launch instant are supplied.
 pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
+    resolved_launch_at(TESTNET_RELAUNCH_LAUNCH_AT, "TESTNET_RELAUNCH_LAUNCH_AT")?;
     testnet_relaunch_genesis(RelaunchInputs {
         council: TESTNET_RELAUNCH_COUNCIL_TBD,
         operators: TESTNET_RELAUNCH_OPERATORS_TBD,
         faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
         ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
+        launch_at: TESTNET_RELAUNCH_LAUNCH_AT,
     })
 }
 
@@ -1272,7 +1370,6 @@ pub fn preset_names() -> Vec<PresetId> {
 mod tests {
     use super::*;
     use codec::Encode;
-    use frame_support::genesis_builder_helper::build_state;
 
     /// Pinned hex of `tx_account_from_seed("//Alice")`. Acts as a canary for
     /// silent changes to `quip_transaction_crypto::ACCOUNT_ID_DOMAIN` or the
@@ -1280,7 +1377,7 @@ mod tests {
     /// genesis, and this constant is the cheapest grep target for catching
     /// that regression.
     const ALICE_PINNED_ACCOUNT_HEX: &str =
-        "c31b8806b6d2f7f9f65cd3d0a0883c62f75249847aa9e57368638337002b4de1";
+        "ef4418c711610edc7d40fdaf369add6766083f326204aed80d4304b0c2c81c56";
 
     fn hex_encode(bytes: &[u8]) -> alloc::string::String {
         const TABLE: &[u8; 16] = b"0123456789abcdef";
@@ -1339,8 +1436,12 @@ mod tests {
         merge_json(&mut full, patch);
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(bytes)
-                .expect("genesis preset builds storage without panic");
+            build_state(&bytes).expect("genesis preset builds storage without panic");
+            // F1: genesis starts congestion pricing at its floor, today's fee.
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_faucet_ops::State::<crate::Runtime>::get(),
                 pallet_faucet_ops::FaucetState::Enabled
@@ -1524,11 +1625,17 @@ mod tests {
              ALICE_PINNED_ACCOUNT_HEX above with the new value: {hex}",
         );
     }
-    // Captured by running get_preset on unmodified 59a095c in both feature
-    // configurations, and regenerated for SDK repin A (HKDF junction derivation,
-    // Hacken WP2 F-2026-20496): every preset with junction-derived dev keys changed;
-    // quip_testnet (operator keys) did not. Comparing serialized bytes catches drift
-    // the parity gate cannot: the same accidental change in both runtime trees.
+    // Captured by running get_preset in both feature configurations: first on
+    // unmodified 59a095c, then again each time the dev keys' derivation
+    // changed: SDK repin A's HKDF junction derivation (Hacken WP2 F-2026-20496),
+    // which changed every preset with junction-derived dev keys but not
+    // quip_testnet (operator keys), and pqhybridsign 0.2.0's component seeds.
+    // Comparing serialized bytes catches drift the parity gate cannot: the
+    // same accidental change in both runtime trees.
+    //
+    // To regenerate, run the ignored `print_legacy_preset_hashes` below, once
+    // per profile; `scripts/regenerate-quip-hd-fixtures.sh` does this and
+    // writes the file. This test has no switch that turns its check off.
     #[test]
     fn legacy_preset_bytes_match_pre_launch_base() {
         let fixture: Value =
@@ -1550,16 +1657,39 @@ mod tests {
         }
     }
 
+    /// Prints `legacy_hash <profile> <preset> <hash>` for every preset in
+    /// genesis_legacy_hashes.json, from this build's `get_preset`. It checks
+    /// nothing, so it is ignored by default; the regeneration script runs it
+    /// with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "prints the preset hashes for scripts/regenerate-quip-hd-fixtures.sh"]
+    fn print_legacy_preset_hashes() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("genesis_legacy_hashes.json")).unwrap();
+        let profile = if cfg!(feature = "runtime-benchmarks") {
+            "benchmark"
+        } else {
+            "production"
+        };
+        for name in fixture[profile].as_object().unwrap().keys() {
+            let bytes = get_preset(&PresetId::from(name.clone())).unwrap();
+            let hash = hex_encode(&sp_core::blake2_256(&bytes));
+            println!("legacy_hash {profile} {name} {hash}");
+        }
+    }
+
     // Fixture-only identities, in a separate derivation domain from every
     // legacy/dev preset. Never a production fallback or real keys. The floats
     // use the approved mainnet policy; negative tests override them explicitly.
+    const FIXTURE_LAUNCH_AT: u64 = 1_763_000_000;
+
     fn ready_mainnet_fixture() -> MainnetInputs {
         MainnetInputs {
             council: (40..46).map(|i| AccountId::new([i; 32])).collect(),
             council_placeholders: vec![],
             validators: (1..=5)
                 .map(|index| {
-                    let seed = format!("//QUI2083//MainnetFixture//Validator{index}");
+                    let seed = format!("//QUI2083MainnetFixture//Validator{index}");
                     MainnetValidator {
                         // A separate stash: a stash equal to the BABE-derived account is
                         // refused on mainnet (decision 1).
@@ -1576,6 +1706,7 @@ mod tests {
             council_float: MAINNET_COUNCIL_FLOAT,
             spec_builder_float: MAINNET_SPEC_BUILDER_FLOAT,
             allocation: mainnet_allocation::fixture(),
+            launch_at: Some(FIXTURE_LAUNCH_AT),
         }
     }
 
@@ -1603,7 +1734,7 @@ mod tests {
         assert_eq!(patch["staking"]["validatorCount"], validator_count);
         assert_eq!(patch["staking"]["minimumValidatorCount"], 3);
         assert_eq!(patch["emissionController"]["enabled"], true);
-        assert_eq!(patch["emissionController"]["startAt"], Value::Null);
+        assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
         let council: Vec<AccountId> =
             serde_json::from_value(patch["foundationMembership"]["members"].clone()).unwrap();
         let approved: Vec<AccountId> =
@@ -1620,7 +1751,11 @@ mod tests {
         assert_eq!(keys.len(), validator_count as usize);
         merge_json(&mut full, patch);
         sp_io::TestExternalities::new_empty().execute_with(|| {
-            build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap()).unwrap();
+            build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
+            assert_eq!(
+                pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),
+                pallet_transaction_payment::Multiplier::from_u32(1)
+            );
             assert_eq!(
                 pallet_evm_chain_id::Eip155ChainId::<crate::Runtime>::get(),
                 chain_id
@@ -1735,7 +1870,7 @@ mod tests {
             assert!(pallet_emission_controller::Enabled::<crate::Runtime>::get());
             assert_eq!(
                 pallet_emission_controller::StartAt::<crate::Runtime>::get(),
-                None
+                Some(FIXTURE_LAUNCH_AT)
             );
             assert_eq!(
                 pallet_emission_controller::FaucetBudget::<crate::Runtime>::get(),
@@ -1993,27 +2128,40 @@ mod tests {
     }
 
     /// The pinned legacy set rejects on its own, with no derived entries: the bare development
-    /// phrase's BABE and GRANDPA keys and a legacy account are refused as "pinned legacy dev key"
-    /// (Hacken WP2 F-2026-20777, decision 7; review round 1). The bare phrase has no junction,
-    /// so its keys are the same before and after the #13 derivation change.
+    /// phrase's account from the report and a legacy account are refused as "pinned legacy dev
+    /// key" (Hacken WP2 F-2026-20777, decision 7; review round 1). pqhybridsign 0.2.0 gives the
+    /// bare phrase a new FN-DSA half (its QUIP HD v1 seed), so the phrase's current keys are not
+    /// in the static pinned set; the guard's derived "bare development phrase" entry refuses
+    /// them, as it refuses the current `//Alice` (the test below).
     #[test]
     fn the_pinned_set_alone_rejects_the_bare_dev_phrase_and_a_legacy_account() {
         let pinned_only = ForbiddenKeys { entries: vec![] };
-        let phrase = sp_core::crypto::DEV_PHRASE;
+        let report = "220a8eaedde5b9f4e5ed509298ef2dbe461e8be3f55f0ad6e8d49038f6c334d5";
+        let legacy_bare_phrase = legacy_dev_keys::LEGACY_ACCOUNTS
+            .iter()
+            .find(|bytes| hex_encode(bytes.as_slice()) == report)
+            .map(|bytes| AccountId::from(*bytes))
+            .expect("the report's bare dev phrase account stays pinned");
         assert_eq!(
-            pinned_only.babe(&babe_authority_from_seed(phrase)),
-            Some("pinned legacy dev key")
-        );
-        assert_eq!(
-            pinned_only.grandpa(&grandpa_authority_from_seed(phrase)),
+            pinned_only.account(&legacy_bare_phrase),
             Some("pinned legacy dev key")
         );
         let legacy = AccountId::from(legacy_dev_keys::LEGACY_ACCOUNTS[0]);
         assert_eq!(pinned_only.account(&legacy), Some("pinned legacy dev key"));
-        assert_eq!(
-            pinned_only.account(&tx_account_from_seed(phrase)),
-            Some("pinned legacy dev key")
-        );
+
+        let phrase = sp_core::crypto::DEV_PHRASE;
+        let account = tx_account_from_seed(phrase);
+        let babe = babe_authority_from_seed(phrase);
+        let grandpa = grandpa_authority_from_seed(phrase);
+        assert_ne!(account, legacy_bare_phrase);
+        assert_eq!(pinned_only.account(&account), None);
+        assert_eq!(pinned_only.babe(&babe), None);
+        assert_eq!(pinned_only.grandpa(&grandpa), None);
+
+        let forbidden = ForbiddenKeys::build(None);
+        assert_eq!(forbidden.account(&account), Some("bare development phrase"));
+        assert_eq!(forbidden.babe(&babe), Some("bare development phrase"));
+        assert_eq!(forbidden.grandpa(&grandpa), Some("bare development phrase"));
     }
 
     /// SDK repin A (HKDF hard junctions, Hacken WP2 F-2026-20496) changed every junction-derived
@@ -2086,7 +2234,7 @@ mod tests {
         let refused = validate_session_keys(&[(alice, babe_identity, grandpa.clone())]);
         assert_eq!(
             refused,
-            Err("genesis blocked: Validator 1 BABE key does not decode for its scheme".into())
+            Err("genesis blocked: Validator 1 BABE key does not decode for its scheme or has a degenerate classical half".into())
         );
 
         // H2: the ed25519 identity (y = 1), a small-order point.
@@ -2240,6 +2388,150 @@ mod tests {
         assert_mainnet_network_key_collisions_rejected(0);
     }
 
+    /// G-002: a session key with a degenerate classical half is refused, by
+    /// the same SDK check every verification surface uses.
+    #[test]
+    fn genesis_refuses_session_keys_with_a_degenerate_classical_half() {
+        let authority = |seed: &str| {
+            (
+                tx_account_from_seed(seed),
+                babe_authority_from_seed(seed),
+                grandpa_authority_from_seed(seed),
+            )
+        };
+        let honest = vec![authority("//Alice"), authority("//Bob")];
+        assert_eq!(validate_session_keys(&honest), Ok(()));
+        // Every testnet operator key passes the check too.
+        assert_eq!(validate_session_keys(&quip_testnet_authorities()), Ok(()));
+
+        // The sr25519 identity, and the ed25519 identity (`y = 1`), which is
+        // small-order.
+        let sr25519_identity = [0u8; 32];
+        let mut ed25519_identity = [0u8; 32];
+        ed25519_identity[0] = 1;
+        for (component, classical) in [(1, sr25519_identity), (2, ed25519_identity)] {
+            let mut authorities = honest.clone();
+            let (_, babe, grandpa) = authorities.last_mut().unwrap();
+            let kind = if component == 1 {
+                let mut bytes = babe.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+                "BABE key"
+            } else {
+                let mut bytes = grandpa.to_raw_vec();
+                bytes[..32].copy_from_slice(&classical);
+                *grandpa = HybridGrandpaPublic::from_slice(&bytes).unwrap().into();
+                "GRANDPA key"
+            };
+            assert_eq!(
+                validate_session_keys(&authorities),
+                Err(format!(
+                    "genesis blocked: Validator 2 {kind} does not decode for its scheme or has a degenerate classical half"
+                ))
+            );
+        }
+    }
+
+    /// The live testnet preset's bytes are pinned on their own, so a failure
+    /// in another preset (as in `legacy_preset_bytes_match_pre_launch_base`,
+    /// which stops at the first mismatch) cannot mask a change to them.
+    #[test]
+    fn quip_testnet_preset_bytes_are_pinned() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("genesis_legacy_hashes.json")).unwrap();
+        let profile = if cfg!(feature = "runtime-benchmarks") {
+            "benchmark"
+        } else {
+            "production"
+        };
+        let bytes = get_preset(&PresetId::from("quip_testnet")).unwrap();
+        assert_eq!(
+            hex_encode(&sp_core::blake2_256(&bytes)),
+            fixture[profile]["quip_testnet"].as_str().unwrap(),
+            "the live testnet preset changed"
+        );
+    }
+
+    /// The live testnet preset runs the same guard over its operator keys: an
+    /// operator key with a degenerate classical half stops it. That valid keys
+    /// leave the preset unchanged is `quip_testnet_preset_bytes_are_pinned`.
+    #[test]
+    fn live_testnet_preset_guards_its_operator_keys() {
+        let mut authorities = quip_testnet_authorities();
+        let (_, babe, _) = authorities.last_mut().unwrap();
+        let mut bytes = babe.to_raw_vec();
+        bytes[..32].fill(0);
+        *babe = HybridBabePublic::from_slice(&bytes).unwrap().into();
+        let Err(panic) = std::panic::catch_unwind(|| quip_testnet_genesis_from(authorities)) else {
+            panic!("a degenerate operator key must stop the preset");
+        };
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some(
+                "live testnet genesis blocked: an operator session key is duplicated or has \
+                 a degenerate classical half (G-002)"
+            )
+        );
+    }
+
+    #[test]
+    fn qpa02_genesis_checks_babe_authorities_before_writing_storage() {
+        use codec::Decode;
+
+        let (account, babe, grandpa) = quip_testnet_authorities().remove(0);
+        let mut public = babe.to_raw_vec();
+        for prefix in [[0; 32], [0xff; 32]] {
+            public[..32].copy_from_slice(&prefix);
+            let invalid_babe: BabeId = HybridBabePublic::from_slice(&public).unwrap().into();
+            let session = serde_json::json!([[account, account, { "babe": invalid_babe, "grandpa": grandpa }]]);
+            for (pallet, field, entries) in [
+                ("session", "keys", session.clone()),
+                ("session", "nonAuthorityKeys", session),
+                (
+                    "babe",
+                    "authorities",
+                    serde_json::json!([[invalid_babe, 1]]),
+                ),
+            ] {
+                let mut config = serde_json::to_value(RuntimeGenesisConfig::default()).unwrap();
+                config[pallet][field] = entries;
+                // Call the runtime API without storage. Rejection must precede any pallet writes.
+                let json = serde_json::to_vec(&config).unwrap();
+                let output =
+                    crate::apis::api::dispatch("GenesisBuilder_build_state", &json.encode())
+                        .unwrap();
+                assert_eq!(
+                    sp_genesis_builder::Result::decode(&mut output.as_slice()).unwrap(),
+                    Err(format!("Invalid BABE public key in {pallet}.{field}[0]")),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qpa01_grandpa_key_admission_agrees_with_the_pinned_library() {
+        use pqhybridsign::{classical::Ed25519, component::ClassicalScheme};
+
+        let authorities = quip_testnet_authorities();
+        for (_, babe, grandpa) in &authorities {
+            assert!(Ed25519::public_key_is_valid(&grandpa.to_raw_vec()[..32]));
+            assert_eq!(session_keys_are_valid(babe, grandpa), Ok(()));
+        }
+
+        let (_, babe, grandpa) = &authorities[0];
+        let mut public = grandpa.to_raw_vec();
+        // The order-four point with y = 0, encoded as both 0 and p under ZIP-215.
+        let mut noncanonical_zero = [0xff; 32];
+        noncanonical_zero[0] = 0xed;
+        noncanonical_zero[31] = 0x7f;
+        for prefix in [[0; 32], noncanonical_zero] {
+            public[..32].copy_from_slice(&prefix);
+            let key = HybridGrandpaPublic::from_slice(&public).unwrap().into();
+            assert!(!Ed25519::public_key_is_valid(&prefix));
+            assert_eq!(session_keys_are_valid(babe, &key), Err("GRANDPA key"));
+        }
+    }
+
     #[test]
     fn mainnet_rejects_cross_network_babe_key() {
         assert_mainnet_network_key_collisions_rejected(1);
@@ -2275,8 +2567,9 @@ mod tests {
             .all(|v| v.session_keys.is_none()));
         assert!(preset_names().contains(&PresetId::from("quip-mainnet")));
         let reason = quip_mainnet_config_genesis().unwrap_err();
-        assert_eq!(reason,
-            "mainnet genesis blocked: unresolved council placeholders: Rick, Colton, Vik, Roman, David, BVI Admin"
+        assert_eq!(
+            reason,
+            "genesis blocked: MAINNET_LAUNCH_AT intended launch instant is TBD"
         );
         let panic =
             std::panic::catch_unwind(|| get_preset(&PresetId::from("quip-mainnet"))).unwrap_err();
@@ -2486,7 +2779,7 @@ mod tests {
         assert!(!native);
         let reason = result.unwrap_err().to_string();
         assert!(
-            reason.contains("TESTNET_RELAUNCH_COUNCIL_TBD needs three real council account IDs"),
+            reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"),
             "{reason}"
         );
         let args = Some(PresetId::from("quip-mainnet")).encode();
@@ -2499,7 +2792,10 @@ mod tests {
         );
         assert!(!native);
         let reason = result.unwrap_err().to_string();
-        assert!(reason.contains("mainnet genesis blocked: unresolved council placeholders: Rick, Colton, Vik, Roman, David, BVI Admin"), "{reason}");
+        assert!(
+            reason.contains("genesis blocked: MAINNET_LAUNCH_AT intended launch instant is TBD"),
+            "{reason}"
+        );
     }
     #[test]
     fn relaunch_council_is_deferred_and_export_is_blocked() {
@@ -2507,9 +2803,7 @@ mod tests {
         assert!(preset_names().contains(&PresetId::from("quip-testnet-relaunch")));
         assert!(preset_names().contains(&PresetId::from("quip-mainnet")));
         let reason = quip_testnet_relaunch_config_genesis().unwrap_err();
-        assert!(
-            reason.contains("TESTNET_RELAUNCH_COUNCIL_TBD needs three real council account IDs")
-        );
+        assert!(reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"));
         let panic =
             std::panic::catch_unwind(|| get_preset(&PresetId::from("quip-testnet-relaunch")))
                 .unwrap_err();
@@ -2544,6 +2838,7 @@ mod tests {
             operators: Some(fresh_relaunch_operators()),
             faucet_authority: Some(relaunch_faucet_authority()),
             ising_spec_builder: Some(relaunch_spec_builder()),
+            launch_at: Some(FIXTURE_LAUNCH_AT),
         }
     }
 
@@ -2615,7 +2910,7 @@ mod tests {
                 GrandpaId::from_slice(&grandpa).unwrap(),
             );
             let expected =
-                format!("genesis blocked: Validator 1 {kind} does not decode for its scheme");
+                format!("genesis blocked: Validator 1 {kind} does not decode for its scheme or has a degenerate classical half");
             assert_eq!(
                 validate_session_keys(&[authority]).err().as_deref(),
                 Some(expected.as_str())
@@ -2683,8 +2978,7 @@ mod tests {
             let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
             merge_json(&mut full, patch);
             sp_io::TestExternalities::new_empty().execute_with(|| {
-                build_state::<crate::RuntimeGenesisConfig>(serde_json::to_vec(&full).unwrap())
-                    .unwrap();
+                build_state(&serde_json::to_vec(&full).unwrap()).unwrap();
                 let babe: Vec<BabeId> = pallet_babe::Authorities::<crate::Runtime>::get()
                     .into_iter()
                     .map(|(key, _)| key)
@@ -2868,6 +3162,59 @@ mod tests {
                 mainnet_genesis(inputs).err().as_deref(),
                 Some(expected.as_str())
             );
+        }
+    }
+
+    #[test]
+    fn launch_presets_require_an_explicit_representable_epoch() {
+        assert_eq!(MAINNET_LAUNCH_AT, None);
+        assert_eq!(TESTNET_RELAUNCH_LAUNCH_AT, None);
+        let fixture = ready_mainnet_fixture();
+        let council = [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ];
+        for launch_at in [None, Some(0), Some(u64::MAX)] {
+            let mut input = fixture.clone();
+            input.launch_at = launch_at;
+            assert!(mainnet_genesis(input)
+                .unwrap_err()
+                .contains("MAINNET_LAUNCH_AT"));
+            assert!(testnet_relaunch_genesis(RelaunchInputs {
+                launch_at,
+                ..relaunch_inputs(council.clone())
+            })
+            .unwrap_err()
+            .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
+        }
+    }
+
+    /// W2c (W3-002): emission is anchored at genesis on the launchable
+    /// presets once provisioned, through their builders (their exports refuse
+    /// while unprovisioned), and on no other preset.
+    #[test]
+    fn only_the_launchable_presets_anchor_emission_at_genesis() {
+        let council = [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ];
+        let mainnet = mainnet_genesis(ready_mainnet_fixture()).unwrap();
+        let relaunch = testnet_relaunch_genesis(relaunch_inputs(council)).unwrap();
+        for patch in [&mainnet, &relaunch] {
+            assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
+        }
+        assert!(quip_mainnet_config_genesis().is_err());
+        assert!(quip_testnet_relaunch_config_genesis().is_err());
+        for patch in [
+            development_config_genesis(),
+            local_config_genesis(),
+            local_three_validator_config_genesis(),
+            rehearsal_config_genesis(),
+            quip_testnet_config_genesis(),
+        ] {
+            assert!(patch["emissionController"]["startAt"].is_null());
         }
     }
 

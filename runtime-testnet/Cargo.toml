@@ -28,6 +28,7 @@ sp-npos-elections = { workspace = true, features = ["serde"] }
 sp-staking.workspace = true
 pallet-emission-controller.workspace = true
 codec = { features = ["derive"], workspace = true }
+log.workspace = true
 frame-benchmarking = { optional = true, workspace = true }
 frame-executive.workspace = true
 frame-metadata-hash-extension.workspace = true
@@ -83,13 +84,15 @@ sp-version = { features = ["serde"], workspace = true }
 sp-weights.workspace = true
 
 [dev-dependencies]
-xqvm = { version = "=0.5.0", default-features = false }
+pqhybridsign.workspace = true
+xqvm.workspace = true
 finality-grandpa = "0.16.3"
 frame-metadata.workspace = true
 hex.workspace = true
 quip-transaction-crypto-core.workspace = true
 sc-executor = { workspace = true, default-features = true }
 sc-executor-common = { workspace = true, default-features = true }
+sp-maybe-compressed-blob.workspace = true
 subxt-core.workspace = true
 
 [build-dependencies]
@@ -110,6 +113,7 @@ std = [
 
   "pallet-emission-controller/std",
   "codec/std",
+  "log/std",
   "frame-benchmarking?/std",
   "frame-executive/std",
   "frame-metadata-hash-extension/std",

@@ -2,9 +2,11 @@
 //!
 //! None/None specs are inert. Referenced transform programs execute on chain;
 //! changes to their semantics require a runtime change, not an operational update.
-//! Validation programs are checked at registration but never executed on the
-//! summary-only reward path. Extending that payload and metering it is a future
-//! owner decision.
+//! At registration a referenced program must exist and decode; its structure
+//! was checked when the program source admitted it, and a fault the program
+//! raises at run time rejects the submission, charged for the steps used.
+//! Validation programs are never executed on the summary-only reward path.
+//! Extending that payload and metering it is a future owner decision.
 
 use alloc::vec::Vec;
 
@@ -15,7 +17,8 @@ use crate::types::WinnerSummary;
 /// Mempool-owned integration contract; runtimes bridge it to program storage.
 /// The mempool does not depend on the pallet that owns the program bytes.
 pub trait QuantumVm<AccountId, Balance, Hash> {
-    /// Validate referenced validation/transform programs when a job spec is registered.
+    /// Check that the referenced validation/transform programs exist and decode
+    /// when a job spec is registered.
     fn validate_programs(
         validation_program: Option<&Hash>,
         transform_program: Option<&Hash>,
@@ -31,7 +34,7 @@ pub trait QuantumVm<AccountId, Balance, Hash> {
     ) -> TransformOutcome;
 
     /// The payload contains solver, energy and amount, not spins. This slice
-    /// executes no validation program here: it is verified at registration only.
+    /// executes no validation program here: it is checked at registration only.
     /// Spin validation belongs to `transform_solutions`. Executing validation
     /// programs requires an owner-approved payload extension and metering.
     fn validate_result(
@@ -43,8 +46,9 @@ pub trait QuantumVm<AccountId, Balance, Hash> {
 }
 
 /// Source of immutable, content-addressed program bytes. Implementations must
-/// bound byte size and verifier control-flow complexity before admitting bytes
-/// to storage, and supply weights covering their lookup/decode/verification bounds.
+/// bound byte size and control-flow shape (basic blocks, loop depth) and run
+/// the structural gate (loop nesting and jump-span, W1-011) before admitting
+/// bytes to storage, and supply weights covering lookup and decode.
 /// Runtime wiring reads pallet-xqvm storage; the mempool owns no program storage.
 pub trait ProgramLookup<Hash> {
     fn program(hash: &Hash) -> Option<Vec<u8>>;
@@ -56,7 +60,7 @@ pub struct TransformOutcome {
     pub steps_used: u64,
 }
 
-/// Deterministic xqvm 0.5.0 adapter with one budget shared by all submitted spins.
+/// Deterministic xqvm 0.6.0 adapter with one budget shared by all submitted spins.
 pub struct XqvmAdapter<T>(core::marker::PhantomData<T>);
 
 impl<T: crate::Config> QuantumVm<T::AccountId, crate::BalanceOf<T>, T::Hash> for XqvmAdapter<T> {
@@ -70,10 +74,10 @@ impl<T: crate::Config> QuantumVm<T::AccountId, crate::BalanceOf<T>, T::Hash> for
         {
             let bytes =
                 T::ProgramSource::program(hash).ok_or(crate::Error::<T>::VmProgramNotFound)?;
-            let program =
-                ::xqvm::Program::decode(&bytes).map_err(|_| crate::Error::<T>::VmBadBytecode)?;
-            ::xqvm::verifier::verify(&program)
-                .map_err(|_| crate::Error::<T>::VmVerificationFailed)?;
+            // QUI-2516: existence and decode only. The program source's
+            // structural gate admitted the bytes; anything else a program
+            // gets wrong faults when it runs, and the submitter pays.
+            ::xqvm::Program::decode(&bytes).map_err(|_| crate::Error::<T>::VmBadBytecode)?;
         }
         Ok(())
     }
@@ -101,6 +105,23 @@ impl<T: crate::Config> QuantumVm<T::AccountId, crate::BalanceOf<T>, T::Hash> for
     }
 }
 
+/// Output slots a transform VM gets: one, for the transformed spin `VecInt`.
+/// The runtime's transform VM weight (`VmProgramLookupWeight`) charges exactly
+/// this many slots, so the adapter and that weight must read this one constant.
+pub const TRANSFORM_OUTPUT_SLOTS: u32 = 1;
+
+/// The transform calldata ABI: exactly one `VecInt` carrying a solution's
+/// spins. It can carry no model, sample or model vector. That is load-bearing
+/// for the runtime's VM memory bound: `LVAL` clones a model without charging
+/// memory, and it is unreachable on chain only because no on-chain input can
+/// populate a `VecXqmx` (see the runtime's `MaxVmMemory`). A change that lets
+/// this ABI carry a model must fail the runtime's calldata tripwire test.
+pub fn transform_calldata(solution: Vec<i8>) -> Vec<::xqvm::RegVal> {
+    alloc::vec![::xqvm::RegVal::VecInt(
+        solution.into_iter().map(i64::from).collect()
+    )]
+}
+
 impl<T: crate::Config> XqvmAdapter<T> {
     fn transform(
         hash: Option<&T::Hash>,
@@ -124,16 +145,18 @@ impl<T: crate::Config> XqvmAdapter<T> {
             // This narrow ABI transports integer spins in one VecInt. The
             // pallet-xqvm execute API accepts scalar integers; introducing
             // arbitrary model/sample output semantics here would be a liability.
-            // Only one VM lives at a time: drop it before the next solution.
-            // Peak residency is one VM cap plus bounded calldata/results and
-            // one decoded program, never MaxSolutions simultaneous VM caps.
+            // Only one VM lives at a time: drop it before the next solution, so
+            // peak VM residency is a single `MaxVmMemory` cap, never
+            // `MaxSolutions` simultaneous caps. Two terms are retained across
+            // the loop rather than per run: the one decoded program, and the
+            // `transformed` accumulator below, which grows one output per
+            // solution and is bounded by `MaxSolutions` × `MaxNodes` bytes
+            // (~0.1 MiB). Both are small beside a VM cap.
             let mut vm = Vm::new();
             vm.set_memory_limit(T::MaxVmMemory::get())
                 .set_step_limit(remaining)
-                .set_output_slots(1)
-                .set_calldata(alloc::vec![RegVal::VecInt(
-                    solution.into_iter().map(i64::from).collect()
-                )]);
+                .set_output_slots(TRANSFORM_OUTPUT_SLOTS as usize)
+                .set_calldata(transform_calldata(solution));
             let result = vm.run(&program);
             *steps_used = steps_used.saturating_add(vm.steps());
             result.map_err(|error| match error {

@@ -51,4 +51,5 @@ frame_benchmarking::define_benchmarks!(
     [pallet_template, Template]
     [pallet_utility, Utility]
     [pallet_xqvm, Xqvm]
+    [pallet_key_owner_proof, KeyOwnerProofBench::<Runtime>]
 );

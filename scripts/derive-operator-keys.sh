@@ -13,6 +13,33 @@ set -euo pipefail
 #     operator's output directory; that bundle is what to share back to the
 #     release coordinator
 #
+# Key derivation (pqhybridsign 0.2.0): the BABE key is the mnemonic's H4 key
+# and the GRANDPA key its H2 key. Each key's classical half is the mnemonic's
+# Substrate key (sr25519 for H4, ed25519 for H2), and its post-quantum half the
+# QUIP HD v1 seed at m/0x514E'/<level>'/20049'/0'/0' (levels 0x402 and 0x202,
+# provisional); the TX account comes from the BABE public key. A node from the
+# same release derives the same keys when the mnemonic is inserted with
+# `insert-hybrid-key`. Two consequences:
+#
+#   * a public bundle made with an earlier binary holds different keys for the
+#     same mnemonic. Regenerate it with this release before it goes into a
+#     genesis;
+#   * this script derives without a password. If the node's keystore has a
+#     password, the keystore derives with it on every start, so the bundle must
+#     be derived the same way: pass "<mnemonic>///<keystore password>" to the
+#     derive_genesis_keys example (step 3 below), then insert the bare mnemonic
+#     with the node's --password option (insert-hybrid-key refuses a SURI
+#     password and a keystore password together). Two caveats:
+#       - --password-filename is read verbatim, including a trailing newline,
+#         and a SURI password cannot contain a newline. So "<mnemonic>///<pw>"
+#         never matches a password file that ends in one. Write the file with
+#         printf '%s' "$pw" > file, or use --password or
+#         --password-interactive;
+#       - the TX (stash) account comes from the BABE key derived with
+#         ///<pw>. To control that account from the browser or Python signer,
+#         enter "<mnemonic>///<pw>" there too; the bare mnemonic gives a
+#         different account.
+#
 # Environment overrides:
 #   QUIP_NODE_BIN     path to the quip-network-node release binary
 #                     (default: <repo>/target/release/quip-network-node)
@@ -20,22 +47,6 @@ set -euo pipefail
 #                     (default: <repo>/quip-testnet-keys)
 #   QUIP_HOSTNAME     override the bootnode hostname for the multiaddr;
 #                     normally provided as positional arg
-#
-# Keystore password (read this before running the node with --password):
-#   With a keystore password, the stored key is the pair (phrase, password): the
-#   keystore re-derives the key with its password on every load. So the genesis
-#   bundle must come from the same derivation. Pass
-#     "<mnemonic>///<keystore password>"
-#   to the derive_genesis_keys example (this script derives from the bare mnemonic
-#   only, so with a keystore password run the example by hand:
-#     cargo run --example derive_genesis_keys --features std -- "<mnemonic>///<password>"
-#   ), and insert the BARE mnemonic with the node's --password option. insert-hybrid-key refuses
-#   a SURI that carries its own `///` password together with a keystore password.
-#   --password-filename is read verbatim, including a trailing newline: write the
-#   file with printf '%s' "$password" so no newline is added.
-#   The stash account then also needs "<mnemonic>///<keystore password>" in its
-#   signers, for the same reason.
-#   Without a keystore password, nothing here changes: the bare mnemonic is used.
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
 	echo "usage: $0 <operator-index> [hostname]" >&2
@@ -71,16 +82,22 @@ mkdir -p "$operator_dir"
 echo '*' >"${output_dir}/.gitignore"
 
 echo "[1/3] generating BIP39 mnemonic..."
-generate_output=$("$node_bin" key generate 2>&1)
-mnemonic=$(printf '%s\n' "$generate_output" |
-	sed -n 's/^Secret phrase:[[:space:]]*//p')
-if [[ -z "$mnemonic" ]]; then
+mnemonic_path=${operator_dir}/mnemonic
+if ! "$node_bin" key generate 2>&1 |
+	awk '
+		/^Secret phrase:[[:space:]]*/ {
+			sub(/^Secret phrase:[[:space:]]*/, "")
+			phrase = $0
+			count++
+		}
+		END {
+			if (count != 1 || !length(phrase)) exit 1
+			print phrase
+		}
+	' >"$mnemonic_path"; then
 	echo "failed to parse mnemonic from 'key generate' output" >&2
-	printf '%s\n' "$generate_output" >&2
 	exit 70
 fi
-mnemonic_path=${operator_dir}/mnemonic
-printf '%s\n' "$mnemonic" >"$mnemonic_path"
 chmod 600 "$mnemonic_path"
 
 echo "[2/3] generating libp2p node-key..."
@@ -118,7 +135,7 @@ echo "[3/3] deriving hybrid BABE/GRANDPA/TX public material..."
 if ! derive_output=$(cd "${repo_root}/crates/transaction-crypto" &&
 	cargo run --release --quiet \
 		--example derive_genesis_keys --features std \
-		-- "$mnemonic"); then
+		-- - <"$mnemonic_path"); then
 	echo "derive_genesis_keys failed (see the reason above; the secret URI is not shown)" >&2
 	exit 70
 fi

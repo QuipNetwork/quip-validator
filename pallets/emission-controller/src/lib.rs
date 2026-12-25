@@ -236,82 +236,21 @@ pub mod pallet {
         fn on_initialize(_: BlockNumberFor<T>) -> Weight {
             // Timestamp is the previous block's consensus timestamp here. The
             // one-block lag avoids wall-clock input and is independent of proofs.
-            Self::accrue(T::Clock::now().as_secs());
-            T::WeightInfo::accrue(T::MaxSubnets::get())
-        }
-        fn on_runtime_upgrade() -> Weight {
-            if Pallet::<T>::on_chain_storage_version() >= VERSION {
-                return T::DbWeight::get().reads(1);
-            }
-            // Preserve all issued counters and balances. Moving the anchor
-            // avoids a silent stall when the annual rate drops from 40M to 30M.
-            // Unconfigured/disabled chains remain closed; unanchored genesis
-            // still waits for the first consensus timestamp.
-            let start = match Self::rebased_start() {
-                Ok(start) => start,
-                Err(error) => {
-                    log::error!(
-                        target: "runtime::emission-controller",
-                        "Invalid rebase: {error}; storage version not advanced",
-                    );
-                    frame_support::defensive!("invalid emission-controller rebase", error);
-                    return T::DbWeight::get().reads(5);
-                }
-            };
-            StartAt::<T>::set(start);
-            VERSION.put::<Pallet<T>>();
-            T::DbWeight::get().reads_writes(5, 2)
+            let walked = Self::accrue(T::Clock::now().as_secs());
+            // Charge the routes actually walked, not `MaxSubnets`. `Routes`
+            // is set only at genesis. At 0 (an early return) this
+            // extrapolates the measured fit (r in 1..=32) to its base terms:
+            // 13.9 us, 4 reads and 1 write. They cover every early return,
+            // which reads at most `Enabled` and `StartAt`, and writes at most
+            // `StartAt`. The clock read above is charged separately: the
+            // benchmark calls `accrue` directly, so its fit never contains it.
+            T::WeightInfo::accrue(walked).saturating_add(T::DbWeight::get().reads(1))
         }
         fn integrity_test() {
             assert!(
                 T::AnnualEmission::get() > 0,
                 "annual emission must be nonzero"
             );
-        }
-        #[cfg(feature = "try-runtime")]
-        fn pre_upgrade() -> Result<Vec<u8>, sp_runtime::TryRuntimeError> {
-            Self::try_state(<frame_system::Pallet<T> as sp_runtime::traits::BlockNumberProvider>::current_block_number())?;
-            let start = if Pallet::<T>::on_chain_storage_version() < VERSION {
-                Self::rebased_start()?
-            } else {
-                StartAt::<T>::get()
-            };
-            let counters: Vec<_> = Routes::<T>::get()
-                .into_iter()
-                .map(|(subnet, _)| (subnet, SubnetIssued::<T>::get(subnet)))
-                .collect();
-            Ok((
-                start,
-                ScheduledIssued::<T>::get(),
-                T::Currency::total_issuance(),
-                counters,
-            )
-                .encode())
-        }
-        #[cfg(feature = "try-runtime")]
-        fn post_upgrade(state: Vec<u8>) -> Result<(), sp_runtime::TryRuntimeError> {
-            let (start, issued, issuance, counters): (Option<u64>, u128, u128, Vec<(u32, u128)>) =
-                Decode::decode(&mut &state[..]).map_err(|_| "invalid rebase pre-state")?;
-            ensure!(
-                Pallet::<T>::on_chain_storage_version() == VERSION,
-                "rebase did not complete"
-            );
-            ensure!(StartAt::<T>::get() == start, "incorrect rebase anchor");
-            ensure!(
-                ScheduledIssued::<T>::get() == issued,
-                "rebase changed issued counter"
-            );
-            ensure!(
-                T::Currency::total_issuance() == issuance,
-                "rebase changed issuance"
-            );
-            for (subnet, amount) in counters {
-                ensure!(
-                    SubnetIssued::<T>::get(subnet) == amount,
-                    "rebase changed subnet counter"
-                );
-            }
-            Self::try_state(<frame_system::Pallet<T> as sp_runtime::traits::BlockNumberProvider>::current_block_number())
         }
         #[cfg(feature = "try-runtime")]
         fn try_state(_: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
@@ -360,29 +299,6 @@ pub mod pallet {
             }
             sum == 1_000_000_000
         }
-        /// Rebase only an enabled, anchored schedule with previously paid emissions.
-        /// ScheduledIssued is the sum of SubnetIssued, checked by try_state.
-        fn rebased_start() -> Result<Option<u64>, &'static str> {
-            let start = StartAt::<T>::get();
-            let issued = ScheduledIssued::<T>::get();
-            if !Enabled::<T>::get() || start.is_none() || issued == 0 {
-                return Ok(start);
-            }
-            let elapsed = sp_runtime::helpers_128bit::multiply_by_rational_with_rounding(
-                issued,
-                u128::from(YEAR_SECONDS),
-                T::AnnualEmission::get(),
-                sp_runtime::Rounding::Down,
-            )
-            .ok_or("rebase duration overflow or zero annual emission")?;
-            // An offset larger than the clock clamps the anchor to Unix epoch.
-            let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
-            let start = T::Clock::now().as_secs().saturating_sub(elapsed);
-            // Without clamping, flooring leaves less than one second of
-            // entitlement below the counters and the next second resumes accrual.
-            // A clamped curve must first reach the preserved issued counters.
-            Ok(Some(start))
-        }
         /// Cumulative entitlement avoids per-block rounding loss and handles gaps.
         pub fn entitlement(elapsed: u64) -> Option<u128> {
             let annual = T::AnnualEmission::get();
@@ -391,18 +307,26 @@ pub mod pallet {
                 annual.checked_mul(u128::from(elapsed % YEAR_SECONDS))? / u128::from(YEAR_SECONDS);
             years.checked_add(fraction)
         }
-        pub fn accrue(now: u64) {
+        /// Mint each route's share of the cumulative entitlement up to `now`.
+        ///
+        /// Returns the number of routes walked, which `on_initialize` charges
+        /// as `WeightInfo::accrue(walked)`. Every early return walks none:
+        /// emission disabled, `now == 0`, the first block (which only puts
+        /// `StartAt`), and an entitlement that overflows.
+        pub fn accrue(now: u64) -> u32 {
             if !Enabled::<T>::get() || now == 0 {
-                return;
+                return 0;
             }
             let Some(start) = StartAt::<T>::get() else {
                 StartAt::<T>::put(now);
-                return;
+                return 0;
             };
             let Some(total) = Self::entitlement(now.saturating_sub(start)) else {
-                return;
+                return 0;
             };
-            for (subnet, share) in Routes::<T>::get() {
+            let routes = Routes::<T>::get();
+            let walked = u32::try_from(routes.len()).unwrap_or(u32::MAX);
+            for (subnet, share) in routes {
                 let target = share.mul_floor(total);
                 let amount = target.saturating_sub(SubnetIssued::<T>::get(subnet));
                 if amount != 0 {
@@ -415,6 +339,7 @@ pub mod pallet {
                     }
                 }
             }
+            walked
         }
         #[transactional]
         fn fund_subnet(subnet: u32, amount: u128) -> DispatchResult {

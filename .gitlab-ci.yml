@@ -187,6 +187,19 @@ workflow:
     # walk never crosses it. Point the builder at the checkout directly.
     WASM_BUILD_WORKSPACE_HINT: $CI_PROJECT_DIR
   cache: []
+  # Hold a SHARED lock on this job's cache slot, $slot/.in-use (main's name and
+  # flags, c63fd2f), for as long as the job shell lives, so no prune -- this
+  # branch's or main's, from any job's after_script -- sweeps or removes a slot
+  # that is in use. scripts/ci-cache-lock.sh is SOURCED: GitLab runs
+  # before_script and script in one shell
+  # (https://docs.gitlab.com/ci/yaml/#before_script), so its fd 9 -- and the
+  # lock -- stays held until the script ends; after_script runs in a new shell
+  # without it. It waits up to 1200 s for a prune, then fails, and fails rather
+  # than run unlocked if it cannot lock the live slot in three attempts. A job
+  # that defines its own before_script must start it with
+  # `!reference [.cargo-host-cache, before_script]`, or it runs unlocked.
+  before_script:
+    - . ./scripts/ci-cache-lock.sh
   # after_script also runs when the job fails or is cancelled on timeout, which
   # is exactly when a slot is left half-written. The script exits 0 on every
   # path: a prune must never turn a green build red.
@@ -196,7 +209,8 @@ workflow:
 # Single test job: pulls the toolchain image once, and runs fmt → clippy →
 # test → runtime release build → host-import gate sequentially so they share compile artifacts
 # and registry state. The toolchain image already has clang/protoc/cmake +
-# the wasm32v1-none target.
+# the wasm32v1-none target. The node build and the live-spec smoke run in
+# live-testnet-smoke, alongside this job.
 cargo-test:
   extends: .cargo-host-cache
   stage: test
@@ -204,12 +218,28 @@ cargo-test:
   tags: [docker, amd64]
   interruptible: true
   timeout: 90m
+  variables:
+    # Own-slot ceiling in cargo-sweep's logical bytes, ~1.3x the measured
+    # working set (~88-105 GiB: fmt, clippy, tests, node, release runtimes),
+    # so the after_script sweep never evicts what the next run reuses. The
+    # node build has since moved to live-testnet-smoke; not re-measured.
+    CI_CACHE_MAX_SIZE: 140GiB
+    # The debug tests embed the runtime Wasm as WASM_BINARY. Built as debug it
+    # is the uncompressed debug blob (~8.87 MB), over the 3.75 MiB Operational
+    # block length, so the tests that measure the real Wasm against a block
+    # limit (runtime `block_length`
+    # the_foundation_upgrade_proposal_fits_the_operational_block_length, and
+    # its testnet twin) could not pass. Build it as it ships: compact and
+    # compressed (A11). Those tests assert the compressed prefix and name this
+    # variable when it is missing.
+    WASM_BUILD_TYPE: release
   script:
+    # Self-test of the cache prune that this job's after_script runs (fake
+    # cargo, temp volume; seconds).
+    - bash scripts/test-prune-ci-cache.sh
     - cargo fmt --all -- --check
     - cargo clippy --workspace --lib --bins --tests -- -D warnings
     - cargo test --workspace --lib --bins --tests
-    - cargo build -p quip-network-node
-    - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
     # Every host function the production runtimes import is upstream polkadot-stable2603 or
     # in the documented Quip allowlist (Hacken WP2 F-2026-20586); fixtures first.
@@ -217,10 +247,18 @@ cargo-test:
     - python3 scripts/check-runtime-host-imports.py
         "$CARGO_TARGET_DIR/release/wbuild/quip-protocol-runtime/quip_protocol_runtime.compact.wasm"
         "$CARGO_TARGET_DIR/release/wbuild/quip-testnet-runtime/quip_testnet_runtime.compact.wasm"
-  artifacts:
-    when: always
-    paths:
-      - live-testnet-smoke-logs/
+    # GregoAI 006's PoC (MR !186): an oversized equivocation key-ownership
+    # proof is refused at decode by the pool, the author and a block import.
+    # W1-002 checks that nested batches fail at native decode, in the pool,
+    # at the builder and at import on both heaps (about 56 s per runtime
+    # in release on hetz-max).
+    # Both suites use the real Wasm executor and are slow in debug, so
+    # the debug tests above ignore them. The runtimes are built just above
+    # and the first release test compiles sc-executor and wasmtime.
+    - cargo test --release --locked -p quip-protocol-runtime --test equivocation_proof_poc -- --test-threads 1
+    - cargo test --release --locked -p quip-testnet-runtime --test equivocation_proof_poc -- --test-threads 1
+    - cargo test --release --locked -p quip-protocol-runtime --test w1002_batch_poc -- --test-threads 1
+    - cargo test --release --locked -p quip-testnet-runtime --test w1002_batch_poc -- --test-threads 1
 
 # Pin the existing public network independently of current runtime builds.
 live-testnet-spec:
@@ -231,6 +269,47 @@ live-testnet-spec:
   script:
     - python3 scripts/check-live-testnet-spec.py
     - python3 scripts/test-live-testnet-spec.py
+
+# Starts a non-validator on an isolated copy of the pinned live-testnet spec
+# and restarts its genesis-only DB (scripts/smoke-live-testnet-spec.py; see
+# README "CI also starts a non-validator"). It used to be the tail of
+# cargo-test, where the node build alone took 17 minutes after the test suites
+# and pushed the job past its 90-minute timeout on loaded runners (!183,
+# pipeline 3243939994). Rules and failure handling are unchanged: it runs
+# whenever cargo-test runs and a failure still fails the pipeline.
+#
+# It builds the node itself, in its own cache slot (CARGO_TARGET_DIR is keyed
+# by job name), rather than taking a binary from cargo-test: that would keep
+# the 17-minute build inside cargo-test, and the debug binary is ~1.5 GB
+# unstripped. main moved the same build and smoke into node-build, which also
+# hands its binary to the browser and XQVM jobs; here browser-signer-test
+# still builds its own node. WASM_BUILD_TYPE matches cargo-test, so the
+# smoked binary embeds the same compact, compressed runtime as before.
+live-testnet-smoke:
+  extends: .cargo-host-cache
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  # A cold slot builds the whole node graph, which took 49 minutes on a busy
+  # runner (!75, see browser-signer-test). The smoke bounds itself at
+  # 2 x 300 s, so a hung node cannot hold the job to this limit.
+  timeout: 90m
+  variables:
+    # Own-slot ceiling, logical bytes: 1.3x the measured working set, rounded
+    # up (20 GiB = 1.42 x 14.07 GiB). A fresh `cargo build -p
+    # quip-network-node` with this WASM_BUILD_TYPE is 15,111,465,167 bytes
+    # (du --apparent-size, hetz-max at f914d5e).
+    CI_CACHE_MAX_SIZE: 20GiB
+    WASM_BUILD_TYPE: release
+  script:
+    - cargo build -p quip-network-node
+    - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
+  artifacts:
+    when: always
+    paths:
+      - live-testnet-smoke-logs/
+
 
 # Both runtime trees must stay identical outside the approved network values.
 runtime-parity:
@@ -276,7 +355,10 @@ browser-signer-test:
         - .npm/
   variables:
     npm_config_cache: $CI_PROJECT_DIR/.npm
+    # Own-slot ceiling, logical bytes, ~1.3x the measured ~68 GiB working set.
+    CI_CACHE_MAX_SIZE: 90GiB
   before_script:
+    - !reference [.cargo-host-cache, before_script]
     # nodejs, npm, curl and git are baked into the toolchain image
     # (.gitlab/ci-toolchain.Dockerfile) rather than fetched here.
     - rustup target add wasm32-unknown-unknown
@@ -294,6 +376,7 @@ browser-signer-test:
         cargo binstall --no-confirm --locked "wasm-pack@${WASM_PACK_VERSION}"
       fi
   script:
+    - node --test scripts/resolve-xqvm-source.test.mjs
     - cargo test -p quip-transaction-crypto-core -p quip-transaction-crypto -p quip-transaction-crypto-wasm
     - cargo test -p quip-protocol-runtime --test signing_fixture
     - cargo check -p quip-transaction-crypto-wasm --target wasm32-unknown-unknown
@@ -344,6 +427,14 @@ benchmark-preflight:
   tags: [docker, amd64]
   interruptible: true
   timeout: 90m
+  variables:
+    # Own-slot ceiling, logical bytes, ~1.3x the measured ~76 GiB working set.
+    CI_CACHE_MAX_SIZE: 100GiB
+  # Both parents define before_script and the later one would replace the
+  # other; run the slot lock first, then the benchmark tooling install.
+  before_script:
+    - !reference [.cargo-host-cache, before_script]
+    - !reference [.revive-benchmark-tooling, before_script]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - when: never
@@ -357,6 +448,30 @@ benchmark-preflight:
     - python3 scripts/test-vesting-benchmark-inventory.py
     - ./scripts/check-benchmark-preflight.sh
 
+# Weights staleness checks: which job runs which, and when. Changed for
+# GregoAI 006 / MR !186; owner review pending. Each check runs at most once per
+# pipeline, and every pipeline that needs one gets it.
+#
+#   check                           MR into other branch  MR into default   v* tag
+#   placeholder-scan self-test      weights-staleness     placeholder-gate  placeholder-gate
+#   key-owner-proof fixture         weights-staleness     weights-staleness  -
+#   advisory scan (lib.rs/bench)    weights-staleness     weights-staleness  -
+#   placeholder scan                weights-staleness     placeholder-gate  placeholder-gate
+#                                   (advisory, yellow)    (blocking, red)   (blocking, red)
+#
+# On an MR into the default branch the blocking benchmark-placeholder-gate runs
+# the self-test and the placeholder scan, so weights-staleness-check skips
+# both: its rule sets WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE=1, which the
+# advisory scan reads and `--placeholders-only` (the gate's mode) ignores. The
+# switch is honoured only when CI_MERGE_REQUEST_TARGET_BRANCH_NAME equals
+# CI_DEFAULT_BRANCH, by the job's self-test step and by the scanner alike;
+# supplied anywhere else (a project, group or manual variable) it is ignored
+# with a NOTE and both checks run. Both real scans run under `env -u` for the
+# scanner's test hooks (WEIGHTS_STALENESS_PALLETS_ROOT / _RUNTIMES_ROOT, and in
+# the gate also the defer switch), so no pipeline variable can point them away
+# from the real tree (E5r). Otherwise the gate is unchanged. Neither job runs
+# on branch pushes; tags get no advisory scan, as before.
+#
 # Warns when a merge request changes a pallet's benchmarkable surface without
 # regenerating that pallet's weights. benchmark-weights is manual by design (it
 # costs a serialized run on the reference machine), so forgetting it is silent
@@ -391,11 +506,76 @@ weights-staleness-check:
   timeout: 10m
   variables:
     GIT_DEPTH: "0"
+  # Only the staleness scan can turn this job yellow (exit 1).
+  # Database shortfalls, invalid exceptions and failed self-tests block the MR.
+  allow_failure:
+    exit_codes: [1]
   rules:
+    # Into the default branch, benchmark-placeholder-gate owns the placeholder
+    # self-test and scan (see the table above).
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
+      variables:
+        WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE: "1"
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      allow_failure: true
   script:
-    - ./scripts/check-weights-staleness.sh
+    # Prove the placeholder scan can still see a placeholder before trusting
+    # its verdict; a scan that always passes would otherwise stay green. Skipped
+    # only on an MR into the default branch, where the gate runs the same
+    # self-test -- the scanner's guard on the same switch (see the table).
+    - |
+      if [ "${WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE:-}" = "1" ] && [ -n "${CI_DEFAULT_BRANCH:-}" ] \
+        && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "weights-staleness-check: placeholder-scan self-test left to benchmark-placeholder-gate in this pipeline"
+      elif ! bash scripts/test-weights-staleness-placeholder.sh; then
+        echo "weights-staleness-check: the placeholder-scan self-test FAILED, so the scanner is broken and its verdict below cannot be trusted" >&2
+        exit 3
+      fi
+    # GregoAI 006's key-owner-proof fixture: the advisory scan flags
+    # pallet_key_owner_proof's runtime weights when its inputs change, and
+    # fails closed with a printed reason. A failure is a broken check (red),
+    # not a stale weight (yellow).
+    - |
+      if ! bash scripts/test-weights-staleness-key-owner-proof.sh; then
+        echo "weights-staleness-check: the key-owner-proof fixture FAILED, so the advisory scan is broken and its verdict below cannot be trusted" >&2
+        exit 3
+      fi
+    # Run both scans even when weights look stale. The database check also
+    # returns 1 for a shortfall, so map its failures to a blocking exit code.
+    # Clear fixture roots for the real scan and keep the rule's defer switch.
+    - |
+      staleness_status=0
+      env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT ./scripts/check-weights-staleness.sh || staleness_status=$?
+      python3 scripts/test-weights-rw-at-max.py || exit 3
+      python3 scripts/check-weights-rw-at-max.py || exit 3
+      exit "$staleness_status"
+
+# Blocking release gate: no release ships a benchmark placeholder weight. A
+# placeholder (`BENCHMARK-PLACEHOLDER`) marks a weight that has not been measured
+# on the reference machine yet; the manual `benchmark-weights` job replaces it.
+# The staleness scan above only warns about placeholders. This gate stops
+# them reaching a release.
+#
+# Runs on release tags (`v*`) and on merge requests into the default branch.
+# It deliberately does not run on merge requests into other branches, such as
+# the audit integration branch, which carries placeholders until regeneration
+# by design. No allow_failure: a hit is red.
+benchmark-placeholder-gate:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 10m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH
+  script:
+    # The scanner's own self-test first: a broken scanner must not pass a tag.
+    - bash scripts/test-weights-staleness-placeholder.sh
+    # The self-test above needs the scanner's test hooks; the real scan must
+    # not honour them. With WEIGHTS_STALENESS_*_ROOT supplied as a project or
+    # pipeline variable, the gate would scan an empty tree and pass a release
+    # that ships a placeholder (claude F15 / mythos Low 2, closed in E5r).
+    - env -u WEIGHTS_STALENESS_PALLETS_ROOT -u WEIGHTS_STALENESS_RUNTIMES_ROOT -u WEIGHTS_STALENESS_PLACEHOLDERS_IN_GATE ./scripts/check-weights-staleness.sh --placeholders-only
 
 # The Python signer crate (crates/transaction-crypto-py) is *excluded* from the
 # workspace — its macOS `dynamic_lookup` link requirement would perturb the
@@ -747,6 +927,15 @@ ci-image-pypi-publish-amd64:
 
 .node-kaniko-build:
   extends: .kaniko-build
+  # B2: on a release tag, publishing waits for the placeholder-weight gate. The
+  # gate exists only on v* tags and MRs into main; `optional` keeps other tags
+  # building. (Not on .kaniko-build itself: the CI-image builds extend it and
+  # run in an earlier stage than the gate.)
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   variables:
     KANIKO_CONTEXT: $CI_PROJECT_DIR
     KANIKO_DOCKERFILE: $CI_PROJECT_DIR/Dockerfile
@@ -756,6 +945,15 @@ ci-image-pypi-publish-amd64:
 
 .evm-sidecar-kaniko-build:
   extends: .kaniko-build
+  # B2: on a release tag, publishing waits for the placeholder-weight gate. The
+  # gate exists only on v* tags and MRs into main; `optional` keeps other tags
+  # building. (Not on .kaniko-build itself: the CI-image builds extend it and
+  # run in an earlier stage than the gate.)
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   variables:
     KANIKO_CONTEXT: $CI_PROJECT_DIR
     KANIKO_DOCKERFILE: $CI_PROJECT_DIR/docker/revive-eth-rpc.Dockerfile
@@ -817,7 +1015,12 @@ kaniko-build-evm-sidecar-arm64:
 # shallow tip. FLOATING_TAGS is space-separated (empty when none apply).
 resolve-floating-tag:
   stage: build
-  needs: [{job: dependency-gate, optional: true}]
+  # B2: wait for the placeholder-weight gate on a release tag (see above).
+  needs:
+    - job: dependency-gate
+      optional: true
+    - job: benchmark-placeholder-gate
+      optional: true
   rules: !reference [.publish-rules, rules]
   image:
     name: alpine/git:latest
@@ -1025,6 +1228,9 @@ manifest-evm-sidecar:
   timeout: 15m
   needs:
     - job: dependency-gate
+      optional: true
+    # B2: no upload while a placeholder weight remains (gate on v* tags).
+    - job: benchmark-placeholder-gate
       optional: true
     - release:build-pypi
     - release:smoke-pypi-amd64
