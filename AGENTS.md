@@ -5,8 +5,10 @@ This file provides guidance to coding assistants (Claude Code, Codex, Cursor, et
 ## Overview
 
 Quip Network solochain node built on Substrate. The workspace pins the
-Quip fork of the Polkadot SDK at tag `v0.4.1`, which is upstream
-`polkadot-stable2609-1` plus the Quip hybrid-crypto changes and tracing-subscriber 0.3.24. This is a standalone blockchain with hybrid H4 BABE
+Quip fork of the Polkadot SDK at `a4b5166` on `audit-october-2026-reconciled`
+(the audit remediations merged with `v0.4.1`, which is upstream
+`polkadot-stable2609-1` plus the Quip hybrid-crypto changes, and the log
+sanitization). This is a standalone blockchain with hybrid H4 BABE
 block authoring and H2 GRANDPA finality.
 
 ## Chain specs
@@ -59,8 +61,9 @@ fresh genesis: never an in-place upgrade of the live testnet (spec 120/121),
 and no existing database may be pointed at it. Work on this launch must assume
 fresh genesis/state, fresh validator databases, re-inserted H4 BABE and H2
 GRANDPA keys, and incompatible old signed extrinsics (`transaction_version`
-8; transactions signed for 7 are not valid). Runtime 120 was the earlier
-H2/H4 chain-wipe relaunch from the H1/H3 network.
+8; transactions signed for 7 are not valid). The earlier H2/H4 chain-wipe
+relaunch from the H1/H3 network was introduced at runtime 116 and shipped at
+117; 120 added V0 governance.
 
 ## Commands
 
@@ -156,7 +159,7 @@ Cargo workspace with two runtime crates, one node crate, nine pallets and the tr
 - `service.rs` — Node service wiring (hybrid BABE + GRANDPA consensus, transaction pool, networking)
 - `rpc.rs` — Custom RPC endpoint registration
 
-**`runtime/`** — Blockchain state transition function (`quip-protocol-runtime`), `spec_name` `quip`. Compiles to both native and Wasm. The Wasm blob is embedded in the native binary and supports ordinary on-chain upgrades; Runtime 120 (the H2/H4 launch) is explicitly a chain-wipe relaunch instead.
+**`runtime/`** — Blockchain state transition function (`quip-protocol-runtime`), `spec_name` `quip`. Compiles to both native and Wasm. The Wasm blob is embedded in the native binary and supports ordinary on-chain upgrades; runtime 122 (this line) is explicitly a relaunch from fresh genesis instead.
 
 **`runtime-testnet/`** — Second runtime crate (`quip-testnet-runtime`), `spec_name` `quip-testnet`, 600-slot epochs. Mirrored **byte-for-byte** from `runtime/` except the approved network differences; `scripts/check-runtime-parity.sh` enforces that and is a blocking CI job. Two distinct `spec_name` values are load-bearing: `can_set_code` and the `OnSetCode` guard reject a blob from the other network. This crate is **spec-source only**: it remains a compiled, parity-gated workspace member, but is not linked into a shipping binary. Raw chain specs are produced out of band and vendored with hash pins.
 

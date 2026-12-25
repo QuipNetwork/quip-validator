@@ -21,7 +21,10 @@ audits reported. On the reconciled line:
   shapes that QUIP-02, QUIP-16 and QUIP-17 reported.
 - **The VM bounds every run** at `execute`: the caller's step budget, a
   1 MiB memory cap per run freed on drop (W1-002), and the stack. The audit
-  programs are stored and fault there, the caller paying.
+  programs that reach a fault (QUIP-02's all-register cycle, both QUIP-17
+  cycles, W1-003's register meet, W1-014's dead-block write, QUIP-16's live
+  read) are stored and fault there, the caller paying; QUIP-16's dead read
+  is never reached and runs to `HALT`.
 - **xqvm 0.7.1** reads the operands of `EQUALITY`, `ATLEAST` and `ATLEASTW` in
   place instead of making heap copies the memory budget did not see.
 - **The decode limits** (QUI-2790): an extrinsic's call decodes within
