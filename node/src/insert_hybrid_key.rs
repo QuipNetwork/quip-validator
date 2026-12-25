@@ -390,9 +390,9 @@ mod tests {
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
     /// G-001's echo came from the SDK error itself: upstream's
-    /// `InvalidFormat` holds a copy of the SURI. Since the SDK fork's QUIP HD
-    /// profile (design v2.1) the hybrid pairs' parse errors carry no input, so
-    /// a quoted SURI is `InvalidPhrase`. `invalid_suri` keeps only the variant
+    /// `InvalidFormat` holds a copy of the SURI. Since the SDK fork maps the
+    /// hybrid pairs' parse errors to input-free kinds (polkadot-sdk #29,
+    /// 9335d0b), a quoted SURI is `InvalidPhrase`. `invalid_suri` keeps only the variant
     /// either way, and both variants point at the stray character.
     #[test]
     fn the_invalid_suri_error_names_the_problem_without_the_suri() {

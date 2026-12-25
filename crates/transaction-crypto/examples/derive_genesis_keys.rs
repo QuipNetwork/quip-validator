@@ -11,12 +11,18 @@
 //! The URI you feed in is the secret. Never paste it into commits or chat —
 //! only the printed `*_pub` / `tx_account_*` lines are safe to share.
 //!
-//! Derivation is the node's (QUIP HD v1 since WP2 batch 1). A phrase gives the
-//! BABE key at `m/0x514E'/0x400'/20049'/0'/0'` (H4) and the GRANDPA key at
-//! `m/0x514E'/0x200'/20049'/0'/0'` (H2). Up to two `//` junctions select the
-//! account and index levels, and `///password` is the BIP39 passphrase. A
-//! `0x` + 64-hex seed is used as is. Keys derived by a binary from before QUIP
-//! HD differ for the same phrase.
+//! Derivation is the node's (pqhybridsign 0.2.0). A phrase gives each key's two
+//! halves on separate paths: the classical half is the Substrate key of the
+//! same secret URI (sr25519 for BABE, H4; ed25519 for GRANDPA, H2), as `subkey`
+//! derives it, and the post-quantum half is the QUIP HD v1 seed at
+//! `m/0x514E'/<level>'/20049'/0'/<index>'` (levels `0x402` and `0x202`,
+//! provisional). Junctions apply to the classical half as in Substrate and
+//! pick the post-quantum index: none is 0, one canonical number below 2^31 is
+//! that index, and any other path is a hash of its chain codes. `///password`
+//! is both the Substrate password and the BIP39 passphrase. A `0x` + 64-hex
+//! root seed is split by the library, and `0x` + 128 hex digits is the two
+//! component seeds. Keys derived by an earlier binary differ for the same
+//! phrase.
 //!
 //! If the validator's keystore has a password, derive with it here as
 //! `"<mnemonic>///<keystore password>"`, and insert the bare mnemonic with the

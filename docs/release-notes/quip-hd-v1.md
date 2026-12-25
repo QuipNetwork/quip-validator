@@ -1,33 +1,51 @@
-# QUIP HD v1 and hybrid key hardening (unreleased)
+# Hybrid key derivation and hardening: QUIP HD v1 under pqhybridsign 0.2.0 (unreleased)
 
-Status: **unreleased.** These changes come from GregoAI audit work package 2,
-batch 1 (findings G-001, G-002 and G-003). They change how every phrase-derived
-hybrid key is computed. Read "Release blockers" before shipping anything from
-here.
+Status: **unreleased.** These changes come from the October 2026 audit
+remediation: GregoAI audit work package 2, batch 1 (findings G-001, G-002 and
+G-003), and CertiK's pqhybridsign findings QPA-01 to QPA-03. They change how
+every phrase-derived hybrid key is computed. Read "Release blockers" before
+shipping anything from here.
+
+**What changed from the original batch.** GregoAI's batch derived both halves
+of a hybrid key from one QUIP HD chain (`hybrid_leaf`). That derivation does
+**not** ship. CertiK's pqhybridsign 0.2.0 replaced it with a split
+derivation: QUIP HD v1 still gives the post-quantum seed, and the classical
+half comes from the ordinary Substrate path. The record of that change is
+`audits/October2026/grego/quip-validator-remediation.md`, and pqhybridsign's
+own record is in that repository under `audits/October2026/grego/`.
 
 ## What changes for users
 
-- **Phrase-derived keys change.** A BIP39 phrase now selects its QUIP HD v1 key:
-  the standard BIP39 seed (PBKDF2-HMAC-SHA512 over the NFKD phrase, salt
-  `"mnemonic"` + NFKD passphrase, 2048 rounds), then hardened derivation along
-  `m/0x514E'/<suite>'/20049'/<account>'/<index>'`. The suite levels are
-  `0x100` (H1, ed25519 + ML-DSA-44), `0x200` (H2, ed25519 + FN-DSA-512, the
-  GRANDPA suite), `0x300` (H3, sr25519 + ML-DSA-44) and `0x400` (H4,
-  sr25519 + FN-DSA-512, the BABE and transaction suite). The same phrase, and
-  `//Alice` and the other development accounts, now give different keys and
-  accounts than before. Raw `0x` seeds without junctions are unchanged.
+- **Phrase-derived keys change.** A phrase gives each hybrid key's two halves
+  on separate paths from the root:
+  - the **classical half** is the Substrate key of the same secret URI
+    (sr25519 for H3/H4, ed25519 for H1/H2), exactly as `subkey` and
+    polkadot.js derive it, so it can be an existing Polkadot account;
+  - the **post-quantum half** is the QUIP HD v1 seed: the standard BIP39 seed
+    (PBKDF2-HMAC-SHA512 over the NFKD phrase, salt `"mnemonic"` + NFKD
+    passphrase, 2048 rounds), then hardened derivation along
+    `m/0x514E'/<level>'/20049'/0'/<index>'`. The levels are `0x102` (H1),
+    `0x202` (H2, the GRANDPA suite), `0x302` (H3) and `0x402` (H4, the BABE
+    and transaction suite). They are provisional Quip assignments.
+
+  The `///password` is both the Substrate password and the BIP39 passphrase.
+  Neither half reveals the other or the root. The same phrase, and `//Alice`
+  and the other development accounts, give different keys and accounts than
+  before. A 32-byte `0x` seed without junctions is split by the library as
+  before; a 64-byte `0x` seed is the two component seeds.
 - **Existing testnet keystores stop matching.** A node keystore re-derives its
   keys from the stored phrase on every start, so a testnet validator upgraded
   to this binary would get `PublicKeyMismatch` and stop authoring. See L5
   below.
 - **The browser and Python signers take no junctions.** They take a bare
-  phrase (optionally `///password`) or a raw `0x` seed. An account derived with
-  junctions (`//…`) can't be imported into the signers in this release. The
-  SDK fork's `key inspect` has no hybrid scheme, so its seed for such a path is
-  an sr25519 seed for a different account (follow-up QUI-2531). The signers
-  also refuse an empty phrase, since they have no development phrase.
-- **`0X` is refused everywhere.** Only a lowercase `0x` prefix marks a raw seed.
-  Uppercase hex digits after it are fine.
+  phrase (optionally `///password`) or a raw `0x` seed, and they accept only
+  what the node accepts: no uppercase `0X`, no `///` after a `0x` seed, and no
+  character outside the node's phrase class (tabs, no-break spaces, quotes,
+  line breaks). An account derived with junctions (`//…`) can't be imported
+  into the signers in this release. The SDK fork's `key inspect` has no hybrid
+  scheme, so its seed for such a path is an sr25519 seed for a different
+  account (follow-up QUI-2531). The signers also refuse an empty phrase, since
+  they have no development phrase.
 
 ## Node and runtime (quip-validator)
 
@@ -43,17 +61,18 @@ here.
   degenerate (G-002): the sr25519 identity, or a small-order ed25519 point. This
   covers the mainnet and relaunch inputs and the live testnet preset. It runs
   the SDK's own check, and the live testnet preset is byte-for-byte unchanged.
-- The dev, local, local3 and rehearsal presets carry QUIP HD keys, and their
-  genesis hashes change. The live testnet spec (`chain-specs/quip-testnet.json`,
-  SHA-256 `0aeeddaf…ad4`) does not change.
+- The dev, local, local3 and rehearsal presets carry the new keys, and their
+  genesis hashes change. The live testnet spec (`chain-specs/quip-testnet.json`)
+  does not change.
 - `transaction-crypto-core`:
-  - secret URIs follow the SDK fork's grammar without junctions, and a phrase
-    gives the QUIP HD H4 key;
+  - a phrase gives the H4 component seeds as above;
+  - secret URIs follow the SDK fork's grammar without junctions, and the
+    signer accepts exactly the junction-free inputs the node accepts;
   - the envelope `verify` refuses an sr25519 identity public key (G-002);
   - errors carry no input.
 - Operator tooling: `scripts/derive-operator-keys.sh` and the
-  `derive_genesis_keys` example document QUIP HD. When the keystore has a
-  password, derive the genesis material with `"<mnemonic>///<password>"` and
+  `derive_genesis_keys` example document the derivation. When the keystore has
+  a password, derive the genesis material with `"<mnemonic>///<password>"` and
   insert the bare mnemonic with the node's password option. Two caveats:
   - `--password-filename` is read verbatim, including a trailing newline, and
     a SURI password cannot contain a newline, so `"<mnemonic>///<pw>"` never
@@ -64,57 +83,49 @@ here.
     To control it from the browser or Python signer, enter
     `"<mnemonic>///<pw>"` there too; the bare mnemonic gives a different
     account.
-- `spec_version` stays at 120 on this branch; see the blockers.
 
-## SDK fork (QuipNetwork/polkadot-sdk, `grego/audit-wp2/hybrid-keys`)
+## SDK fork (QuipNetwork/polkadot-sdk, `audit-october-2026`)
 
 - `from_phrase` and `from_string`/`from_string_with_seed` for all four hybrid
-  suites use QUIP HD v1. A secret URI's phrase junctions are QUIP HD levels:
-  none means account 0, index 0; one sets the account; two set account and
-  index. An all-digit junction is its value. A name is
-  `blake2_256(SCALE(name))[0..4]` as little-endian, masked to 31 bits.
-- **`from_phrase(p).derive(//1)` is not `from_string("p//1")`.** On a pair,
-  `derive` applies the HKDF junction to the pair's seed. In a SURI, the
-  junction is a QUIP HD level. Upstream treats the two as equal; they are not
-  equal here.
-- SURI rules:
-  - at most two hard junctions;
-  - soft junctions are refused;
-  - an all-digit junction must be canonical and below 2^31, so `//01`, `//+1`
-    and `//2147483648` are refused;
-  - `0X` is refused;
-  - any `///` after a `0x` seed is refused, even an empty one, and a keystore
-    password does not apply to a `0x` seed;
-  - an empty phrase still means the development phrase.
-- **`0x…//junction` outputs change.** On a raw seed, a hard junction now
-  applies pqhybridsign's HKDF junction with the upstream `DeriveJunction`
-  chain code, replacing sr25519/ed25519 hierarchical derivation (G-003).
-- Weak classical keys are refused on every verification surface (G-002): the
-  sr25519 identity for H3/H4, the 14 small-order ed25519 encodings for H1/H2,
-  and the H3/H4 VRF paths.
-- SURI parse errors carry no part of the input, and the `sc-cli` key commands
-  no longer echo a rejected SURI.
+  suites use the split derivation above. A pair's seed is the 64-byte
+  component seeds. In a phrase SURI, junctions apply to the classical half as
+  in Substrate and pick the QUIP HD index of the post-quantum half: none is
+  index 0, one canonical number below 2^31 is that index, and any other path
+  (`//Alice`, `//01`, more than one junction) is the low 31 bits of the
+  `blake2_256` of its junction chain codes.
+- On a raw `0x` root seed, a hard junction applies pqhybridsign's HKDF
+  junction, replacing sr25519/ed25519 hierarchical derivation (G-003). Soft
+  junctions are refused. `0X` is read as a phrase and refused, any `///` after
+  a `0x` seed is refused, and an empty phrase still means the development
+  phrase.
+- Weak classical keys are refused (G-002): the suites admit keys through
+  pqhybridsign 0.2.0's checks (the sr25519 identity for H3/H4; the small-order
+  ed25519 encodings for H1/H2, with strict RFC 8032 Ed25519 since F-02), and
+  the VRF verifies through pqhybridsign, which refuses the identity too.
+- SURI parse errors carry no part of the input, in the hybrid pairs and in the
+  `sc-cli` key commands.
 - The BABE and GRANDPA `AuthorityPair` types forward `from_string_with_seed`
   to the inner hybrid pair. Otherwise `AuthorityPair::from_string("//Alice")`
   would silently differ from the inner pair.
-- pqhybridsign is pinned by git revision until 0.1.1 is published.
+- pqhybridsign is pinned by git revision to the release candidate until 0.2.0
+  is published.
 
-## pqhybridsign 0.1.1 (unpublished)
+## pqhybridsign 0.2.0 (unpublished)
 
-- New `quip_hd` module, behind the `quip-hd` feature: QUIP HD v1 master and
-  hardened derivation, BIP39 handling and `hybrid_leaf`, with known-answer
-  tests and a golden parity file shared by every layer.
-- `hybrid_leaf` is exposed through the Rust ABI (error codes 23
-  `HdIndexOutOfRange`, 24 `HdSeedTooShort`), the C header, Python and wasm.
-- CI requires wasm-pack 0.13.1 for the checked-in TypeScript types.
+- The `mnemonic` feature: `pq_seed` (QUIP HD v1 for the post-quantum half),
+  the Substrate sr25519 and ed25519 seeds, and the BIP39 root seed.
+  `keypair_from_component_seeds` builds a key from the two seeds. GregoAI's
+  `quip-hd` feature and `hybrid_leaf` are not in this release.
+- Strict RFC 8032 Ed25519 verification (F-02): a consensus-rule change, so it
+  ships only with a coordinated relaunch, never a rolling upgrade.
 
 ## npm `@quip-network/quip-signer` 0.2.0 (unpublished, breaking)
 
-See `js/quip-signer/CHANGELOG.md`. Phrase keys move to QUIP HD; the
-secret-URI rules above apply; errors carry no input; `verifyEnvelope` refuses
-the sr25519 identity.
+See `js/quip-signer/CHANGELOG.md`. Phrase keys move to the split derivation;
+the secret-URI rules above apply; errors carry no input; `verifyEnvelope`
+refuses the sr25519 identity.
 
-## PyPI `quip-signer`, next release (at least 0.6.0, breaking)
+## PyPI `quip-signer`, next release (breaking)
 
 See `crates/transaction-crypto-py/CHANGELOG.md`. The changes are the same as
 for npm. The version is the node release version.
@@ -125,35 +136,30 @@ for npm. The version is the node release version.
   key-rotation plan exists. Upgraded validators would stop authoring, and
   signer users' phrase accounts move. A fresh mainnet genesis does not need the
   plan.
-- **The node release must be at least 0.6.0.** main is at 0.5.1, and this is
-  a breaking change. The PyPI wheel takes the same version.
-- **`spec_version` must be bumped above main's 121 at integration.** It is
-  120 here. `js/quip-signer/test/revive-fund-account.mjs` follows it through
+- **Relaunch only.** Strict Ed25519 (F-02) changes which signatures verify, so
+  old and new binaries must not share a chain.
+- **The node release is a breaking change**, and the PyPI wheel takes the same
+  version.
+- **`spec_version`** must be set at integration above the version main runs.
+  `js/quip-signer/test/revive-fund-account.mjs` follows it through
   `scripts/regenerate-quip-hd-fixtures.sh`.
-- **Publish pqhybridsign 0.1.1, then repin.** The validator workspace, the
-  Python signer crate and the SDK fork all pin pqhybridsign by git revision.
-  Each moves to `=0.1.1`.
-- **The SDK pull request onto #12** (opened by the owner), and the validator's
-  SDK pin moved to the merged revision.
+- **Publish pqhybridsign 0.2.0, then repin.** The validator workspace, the
+  Python signer crate and the SDK fork all pin it by git revision.
 
 ## Follow-ups outside this batch
 
-Tracked in the batch plan's "Out of scope" list, items L1 to L4:
-
 - **L1:** quip-miner still derives keys the old way.
 - **L2:** xqsa's `quip-signer` version pin is stale.
-- **L3:** record the QUIP HD algorithm IDs in ethereum-sdk's registry.
+- **L3:** record the QUIP HD algorithm levels in ethereum-sdk's registry.
 - **L4:** update §9 and §10 of the external hybrid-signature specification.
 
 QUI-2531 tracks a hybrid `key inspect` scheme in the SDK fork, so that an
 account derived with junctions can be exported and imported into the signers.
 
-QUI-2530 tracks the four runtime tests that fail under `runtime-benchmarks`.
-They fail the same way before this batch.
-
 ## Regenerating fixtures
 
-Every checked-in value that pins a QUIP HD-derived key is regenerated by:
+Every checked-in value that pins a phrase- or `//Alice`-derived key is
+regenerated by:
 
 ```bash
 npm ci --prefix js/quip-signer

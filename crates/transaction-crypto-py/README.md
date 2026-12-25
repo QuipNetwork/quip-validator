@@ -60,11 +60,14 @@ acct = quip_signer.account_id_from_public(pub)
 env = quip_signer.sign_payload_from_seed(seed, b"hello")
 ```
 
-A phrase selects its QUIP HD v1 key for the transaction suite (H4),
-`m/0x514E'/0x400'/20049'/0'/0'`: the account the node and the Quip SDK derive
-from the same phrase. Secret URIs follow the node's grammar without derivation:
-an English BIP39 phrase of ASCII letters and spaces with an optional
-`///<password>`, or `0x` followed by 64 hex digits, which takes no password.
+A phrase gives the transaction suite's (H4) two component seeds, 64 bytes:
+the phrase's Substrate sr25519 seed for the classical half, and its QUIP HD v1
+post-quantum seed (`m/0x514E'/0x402'/20049'/0'/0'`, a provisional level) for
+the FN-DSA-512 half. That is the account the node and the Quip SDK derive from
+the same phrase. Secret URIs follow the node's grammar without derivation: an
+English BIP39 phrase of ASCII letters and spaces with an optional
+`///<password>`, or `0x` followed by 64 hex digits (a root seed) or 128 (the
+component seeds), which takes no password.
 
 Invalid input raises `quip_signer.QuipSignerError`, whose message names the
 problem without repeating the input. That covers a bad seed length, a malformed

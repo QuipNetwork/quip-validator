@@ -13,15 +13,17 @@ set -euo pipefail
 #     operator's output directory; that bundle is what to share back to the
 #     release coordinator
 #
-# Key derivation (QUIP HD v1, since WP2 batch 1): the BABE key is the
-# mnemonic's H4 key and the GRANDPA key its H2 key, at
-# m/0x514E'/<suite>'/20049'/0'/0' (suite 0x400 and 0x200); the TX account comes
-# from the BABE public key. A node from the same release derives the same keys
-# when the mnemonic is inserted with `insert-hybrid-key`. Two consequences:
+# Key derivation (pqhybridsign 0.2.0): the BABE key is the mnemonic's H4 key
+# and the GRANDPA key its H2 key. Each key's classical half is the mnemonic's
+# Substrate key (sr25519 for H4, ed25519 for H2), and its post-quantum half the
+# QUIP HD v1 seed at m/0x514E'/<level>'/20049'/0'/0' (levels 0x402 and 0x202,
+# provisional); the TX account comes from the BABE public key. A node from the
+# same release derives the same keys when the mnemonic is inserted with
+# `insert-hybrid-key`. Two consequences:
 #
-#   * a public bundle made with a binary from before QUIP HD holds different
-#     keys for the same mnemonic. Regenerate it with this release before it
-#     goes into a genesis;
+#   * a public bundle made with an earlier binary holds different keys for the
+#     same mnemonic. Regenerate it with this release before it goes into a
+#     genesis;
 #   * this script derives without a password. If the node's keystore has a
 #     password, the keystore derives with it on every start, so the bundle must
 #     be derived the same way: pass "<mnemonic>///<keystore password>" to the

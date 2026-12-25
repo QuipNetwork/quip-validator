@@ -1389,8 +1389,8 @@ mod tests {
         );
     }
     // Captured by running get_preset in both feature configurations: first on
-    // unmodified 59a095c, then again when QUIP HD v1 changed the dev keys
-    // (WP2 batch 1). Comparing serialized bytes catches drift the parity gate
+    // unmodified 59a095c, then again each time the dev keys' derivation
+    // changed (pqhybridsign 0.2.0's component seeds). Comparing serialized bytes catches drift the parity gate
     // cannot: the same accidental change in both runtime trees.
     //
     // To regenerate, run the ignored `print_legacy_preset_hashes` below, once

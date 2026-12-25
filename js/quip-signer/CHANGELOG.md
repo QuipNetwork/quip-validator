@@ -8,13 +8,16 @@ build.
 ### Breaking
 
 - **Phrase-derived keys change.** `seedFromMnemonic`, and therefore
-  `DevSeedProvider.fromMnemonics`, now derive the QUIP HD v1 key for the
-  transaction suite: the standard BIP39 seed (PBKDF2-HMAC-SHA512 over the NFKD
-  phrase, salt `"mnemonic"` + NFKD password, 2048 rounds) at
-  `m/0x514E'/0x400'/20049'/0'/0'`. 0.1.0 used Substrate's entropy-based seed.
-  The same phrase now gives a different account, the one the node and the Quip
-  SDK derive. Re-import such accounts from the phrase, or keep using their
-  `0x` seed. `0x` seeds derive exactly as before.
+  `DevSeedProvider.fromMnemonics`, now return the transaction suite's (H4) two
+  component seeds, 64 bytes: the sr25519 seed is the Substrate seed of the
+  phrase, so the classical half is the phrase's ordinary Substrate sr25519
+  key, and the FN-DSA-512 seed is the QUIP HD v1 post-quantum seed
+  (`m/0x514E'/0x402'/20049'/0'/0'` of the standard BIP39 seed; the `0x402`
+  level is provisional). This is what the node and the Quip SDK derive for the
+  same phrase. 0.1.0 split Substrate's entropy-based seed into both halves, so
+  the same phrase now gives a different account. Re-import such accounts from
+  the phrase, or keep using their `0x` seed: a 32-byte `0x` seed derives
+  exactly as before, and a 64-byte one is the two component seeds.
 - **Secret URIs follow the node's grammar, without derivation.** Rejected now:
   - a phrase character other than ASCII letters, digits and spaces (tabs,
     no-break spaces, quotes, line breaks);
@@ -37,8 +40,8 @@ build.
 
 ### Tests
 
-- `npm test` checks the QUIP HD golden parity file and the H4 golden vectors
-  through the real WASM build.
+- `npm test` checks, through the real WASM build, that the secret URIs the
+  node refuses are refused, and the H4 golden vectors.
 
 ## 0.1.0
 
