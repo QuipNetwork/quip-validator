@@ -54,10 +54,13 @@ What must happen before mainnet can run, in order:
 
 Mainnet reaches genesis by fresh launch. It is never reached by `set_code` from another chain, and no existing database may be pointed at a new genesis.
 
-Runtime 120 is the H2/H4 chain-wipe relaunch, not an in-place upgrade from the
-earlier H1/H3 network. Work on this launch must assume fresh genesis/state,
-fresh validator databases, re-inserted H4 BABE and H2 GRANDPA keys, and
-incompatible old signed extrinsics (`transaction_version = 7`).
+This line's runtime is spec 122 / `transaction_version` 8, a relaunch from
+fresh genesis: never an in-place upgrade of the live testnet (spec 120/121),
+and no existing database may be pointed at it. Work on this launch must assume
+fresh genesis/state, fresh validator databases, re-inserted H4 BABE and H2
+GRANDPA keys, and incompatible old signed extrinsics (`transaction_version`
+8; transactions signed for 7 are not valid). Runtime 120 was the earlier
+H2/H4 chain-wipe relaunch from the H1/H3 network.
 
 ## Commands
 
