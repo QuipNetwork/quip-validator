@@ -3,7 +3,9 @@
 //! The finding's PoC, ported to the fixed runtime. It runs the compiled Wasm
 //! runtime through `sc_executor::WasmExecutor` with the node's default heap,
 //! as nodes do: the pool's `validate_transaction`, one call per extrinsic for
-//! the author, and one `Core_execute_block` for a peer's import. Before the
+//! the author, and one `Core_execute_block` for a peer's import. (On
+//! polkadot-stable2609 a real peer imports on twice that heap, #11557; these
+//! calls use the single heap, the stricter of the two.) Before the
 //! fix, the pool accepted a 458,753-entry signed GRANDPA report that then
 //! trapped the author ("Requested allocation size is too large"). A mixed
 //! 458,752-entry report was included by the author, but no peer could import

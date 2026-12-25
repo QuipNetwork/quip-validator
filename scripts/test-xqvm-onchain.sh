@@ -19,8 +19,8 @@ set -euo pipefail
 #   npm ci --prefix js/quip-signer && npm run build --prefix js/quip-signer
 #   cargo build -p quip-network-node
 #
-# In CI this runs inside browser-signer-test, which already performs all of
-# the above for its own suite; see .gitlab-ci.yml for why they share a job.
+# In CI this runs in xqvm-onchain-test, on node-build's node and Wasm
+# bindings; see .gitlab-ci.yml.
 
 # CI sets CARGO_TARGET_DIR to a host volume outside the project dir, so the
 # node is resolved through it, the same way test-browser-signer-integration.sh

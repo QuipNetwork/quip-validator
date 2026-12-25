@@ -4,10 +4,11 @@
 //! `sc_executor::WasmExecutor` with the node's default heap, the way the
 //! author (one runtime call per extrinsic) and the importer (one
 //! `Core_execute_block`) do, and reports `address_space_used` from the
-//! executor's own freeing-bump allocator.
+//! executor's own freeing-bump allocator. On polkadot-stable2609 a real
+//! importer runs on twice the configured heap (#11557); the census measures
+//! the single heap (`CallContext::Onchain { import: false }`), the stricter.
 //!
-//! Programs are written into `pallet_xqvm::Programs` at genesis, for speed
-//! (on main, e40cfba filters `Xqvm::store_program`). `execute` reads only
+//! Programs are written into `pallet_xqvm::Programs` at genesis, for speed. `execute` reads only
 //! that map.
 //!
 //! A candidate cap L' is emulated by inputs whose total charge stays <= L': the

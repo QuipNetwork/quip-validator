@@ -292,7 +292,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // relaunch from fresh genesis (owner decision 2026-12-25). The audit line
     // was 120 / 7 and main 121 / 7; 121 shipped, so it is not reused. The
     // transaction version moves too: pqhybridsign 0.2.0 changes the signing
-    // framing, so a transaction signed for 121 / 7 is not valid here.
+    // framing, so a transaction signed for 121 / 7 is not valid here. 122
+    // also lifts 121's XQVM admission pause (after xqvm 0.7.1).
     spec_version: 122,
     impl_version: 1,
     apis: apis::RUNTIME_API_VERSIONS,

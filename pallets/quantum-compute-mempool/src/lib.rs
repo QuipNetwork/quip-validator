@@ -1419,7 +1419,8 @@ pub mod pallet {
         /// and a warning is logged; under `try-runtime`, `pre_upgrade` refuses
         /// it.
         ///
-        /// Precondition: runtime 120 launches from a fresh genesis, and the
+        /// Precondition: the runtime launches from a fresh genesis (122 on the
+        /// reconciled line), and the
         /// mempool is never upgraded in place under live orders. No migration
         /// is written because an existing solution's arrival order (`seq`)
         /// cannot be reconstructed, and clearing live orders instead would be

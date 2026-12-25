@@ -854,7 +854,7 @@ also checks the window recursively, including utility calls that change
 the dispatch origin, and rejects a blocked motion with `RootCallDenied`.
 Governance can still replace runtime code through its existing upgrade
 powers. The cutoff changes no storage layout, signed extensions, or call
-indices; the unshipped runtime remains spec 120 / transaction version 7.
+indices. This line's runtime is spec 122 / transaction version 8.
 
 Session call weights add a conservative allowance for the filter's five
 storage reads, 8,000 proof bytes and 5,000,000 picoseconds of arithmetic.

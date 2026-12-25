@@ -144,9 +144,9 @@ Call `verify_witness` for each decoded vector.
 The codec exposes `spin_count` and `max_encoded_len`.
 Off-chain readers need the same generator revision and historical descriptor context.
 
-Runtime 120 has not shipped, and family topologies are not mineable before step 5.
-This replaces the old family witness format without migration.
-The runtime specification stays at 120.
+Family topologies are not mineable before step 5. This replaced the old
+family witness format without migration; the reconciled line launches as
+spec 122 from fresh genesis.
 
 ## Measured verifier limits
 
