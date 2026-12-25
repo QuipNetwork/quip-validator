@@ -263,14 +263,15 @@ cargo-test:
     - cargo test --release --locked -p quip-testnet-runtime --test equivocation_proof_poc -- --test-threads 1
     - cargo test --release --locked -p quip-protocol-runtime --test w1002_batch_poc -- --test-threads 1
     - cargo test --release --locked -p quip-testnet-runtime --test w1002_batch_poc -- --test-threads 1
-    # The census's 10 non-ignored tests run the compiled Wasm through the real
-    # executor: the W1-002 cap and PoC, the 64 KiB pallets cap, the decoded-size
-    # charge, the oversize eth_transact import failure and the author rollback.
-    # In the debug run above they took 9.5-32 min per runtime, so both runtime
-    # manifests set `test = false` and they run here, in release, reusing the
-    # build above. The Wasm under test is the same WASM_BUILD_TYPE=release
-    # blob; only the native harness loses debug assertions. The 14 measurement
-    # runs stay #[ignore].
+    # Five of the census's 10 non-ignored tests run the compiled Wasm through
+    # the real executor: the W1-002 cap and PoC, the 64 KiB pallets cap, the
+    # decoded-size charge, the oversize eth_transact import failure and the
+    # author rollback. The other five are quick native checks that move with
+    # them. In the debug run above they took 9.5-32 min per runtime, so both
+    # runtime manifests set `test = false` and they run here, in release,
+    # reusing the build above. The Wasm under test is the same
+    # WASM_BUILD_TYPE=release blob; only the native harness loses debug
+    # assertions. The 14 measurement runs stay #[ignore].
     - cargo test --release --locked -p quip-protocol-runtime --test vm_heap_census
     - cargo test --release --locked -p quip-testnet-runtime --test vm_heap_census
 

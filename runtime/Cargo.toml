@@ -95,10 +95,11 @@ sc-executor-common = { workspace = true, default-features = true }
 sp-maybe-compressed-blob.workspace = true
 subxt-core.workspace = true
 
-# The census runs the compiled Wasm through the real executor, which is very
-# slow in a debug build. `test = false` keeps it out of `cargo test --tests`
-# (and `--all-targets`); CI's cargo-test runs it in release with
-# `--test vm_heap_census`, and lints it with an explicit clippy line.
+# Half of the census's regression tests run the compiled Wasm through the
+# real executor, which is very slow in a debug build. `test = false` keeps
+# the file out of `cargo test --tests` (and `--all-targets`); CI's
+# cargo-test runs it in release with `--test vm_heap_census`, and lints it
+# with an explicit clippy line.
 [[test]]
 name = "vm_heap_census"
 test = false
