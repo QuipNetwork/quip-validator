@@ -31,8 +31,6 @@ use sp_runtime::{
     traits::{BlakeTwo256, IdentifyAccount, Verify},
     MultiAddress,
 };
-#[cfg(feature = "std")]
-use sp_version::NativeVersion;
 use sp_version::RuntimeVersion;
 
 pub use frame_system::Call as SystemCall;
@@ -282,7 +280,15 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // must not be reused. Membership changes, including removal of the
     // council's own members, require 2/3. No call encoding changes, so
     // `transaction_version` stays at 7.
-    spec_version: 120,
+    // 120 also takes xqvm 0.5.x's stricter store-time verifier: a program that
+    // reaches GETLINE, VECGET or ROWSUM with no operand remaining is rejected
+    // at `store_program` with a verifier fault, where 0.4.0 accepted it.
+    // Previously stored programs still execute; there is no re-verification
+    // when a program is loaded for execution.
+    // v0.5.0's runtime 120 is deployed; the older v0.4.1-tagged 120 blob
+    // remains prohibited. Runtime 121 pauses new XQVM program admission on
+    // the v0.5.0 baseline without changing storage or transaction encoding.
+    spec_version: 121,
     impl_version: 1,
     apis: apis::RUNTIME_API_VERSIONS,
     transaction_version: 7,
@@ -324,15 +330,6 @@ pub const BABE_GENESIS_EPOCH_CONFIG: sp_consensus_babe::BabeEpochConfiguration =
         c: (1, 4),
         allowed_slots: sp_consensus_babe::AllowedSlots::PrimaryAndSecondaryPlainSlots,
     };
-
-/// The version information used to identify this runtime when compiled natively.
-#[cfg(feature = "std")]
-pub fn native_version() -> NativeVersion {
-    NativeVersion {
-        runtime_version: VERSION,
-        can_author_with: Default::default(),
-    }
-}
 
 /// Hybrid transaction signature used for runtime extrinsics.
 pub type Signature = HybridTxSignature;
@@ -482,9 +479,13 @@ struct ReviveEthExtra;
 
 impl EthExtra for ReviveEthExtra {
     type Config = Runtime;
-    type Extension = TxExtension;
+    type ExtensionV0 = TxExtension;
+    // The 2609 SDK rejects nonzero extension versions during decode. This is
+    // deliberately fail-closed: Ethereum clients must use a bare/V0 wrapper,
+    // carrying the same signed inner transaction without re-signing it.
+    type ExtensionOtherVersions = sp_runtime::traits::InvalidVersion;
 
-    fn get_eth_extension(nonce: u32, tip: Balance) -> Self::Extension {
+    fn get_eth_extension(nonce: u32, tip: Balance) -> Self::ExtensionV0 {
         tx_extension(
             generic::Era::Immortal,
             nonce,
@@ -504,9 +505,10 @@ pub struct EthExtraImpl;
 
 impl EthExtra for EthExtraImpl {
     type Config = Runtime;
-    type Extension = TxExtension;
+    type ExtensionV0 = <ReviveEthExtra as EthExtra>::ExtensionV0;
+    type ExtensionOtherVersions = <ReviveEthExtra as EthExtra>::ExtensionOtherVersions;
 
-    fn get_eth_extension(nonce: u32, tip: Balance) -> Self::Extension {
+    fn get_eth_extension(nonce: u32, tip: Balance) -> Self::ExtensionV0 {
         <ReviveEthExtra as EthExtra>::get_eth_extension(nonce, tip)
     }
 
@@ -514,7 +516,12 @@ impl EthExtra for EthExtraImpl {
         payload: &[u8],
         encoded_len: usize,
     ) -> Result<
-        generic::CheckedExtrinsic<AccountId, RuntimeCall, TxExtension>,
+        generic::CheckedExtrinsic<
+            AccountId,
+            RuntimeCall,
+            Self::ExtensionV0,
+            Self::ExtensionOtherVersions,
+        >,
         sp_runtime::transaction_validity::InvalidTransaction,
     > {
         if payload.len() > MAX_ETH_TRANSACT_PAYLOAD as usize {
@@ -3956,9 +3963,7 @@ mod runtime {
     // `ValidatorAdmission::dispatch_as_root`. Never reuse index 6 for a new
     // pallet — its index is part of every stored storage key and extrinsic.
 
-    // Include the custom logic from the pallet-template in the runtime.
-    #[runtime::pallet_index(7)]
-    pub type Template = pallet_template;
+    // Pallet index 7 is retired. Never reuse it for a new pallet.
 
     #[runtime::pallet_index(8)]
     pub type Xqvm = pallet_xqvm;

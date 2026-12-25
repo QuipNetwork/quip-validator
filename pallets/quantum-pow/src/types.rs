@@ -1,5 +1,6 @@
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use quantum_validation::AllowedValueSpec;
+use frame_support::{traits::ConstU32, BoundedVec};
+use quantum_validation::{families::MAX_PARAMS_LEN, AllowedValueSpec};
 use scale_info::TypeInfo;
 use sp_core::{H256, U256};
 
@@ -18,10 +19,11 @@ use sp_core::{H256, U256};
 ///   reject mismatched salts before doing any topology work.
 /// - `salt` is the only freely-chosen miner input. Fixed at 32 bytes so the
 ///   PoW search space is statically known and identical across every call.
-/// - `solutions` is a list of bit-packed spin vectors. Each entry is decoded
-///   under the registered topology's `allowed_spin_values` spec, so the
-///   wire-format width per spin matches the on-chain spec (e.g., 1 bit per
-///   spin for the default binary Ising topology).
+/// - `solutions` carries compact family witnesses when the topology has a
+///   family descriptor. Otherwise entries use the topology's
+///   `allowed_spin_values` packing (one bit per binary spin).
+///   Archive block bodies retain these bytes; runtime storage keeps only
+///   the winning proof summary.
 #[derive(
     Clone, Debug, Encode, Decode, DecodeWithMemTracking, Eq, PartialEq, TypeInfo, MaxEncodedLen,
 )]
@@ -87,6 +89,10 @@ pub struct TopologySummaryInfo<AllowedValues> {
     pub edges: u32,
     pub allowed_h_values: AllowedValueSpec<AllowedValues>,
     pub allowed_j_values: AllowedValueSpec<AllowedValues>,
+    /// The family id of a family topology (`None` for a legacy one). The proof
+    /// weight and the difficulty controller need only this, so they read the
+    /// summary instead of decoding the full topology (W1-007).
+    pub family_id: Option<BoundedVec<u8, ConstU32<MAX_FAMILY_ID_LEN>>>,
 }
 
 #[derive(
@@ -104,8 +110,32 @@ pub struct TopologyMeta<Nodes, Edges, AllowedValues, BlockNumber> {
     /// variant also implies the bit-width used to encode each spin in the
     /// `QuantumProof::solutions` payload.
     pub allowed_spin_values: AllowedValueSpec<AllowedValues>,
+    /// The canonical generator that draws `h` and `j` for this topology.
+    /// `None` keeps the legacy draw from the allowed value sets.
+    pub family: Option<FamilyDescriptor>,
     pub registered_at: BlockNumber,
 }
+
+/// A family revision and its canonical parameter bytes.
+///
+/// Root fixes the descriptor at registration, and it is part of the
+/// topology hash. A proof names only the topology hash, so no miner input
+/// selects or alters a descriptor.
+#[derive(
+    Clone, Debug, Encode, Decode, DecodeWithMemTracking, Eq, PartialEq, TypeInfo, MaxEncodedLen,
+)]
+pub struct FamilyDescriptor {
+    /// The family id, between 3 and 64 bytes, as the generator crate defines it.
+    pub family_id: BoundedVec<u8, ConstU32<MAX_FAMILY_ID_LEN>>,
+    pub revision: u32,
+    /// The canonical parameter encoding, at most `MAX_PARAMS_LEN` bytes.
+    pub params: BoundedVec<u8, ConstU32<{ MAX_PARAMS_LEN as u32 }>>,
+}
+
+/// The longest family id the generator crate admits. The crate keeps this
+/// bound private. Admission still checks the id length, so a tighter crate
+/// bound surfaces as `FamilyRejected` at registration.
+pub const MAX_FAMILY_ID_LEN: u32 = 64;
 
 #[derive(
     Clone, Debug, Encode, Decode, DecodeWithMemTracking, Eq, PartialEq, TypeInfo, MaxEncodedLen,
@@ -187,6 +217,9 @@ pub struct MiningSnapshot<Nodes, Edges, AllowedValues> {
     pub allowed_h_values: AllowedValueSpec<AllowedValues>,
     pub allowed_j_values: AllowedValueSpec<AllowedValues>,
     pub allowed_spin_values: AllowedValueSpec<AllowedValues>,
+    /// The family descriptor of the topology, when the chain draws `h` and
+    /// `j` through the canonical generator instead of the value sets above.
+    pub family: Option<FamilyDescriptor>,
 }
 
 /// Persisted record of a qblock — a chain block won by a quantum PoW proof
@@ -227,8 +260,7 @@ pub struct QBlock<AccountId, Balance, BlockNumber> {
     /// Miner-reported compute time spent producing the winning proof, in
     /// microseconds — QPU access time for QPU wins, wall clock for CPU/GPU
     /// wins. Copied from the accepted [`ProofRecord`]. Self-reported and
-    /// unverifiable; `0` = unreported (including all pre-111 blocks, which
-    /// the v4 migration backfills with 0). Wall-clock mining duration
+    /// unverifiable; `0` = unreported. Wall-clock mining duration
     /// remains derivable from block spacing (`LastProofBlock` deltas), so
     /// no information is lost by carrying compute time here instead.
     pub device_access_time_us: u64,

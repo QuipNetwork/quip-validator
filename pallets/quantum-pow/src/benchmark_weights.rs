@@ -61,6 +61,11 @@ pub trait WeightInfo {
 	fn submit_proof(n: u32, e: u32, s: u32, ) -> Weight;
 	fn add_mineable_topology() -> Weight;
 	fn remove_mineable_topology() -> Weight;
+	fn register_family_topology() -> Weight;
+	fn set_topology_energy_band() -> Weight;
+	fn submit_family_proof_ice(s: u32, ) -> Weight;
+	fn submit_family_proof_routing(s: u32, ) -> Weight;
+	fn submit_family_proof_square() -> Weight;
 }
 
 /// Weights for `pallet_quantum_pow` using the Substrate node and recommended hardware.
@@ -223,6 +228,120 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:1)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	fn register_family_topology() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `6`
+		//  Estimated: `428082`
+		// Minimum execution time: 63_706_114_000 picoseconds.
+		Weight::from_parts(63_879_106_000, 428082)
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:0 w:1)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	fn set_topology_energy_band() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `390`
+		//  Estimated: `428082`
+		// Minimum execution time: 18_635_000 picoseconds.
+		Weight::from_parts(19_306_000, 428082)
+			.saturating_add(T::DbWeight::get().reads(1_u64))
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:1)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[1, 32]`.
+	fn submit_family_proof_ice(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `399483`
+		//  Estimated: `428082`
+		// Minimum execution time: 64_689_094_000 picoseconds.
+		Weight::from_parts(64_324_801_939, 428082)
+			// Standard Error: 1_176_895
+			.saturating_add(Weight::from_parts(173_896_616, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(10_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:1)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[1, 32]`.
+	fn submit_family_proof_routing(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `399495`
+		//  Estimated: `428082`
+		// Minimum execution time: 118_106_431_000 picoseconds.
+		Weight::from_parts(118_294_731_897, 428082)
+			// Standard Error: 1_189_429
+			.saturating_add(Weight::from_parts(61_877_854, 0).saturating_mul(s.into()))
+			.saturating_add(T::DbWeight::get().reads(10_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:0)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:0)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	fn submit_family_proof_square() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `165979`
+		//  Estimated: `428082`
+		// Minimum execution time: 871_283_145_000 picoseconds.
+		Weight::from_parts(891_712_271_000, 428082)
+			.saturating_add(T::DbWeight::get().reads(9_u64))
+	}
 }
 
 // For backwards compatibility and tests.
@@ -383,5 +502,119 @@ impl WeightInfo for () {
 		Weight::from_parts(17_422_000, 3513)
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:1)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	fn register_family_topology() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `6`
+		//  Estimated: `428082`
+		// Minimum execution time: 63_706_114_000 picoseconds.
+		Weight::from_parts(63_879_106_000, 428082)
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:0 w:1)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	fn set_topology_energy_band() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `390`
+		//  Estimated: `428082`
+		// Minimum execution time: 18_635_000 picoseconds.
+		Weight::from_parts(19_306_000, 428082)
+			.saturating_add(RocksDbWeight::get().reads(1_u64))
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:1)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[1, 32]`.
+	fn submit_family_proof_ice(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `399483`
+		//  Estimated: `428082`
+		// Minimum execution time: 64_689_094_000 picoseconds.
+		Weight::from_parts(64_324_801_939, 428082)
+			// Standard Error: 1_176_895
+			.saturating_add(Weight::from_parts(173_896_616, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(10_u64))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:1)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockBestProof` (r:1 w:1)
+	/// Proof: `QuantumPow::BlockBestProof` (`max_values`: Some(1), `max_size`: Some(116), added: 611, mode: `MaxEncodedLen`)
+	/// The range of component `s` is `[1, 32]`.
+	fn submit_family_proof_routing(s: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `399495`
+		//  Estimated: `428082`
+		// Minimum execution time: 118_106_431_000 picoseconds.
+		Weight::from_parts(118_294_731_897, 428082)
+			// Standard Error: 1_189_429
+			.saturating_add(Weight::from_parts(61_877_854, 0).saturating_mul(s.into()))
+			.saturating_add(RocksDbWeight::get().reads(10_u64))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
+	}
+	/// Storage: `QuantumPow::Miners` (r:1 w:0)
+	/// Proof: `QuantumPow::Miners` (`max_values`: None, `max_size`: Some(92), added: 2567, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::BlockProofCount` (r:1 w:0)
+	/// Proof: `QuantumPow::BlockProofCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::RegisteredTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::RegisteredTopologies` (`max_values`: None, `max_size`: Some(424617), added: 427092, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::MineableTopologies` (r:1 w:0)
+	/// Proof: `QuantumPow::MineableTopologies` (`max_values`: None, `max_size`: Some(48), added: 2523, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlockHash` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlockHash` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::Difficulties` (r:1 w:0)
+	/// Proof: `QuantumPow::Difficulties` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::LastProofBlock` (r:1 w:0)
+	/// Proof: `QuantumPow::LastProofBlock` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TopologyEnergyBand` (r:1 w:0)
+	/// Proof: `QuantumPow::TopologyEnergyBand` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
+	/// Storage: `QuantumPow::TargetProofBlocksOverride` (r:1 w:0)
+	/// Proof: `QuantumPow::TargetProofBlocksOverride` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	fn submit_family_proof_square() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `165979`
+		//  Estimated: `428082`
+		// Minimum execution time: 871_283_145_000 picoseconds.
+		Weight::from_parts(891_712_271_000, 428082)
+			.saturating_add(RocksDbWeight::get().reads(9_u64))
 	}
 }

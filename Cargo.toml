@@ -1,13 +1,14 @@
 [workspace.package]
-license = "MIT-0"
+license = "AGPL-3.0-only"
 authors = ["Quip Network <roman@postquant.xyz>"]
 homepage = "https://www.quip.network/"
 repository = "https://gitlab.com/quip.network/quip-validator.git"
 edition = "2021"
-version = "0.4.1"
+version = "0.5.2"
 
 [workspace]
 members = [
+  "crates/metadata-surface",
   "crates/quantum-validation",
   "crates/transaction-crypto-core",
   "crates/transaction-crypto-wasm",
@@ -21,7 +22,6 @@ members = [
   "pallets/miner-registry",
   "pallets/quantum-compute-mempool",
   "pallets/quantum-pow",
-  "pallets/template",
   "pallets/xqvm",
   "runtime",
   "runtime-testnet",
@@ -53,7 +53,6 @@ pallet-faucet-ops = { path = "./pallets/faucet-ops", default-features = false }
 pallet-miner-registry = { path = "./pallets/miner-registry", default-features = false }
 pallet-quantum-compute-mempool = { path = "./pallets/quantum-compute-mempool", default-features = false }
 pallet-quantum-pow = { path = "./pallets/quantum-pow", default-features = false }
-pallet-template = { path = "./pallets/template", default-features = false }
 pallet-xqvm = { path = "./pallets/xqvm", default-features = false }
 quantum-validation = { path = "./crates/quantum-validation", default-features = false }
 quip-transaction-crypto-core = { path = "./crates/transaction-crypto-core", default-features = false }
@@ -67,7 +66,7 @@ pqhybridsign = { version = "=0.2.0", default-features = false, features = ["allo
 futures = { version = "0.3.31" }
 getrandom = { version = "0.2.17", default-features = false }
 hkdf = { version = "0.12", default-features = false }
-jsonrpsee = { version = "0.24.3" }
+jsonrpsee = { version = "0.24.11" }
 rpassword = { version = "7.4.0" }
 pallet-transaction-payment = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", rev = "5f1a4b65e3daf4ff103bbf9754ab4c3907baaf86", default-features = false }
 pallet-utility = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", rev = "5f1a4b65e3daf4ff103bbf9754ab4c3907baaf86", default-features = false }
@@ -186,6 +185,47 @@ unnecessary_cast = { level = "allow", priority = 2 }                 # Types may
 useless_conversion = { level = "allow", priority = 2 }               # Types may change
 while_immutable_condition = { level = "allow", priority = 2 }        # false positives
 zero-prefixed-literal = { level = "allow", priority = 2 }            # 00_1000_000
+
+# Debug builds compile the hybrid-key crypto with optimizations. Tests derive
+# H4/BABE/GRANDPA keys from dev seeds (PBKDF2, FN-DSA keygen, sr25519), and
+# unoptimized that costs a large share of the runtime test suite. For example,
+# mainnet_rejects_cross_network_stash takes 174 s at opt-level 0 and 4 s here.
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.fips204]
+opt-level = 3
+[profile.dev.package.fn-dsa]
+opt-level = 3
+[profile.dev.package.fn-dsa-comm]
+opt-level = 3
+[profile.dev.package.fn-dsa-kgen]
+opt-level = 3
+[profile.dev.package.fn-dsa-sign]
+opt-level = 3
+[profile.dev.package.fn-dsa-vrfy]
+opt-level = 3
+[profile.dev.package.hkdf]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.merlin]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.pqhybridsign]
+opt-level = 3
+[profile.dev.package.schnorrkel]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.substrate-bip39]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

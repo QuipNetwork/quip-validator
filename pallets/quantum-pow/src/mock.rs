@@ -43,7 +43,7 @@ impl frame_system::Config for Test {
     type AccountData = pallet_balances::AccountData<Balance>;
     // TestDefaultConfig sets `DbWeight = ()`, making every read/write cost
     // zero — weight assertions would compare `0 == 0` and pass regardless
-    // of the migration's accounting. Real per-op costs make them meaningful.
+    // of storage accounting. Real per-op costs make them meaningful.
     type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
@@ -65,8 +65,10 @@ impl pallet_balances::Config for Test {
 }
 
 parameter_types! {
-    pub const MaxNodes: u32 = 16;
-    pub const MaxEdges: u32 = 32;
+    // Large enough for the 24-node, 76-edge z12 Zephyr fixture the family
+    // tests register.
+    pub static MaxNodes: u32 = 32;
+    pub static MaxEdges: u32 = 128;
     pub const MaxSolutions: u32 = 8;
     pub const MinNodes: u32 = 2;
     pub const EpochLength: u64 = 20;
@@ -80,6 +82,8 @@ parameter_types! {
     pub const MaxProofsPerBlock: u32 = 8;
     pub static MaxProofSubmittersPerBlock: u32 = 12;
     pub const MaxAllowedValues: u32 = 32;
+    pub const PowFamilies: &'static [pallet_quantum_pow::Contract] =
+        quantum_validation::families::CONTRACTS;
 }
 
 frame_support::parameter_types! {
@@ -129,6 +133,9 @@ impl pallet_quantum_pow::Config for Test {
     type CurveCEasyMilli = ConstU32<700>;
     type CurveCKneeMilli = ConstU32<725>;
     type CurveCHardMilli = ConstU32<750>;
+    // Every canonical family is admissible under test; production runtimes
+    // list none until a family is promoted.
+    type PowFamilies = PowFamilies;
     type WeightInfo = ();
 }
 
