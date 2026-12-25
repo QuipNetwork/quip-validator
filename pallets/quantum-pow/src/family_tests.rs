@@ -607,6 +607,13 @@ fn switching_the_mineable_topology_from_legacy_to_family_keeps_history() {
         assert_eq!(snapshot.topology_hash, family);
         assert_eq!(snapshot.family, Some(ice_glass()));
 
+        // Block 3. MINER's proof already won block 2, and one proof per miner
+        // per block (W3-009) is checked before the topology, so the switch
+        // back is shown in a new block.
+        System::set_block_number(3);
+        frame_system::Pallet::<Test>::set_parent_hash(H256::from([0x22; 32]));
+        QuantumPow::on_initialize(3);
+
         // The switch back is the same steps in reverse.
         assert_ok!(QuantumPow::add_mineable_topology(
             RuntimeOrigin::root(),
