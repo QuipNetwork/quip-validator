@@ -513,6 +513,64 @@ mod tests {
         }
     }
 
+    /// Hacken WP2 F-2026-20496 / GregoAI W2-003 under pqhybridsign 0.2.0's split
+    /// derivation: a hard-derived H4 key keeps its own FN-DSA-512 half, so the child is not
+    /// fixed by the classical derivation alone.
+    /// - Phrase SURIs: the classical half is the Substrate sr25519 key of the same SURI
+    ///   (Substrate HDKD), and each junction path picks its own QUIP HD post-quantum index, so
+    ///   `//Alice`, `//Bob` and the bare development phrase have distinct FN-DSA halves.
+    /// - Raw root seeds: a hard junction derives a new root with pqhybridsign's HKDF junction,
+    ///   so `0x<root>//1` has a different FN-DSA half from `0x<root>`.
+    #[test]
+    fn a_hard_derived_h4_key_keeps_its_own_post_quantum_half() {
+        let public = |uri: &str| {
+            HybridPair::from_string(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        let pq_half = |encoded: &[u8]| encoded[32..].to_vec();
+
+        let parent = public(sp_core::crypto::DEV_PHRASE);
+        let alice = public("//Alice");
+        let bob = public("//Bob");
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&parent),
+            "//Alice keeps the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&bob),
+            pq_half(&parent),
+            "//Bob keeps the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&bob),
+            "//Alice and //Bob share a PQ half"
+        );
+        for (uri, encoded) in [("//Alice", &alice), ("//Bob", &bob)] {
+            let classical = sp_core::sr25519::Pair::from_string(uri, None)
+                .unwrap()
+                .public();
+            assert_eq!(
+                &encoded[..32],
+                AsRef::<[u8]>::as_ref(&classical),
+                "{uri}: the classical half is the Substrate sr25519 key"
+            );
+        }
+
+        let root = format!("0x{}", "2a".repeat(32));
+        let root_key = public(&root);
+        let child = public(&format!("{root}//1"));
+        assert_ne!(
+            pq_half(&child),
+            pq_half(&root_key),
+            "a raw-seed hard junction keeps the parent's PQ half"
+        );
+        assert_ne!(child[..32], root_key[..32]);
+    }
+
     #[test]
     fn hybrid_tx_signature_rejects_wrong_account() {
         let pair = HybridPair::from_string("//Alice", None).unwrap();
