@@ -431,6 +431,7 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             use frame_system_benchmarking::Pallet as SystemBench;
             use frame_system_benchmarking::extensions::Pallet as SystemExtensionsBench;
             use baseline::Pallet as BaselineBench;
+            use crate::session_benchmarking::Pallet as SessionBench;
             use super::*;
 
             let mut list = Vec::<BenchmarkList>::new();
@@ -482,6 +483,7 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             use frame_system_benchmarking::Pallet as SystemBench;
             use frame_system_benchmarking::extensions::Pallet as SystemExtensionsBench;
             use baseline::Pallet as BaselineBench;
+            use crate::session_benchmarking::Pallet as SessionBench;
             use super::*;
 
             impl frame_system_benchmarking::Config for Runtime {}
