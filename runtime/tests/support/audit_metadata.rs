@@ -1,0 +1,229 @@
+//! The audit's reviewed metadata changes, as absolute assertions on the
+//! current metadata and default genesis (architect Q1 (b+)).
+//!
+//! The audit line checked these as deltas against a pre-vesting capture; the
+//! reconciled line anchors metadata byte for byte instead (`metadata_anchor`)
+//! and keeps, here, the values and shapes the audit decided, so a re-anchor
+//! cannot silently move them. Docs are not pinned; the anchor pins them.
+use serde_json::Value;
+
+fn pallet<'a>(metadata: &'a Value, name: &str) -> &'a Value {
+    metadata["pallets"]
+        .as_array()
+        .and_then(|pallets| pallets.iter().find(|p| p["name"] == name))
+        .unwrap_or_else(|| panic!("missing pallet {name}"))
+}
+
+fn constant<'a>(metadata: &'a Value, pallet_name: &str, name: &str) -> &'a Value {
+    pallet(metadata, pallet_name)["constants"]
+        .as_array()
+        .and_then(|constants| constants.iter().find(|c| c["name"] == name))
+        .unwrap_or_else(|| panic!("missing constant {pallet_name}.{name}"))
+}
+
+fn storage_entry<'a>(metadata: &'a Value, pallet_name: &str, name: &str) -> &'a Value {
+    pallet(metadata, pallet_name)["storage"]["entries"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|e| e["name"] == name))
+        .unwrap_or_else(|| panic!("missing storage {pallet_name}.{name}"))
+}
+
+fn bytes(value: &Value) -> Vec<u8> {
+    value
+        .as_array()
+        .expect("a byte array")
+        .iter()
+        .map(|b| u8::try_from(b.as_u64().expect("a byte")).expect("a byte"))
+        .collect()
+}
+
+/// The variants of a pallet's `error`, `calls` or `event` enum.
+fn variants<'a>(metadata: &'a Value, pallet_name: &str, kind: &str) -> &'a [Value] {
+    let id = pallet(metadata, pallet_name)[kind]["ty"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing {pallet_name} {kind} type"));
+    metadata["types"]["types"]
+        .as_array()
+        .and_then(|types| types.iter().find(|ty| ty["id"].as_u64() == Some(id)))
+        .and_then(|ty| ty.pointer("/type/def/variant/variants"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| panic!("missing {pallet_name} {kind} variants"))
+}
+
+fn variant<'a>(metadata: &'a Value, pallet_name: &str, kind: &str, name: &str) -> &'a Value {
+    variants(metadata, pallet_name, kind)
+        .iter()
+        .find(|v| v["name"] == name)
+        .unwrap_or_else(|| panic!("missing {pallet_name} {kind} {name}"))
+}
+
+fn field_names(variant: &Value) -> Vec<&str> {
+    variant["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .map(|f| f["name"].as_str().unwrap_or(""))
+        .collect()
+}
+
+/// The values the audit decided, each with its finding.
+pub fn check_constant_values(metadata: &Value) {
+    let pinned: [(&str, &str, &[u8], &str); 6] = [
+        // `PerDispatchClass<u32>` Normal / Operational / Mandatory, then
+        // `max_header_size: None`: 3.5 / 3.75 / 5 MiB.
+        (
+            "System",
+            "BlockLength",
+            &[0, 0, 56, 0, 0, 0, 60, 0, 0, 0, 80, 0, 0],
+            "QUI-2548",
+        ),
+        (
+            "Staking",
+            "BondingDuration",
+            &[30, 0, 0, 0],
+            "bonding duration",
+        ),
+        (
+            "Grandpa",
+            "MaxSetIdSessionEntries",
+            &[181, 0, 0, 0, 0, 0, 0, 0],
+            "bonding duration",
+        ),
+        // 1 MiB, u64 little-endian.
+        ("Xqvm", "MaxVmMemory", &[0, 0, 16, 0, 0, 0, 0, 0], "W1-002"),
+        (
+            "QuantumComputeMempool",
+            "MinBlockWait",
+            &[4, 0, 0, 0],
+            "W3-001",
+        ),
+        (
+            "QuantumComputeMempool",
+            "MaxCommitmentCleanupPerBlock",
+            &[0, 16, 0, 0],
+            "W3-001",
+        ),
+    ];
+    for (pallet_name, name, want, finding) in pinned {
+        assert_eq!(
+            bytes(&constant(metadata, pallet_name, name)["value"]),
+            want,
+            "{pallet_name}.{name} ({finding})"
+        );
+    }
+    assert_eq!(
+        bytes(&storage_entry(metadata, "SlashPolicy", "BudgetWindow")["default"]),
+        [30, 0, 0, 0],
+        "SlashPolicy.BudgetWindow default (bonding duration)"
+    );
+    // W3-006: the order deposit rates are revive's stored-item rates, in type
+    // and value.
+    for (mempool, revive) in [
+        ("OrderDepositPerItem", "DepositPerItem"),
+        ("OrderDepositPerByte", "DepositPerByte"),
+    ] {
+        let ours = constant(metadata, "QuantumComputeMempool", mempool);
+        let theirs = constant(metadata, "Revive", revive);
+        assert_eq!(ours["ty"], theirs["ty"], "{mempool} type");
+        assert_eq!(ours["value"], theirs["value"], "{mempool} value");
+    }
+}
+
+/// The errors, calls, events and storage the audit added, with the call
+/// arguments that clients sign.
+pub fn check_surface(metadata: &Value) {
+    let errors: [(&str, &[&str]); 5] = [
+        (
+            "QuantumComputeMempool",
+            &[
+                "BlockWaitTooShort",
+                "DeadlineTooShort",
+                "OrderSolverCapReached",
+                "SolutionNotImproved",
+                "DepositNotAvailable",
+            ],
+        ),
+        (
+            "QuantumComputeMempool",
+            &["CommitmentNotFound", "RevealTooEarly", "CommitmentMismatch"],
+        ),
+        (
+            "Staking",
+            &["CommissionChangeDuringElection", "BondLockedForElection"],
+        ),
+        (
+            "QuantumPow",
+            &["ProofAlreadySubmittedThisBlock", "ProofLimitReached"],
+        ),
+        ("Xqvm", &["VmNonBinaryModel"]),
+    ];
+    for (pallet_name, names) in errors {
+        for name in names {
+            variant(metadata, pallet_name, "error", name);
+        }
+    }
+    // W3-001: commit, then reveal.
+    assert_eq!(
+        field_names(variant(
+            metadata,
+            "QuantumComputeMempool",
+            "calls",
+            "commit_answer"
+        )),
+        ["order_id", "commitment"]
+    );
+    assert_eq!(
+        field_names(variant(
+            metadata,
+            "QuantumComputeMempool",
+            "calls",
+            "reveal_solution"
+        )),
+        ["order_id", "solutions", "payee", "salt"]
+    );
+    for name in ["AnswerCommitted", "OrderDepositReleased"] {
+        variant(metadata, "QuantumComputeMempool", "event", name);
+    }
+    let storage: [(&str, &[&str]); 3] = [
+        (
+            "QuantumComputeMempool",
+            &[
+                "AnswerCommitments",
+                "CommitmentCleanupQueue",
+                "CommitmentCleanupCounter",
+                "OrderAnswers",
+                "OrderDeposit",
+                "NextSubmissionSeq",
+            ],
+        ),
+        ("QuantumPow", &["TopologySummary", "BlockSubmitters"]),
+        ("MinerRegistry", &["PruneCursor"]),
+    ];
+    for (pallet_name, names) in storage {
+        for name in names {
+            storage_entry(metadata, pallet_name, name);
+        }
+    }
+    // QUI-2811's self-vote check in the multi-block verifier.
+    let feasibility = metadata["types"]["types"]
+        .as_array()
+        .expect("registry")
+        .iter()
+        .filter(|ty| {
+            ty["type"]["path"]
+                == serde_json::json!([
+                    "pallet_election_provider_multi_block",
+                    "verifier",
+                    "FeasibilityError"
+                ])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(feasibility.len(), 1, "one FeasibilityError type");
+    assert!(feasibility[0]
+        .pointer("/type/def/variant/variants")
+        .and_then(Value::as_array)
+        .expect("variants")
+        .iter()
+        .any(|v| v["name"] == "SelfVoteMissing"));
+}

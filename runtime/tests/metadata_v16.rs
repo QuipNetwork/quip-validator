@@ -740,3 +740,57 @@ fn capture_native_2609_anchor() {
     manifest_bytes.push(b'\n');
     std::fs::write(manifest_path, manifest_bytes).unwrap();
 }
+
+// The audit's reviewed metadata changes as absolute assertions (Q1 (b+)).
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[path = "support/audit_metadata.rs"]
+mod audit_metadata;
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn audit_constants_hold_their_decided_values() {
+    audit_metadata::check_constant_values(&serde_json::to_value(metadata_v16()).unwrap());
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn audit_errors_calls_events_and_storage_are_present() {
+    audit_metadata::check_surface(&serde_json::to_value(metadata_v16()).unwrap());
+}
+
+/// Default genesis: vesting is empty (only its two version keys), the legacy
+/// genesis election charge is gone, and the audit's storage versions hold
+/// (MinerRegistry 3, W1-009; QuantumPow 7, W1-007; QuantumComputeMempool 6,
+/// W1-012 then W3-001), none with a migration.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn default_genesis_has_empty_vesting_no_election_charge_and_audit_versions() {
+    use frame_support::storage::storage_prefix;
+    use frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX;
+    let storage = RuntimeGenesisConfig::default().build_storage().unwrap().top;
+    let vesting: Vec<_> = storage
+        .keys()
+        .filter(|key| key.starts_with(&sp_io::hashing::twox_128(b"Vesting")))
+        .collect();
+    let release = storage_prefix(b"Vesting", b"StorageVersion");
+    let version = storage_prefix(b"Vesting", STORAGE_VERSION_STORAGE_KEY_POSTFIX);
+    assert_eq!(vesting.len(), 2, "only the two version keys");
+    assert_eq!(
+        storage.get(release.as_slice()),
+        Some(&pallet_vesting::Releases::V1.encode())
+    );
+    assert_eq!(storage.get(version.as_slice()), Some(&0u16.encode()));
+    assert!(!storage.contains_key(storage_prefix(b"System", b"BlockWeight").as_slice()));
+    for (pallet, want) in [
+        (&b"MinerRegistry"[..], 3u16),
+        (b"QuantumPow", 7),
+        (b"QuantumComputeMempool", 6),
+    ] {
+        assert_eq!(
+            storage.get(storage_prefix(pallet, STORAGE_VERSION_STORAGE_KEY_POSTFIX).as_slice()),
+            Some(&want.encode()),
+            "{}",
+            String::from_utf8_lossy(pallet)
+        );
+    }
+}
