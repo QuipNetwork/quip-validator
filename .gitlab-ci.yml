@@ -302,7 +302,7 @@ node-build:
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: true
-  timeout: 60m
+  timeout: 90m
   variables:
     IMAGE_TOOLS: strip wasm-pack
     # From the audit line's live-testnet-smoke job, which this job absorbs:
@@ -1429,6 +1429,9 @@ release:publish-pypi:
   rules: !reference [.on-release-tag, rules]
   needs:
     - job: dependency-gate
+      optional: true
+    # B2: no upload while a placeholder weight remains (gate on v* tags).
+    - job: benchmark-placeholder-gate
       optional: true
     - release:build-pypi-linux
     - release:smoke-pypi-amd64

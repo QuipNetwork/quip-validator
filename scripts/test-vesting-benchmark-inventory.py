@@ -100,7 +100,9 @@ sys.exit(73)
             env.update(INVENTORY_FIXTURE=str(fixture), MEASUREMENT_MARKER=str(marker))
             # SKIP_PALLETS acts after the inventory gate, so only the gate-bypass case
             # and the passing case can tell a skipped run from an unskipped one.
-            skip_cases = {"removed-registration", "exact-inventory"}
+            # The audit's H24 pallet_session gate has its own removed-registration
+            # case, which a pallet_session skip must still fail (R8 claude CI-L1).
+            skip_cases = {"removed-registration", "session-removed-registration", "exact-inventory"}
             for driver in DRIVERS:
                 for skip in ("", "pallet_vesting", "pallet_session"):
                     env["SKIP_PALLETS"] = skip
