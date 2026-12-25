@@ -15,6 +15,29 @@ await initWasm({
 
 const bare = (hex) => hex.replace(/^0x/u, '');
 
+// The browser signer accepts only what the node accepts. These forms were
+// accepted before (an uppercase 0X seed; a ///password after a seed, which was
+// ignored; a tab, a no-break space, a line break or a ligature in the phrase);
+// the node refuses every one. transaction-crypto-core checks the full list.
+const ROOT_HEX = '2a'.repeat(32);
+const PHRASE = 'bottom drive obey lake curtain smoke basket hold race lonely fit walk';
+const refused = [
+  `0X${ROOT_HEX}`,
+  `0x${ROOT_HEX}///`,
+  `0x${ROOT_HEX}///pw`,
+  `${PHRASE}///pw\nx`,
+  PHRASE.replace(' ', '\t'),
+  PHRASE.replace(' ', '\u00a0'),
+  `${PHRASE}\n`,
+  `\ufeff${PHRASE}`,
+  PHRASE.replace('fit', '\ufb01t'),
+  '',
+  '//Alice'
+];
+for (const uri of refused) {
+  assert.throws(() => wasm.seedFromMnemonic(uri), undefined, JSON.stringify(uri));
+}
+
 // H4 golden vectors (crates/transaction-crypto-core/tests/golden_vectors.txt).
 const vectors = Object.fromEntries(
   read('crates/transaction-crypto-core/tests/golden_vectors.txt')
@@ -48,4 +71,4 @@ for (const name of ['seed_07', 'bip39']) {
   }
 }
 
-console.log(`golden parity passed (${Object.keys(seeds).length} golden seeds)`);
+console.log(`golden parity passed (${refused.length} refused secret URIs, ${Object.keys(seeds).length} golden seeds)`);

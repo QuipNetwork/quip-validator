@@ -74,8 +74,12 @@ pub enum HybridTxCryptoError {
     InvalidSecretKey,
     InvalidSeed,
     SigningFailed,
-    /// The BIP39 phrase was not a valid English mnemonic.
+    /// The BIP39 phrase was not a valid English mnemonic, or held a character
+    /// outside the node's secret-URI phrase class.
     InvalidMnemonic,
+    /// A `///password` followed a `0x` seed, or the password held a line
+    /// break. The node refuses both.
+    InvalidPassword,
     /// The secret URI contained `/`-prefixed derivation junctions, which the
     /// browser signer intentionally does not support.
     UnsupportedDerivationPath,
@@ -99,13 +103,17 @@ impl core::fmt::Display for HybridTxCryptoError {
             ),
             Self::SigningFailed => f.write_str("signing failed"),
             Self::InvalidMnemonic => f.write_str(
-                "invalid secret phrase: expected an English BIP-39 mnemonic, optionally \
-                 followed by ///password",
+                "invalid secret phrase: expected an English BIP-39 mnemonic of ASCII words \
+                 separated by spaces, optionally followed by ///password",
+            ),
+            Self::InvalidPassword => f.write_str(
+                "invalid password: a 0x seed takes no ///password, and a password cannot \
+                 contain a line break",
             ),
             Self::UnsupportedDerivationPath => f.write_str(
-                "derivation paths (/ or //) are not supported here: derive the account \
-                 elsewhere (for example with the node's `key inspect`) and import its 0x \
-                 secret seed instead",
+                "derivation paths (/ or //) are not supported here: the signers take a bare \
+                 phrase, optionally with ///password, or a raw 0x seed; an account derived \
+                 with junctions cannot be imported in this release",
             ),
             Self::PayloadTooLong => f.write_str("payload exceeds the H4 transcript length limit"),
         }
@@ -263,38 +271,69 @@ pub fn public_key_from_seed(seed: &[u8]) -> HybridResult<[u8; HYBRID_PUBLIC_LEN]
     Ok(public)
 }
 
-/// Derives the H4 component seeds from a limited secret URI.
+/// Derives the H4 component seeds from a secret URI, accepting exactly the
+/// junction-free subset of what the node's hybrid `Pair::from_string` accepts.
 ///
-/// This mirrors the supported subset of the Polkadot SDK's `Pair::from_string`:
+/// The grammar is the SDK's `AddressUri`, character for character: a phrase of
+/// ASCII letters, digits and spaces, then an optional `///password` that runs
+/// to the end and holds no line break.
 ///
-/// - `0x` and 64 hex digits is a root seed, split by the library HKDF;
-/// - `0x` and 128 hex digits is the two component seeds;
-/// - otherwise the input is an English BIP39 phrase, optionally followed by
-///   `///<password>`, as in [`seed_from_mnemonic`].
+/// - `0x` and 64 hex digits is a root seed, split by the library HKDF; `0x`
+///   and 128 hex digits is the two component seeds. A seed takes no
+///   `///password`, not even an empty one, and `0X` is refused, as the node
+///   refuses both.
+/// - Any other phrase is an English BIP39 mnemonic, with the password, as in
+///   [`seed_from_mnemonic`]. The phrase is passed on as written, as the node
+///   passes it.
 ///
-/// Derivation junctions (`//hard`, `/soft`) and the leading-`/` dev-phrase
-/// shortcut are not supported. A `/` outside the `///` password separator is
-/// rejected rather than ignored, so an imported account never derives to an
-/// address that the SDK would not give for the same URI.
+/// Refused, unlike the node: any `/` or `//` junction before the `///`
+/// ([`HybridTxCryptoError::UnsupportedDerivationPath`]), and an empty phrase,
+/// because the signers have no development phrase. A `/` inside the password
+/// is part of the password.
 pub fn seed_from_secret_uri(uri: &str) -> HybridResult<Zeroizing<[u8; COMPONENT_SEEDS_LEN]>> {
-    let (phrase, password) = match uri.split_once("///") {
-        Some((phrase, password)) => (phrase, Some(password)),
-        None => (uri, None),
-    };
-    let phrase = phrase.trim();
+    let (phrase, password) = split_secret_uri(uri)?;
 
-    if let Some(hex) = phrase
-        .strip_prefix("0x")
-        .or_else(|| phrase.strip_prefix("0X"))
-    {
+    if let Some(hex) = phrase.strip_prefix("0x") {
+        if password.is_some() {
+            return Err(HybridTxCryptoError::InvalidPassword);
+        }
         return seed_from_hex(hex);
     }
-
-    if phrase.contains('/') {
-        return Err(HybridTxCryptoError::UnsupportedDerivationPath);
+    if phrase.starts_with("0X") {
+        return Err(HybridTxCryptoError::InvalidSeed);
+    }
+    if phrase.trim().is_empty() {
+        return Err(HybridTxCryptoError::InvalidMnemonic);
     }
 
     seed_from_mnemonic(phrase, password)
+}
+
+/// Splits a secret URI into its phrase and `///password` the way the SDK's
+/// `AddressUri::parse` does, refusing junctions.
+fn split_secret_uri(uri: &str) -> HybridResult<(&str, Option<&str>)> {
+    // Every byte counted here is ASCII, so the split is on a char boundary.
+    let phrase_len = uri
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b' ')
+        .count();
+    let (phrase, rest) = uri.split_at(phrase_len);
+
+    if rest.is_empty() {
+        return Ok((phrase, None));
+    }
+    if let Some(password) = rest.strip_prefix("///") {
+        if password.contains('\n') {
+            return Err(HybridTxCryptoError::InvalidPassword);
+        }
+        return Ok((phrase, Some(password)));
+    }
+    if rest.starts_with('/') {
+        return Err(HybridTxCryptoError::UnsupportedDerivationPath);
+    }
+    // A character outside the phrase class: a tab, a no-break space, a quote,
+    // a line break, a byte-order mark, any non-ASCII letter.
+    Err(HybridTxCryptoError::InvalidMnemonic)
 }
 
 /// Writes the same seeds as [`seed_from_secret_uri`] into caller-owned
@@ -741,6 +780,113 @@ mod tests {
                 assert!(!message.contains(word), "{message:?} echoes {word:?}");
             }
         }
+    }
+
+    /// Secret URIs the node refuses, or that need junctions or the
+    /// development phrase, which the signers do not take. The first 26 are the
+    /// signer negatives of Grego's QUIP HD parity file and the last 15 its
+    /// SDK-only positives (the file was dropped with `hybrid_leaf`; the
+    /// grammar it checked still applies).
+    const SIGNER_REFUSES: &[(&str, &str)] = &[
+        ("uppercase 0X", "0X2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed of 31 bytes", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed with an empty ///", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///"),
+        ("raw seed with ///pw", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///pw"),
+        ("raw seed //01", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//01"),
+        ("raw seed //+1", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//+1"),
+        ("raw seed //2147483648", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//2147483648"),
+        ("raw seed soft junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a/1"),
+        ("raw seed third junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1//2//3"),
+        ("raw seed junction (signers take no junctions)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1"),
+        ("soft junction", "legal winner thank year wave sausage worth useful legal winner thank yellow/soft"),
+        ("empty junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//"),
+        ("dev phrase, empty SURI (signers have no dev phrase)", ""),
+        ("dev phrase with ///pw (signers have no dev phrase)", "///pw"),
+        ("third junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//1//2//3"),
+        ("non-canonical //01", "legal winner thank year wave sausage worth useful legal winner thank yellow//01"),
+        ("non-canonical //00", "legal winner thank year wave sausage worth useful legal winner thank yellow//00"),
+        ("plus sign //+1", "legal winner thank year wave sausage worth useful legal winner thank yellow//+1"),
+        ("//2147483648, 2^31", "legal winner thank year wave sausage worth useful legal winner thank yellow//2147483648"),
+        ("//4294967296, 2^32", "legal winner thank year wave sausage worth useful legal winner thank yellow//4294967296"),
+        ("junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//1"),
+        ("named junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//Alice"),
+        ("tab, newline and no-break space between words", "legal\twinner thank year wave sausage worth useful legal winner thank\u{a0}yellow\n"),
+        ("fi ligature in the phrase", "bottom drive obey lake curtain smoke basket hold race lonely \u{fb01}t walk"),
+        ("bad checksum", "legal winner thank year wave sausage worth useful legal winner thank legal"),
+        ("unknown word", "legal winner thank year wave sausage worth useful legal winner thank quipq"),
+        ("junction //0", "legal winner thank year wave sausage worth useful legal winner thank yellow//0"),
+        ("junctions //0//0", "legal winner thank year wave sausage worth useful legal winner thank yellow//0//0"),
+        ("junction //1", "legal winner thank year wave sausage worth useful legal winner thank yellow//1"),
+        ("junctions //1//7", "legal winner thank year wave sausage worth useful legal winner thank yellow//1//7"),
+        ("junction //2147483647, the largest numeric level", "legal winner thank year wave sausage worth useful legal winner thank yellow//2147483647"),
+        ("named junction //Alice", "legal winner thank year wave sausage worth useful legal winner thank yellow//Alice"),
+        ("named junctions //Alice//Bob", "legal winner thank year wave sausage worth useful legal winner thank yellow//Alice//Bob"),
+        ("junction and password", "legal winner thank year wave sausage worth useful legal winner thank yellow//1///pw"),
+        ("dev phrase //Alice", "//Alice"),
+        ("dev phrase (empty SURI)", ""),
+        ("dev phrase with ///pw", "///pw"),
+        ("junction name of 64 bytes or more (two-byte SCALE length)", "legal winner thank year wave sausage worth useful legal winner thank yellow//QUIP-HD-parity-phrase-junction-name-that-is-sixty-four-bytes-or-more!!"),
+        ("raw seed junction name over 32 encoded bytes (blake2 chain code)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//QUIP-HD-parity-raw-seed-junction-name"),
+        ("raw seed //1 (HKDF junction)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1"),
+        ("raw seed //Alice//1 (HKDF junctions)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//Alice//1"),
+    ];
+
+    #[test]
+    fn secret_uri_accepts_only_what_the_node_accepts() {
+        for (name, uri) in SIGNER_REFUSES {
+            assert!(seed_from_secret_uri(uri).is_err(), "{name} must be refused");
+        }
+        let root = "2a".repeat(32);
+        for (uri, error) in [
+            (alloc::format!("0X{root}"), HybridTxCryptoError::InvalidSeed),
+            (
+                alloc::format!("0x{root}///"),
+                HybridTxCryptoError::InvalidPassword,
+            ),
+            (
+                alloc::format!("0x{root}///pw"),
+                HybridTxCryptoError::InvalidPassword,
+            ),
+            (
+                alloc::format!("{TEST_PHRASE}///pw\nx"),
+                HybridTxCryptoError::InvalidPassword,
+            ),
+            (
+                TEST_PHRASE.replacen(' ', "\t", 1),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+            (
+                TEST_PHRASE.replacen(' ', "\u{a0}", 1),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+            (
+                alloc::format!("{TEST_PHRASE}\n"),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+            (
+                alloc::format!("\u{feff}{TEST_PHRASE}"),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+            (
+                alloc::format!("\"{TEST_PHRASE}\""),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+            (
+                TEST_PHRASE.replace("fit", "\u{fb01}t"),
+                HybridTxCryptoError::InvalidMnemonic,
+            ),
+        ] {
+            assert_eq!(
+                seed_from_secret_uri(&uri).map(|seed| *seed),
+                Err(error),
+                "{uri:?}"
+            );
+        }
+        // A `/` inside the password is part of the password.
+        assert_eq!(
+            *seed_from_secret_uri(&alloc::format!("{TEST_PHRASE}///p/w")).unwrap(),
+            *seed_from_mnemonic(TEST_PHRASE, Some("p/w")).unwrap()
+        );
     }
 
     #[test]

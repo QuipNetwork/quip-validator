@@ -311,6 +311,108 @@ mod tests {
         assert!(forged_rt.public.to_suite_public().is_err());
     }
 
+    /// Every secret URI form the signers take: the signer positives of
+    /// Grego's QUIP HD parity file (less the decomposed password, below), plus
+    /// 64 bytes of component seeds.
+    const SIGNER_ACCEPTS: &[(&str, &str)] = &[
+        ("bare phrase", "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+        ("surrounding and doubled spaces", "  legal  winner thank year wave sausage worth useful legal winner thank yellow "),
+        ("empty password", "legal winner thank year wave sausage worth useful legal winner thank yellow///"),
+        ("password", "legal winner thank year wave sausage worth useful legal winner thank yellow///pw"),
+        ("NFKD password, precomposed", "legal winner thank year wave sausage worth useful legal winner thank yellow///caf\u{e9}"),
+        ("password containing a slash", "legal winner thank year wave sausage worth useful legal winner thank yellow///p/w"),
+        ("raw seed", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed in uppercase hex digits", "0x2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A"),
+    ];
+
+    /// The signer negatives of the same file, and its decomposed-password
+    /// positive: pqhybridsign 0.2.0's mnemonic code refuses a password in
+    /// decomposed form, in the node and the signers alike.
+    const SIGNER_REFUSES: &[(&str, &str)] = &[
+        ("NFKD password, decomposed", "legal winner thank year wave sausage worth useful legal winner thank yellow///cafe\u{301}"),
+        ("uppercase 0X", "0X2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed of 31 bytes", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed with an empty ///", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///"),
+        ("raw seed with ///pw", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///pw"),
+        ("raw seed //01", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//01"),
+        ("raw seed //+1", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//+1"),
+        ("raw seed //2147483648", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//2147483648"),
+        ("raw seed soft junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a/1"),
+        ("raw seed third junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1//2//3"),
+        ("raw seed junction (signers take no junctions)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1"),
+        ("soft junction", "legal winner thank year wave sausage worth useful legal winner thank yellow/soft"),
+        ("empty junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//"),
+        ("dev phrase, empty SURI (signers have no dev phrase)", ""),
+        ("dev phrase with ///pw (signers have no dev phrase)", "///pw"),
+        ("third junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//1//2//3"),
+        ("non-canonical //01", "legal winner thank year wave sausage worth useful legal winner thank yellow//01"),
+        ("non-canonical //00", "legal winner thank year wave sausage worth useful legal winner thank yellow//00"),
+        ("plus sign //+1", "legal winner thank year wave sausage worth useful legal winner thank yellow//+1"),
+        ("//2147483648, 2^31", "legal winner thank year wave sausage worth useful legal winner thank yellow//2147483648"),
+        ("//4294967296, 2^32", "legal winner thank year wave sausage worth useful legal winner thank yellow//4294967296"),
+        ("junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//1"),
+        ("named junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//Alice"),
+        ("tab, newline and no-break space between words", "legal\twinner thank year wave sausage worth useful legal winner thank\u{a0}yellow\n"),
+        ("fi ligature in the phrase", "bottom drive obey lake curtain smoke basket hold race lonely \u{fb01}t walk"),
+        ("bad checksum", "legal winner thank year wave sausage worth useful legal winner thank legal"),
+        ("unknown word", "legal winner thank year wave sausage worth useful legal winner thank quipq"),
+    ];
+
+    /// The signers accept only what the node's H4 `Pair::from_string` accepts,
+    /// and give the node's key for it: the same component seeds and the same
+    /// public key.
+    #[test]
+    fn every_secret_uri_the_signer_accepts_gives_the_nodes_key() {
+        let components = seed_from_secret_uri(TEST_PHRASE).unwrap();
+        let components_uri = format!("0x{}", hex_lower(&components[..]));
+        let accepts = SIGNER_ACCEPTS
+            .iter()
+            .map(|(name, uri)| (*name, uri.to_string()))
+            .chain([("component seeds", components_uri)]);
+        for (name, uri) in accepts {
+            let core_seed = seed_from_secret_uri(&uri).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (pair, node_seed) = HybridPair::from_string_with_seed(&uri, None)
+                .unwrap_or_else(|e| panic!("{name}: the node refuses it: {e:?}"));
+            assert_eq!(
+                core_seed.to_vec(),
+                node_seed
+                    .expect("a junction-free URI yields a seed")
+                    .as_ref()
+                    .to_vec(),
+                "{name}: seeds"
+            );
+            assert_eq!(
+                public_key_from_seed(&core_seed[..]).unwrap().to_vec(),
+                pair.public().encode(),
+                "{name}: public key"
+            );
+        }
+    }
+
+    /// What the signers refuse, the node refuses too, unless it needs what the
+    /// signers deliberately lack: a junction or the development phrase.
+    #[test]
+    fn every_secret_uri_the_signer_refuses_is_refused_by_the_node_or_needs_a_junction() {
+        for (name, uri) in SIGNER_REFUSES {
+            assert!(
+                seed_from_secret_uri(uri).is_err(),
+                "{name}: the signer accepts it"
+            );
+            let needs_signer_gap = uri.split("///").next().unwrap_or("").contains('/')
+                || uri.split("///").next().unwrap_or("").is_empty();
+            if HybridPair::from_string(uri, None).is_ok() {
+                assert!(
+                    needs_signer_gap,
+                    "{name}: the node accepts it, the signer refuses it"
+                );
+            }
+        }
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     #[test]
     fn mnemonic_seed_matches_substrate_from_phrase() {
         let core_seed = seed_from_secret_uri(TEST_PHRASE).unwrap();
