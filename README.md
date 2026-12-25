@@ -23,10 +23,14 @@ fresh chain database, re-insert the H4 BABE and H2 GRANDPA keys, and sync from
 the new genesis; old signed extrinsics are incompatible (`transaction_version`
 is 7).
 
-Runtime 121 pauses new XQVM program admission pending a verifier update.
-`Xqvm.store_program` returns `system.CallFiltered`; executing stored programs
-and registering mempool specifications referencing them remain available. See the
-[runtime compatibility and upgrade notes](docs/runtime-120-compatibility.md).
+This line is relaunch only. Its runtime starts from fresh genesis; it is never
+enacted as an in-place upgrade of the live testnet's spec 120/121 runtime, and
+no existing chain database may be pointed at it. The runtime-121 in-place
+hotfix notes (`docs/runtime-120-compatibility.md`) are retired with that path.
+
+New XQVM program admission is currently paused: `Xqvm.store_program` returns
+`system.CallFiltered`; executing stored programs and registering mempool
+specifications referencing them remain available.
 
 ## Getting Started
 
@@ -340,9 +344,6 @@ outlives its account being reaped. Each account's owner can reverse its
 mapping with `unmap_account`,
 although a later batch can map it again. This is an accepted property;
 `Revive.batch_map_accounts` remains permitted.
-
-See [runtime 120 compatibility](docs/runtime-120-compatibility.md) for the
-release-specific event, call, storage, signing and weight changes.
 
 ### Pallets
 
