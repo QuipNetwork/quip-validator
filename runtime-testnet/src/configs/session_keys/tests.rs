@@ -135,8 +135,8 @@ fn cutoff_assumptions_match_both_networks_and_genesis_babe_configuration() {
         crate::BABE_GENESIS_EPOCH_CONFIG.allowed_slots,
         sp_consensus_babe::AllowedSlots::PrimaryAndSecondaryPlainSlots
     );
-    assert_eq!(crate::VERSION.spec_version, 120);
-    assert_eq!(crate::VERSION.transaction_version, 7);
+    assert_eq!(crate::VERSION.spec_version, 122);
+    assert_eq!(crate::VERSION.transaction_version, 8);
 }
 
 #[test]

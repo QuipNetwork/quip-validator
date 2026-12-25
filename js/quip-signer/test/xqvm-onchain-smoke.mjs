@@ -182,7 +182,7 @@ try {
   console.log(`    chain: ${chain}  runtime: ${runtime.specName}/${runtime.specVersion}`);
   assert.equal(chain, 'Development', 'fixture provisioning requires a disposable --dev chain');
   assert.equal(runtime.specName.toString(), 'quip');
-  assert.equal(runtime.specVersion.toNumber(), 121, 'revisit temporary admission-pause coverage');
+  assert.equal(runtime.specVersion.toNumber(), 122, 'revisit temporary admission-pause coverage');
   const members = await api.query.foundation.members();
   assert.equal(members.length, 1, 'fixture provisioning requires the single-member dev council');
   assert(addressEq(members[0].toString(), alice.address), 'dev council must be Alice');

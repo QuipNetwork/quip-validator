@@ -288,10 +288,15 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // v0.5.0's runtime 120 is deployed; the older v0.4.1-tagged 120 blob
     // remains prohibited. Runtime 121 pauses new XQVM program admission on
     // the v0.5.0 baseline without changing storage or transaction encoding.
-    spec_version: 121,
+    // Bumped to 122 / transaction 8 for the reconciled audit line, a
+    // relaunch from fresh genesis (owner decision 2026-12-25). The audit line
+    // was 120 / 7 and main 121 / 7; 121 shipped, so it is not reused. The
+    // transaction version moves too: pqhybridsign 0.2.0 changes the signing
+    // framing, so a transaction signed for 121 / 7 is not valid here.
+    spec_version: 122,
     impl_version: 1,
     apis: apis::RUNTIME_API_VERSIONS,
-    transaction_version: 7,
+    transaction_version: 8,
     system_version: 1,
 };
 
