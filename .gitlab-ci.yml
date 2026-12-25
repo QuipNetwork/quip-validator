@@ -239,6 +239,10 @@ cargo-test:
     - bash scripts/test-prune-ci-cache.sh
     - cargo fmt --all -- --check
     - cargo clippy --workspace --lib --bins --tests -- -D warnings
+    # vm_heap_census has `test = false` (both runtime manifests), so `--tests`
+    # above skips it; lint it explicitly.
+    - cargo clippy -p quip-protocol-runtime --test vm_heap_census -- -D warnings
+    - cargo clippy -p quip-testnet-runtime --test vm_heap_census -- -D warnings
     - cargo test --workspace --lib --bins --tests
     - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
     # Every host function the production runtimes import is upstream polkadot-stable2603 or
@@ -259,6 +263,17 @@ cargo-test:
     - cargo test --release --locked -p quip-testnet-runtime --test equivocation_proof_poc -- --test-threads 1
     - cargo test --release --locked -p quip-protocol-runtime --test w1002_batch_poc -- --test-threads 1
     - cargo test --release --locked -p quip-testnet-runtime --test w1002_batch_poc -- --test-threads 1
+    # Five of the census's 10 non-ignored tests run the compiled Wasm through
+    # the real executor: the W1-002 cap and PoC, the 64 KiB pallets cap, the
+    # decoded-size charge, the oversize eth_transact import failure and the
+    # author rollback. The other five are quick native checks that move with
+    # them. In the debug run above they took 9.5-32 min per runtime, so both
+    # runtime manifests set `test = false` and they run here, in release,
+    # reusing the build above. The Wasm under test is the same
+    # WASM_BUILD_TYPE=release blob; only the native harness loses debug
+    # assertions. The 14 measurement runs stay #[ignore].
+    - cargo test --release --locked -p quip-protocol-runtime --test vm_heap_census
+    - cargo test --release --locked -p quip-testnet-runtime --test vm_heap_census
 
 # Pin the existing public network independently of current runtime builds.
 live-testnet-spec:
