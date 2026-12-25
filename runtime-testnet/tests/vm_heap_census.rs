@@ -24,6 +24,10 @@
 //! the parity gate sees no difference):
 //! `cargo test --release -p <package> --test vm_heap_census \
 //!       -- --ignored --nocapture --test-threads 1`
+//!
+//! CI's cargo-test runs the non-ignored regression tests in release with
+//! `cargo test --release --locked -p <package> --test vm_heap_census`; the
+//! manifest's `test = false` keeps this file out of the debug `--tests` run.
 
 use codec::{Decode, Encode};
 use frame_support::{dispatch::DispatchClass, traits::Get, BoundedVec};
