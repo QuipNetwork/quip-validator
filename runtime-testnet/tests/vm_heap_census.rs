@@ -6641,22 +6641,52 @@ fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
 
 /// The bytes the calls nested directly in `call` keep as copies of their
 /// encodings when `call` is an extrinsic's call (each is an outermost
-/// `CachedCall`; calls nested deeper share their copy), for the shapes census
-/// (n) measures.
+/// `CachedCall`; calls nested deeper share their copy). Every wrapper of the
+/// pallets that hold nested calls as `CachedCall` is listed; an unlisted call
+/// of those pallets panics rather than count low (mythos L2), and a call of
+/// any other pallet holds no `CachedCall` (`dispatch_as_root` holds a plain
+/// `RuntimeCall`, which decodes from the same input and keeps no copy).
 fn top_level_kept_copies(call: &RuntimeCall) -> u64 {
+    fn size<C: Encode>(call: &C) -> u64 {
+        call.encoded_size() as u64
+    }
     match call {
-        RuntimeCall::Foundation(pallet_collective::Call::propose { proposal, .. }) => {
-            proposal.encoded_size() as u64
+        RuntimeCall::Foundation(pallet_collective::Call::propose { proposal, .. })
+        | RuntimeCall::Foundation(pallet_collective::Call::execute { proposal, .. }) => {
+            size(proposal)
         }
-        RuntimeCall::Proxy(pallet_proxy::Call::proxy { call, .. }) => call.encoded_size() as u64,
-        RuntimeCall::Multisig(pallet_multisig::Call::as_multi { call, .. }) => {
-            call.encoded_size() as u64
-        }
+        RuntimeCall::Foundation(_) => 0,
+        RuntimeCall::Proxy(
+            pallet_proxy::Call::proxy { call, .. }
+            | pallet_proxy::Call::proxy_announced { call, .. },
+        ) => size(call),
+        RuntimeCall::Proxy(_) => 0,
+        RuntimeCall::Multisig(
+            pallet_multisig::Call::as_multi { call, .. }
+            | pallet_multisig::Call::as_multi_threshold_1 { call, .. },
+        ) => size(call),
+        RuntimeCall::Multisig(_) => 0,
         RuntimeCall::Utility(
             pallet_utility::Call::batch { calls }
             | pallet_utility::Call::batch_all { calls }
             | pallet_utility::Call::force_batch { calls },
-        ) => calls.iter().map(|call| call.encoded_size() as u64).sum(),
+        ) => calls.iter().map(|call| size(call)).sum(),
+        RuntimeCall::Utility(
+            pallet_utility::Call::as_derivative { call, .. }
+            | pallet_utility::Call::dispatch_as { call, .. }
+            | pallet_utility::Call::dispatch_as_fallible { call, .. }
+            | pallet_utility::Call::with_weight { call, .. },
+        ) => size(call),
+        RuntimeCall::Utility(pallet_utility::Call::if_else { main, fallback }) => {
+            size(main) + size(fallback)
+        }
+        RuntimeCall::Utility(other) => {
+            panic!("top_level_kept_copies: an unlisted utility call: {other:?}")
+        }
+        RuntimeCall::Revive(
+            pallet_revive::Call::eth_substrate_call { call, .. }
+            | pallet_revive::Call::dispatch_as_fallback_account { call },
+        ) => size(call),
         _ => 0,
     }
 }
