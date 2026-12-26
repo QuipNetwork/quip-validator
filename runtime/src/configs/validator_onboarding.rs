@@ -1483,9 +1483,6 @@ pub(crate) mod tests {
             assert_eq!(pallet_grandpa::Authorities::<Runtime>::get().len(), 2);
         });
     }
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_poc_status_change_between_snapshots_breaks_desired_count() {
         use frame_support::traits::Hooks;
@@ -1523,7 +1520,7 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            let checked = <crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call);
+            let checked = crate::configs::election::authorize_in_block(&call);
             let fallback_count = crate::MultiBlockElection::elect(0).unwrap().len();
             if !victim_in_voters && checked.is_err() {
                 println!(
@@ -1537,9 +1534,6 @@ pub(crate) mod tests {
         });
     }
 
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_control_chill_before_snapshots_reduces_desired_count() {
         use frame_support::traits::Hooks;
@@ -1563,13 +1557,10 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            assert!(<crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call).is_ok());
+            assert!(crate::configs::election::authorize_in_block(&call).is_ok());
         });
     }
 
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_disprover_chill_after_voter_snapshot_keeps_round_valid() {
         use frame_support::traits::Hooks;
@@ -1588,7 +1579,12 @@ pub(crate) mod tests {
             }
             let round = mbe::Round::<Runtime>::get();
             assert_eq!(mbe::DesiredTargets::<Runtime>::get(round), Some(2));
-            assert_eq!(mbe::PagedVoterSnapshot::<Runtime>::get(round, 0).unwrap().len(), 2);
+            assert_eq!(
+                mbe::PagedVoterSnapshot::<Runtime>::get(round, 0)
+                    .unwrap()
+                    .len(),
+                2
+            );
             assert_ok!(Staking::chill(RuntimeOrigin::signed(victim.clone())));
             assert_ok!(Staking::validate(
                 RuntimeOrigin::signed(victim),
@@ -1598,7 +1594,7 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            assert!(<crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call).is_ok());
+            assert!(crate::configs::election::authorize_in_block(&call).is_ok());
             assert_eq!(crate::MultiBlockElection::elect(0).unwrap().len(), 2);
         });
     }
