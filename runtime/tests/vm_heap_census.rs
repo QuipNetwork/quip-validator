@@ -7613,23 +7613,41 @@ mod family_census {
         out
     }
 
-    /// The benchmarks' worst-case fixture of each weight class.
-    fn fixtures() -> Vec<(&'static str, Descriptor, Vec<u32>, Vec<(u32, u32)>)> {
+    /// The benchmarks' worst-case fixture of each weight class, with the
+    /// uncharged descriptor on the same graph for the square class (its
+    /// accept path when no salt gives the charged one an instance, as in the
+    /// square benchmark).
+    struct Fixture {
+        class: &'static str,
+        descriptor: Descriptor,
+        nodes: Vec<u32>,
+        edges: Vec<(u32, u32)>,
+        uncharged: Option<Descriptor>,
+    }
+
+    fn fixtures() -> Vec<Fixture> {
         let lattices = lattices();
+        let fixture = |class, d: Descriptor, n: &Vec<u32>, e: &Vec<(u32, u32)>, u| Fixture {
+            class,
+            descriptor: d,
+            nodes: n.clone(),
+            edges: e.clone(),
+            uncharged: u,
+        };
         let ice = lattices
             .iter()
             .find_map(|(m, t, n, e)| {
                 let d = ice_glass(*m, *t);
                 admit(&d, n, e)
                     .is_some()
-                    .then(|| ("ice", d.clone(), n.clone(), e.clone()))
+                    .then(|| fixture("ice", d.clone(), n, e, None))
             })
             .expect("an ice-glass lattice admits");
         let route = lattices.iter().find_map(|(m, t, n, e)| {
             let d = routing(*m, *t);
             admit(&d, n, e)
                 .is_some()
-                .then(|| ("routing", d.clone(), n.clone(), e.clone()))
+                .then(|| fixture("routing", d.clone(), n, e, None))
         });
         let mut by_width: Vec<_> = lattices.iter().collect();
         by_width.sort_by_key(|lattice| core::cmp::Reverse((lattice.0, lattice.1)));
@@ -7638,9 +7656,10 @@ mod family_census {
                 let interior = u32::from(side.saturating_sub(2)).pow(2);
                 let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
                 let d = polariton(*m, *t, side, pairs);
-                admit(&d, n, e)
-                    .is_some()
-                    .then(|| ("square", d.clone(), n.clone(), e.clone()))
+                admit(&d, n, e).is_some().then(|| {
+                    let uncharged = polariton(*m, *t, side, 0);
+                    fixture("square", d.clone(), n, e, Some(uncharged))
+                })
             })
         });
         let mut out = vec![ice];
@@ -7649,16 +7668,18 @@ mod family_census {
         out
     }
 
-    /// Register `fixture` as a mineable family topology with an easy threshold
-    /// asking for `MaxSolutions` answers, register the miner, and return the
-    /// seeded state, the topology hash and the salt and instance of an accepted
-    /// nonce at block 1.
+    /// Register the family topology, mineable with an easy threshold (one
+    /// answer; every submitted witness is still decoded, canonicalized and
+    /// scored), register the miner, and return the seeded state, the topology
+    /// hash, and the first salt whose block-1 nonce gives an instance or, with
+    /// `want_skip`, a skipped nonce.
     fn seed(
         chain: &Chain,
         d: &Descriptor,
         nodes: &[u32],
         edges: &[(u32, u32)],
-    ) -> Option<(Storage, H256, [u8; 32], Instance)> {
+        want_skip: bool,
+    ) -> Option<(Storage, H256, [u8; 32], Option<Instance>)> {
         use quip_protocol_runtime::RuntimeOrigin;
         let mut ext = TestExternalities::new(chain.genesis.clone());
         let miner = account_id_from_public(&chain.attacker.public());
@@ -7691,7 +7712,7 @@ mod family_census {
             pallet_quantum_pow::Difficulties::<Runtime>::insert(
                 hash,
                 pallet_quantum_pow::types::DifficultyConfig {
-                    min_solutions: <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get(),
+                    min_solutions: 1,
                     max_energy_milli: i64::MAX,
                     min_diversity_milli: 0,
                 },
@@ -7708,18 +7729,22 @@ mod family_census {
                 let mut salt = [0u8; 32];
                 salt[0] = counter;
                 let nonce = derive_nonce(&seed_hash, &miner_bytes, &salt);
-                challenge
-                    .regenerate(nonce.to_big_endian())
-                    .ok()
-                    .map(|instance| (hash, salt, instance))
+                match (challenge.regenerate(nonce.to_big_endian()), want_skip) {
+                    (Ok(instance), false) => Some((hash, salt, Some(instance))),
+                    (Err(quantum_validation::families::FamilyError::Skipped(_)), true) => {
+                        Some((hash, salt, None))
+                    }
+                    _ => None,
+                }
             })
         });
         let (hash, salt, instance) = found?;
         Some((snapshot(&mut ext), hash, salt, instance))
     }
 
-    /// `MaxSolutions` distinct answers on `instance` (all-up, then single
-    /// flips, deduplicated by the W1-004 canonicalizer), compact-encoded.
+    /// Up to `MaxSolutions` distinct encodable answers on `instance` (all-up,
+    /// then single flips, deduplicated by the W1-004 canonicalizer),
+    /// compact-encoded; `None` when not even one encodes.
     fn witnesses(challenge: &FamilyChallenge<'_>, instance: &Instance) -> Option<Vec<Vec<u8>>> {
         let codec = challenge.prepare_witness_codec(instance).ok()?;
         let canonicalizer = instance_canonicalizer(instance).ok()?;
@@ -7744,79 +7769,132 @@ mod family_census {
                 out.push(bytes);
             }
         }
-        (out.len() == want).then_some(out)
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// One measured row: the author's heap for the extrinsic, the importer's
+    /// net heap for the block, and whether the call was accepted.
+    fn measure(
+        chain: &Chain,
+        class: &str,
+        d: &Descriptor,
+        genesis: Storage,
+        hash: H256,
+        salt: [u8; 32],
+        solutions: Vec<Vec<u8>>,
+        shape: String,
+    ) -> (u32, u32, ApplyExtrinsicResult) {
+        let miner = account_id_from_public(&chain.attacker.public());
+        let count = solutions.len();
+        let proof = pallet_quantum_pow::types::QuantumProof {
+            topology_hash: hash,
+            nonce: derive_nonce(
+                &chain.genesis_hash.0,
+                &QuantumPow::account_to_bytes(&miner),
+                &salt,
+            ),
+            salt,
+            solutions: bounded(solutions.into_iter().map(bounded).collect()),
+            device_access_time_us: 0,
+        };
+        let call: RuntimeCall = pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into();
+        let sub = Chain {
+            executor: Executor::builder().build(),
+            genesis,
+            genesis_hash: chain.genesis_hash,
+            attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
+            programs: vec![],
+        };
+        let (empty, _) = sub.author(vec![]);
+        let (_, empty_import) = sub.import(&empty);
+        let (block, applied) = sub.author(vec![call]);
+        let (imported, import_heap) = sub.import(&block);
+        let net = import_heap.saturating_sub(empty_import);
+        println!(
+            "(p) {class}: {} ({shape}), {count} witnesses: author heap {:.3} MiB, {} | importer net {:.3} MiB, import {}",
+            String::from_utf8_lossy(&d.family_id),
+            mib(applied[0].1),
+            outcome(&applied[0].0),
+            mib(net),
+            if imported.is_ok() { "ok" } else { "FAILED" }
+        );
+        assert!(imported.is_ok(), "(p) {class}: the block imports");
+        (applied[0].1, net, applied[0].0)
     }
 
     #[test]
     #[ignore = "family-proof heap census: slow, run manually (release)"]
     fn p_family_proof_heap_per_weight_class() {
         let chain = Chain::new();
-        let miner = account_id_from_public(&chain.attacker.public());
         let mut rows = Vec::new();
-        for (class, d, nodes, edges) in fixtures() {
-            let challenge = admit(&d, &nodes, &edges).expect("admitted");
-            let Some((genesis, hash, salt, instance)) = seed(&chain, &d, &nodes, &edges) else {
-                println!("(p) {class}: no salt in 256 gives an instance; skipped");
-                continue;
-            };
-            let Some(solutions) = witnesses(&challenge, &instance) else {
-                println!(
-                    "(p) {class}: the instance ({} nodes) has fewer than MaxSolutions encodable distinct answers; skipped",
-                    instance.node_ids().len()
+        for f in fixtures() {
+            let base = format!("{} base nodes, {} base edges", f.nodes.len(), f.edges.len());
+            // The accept path: the charged descriptor, or the uncharged one on
+            // the same graph when no salt gives the charged one an instance.
+            let mut accept = vec![(f.descriptor.clone(), "")];
+            if let Some(u) = &f.uncharged {
+                accept.push((u.clone(), " uncharged"));
+            }
+            let mut measured = false;
+            for (d, tag) in accept {
+                let Some((genesis, hash, salt, Some(instance))) =
+                    seed(&chain, &d, &f.nodes, &f.edges, false)
+                else {
+                    println!("(p) {}{tag}: no salt in 256 gives an instance", f.class);
+                    continue;
+                };
+                let challenge = admit(&d, &f.nodes, &f.edges).expect("admitted");
+                let Some(solutions) = witnesses(&challenge, &instance) else {
+                    println!("(p) {}{tag}: no encodable witness", f.class);
+                    continue;
+                };
+                let shape = format!(
+                    "{base}; instance {} nodes, {} edges",
+                    instance.node_ids().len(),
+                    instance.edges().len()
                 );
-                continue;
-            };
-            let seed_hash = chain.genesis_hash.0;
-            let proof = pallet_quantum_pow::types::QuantumProof {
-                topology_hash: hash,
-                nonce: derive_nonce(
-                    &seed_hash,
-                    &pallet_quantum_pow::Pallet::<Runtime>::account_to_bytes(&miner),
-                    &salt,
-                ),
-                salt,
-                solutions: bounded(solutions.into_iter().map(bounded).collect()),
-                device_access_time_us: 0,
-            };
-            let call: RuntimeCall =
-                pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into();
-            let sub = Chain {
-                executor: Executor::builder().build(),
-                genesis,
-                genesis_hash: chain.genesis_hash,
-                attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
-                programs: vec![],
-            };
-            let (empty, _) = sub.author(vec![]);
-            let (_, empty_import) = sub.import(&empty);
-            let (block, applied) = sub.author(vec![call]);
-            let (imported, import_heap) = sub.import(&block);
-            let net = import_heap.saturating_sub(empty_import);
-            println!(
-                "(p) {class}: {} ({} base nodes, {} base edges; instance {} nodes, {} edges), {} witnesses: author heap {:.3} MiB, {} | importer net {:.3} MiB, import {}",
-                String::from_utf8_lossy(&d.family_id),
-                nodes.len(),
-                edges.len(),
-                instance.node_ids().len(),
-                instance.edges().len(),
-                <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get(),
-                mib(applied[0].1),
-                outcome(&applied[0].0),
-                mib(net),
-                if imported.is_ok() { "ok" } else { "FAILED" }
-            );
-            assert!(imported.is_ok(), "(p) {class}: the block imports");
-            assert!(
-                matches!(applied[0].0, Ok(Ok(()))),
-                "(p) {class}: the proof is accepted: {}",
-                outcome(&applied[0].0)
-            );
-            rows.push((class, applied[0].1, net));
+                let class = format!("{}{tag}", f.class);
+                let (author, net, result) =
+                    measure(&chain, &class, &d, genesis, hash, salt, solutions, shape);
+                assert!(
+                    matches!(result, Ok(Ok(()))),
+                    "(p) {class}: the proof is accepted: {}",
+                    outcome(&result)
+                );
+                rows.push((class, author, net));
+                measured = true;
+                break;
+            }
+            // The square class's costliest path: a nonce the charged
+            // construction skips after every draw failed. Refused, but only
+            // after the regeneration runs.
+            if f.uncharged.is_some() {
+                if let Some((genesis, hash, salt, None)) =
+                    seed(&chain, &f.descriptor, &f.nodes, &f.edges, true)
+                {
+                    let class = format!("{} skipped nonce", f.class);
+                    let (author, net, result) = measure(
+                        &chain,
+                        &class,
+                        &f.descriptor,
+                        genesis,
+                        hash,
+                        salt,
+                        vec![vec![0]],
+                        base.clone(),
+                    );
+                    println!("(p) {class}: refused as expected: {}", outcome(&result));
+                    rows.push((class, author, net));
+                    measured = true;
+                } else {
+                    println!("(p) {}: no salt in 256 gives a skipped nonce", f.class);
+                }
+            }
+            assert!(measured, "(p) {}: at least one row is measured", f.class);
         }
-        assert!(!rows.is_empty(), "(p) at least the ice class is measured");
         let peak = rows.iter().map(|(_, a, n)| (*a).max(*n)).max().unwrap();
         println!(
-            "(p) FAMILY PEAK {:.3} MiB over {} classes",
+            "(p) FAMILY PEAK {:.3} MiB over {} rows",
             mib(peak),
             rows.len()
         );
