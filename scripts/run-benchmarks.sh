@@ -24,7 +24,10 @@ set -euo pipefail
 #      itself (runtime/src/session_benchmarking.rs, precomputed hybrid keys).
 #      pallet_key_owner_proof (GregoAI 006) is a runtime-local benchmark with
 #      no crate, generated with the repo template into runtime/src/weights/
-#      and mirrored the same way.
+#      and mirrored the same way. frame_system_extensions (stable2612 #14359:
+#      CheckWeight's decode_extrinsic and the other system extensions) has no
+#      crate either; its runtime-owned table is generated into
+#      runtime/src/weights/ and mirrored too.
 #   4. Measures the runtime-specific empty-block and System::remark overhead
 #      into runtime/src/weights/ using compiled Wasm, then mirrors those
 #      measurements into runtime-testnet/src/weights/ for runtime parity.
