@@ -7269,24 +7269,29 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// - Bare: `apply_authorized_upgrade(code)` with the code's hash authorized
 ///   (the motion that authorizes it is small and is not repeated here; the
 ///   authorization is written into genesis). One block.
-/// - Foundation: a member's `Foundation::propose(4, dispatch_as_root(
-///   set_code(code)))` with six members (mainnet's shape), included and
-///   imported in block 1; four ayes and `close` in block 2 execute it. A
-///   one-member council with threshold 1 would execute inside `propose`, in
-///   one block, but that is not how this network upgrades, and `close` is
-///   where the stored 3.9 MB proposal is decoded and dispatched.
+/// - Foundation, one step: a member's `Foundation::propose(4,
+///   dispatch_as_root(set_code(code)))` with six members (mainnet's shape),
+///   included and imported in block 1; four ayes and `close` in block 2
+///   decode the stored proposal and dispatch it. Since stable2612 the nested
+///   proposal is charged about twice its code, so this route carries at most
+///   `FOUNDATION_ONE_STEP_CODE_CEILING` (1,965,762 B), less than a real
+///   runtime: the code is plain bytes, which `set_code` refuses, and real
+///   upgrades take the two-step route
+///   (`the_two_step_upgrade_carries_the_real_spec_bumped_blob`). The largest
+///   `utility::batch([remark])` is pinned beside it (`BATCH_REMARK_CEILING`).
 ///
 /// `apply_authorized_upgrade`, `dispatch_as_root` and `close` all return `Ok`
-/// when the code is rejected, so each route asserts the events: `CodeUpdated`,
-/// no `RejectedInvalidAuthorizedUpgrade`, and `RootDispatched`/`Executed` with
-/// `Ok`. Each import is held to the owner's rule (QUI-2790 D4, mythos F58):
+/// when the code is rejected, so each route asserts the events: for the bare
+/// route `CodeUpdated` and no `RejectedInvalidAuthorizedUpgrade`; for the
+/// Foundation route `Executed` with `Ok`, `RootDispatched` with the
+/// refusal, and no `CodeUpdated`. Each import is held to the owner's rule (QUI-2790 D4, mythos F58):
 /// the bare `apply_authorized_upgrade` block and the `close` block carry no
 /// Foundation upgrade proposal, so they stay within 64 MiB
 /// (`VM_BLOCK_RESIDENCY`); only the `propose` block, which carries the
 /// Operational Foundation upgrade proposal, is judged on the floor (at most 96
 /// MiB, a quarter of the 128 MiB heap free; the F42 exception).
 ///
-/// The stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
+/// The bare route's stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
 /// the executor decompresses it through the padding, compiles and
 /// instantiates it, and `Core_version` returns the compiled `VERSION` -- the
 /// current `spec_version`, because the bump is only in the embedded section --
@@ -7464,24 +7469,31 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         }
         .into()
     };
-    let p0 = 3_800_000;
-    let p = p0 + op - used - chain.sign(propose(vec![0; p0]), 0).encode().len();
+    // stable2612 (#14309): the proposal is a nested `CachedCall`, which keeps
+    // a copy of its encoding that the decode and the charged length count, so
+    // the one-step route is charged about twice its code and carries half of
+    // what it did (3,930,279 B at a390439). The real spec-bumped blob no
+    // longer fits it; real upgrades take the two-step route, which
+    // `the_two_step_upgrade_carries_the_real_spec_bumped_blob` pins (owner
+    // decision 2026-12-26). The code here is the largest the builder includes,
+    // as plain bytes: no real runtime blob is that small.
+    let p = FOUNDATION_ONE_STEP_CODE_CEILING;
     assert_eq!(
-        chain.apply_alone(propose(padded(&compressed, p))),
+        chain.apply_alone(propose(vec![0; p])),
         Ok(Ok(Ok(()))),
         "(o) Foundation: the largest is included"
     );
     assert_eq!(
-        chain.apply_alone(propose(padded(&compressed, p + 1))),
+        chain.apply_alone(propose(vec![0; p + 1])),
         Ok(exhausts),
         "(o) Foundation: one byte over the largest is refused"
     );
-    let code = padded(&compressed, p);
+    let code = vec![0u8; p];
     let xt = chain.sign(propose(code.clone()), 0);
     assert_eq!(
-        xt.encode().len() + used,
+        chain.charged_len(&xt) as usize + used,
         op,
-        "(o) Foundation: fills the Operational length"
+        "(o) Foundation: its charged length fills the Operational length"
     );
     let validity = chain.pool_validity(&mut chain.state(), &xt);
     assert!(
@@ -7509,7 +7521,10 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         RuntimeEvent::Foundation(pallet_collective::Event::Proposed { proposal_hash, .. })
             if proposal_hash == &hash
     )));
-    // Block 2: four ayes (the proposer's is not implied), then close.
+    // Block 2: four ayes (the proposer's is not implied), then close, which
+    // decodes the stored proposal and dispatches it. The bytes are not a
+    // runtime, so `set_code` refuses them: `dispatch_as_root` returns `Ok`
+    // and reports the refusal in `RootDispatched`.
     let mut sign_state = chain.state();
     let mut vote = |approve_by: &HybridPair, nonce: Nonce| -> UncheckedExtrinsic {
         let call = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
@@ -7540,7 +7555,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     let (imported, heap) = chain.measured(&mut peer, "Core_execute_block", &block2.encode());
     imported.unwrap_or_else(|e| panic!("(o) Foundation: the peer imports block 2: {e}"));
     println!(
-        "(o) Foundation close (executes set_code, code {p} B): imports, high-water {:.3} MiB",
+        "(o) Foundation close (dispatches set_code, code {p} B): imports, high-water {:.3} MiB",
         mib(heap)
     );
     assert!(
@@ -7560,24 +7575,232 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         events.iter().any(|e| matches!(
             e,
             RuntimeEvent::ValidatorAdmission(pallet_validator_admission::Event::RootDispatched {
-                result: Ok(())
+                result: Err(_)
             })
         )),
-        "(o) Foundation: set_code dispatches as Root"
+        "(o) Foundation: set_code is dispatched as Root and refuses the bytes"
     );
     assert!(
-        events.iter().any(|event| matches!(
+        !events.iter().any(|event| matches!(
             event,
             RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
         )),
-        "(o) Foundation: CodeUpdated"
+        "(o) Foundation: no code update"
+    );
+
+    // utility::batch([remark]) carries half of what it did too: the largest
+    // remark the builder includes (3,668,141 B at a390439), and one more byte
+    // is refused for its charged length.
+    let batch = |n: usize| -> RuntimeCall {
+        pallet_utility::Call::<Runtime>::batch {
+            calls: vec![RuntimeCall::from(frame_system::Call::<Runtime>::remark {
+                remark: vec![0u8; n],
+            })
+            .into()],
+        }
+        .into()
+    };
+    let n = BATCH_REMARK_CEILING;
+    assert!(
+        matches!(chain.apply_alone(batch(n)), Ok(Ok(_))),
+        "(o) batch([remark]): the largest is included"
     );
     assert_eq!(
-        code_in(&mut peer),
-        Some(code.clone()),
-        "(o) Foundation: :code is the new code"
+        chain.apply_alone(batch(n + 1)),
+        Ok(exhausts),
+        "(o) batch([remark]): one byte over the largest is refused"
     );
-    assert_runs_as_upgrade(&chain, &code, "(o) Foundation");
+    println!("(o) batch([remark]): the largest remark included is {n} B");
+}
+
+/// The largest code the one-step Foundation route carries,
+/// `propose(4, dispatch_as_root(set_code(code)))`, alone in block 1 (census
+/// (o), stable2612): its charged length, about twice the code, fills the
+/// Operational length. It was 3,930,279 B before stable2612 (a390439).
+const FOUNDATION_ONE_STEP_CODE_CEILING: usize = 1_965_762;
+
+/// The largest remark a signed `utility::batch([remark])` carries alone in
+/// block 1 (census (o), stable2612): its charged length fills the Normal
+/// length. It was 3,668,141 B before stable2612 (a390439).
+const BATCH_REMARK_CEILING: usize = 1_834_803;
+
+/// The supported upgrade route, end to end with the real spec-bumped blob
+/// (owner decision 2026-12-26): a Foundation motion
+/// `dispatch_as_root(authorize_upgrade(hash))` (four ayes of six, then
+/// `close`), then the code itself as a bare `apply_authorized_upgrade`, which
+/// the pool accepts and the builder applies; `:code` is the blob afterwards.
+/// The same blob through the one-step route is refused at decode: under
+/// stable2612 the nested proposal counts its kept copy, so its code counts
+/// twice. A later SDK that lifts that shows up here.
+#[test]
+fn the_two_step_upgrade_carries_the_real_spec_bumped_blob() {
+    use frame_support::dispatch::GetDispatchInfo as _;
+    use quip_testnet_runtime::{AccountId, RuntimeEvent, RuntimeOrigin};
+    let mut chain = Chain::new();
+    let code = bumped_compressed_runtime();
+    let code_hash = <Runtime as frame_system::Config>::Hashing::hash(&code);
+    let voters: Vec<HybridPair> = (1u8..=3)
+        .map(|i| HybridPair::from_seed_slice(&[0xC0 + i; 32]).expect("valid seed"))
+        .collect();
+    let proposer = account_id_from_public(&chain.attacker.public());
+    let mut members: Vec<AccountId> = voters
+        .iter()
+        .map(|pair| account_id_from_public(&pair.public()))
+        .chain((4u8..=5).map(|i| AccountId::new([i; 32])))
+        .chain([proposer])
+        .collect();
+    members.sort();
+    let mut genesis = chain.state();
+    genesis.execute_with(|| {
+        for pair in &voters {
+            pallet_balances::Pallet::<Runtime>::force_set_balance(
+                RuntimeOrigin::root(),
+                Address::Id(account_id_from_public(&pair.public())),
+                1_000 * UNIT,
+            )
+            .expect("funds");
+        }
+        quip_testnet_runtime::FoundationMembership::reset_members(RuntimeOrigin::root(), members)
+            .expect("seats");
+    });
+    chain.genesis = snapshot(&mut genesis);
+    let motion = |call: RuntimeCall| -> (RuntimeCall, RuntimeCall) {
+        let proposal: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+            call: Box::new(call),
+        }
+        .into();
+        let propose = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+            threshold: 4,
+            length_bound: proposal.encoded_size() as u32,
+            proposal: Box::new(proposal.clone().into()),
+        }
+        .into();
+        (proposal, propose)
+    };
+
+    // The one-step route refuses the blob at decode, in the pool and the builder.
+    let (_, one_step) =
+        motion(frame_system::Call::<Runtime>::set_code { code: code.clone() }.into());
+    let one_step = chain.sign(one_step, 0);
+    let trap = chain
+        .pool_trap(&one_step)
+        .expect("the pool refuses the one-step blob at decode");
+    assert_decode_refusal(&trap, "the one-step route, the pool");
+    let mut state = chain.state();
+    chain.call(
+        &mut state,
+        "Core_initialize_block",
+        &chain.header(1).encode(),
+    );
+    let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+    assert_eq!(ts, Ok(Ok(())), "timestamp");
+    let trap = chain
+        .try_call(
+            &mut state,
+            "BlockBuilder_apply_extrinsic",
+            &one_step.encode(),
+        )
+        .expect_err("the builder refuses the one-step blob at decode");
+    assert_decode_refusal(&trap, "the one-step route, the builder");
+
+    // Block 1: the motion to authorize the code's hash.
+    let (proposal, propose) =
+        motion(frame_system::Call::<Runtime>::authorize_upgrade { code_hash }.into());
+    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+    let mut author = chain.state();
+    let mut sign_state = chain.state();
+    let propose = chain.sign_by(&mut sign_state, &chain.attacker, propose, 0);
+    let (block1, dispatched) =
+        chain.author_ready(&mut author, 1, chain.genesis_hash, vec![propose]);
+    assert_eq!(dispatched, vec![Ok(())], "propose included");
+    // Block 2: four ayes and close, which authorizes the hash.
+    let mut vote = |approve_by: &HybridPair, nonce: Nonce| -> UncheckedExtrinsic {
+        let call = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
+            proposal: hash,
+            index: 0,
+            approve: true,
+        }
+        .into();
+        chain.sign_by(&mut sign_state, approve_by, call, nonce)
+    };
+    let mut xts = vec![vote(&chain.attacker, 1)];
+    xts.extend(voters.iter().map(|pair| vote(pair, 0)));
+    let close: RuntimeCall =
+        pallet_collective::Call::<Runtime, pallet_collective::Instance1>::close {
+            proposal_hash: hash,
+            index: 0,
+            proposal_weight_bound: proposal.get_dispatch_info().call_weight,
+            length_bound: proposal.encoded_size() as u32,
+        }
+        .into();
+    xts.push(chain.sign_by(&mut sign_state, &chain.attacker, close, 2));
+    let (block2, dispatched) = chain.author_ready(&mut author, 2, block1.header.hash(), xts);
+    assert_eq!(dispatched, vec![Ok(()); 5], "four ayes and close included");
+    let events = events_in(&mut author);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::UpgradeAuthorized { code_hash: h, .. })
+                if *h == code_hash
+        )),
+        "the motion authorizes the code's hash: {events:?}"
+    );
+    // Block 3: the code as a bare apply_authorized_upgrade, which the pool
+    // accepts on the post-close state and the builder applies.
+    let apply: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+        frame_system::Call::<Runtime>::apply_authorized_upgrade { code: code.clone() }.into(),
+    )
+    .into();
+    let data = (
+        sp_runtime::transaction_validity::TransactionSource::External,
+        &apply,
+        block2.header.hash(),
+    )
+        .encode();
+    author.execute_with(sp_io::storage::start_transaction);
+    let out = chain
+        .try_call(
+            &mut author,
+            "TaggedTransactionQueue_validate_transaction",
+            &data,
+        )
+        .expect("the pool decodes the bare upgrade");
+    author.execute_with(sp_io::storage::rollback_transaction);
+    let validity = sp_runtime::transaction_validity::TransactionValidity::decode(&mut &out[..])
+        .expect("decodes");
+    assert!(
+        validity.is_ok(),
+        "the pool accepts the bare upgrade: {validity:?}"
+    );
+    let (block3, dispatched) =
+        chain.author_ready(&mut author, 3, block2.header.hash(), vec![apply]);
+    assert_eq!(
+        dispatched,
+        vec![Ok(())],
+        "apply_authorized_upgrade included"
+    );
+    let mut peer = chain.state();
+    for block in [&block1, &block2, &block3] {
+        let (imported, _) = chain.measured(&mut peer, "Core_execute_block", &block.encode());
+        imported.unwrap_or_else(|e| panic!("the peer imports block {}: {e}", block.header.number));
+    }
+    let events = events_in(&mut peer);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::RejectedInvalidAuthorizedUpgrade { .. })
+        )),
+        "the upgrade is not rejected: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
+        )),
+        "CodeUpdated"
+    );
+    assert_eq!(code_in(&mut peer), Some(code.clone()), ":code is the blob");
+    assert_runs_as_upgrade(&chain, &code, "the two-step upgrade");
 }
 
 // ---------------------------------------------------------------------------
