@@ -6641,11 +6641,14 @@ fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
 
 /// The bytes the calls nested directly in `call` keep as copies of their
 /// encodings when `call` is an extrinsic's call (each is an outermost
-/// `CachedCall`; calls nested deeper share their copy). Every wrapper of the
-/// pallets that hold nested calls as `CachedCall` is listed; an unlisted call
-/// of those pallets panics rather than count low (mythos L2), and a call of
-/// any other pallet holds no `CachedCall` (`dispatch_as_root` holds a plain
-/// `RuntimeCall`, which decodes from the same input and keeps no copy).
+/// `CachedCall`; calls nested deeper share their copy). Every call of the
+/// pallets that hold nested calls as `CachedCall` (collective, proxy,
+/// multisig, utility, revive) is listed (mythos L2); an unlisted utility call
+/// panics rather than count low, and the other calls of collective, proxy and
+/// multisig hold no nested call. `ValidatorAdmission::dispatch_as_root` holds
+/// a plain `RuntimeCall`, which keeps no copy itself, so the first
+/// `CachedCall`s below it are outermost: the helper recurses into it (codex
+/// and mythos delta R8). Calls of other pallets hold no nested call.
 fn top_level_kept_copies(call: &RuntimeCall) -> u64 {
     fn size<C: Encode>(call: &C) -> u64 {
         call.encoded_size() as u64
@@ -6687,8 +6690,39 @@ fn top_level_kept_copies(call: &RuntimeCall) -> u64 {
             pallet_revive::Call::eth_substrate_call { call, .. }
             | pallet_revive::Call::dispatch_as_fallback_account { call },
         ) => size(call),
+        RuntimeCall::ValidatorAdmission(pallet_validator_admission::Call::dispatch_as_root {
+            call,
+        }) => top_level_kept_copies(call),
         _ => 0,
     }
+}
+
+/// `top_level_kept_copies` stops at the first `CachedCall` on each path and
+/// recurses through the plain `dispatch_as_root`: a batch of one empty remark
+/// directly in `dispatch_as_root` keeps the remark's 3-B copy, and the same
+/// root call as a Foundation proposal keeps only the proposal's copy.
+#[test]
+fn kept_copies_stop_at_the_first_cached_call() {
+    let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
+    assert_eq!(remark.encoded_size(), 3);
+    let batch: RuntimeCall = pallet_utility::Call::<Runtime>::batch {
+        calls: vec![remark.clone().into()],
+    }
+    .into();
+    let root: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+        call: Box::new(batch.clone()),
+    }
+    .into();
+    assert_eq!(top_level_kept_copies(&batch), 3);
+    assert_eq!(top_level_kept_copies(&root), 3);
+    let propose: RuntimeCall =
+        pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+            threshold: 4,
+            length_bound: root.encoded_size() as u32,
+            proposal: Box::new(root.clone().into()),
+        }
+        .into();
+    assert_eq!(top_level_kept_copies(&propose), root.encoded_size() as u64);
 }
 
 /// The decode limit the runtime applies: its `MAX_CALL_SIZE`, passed to
