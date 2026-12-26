@@ -7126,7 +7126,7 @@ fn n_legitimate_maxima_decode_limit() {
     let pinned: [u64; 12] = [
         3_931_996, // Foundation upgrade proposal (code 1,965,762 B: the code and its kept copy)
         3_931_995, // the proposal through a proxy (F28; code 1,965,638 B)
-        3_931_985, // bare apply_authorized_upgrade (F28): the largest upgrade call
+        3_931_985, // bare apply_authorized_upgrade (F28): the most code an upgrade carries
         1_245_184, // eth_transact at its cap
         160_384,   // submit_proof, 32 x 5000
         65_536,    // store_program at MaxProgramSize

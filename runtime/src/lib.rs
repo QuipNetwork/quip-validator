@@ -549,9 +549,11 @@ impl EthExtra for EthExtraImpl {
 /// default is 16 MiB; types that expand on decode (header digests, batches of
 /// calls, vectors of vectors) reach several times their count in importer
 /// heap, so the runtime sets 4 MiB, a quarter of the default and above every
-/// legitimate maximum the census measures. The largest is the runtime upgrade:
-/// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
-/// 262,319 B under the limit. That is the upgrade route (owner decision
+/// legitimate maximum the census measures. The largest is a runtime upgrade:
+/// the one-step Foundation proposal at its code ceiling counts 3,931,996 B,
+/// 262,308 B under the limit, and the bare `apply_authorized_upgrade` the
+/// builder admits, which carries the most code, 3,931,985 B (census (n),
+/// mythos L1). The bare call is the upgrade route (owner decision
 /// 2026-12-26): a Foundation motion authorizes the code's hash, then the code
 /// goes in bare. Since stable2612 a call nested in another (a proposal, a
 /// batch, a proxy) keeps a copy of its encoding that the decode and the
