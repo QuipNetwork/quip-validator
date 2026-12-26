@@ -1839,14 +1839,21 @@ mod tests {
             weights.get(DispatchClass::Operational).reserved,
             Some(max_block - normal_max)
         );
+        // Since stable2612 (#14359) `max_extrinsic` bounds an extrinsic's whole pre-dispatch
+        // weight, `base_extrinsic` (and its decode weight) included, so the builder no longer
+        // subtracts `ExtrinsicBaseWeight` from it.
         let initialization = AVERAGE_ON_INITIALIZE_RATIO * max_block;
         assert_eq!(
             weights.get(DispatchClass::Normal).max_extrinsic,
-            Some(normal_max - initialization - ExtrinsicBaseWeight::get())
+            Some(normal_max - initialization)
         );
         assert_eq!(
             weights.get(DispatchClass::Operational).max_extrinsic,
-            Some(max_block - initialization - ExtrinsicBaseWeight::get())
+            Some(max_block - initialization)
+        );
+        assert_eq!(
+            weights.get(DispatchClass::Normal).base_extrinsic,
+            ExtrinsicBaseWeight::get()
         );
         assert_eq!(weights.get(DispatchClass::Mandatory).max_total, None);
     }
