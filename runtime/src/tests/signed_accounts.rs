@@ -326,7 +326,6 @@ fn an_old_multisig_opening_cannot_be_replayed() {
 // is refunded as Pays::No after dispatch: no net fee, but the nonce is used.
 #[test]
 fn a_first_signature_refunded_as_pays_no_still_pins() {
-    use sp_runtime::traits::Hash as _;
     revive_ext().execute_with(|| {
         let proposer = AccountId::new([6; 32]);
         let pair = HybridPair::from_string("//Bob", None).unwrap();
@@ -337,7 +336,7 @@ fn a_first_signature_refunded_as_pays_no_still_pins() {
         ]);
         let motion: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![1] }.into();
         let len = motion.encoded_size() as u32;
-        let hash = BlakeTwo256::hash_of(&motion);
+        let hash = Foundation::proposal_hash(&motion, 2);
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(proposer),
             2,

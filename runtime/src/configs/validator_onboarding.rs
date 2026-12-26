@@ -490,10 +490,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{FoundationMembership, RuntimeGenesisConfig, ValidatorAdmission};
     use frame_support::{assert_noop, assert_ok, dispatch::GetDispatchInfo};
-    use sp_runtime::{
-        traits::{Dispatchable, Hash as _},
-        BuildStorage,
-    };
+    use sp_runtime::{traits::Dispatchable, BuildStorage};
 
     pub(crate) fn ext() -> sp_io::TestExternalities {
         ext_from(crate::genesis_config_presets::local_config_genesis())
@@ -567,7 +564,7 @@ pub(crate) mod tests {
         threshold: u32,
         ayes: usize,
     ) -> Hash {
-        let hash = <Runtime as frame_system::Config>::Hashing::hash_of(call);
+        let hash = Foundation::proposal_hash(call, threshold);
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(members[0].clone()),
             threshold,

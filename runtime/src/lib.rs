@@ -850,8 +850,6 @@ mod tests {
     mod block_length {
         use super::*;
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
-        #[cfg(not(feature = "runtime-benchmarks"))]
-        use sp_runtime::traits::Hash as _;
         use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity};
 
         fn ext_with_funded(who: &AccountId) -> sp_io::TestExternalities {
