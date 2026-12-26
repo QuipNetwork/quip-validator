@@ -35,7 +35,7 @@ pub type Service = sc_service::PartialComponents<
     FullBackend,
     FullSelectChain,
     sc_consensus::DefaultImportQueue<Block>,
-    sc_transaction_pool::TransactionPoolHandle<Block, FullClient>,
+    sc_transaction_pool::TransactionPoolHandle<Block>,
     (
         sc_consensus_babe::BabeBlockImport<
             Block,
