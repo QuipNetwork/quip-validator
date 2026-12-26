@@ -1165,32 +1165,36 @@ mod tests {
                 assert_eq!(len_fee(&long) - len_fee(&short), N as Balance * rate);
                 let info = short.0.get_dispatch_info();
                 let at = |len: usize| TransactionPayment::compute_fee(len as u32, &info, 0);
+                // The decode weight is part of the base weight, so its fee is in the base fee,
+                // which the multiplier does not scale (pallet-transaction-payment
+                // `compute_fee_raw`): the same delta at 1x and 2x.
                 let decode_fee = {
                     use frame_support::weights::WeightToFee as _;
                     use frame_system::ExtensionsWeightInfo as _;
-                    use sp_runtime::FixedPointNumber as _;
-                    let decode = |len: usize| {
-                        <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
-                            len as u32,
-                        )
-                    };
                     let fee = |len: usize| {
-                        pallet_transaction_payment::NextFeeMultiplier::<Runtime>::get()
-                            .saturating_mul_int(
-                                <Runtime as pallet_transaction_payment::Config>::WeightToFee::weight_to_fee(
-                                    &decode(len),
-                                ),
-                            )
+                        <Runtime as pallet_transaction_payment::Config>::WeightToFee::weight_to_fee(
+                            &<Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                                len as u32,
+                            ),
+                        )
                     };
                     fee(short_len + N) - fee(short_len)
                 };
                 assert!(decode_fee > 0, "the decode weight grows with length");
-                assert!(
-                    (at(short_len + N) - at(short_len)).abs_diff(N as Balance * rate + decode_fee) <= 1,
-                    "{} for {N} more bytes: {} of length fee and {decode_fee} of decode weight",
-                    at(short_len + N) - at(short_len),
-                    N as Balance * rate
-                );
+                use sp_runtime::FixedPointNumber as _;
+                for multiplier in [1u128, 2] {
+                    pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                        sp_runtime::FixedU128::saturating_from_integer(multiplier),
+                    );
+                    assert!(
+                        (at(short_len + N) - at(short_len)).abs_diff(N as Balance * rate + decode_fee)
+                            <= 1,
+                        "at {multiplier}x: {} for {N} more bytes: {} of length fee and {decode_fee} of \
+                         decode weight",
+                        at(short_len + N) - at(short_len),
+                        N as Balance * rate
+                    );
+                }
             });
         }
 
@@ -2996,12 +3000,15 @@ mod tests {
                             0,
                         ))
                     };
-                    let grown = charged(large) - charged(small);
-                    <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
-                        u32::try_from(grown).expect("fits"),
-                    )
-                    .ref_time()
-                        / n
+                    let decode = |len: usize| {
+                        <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                            u32::try_from(len).expect("fits"),
+                        )
+                        .ref_time()
+                    };
+                    // A generated table has a fixed term, so take the difference of the two
+                    // decode weights, not the decode weight of the difference.
+                    (decode(charged(large)) - decode(charged(small))) / n
                 };
                 let ceiling = |small: u64, large: u64, w_small: u64, w_large: u64| {
                     let marginal = (w_large - w_small) / (large - small);

@@ -1811,13 +1811,18 @@ mod tests {
         let base = |len| {
             frame_system::Pallet::<Runtime>::base_extrinsic_weight(DispatchClass::Normal, len)
         };
+        // A generated table has a fixed term, D(0) > 0 (the CLI fits base + slope x l), so
+        // compare slopes: base(len) - base(0) = D(len) - D(0).
+        let decode = |len: usize| WeightInfo::<Runtime>::decode_extrinsic(len as u32);
         for len in [1usize, 1_024, 100_000, NORMAL_BLOCK_LENGTH as usize] {
-            assert_eq!(
-                base(len) - base(0),
-                WeightInfo::<Runtime>::decode_extrinsic(len as u32),
-                "len {len}"
-            );
+            assert_eq!(base(len) - base(0), decode(len) - decode(0), "len {len}");
         }
+        assert_eq!(
+            base(0) - decode(0),
+            RuntimeBlockWeights::get()
+                .get(DispatchClass::Normal)
+                .base_extrinsic
+        );
     }
 
     /// `decode_extrinsic`'s benchmark decodes the batch `batch_call` builds (codex R8): the hook
