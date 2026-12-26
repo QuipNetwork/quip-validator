@@ -7692,9 +7692,10 @@ mod family_census {
     }
 
     /// Register the family topology, mineable with an easy threshold (one
-    /// answer; every submitted witness is still decoded, canonicalized and
-    /// scored), register the miner, and return the seeded state, the topology
-    /// hash, and the first salt whose block-1 nonce gives an instance or, with
+    /// answer: every submitted witness is still decoded, verified, given an
+    /// energy and canonicalized, while the diverse selection runs on one row),
+    /// register the miner, and return the seeded state, the topology hash, and
+    /// the first salt whose block-1 nonce gives an instance or, with
     /// `want_skip`, a skipped nonce.
     fn seed(
         chain: &Chain,
