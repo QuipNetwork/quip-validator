@@ -1768,9 +1768,18 @@ fn a_poc_direct_faulting_and_batch_wrappers() {
     let wrap = |kind: &str, call: RuntimeCall| -> RuntimeCall {
         let calls = vec![call];
         match kind {
-            "batch" => pallet_utility::Call::<Runtime>::batch { calls }.into(),
-            "batch_all" => pallet_utility::Call::<Runtime>::batch_all { calls }.into(),
-            _ => pallet_utility::Call::<Runtime>::force_batch { calls }.into(),
+            "batch" => pallet_utility::Call::<Runtime>::batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
+            "batch_all" => pallet_utility::Call::<Runtime>::batch_all {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
+            _ => pallet_utility::Call::<Runtime>::force_batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
         }
     };
     let mut wrapped = Vec::new();
@@ -2466,7 +2475,7 @@ fn set_code_call(p: usize) -> RuntimeCall {
 /// (`BadOrigin`).
 fn op_filler_call(p: usize) -> RuntimeCall {
     pallet_utility::Call::<Runtime>::with_weight {
-        call: Box::new(set_code_call(p)),
+        call: Box::new(set_code_call(p).into()),
         weight: frame_support::weights::Weight::zero(),
     }
     .into()
@@ -4512,9 +4521,18 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
     let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
     let calls = vec![remark; n as usize];
     match kind {
-        BatchKind::Batch => pallet_utility::Call::<Runtime>::batch { calls }.into(),
-        BatchKind::BatchAll => pallet_utility::Call::<Runtime>::batch_all { calls }.into(),
-        BatchKind::ForceBatch => pallet_utility::Call::<Runtime>::force_batch { calls }.into(),
+        BatchKind::Batch => pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
+        BatchKind::BatchAll => pallet_utility::Call::<Runtime>::batch_all {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
+        BatchKind::ForceBatch => pallet_utility::Call::<Runtime>::force_batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
     }
 }
 
@@ -4641,7 +4659,7 @@ fn as_multi_wrapping(call: RuntimeCall) -> RuntimeCall {
         threshold: 2,
         other_signatories: vec![quip_protocol_runtime::AccountId::new([1; 32])],
         maybe_timepoint: None,
-        call: Box::new(call),
+        call: Box::new(call.into()),
         max_weight: frame_support::weights::Weight::zero(),
     }
     .into()
@@ -4678,7 +4696,10 @@ fn kill_storage_in_batch(n: u32) -> RuntimeCall {
         keys: vec![vec![]; n as usize],
     }
     .into();
-    pallet_utility::Call::<Runtime>::batch { calls: vec![kill] }.into()
+    pallet_utility::Call::<Runtime>::batch {
+        calls: vec![kill.into()],
+    }
+    .into()
 }
 
 impl Chain {
@@ -4981,7 +5002,7 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
         threshold: 4,
         length_bound: proposal.encoded_size() as u32,
-        proposal: Box::new(proposal),
+        proposal: Box::new(proposal.into()),
     }
     .into()
 }
@@ -5086,7 +5107,7 @@ fn m_decode_expansion_family() {
                 pallet_proxy::Call::<Runtime>::proxy {
                     real: proxy_real.clone(),
                     force_proxy_type: None,
-                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                    call: Box::new(remark_batch(BatchKind::Batch, n).into()),
                 }
                 .into()
             }),
@@ -5096,7 +5117,7 @@ fn m_decode_expansion_family() {
             Box::new(|n| {
                 pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
                     other_signatories: vec![quip_protocol_runtime::AccountId::new([1; 32])],
-                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                    call: Box::new(remark_batch(BatchKind::Batch, n).into()),
                 }
                 .into()
             }),
@@ -5107,7 +5128,7 @@ fn m_decode_expansion_family() {
             "batch of inner batches (37 remarks each)",
             Box::new(|n| {
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, 37); n as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, 37).into(); n as usize],
                 }
                 .into()
             }),
@@ -5406,7 +5427,12 @@ fn m_decode_expansion_family() {
                 .map(|&mj| remark_batch(BatchKind::Batch, mj))
                 .collect();
             calls.push(remark_batch(BatchKind::Batch, 37));
-            chain.included_alone(pallet_utility::Call::<Runtime>::batch { calls }.into())
+            chain.included_alone(
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: calls.into_iter().map(Into::into).collect(),
+                }
+                .into(),
+            )
         };
         while !fits(&rounding(n)) {
             n = u32::try_from(
@@ -5423,7 +5449,10 @@ fn m_decode_expansion_family() {
                 .map(|&mj| remark_batch(BatchKind::Batch, mj))
                 .collect();
             calls.extend(vec![remark_batch(BatchKind::Batch, 37); k as usize]);
-            pallet_utility::Call::<Runtime>::batch { calls }.into()
+            pallet_utility::Call::<Runtime>::batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into()
         };
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
@@ -5517,7 +5546,7 @@ fn m_decode_expansion_family() {
         let build = |k: u32| {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![kill(n1), kill(k)],
+                    calls: vec![kill(n1).into(), kill(k).into()],
                 }
                 .into(),
             )
@@ -5625,7 +5654,7 @@ fn m_decode_expansion_family() {
         };
         as_multi_wrapping(
             pallet_utility::Call::<Runtime>::batch {
-                calls: vec![kill(n1), kill(t - n1)],
+                calls: vec![kill(n1).into(), kill(t - n1).into()],
             }
             .into(),
         )
@@ -5839,7 +5868,7 @@ fn m_decode_expansion_family() {
             move |c: u32| -> RuntimeCall {
                 as_multi_wrapping(
                     pallet_utility::Call::<Runtime>::batch {
-                        calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                        calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
                     }
                     .into(),
                 )
@@ -5934,7 +5963,7 @@ fn m_decode_expansion_family() {
         let per_order = |e: u32, c: u32| -> RuntimeCall {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, inner(e)); c as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, inner(e)).into(); c as usize],
                 }
                 .into(),
             )
@@ -6004,7 +6033,7 @@ fn m_decode_expansion_family() {
         let batches = |s: u32, c: u32| -> RuntimeCall {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
                 }
                 .into(),
             )
@@ -6124,7 +6153,7 @@ fn m_decode_expansion_family() {
         .into();
         let dense = as_multi_wrapping(
             pallet_utility::Call::<Runtime>::batch {
-                calls: vec![remark_batch(BatchKind::Batch, 585); 600],
+                calls: vec![remark_batch(BatchKind::Batch, 585).into(); 600],
             }
             .into(),
         );
@@ -6506,7 +6535,10 @@ fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
     let mut calls = head.to_vec();
     calls.extend(vec![remark(0); (t / per) as usize]);
     calls.push(remark(t % per));
-    pallet_utility::Call::<Runtime>::batch { calls }.into()
+    pallet_utility::Call::<Runtime>::batch {
+        calls: calls.into_iter().map(Into::into).collect(),
+    }
+    .into()
 }
 
 /// What the decode limit counts for `call` as an extrinsic's call: the
@@ -6581,7 +6613,7 @@ fn n_legitimate_maxima_decode_limit() {
         pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
             threshold: 4,
             length_bound: proposal.encoded_size() as u32,
-            proposal: Box::new(proposal),
+            proposal: Box::new(proposal.into()),
         }
         .into()
     };
@@ -6608,7 +6640,7 @@ fn n_legitimate_maxima_decode_limit() {
         pallet_proxy::Call::<Runtime>::proxy {
             real: Address::Id(quip_protocol_runtime::AccountId::new([2; 32])),
             force_proxy_type: None,
-            call: Box::new(upgrade(p)),
+            call: Box::new(upgrade(p).into()),
         }
         .into()
     };
@@ -6850,7 +6882,7 @@ fn n_legitimate_maxima_decode_limit() {
     // includes. Transfers first.
     let transfers = |n: u32| -> RuntimeCall {
         pallet_utility::Call::<Runtime>::batch {
-            calls: vec![transfer.clone(); n as usize],
+            calls: vec![transfer.clone().into(); n as usize],
         }
         .into()
     };
@@ -6873,7 +6905,10 @@ fn n_legitimate_maxima_decode_limit() {
         let with = |r: usize| -> RuntimeCall {
             let mut calls = vec![remark(0); k as usize];
             calls.push(remark(r as u32));
-            pallet_utility::Call::<Runtime>::batch { calls }.into()
+            pallet_utility::Call::<Runtime>::batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into()
         };
         let r0 = 1_000_000;
         let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
@@ -6892,12 +6927,14 @@ fn n_legitimate_maxima_decode_limit() {
     let k = chain.largest_decodable_in(&filled, 0, 10_920);
     let filled_r = |k: u32| -> u64 {
         match filled(k) {
-            RuntimeCall::Utility(pallet_utility::Call::batch { calls }) => match calls.last() {
-                Some(RuntimeCall::System(frame_system::Call::remark { remark })) => {
-                    remark.len() as u64
+            RuntimeCall::Utility(pallet_utility::Call::batch { calls }) => {
+                match calls.last().map(|call| &**call) {
+                    Some(RuntimeCall::System(frame_system::Call::remark { remark })) => {
+                        remark.len() as u64
+                    }
+                    _ => unreachable!("the filled batch ends with its remark"),
                 }
-                _ => unreachable!("the filled batch ends with its remark"),
-            },
+            }
             _ => unreachable!("the filled batch is a batch"),
         }
     };
@@ -7358,7 +7395,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
             threshold: 4,
             length_bound: proposal.encoded_size() as u32,
-            proposal: Box::new(proposal),
+            proposal: Box::new(proposal.into()),
         }
         .into()
     };
