@@ -70,9 +70,9 @@ def expect(label: str, binary: bytes, ok: bool, needle: str = "") -> None:
 upstream = checker.read_list(checker.UPSTREAM)
 quip = checker.read_list(checker.QUIP)
 
-# The committed lists: the 110 generated upstream names, and the 2 Quip names the runtimes
+# The committed lists: the 112 generated upstream names, and the 2 Quip names the runtimes
 # import (minimal), disjoint.
-assert len(upstream) == 110, len(upstream)
+assert len(upstream) == 112, len(upstream)
 assert quip == {
     "ext_crypto_crypto_generate_version_1",
     "ext_crypto_crypto_sign_with_version_1",

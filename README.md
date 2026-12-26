@@ -258,8 +258,8 @@ today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
 `sp_io::SubstrateHostFunctions`.
 
 CI checks that every host function the release runtime Wasm imports is either
-an upstream `polkadot-stable2609-1` host function
-([list](./scripts/host-functions/upstream-polkadot-stable2609-1.txt)) or in the
+an upstream `polkadot-stable2612` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2612.txt)) or in the
 documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
 
 ```sh
