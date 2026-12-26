@@ -1411,6 +1411,35 @@ mod tests {
                 assert_eq!(Executive::charged_len(&transfer), transfer.encode().len());
             });
         }
+
+        /// stable2612 (#14309) counts the bytes a nested `CachedCall` keeps; the extrinsic's own
+        /// call is a plain `RuntimeCall` here (the `UncheckedExtrinsic<CachedCall<_>>` opt-in is
+        /// off), so a call without nested calls is counted once, not with a kept copy. Set-storage
+        /// items expand on decode (2 B encoded, a `(Vec<u8>, Vec<u8>)` decoded) without nesting
+        /// a call.
+        #[test]
+        fn a_call_without_nested_calls_is_counted_once() {
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            let items = 4_000;
+            let call: RuntimeCall = frame_system::Call::<Runtime>::set_storage {
+                items: vec![(vec![], vec![]); items],
+            }
+            .into();
+            let item = core::mem::size_of::<(Vec<u8>, Vec<u8>)>();
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                let xt = signed_test_extrinsic(&sender, who.into(), call.clone(), 0);
+                let encoded = xt.encode().len();
+                let decoded = call_decoded_len(&call);
+                assert!(decoded >= items * item, "{decoded} for {items} items");
+                assert!(decoded < 2 * items * item, "counted twice: {decoded}");
+                assert!(decoded > encoded);
+                assert_eq!(Executive::charged_len(&xt), decoded);
+            });
+        }
     }
 
     // A10b (QUI-2548 follow-up): the `eth_transact` payload cap.
