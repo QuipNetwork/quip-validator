@@ -7698,9 +7698,10 @@ mod family_census {
             );
             pallet_quantum_pow::MineableTopologies::<Runtime>::insert(hash, ());
             assert!(QuantumPow::register_miner(RuntimeOrigin::signed(miner.clone())).is_ok());
-            // The nonce `submit_proof` derives in block 1.
-            frame_system::Pallet::<Runtime>::set_block_number(1);
-            let seed_hash = pallet_quantum_pow::LastProofBlockHash::<Runtime>::get().0;
+            // The nonce `submit_proof` derives in block 1: block 1's
+            // `on_initialize` seeds `LastProofBlockHash` with its parent, the
+            // genesis hash the census authors on.
+            let seed_hash = chain.genesis_hash.0;
             let miner_bytes = QuantumPow::account_to_bytes(&miner);
             let challenge = admit(d, nodes, edges).expect("admitted");
             (0u8..=255).find_map(|counter| {
@@ -7714,7 +7715,6 @@ mod family_census {
             })
         });
         let (hash, salt, instance) = found?;
-        ext.execute_with(|| frame_system::Pallet::<Runtime>::set_block_number(0));
         Some((snapshot(&mut ext), hash, salt, instance))
     }
 
@@ -7766,10 +7766,7 @@ mod family_census {
                 );
                 continue;
             };
-            let seed_hash = {
-                let mut ext = TestExternalities::new(genesis.clone());
-                ext.execute_with(|| pallet_quantum_pow::LastProofBlockHash::<Runtime>::get().0)
-            };
+            let seed_hash = chain.genesis_hash.0;
             let proof = pallet_quantum_pow::types::QuantumProof {
                 topology_hash: hash,
                 nonce: derive_nonce(
