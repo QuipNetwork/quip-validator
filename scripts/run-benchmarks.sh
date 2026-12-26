@@ -233,6 +233,19 @@ for pallet in "${pallets[@]}"; do
     continue
   fi
 
+  if [ "$pallet" = "frame_system_extensions" ]; then
+    # SDK extensions and `decode_extrinsic` (stable2612 #14359), runtime-owned table: the CLI's
+    # runtime template emits `impl frame_system::ExtensionsWeightInfo for WeightInfo<T>`, which
+    # `frame_system::Config::ExtensionsWeightInfo` uses. Overwriting drops the placeholder.
+    output="runtime/src/weights/frame_system_extensions.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" --output "$output"
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/frame_system_extensions.rs
+    continue
+  fi
+
   if [ "$pallet" = "pallet_key_owner_proof" ]; then
     # Runtime-local benchmark (configs/key_owner_proof_benchmarking.rs). The
     # CLI's runtime template would emit `pallet_key_owner_proof::WeightInfo`,
