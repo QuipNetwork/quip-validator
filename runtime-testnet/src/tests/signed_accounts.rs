@@ -418,14 +418,16 @@ fn swept_eth_payee() -> (Account, AccountId, Account, AccountId) {
 }
 
 /// The payment landed (no revert); the payee holds `top_up + value` and stays pinned; the payer
-/// paid the fee, the value and the top-up, plus the gas-to-plank rounding revive burns
-/// (under 1,000 planks in these runs; bounded here by a millionth of a QUIP).
+/// paid the fee, the value, the top-up and `also_paid` (another account's ED the transaction
+/// charged it), plus the gas-to-plank rounding revive burns (under 1,000 planks in these runs;
+/// bounded here by a millionth of a QUIP).
 fn assert_paid(
     payer: &AccountId,
     payer_before: Balance,
     payee: &AccountId,
     value: Balance,
     top_up: Balance,
+    also_paid: Balance,
     nonce: Nonce,
 ) {
     let mut fee = None;
@@ -445,9 +447,12 @@ fn assert_paid(
     let fee = fee.expect("payer's fee event");
     let spent = payer_before - Balances::free_balance(payer);
     let rounding = spent
-        .checked_sub(fee + value + top_up)
+        .checked_sub(fee + value + top_up + also_paid)
         .expect("payer paid less than due");
-    println!("value={value} top_up={top_up} fee={fee} spent={spent} rounding={rounding}");
+    println!(
+        "value={value} top_up={top_up} also_paid={also_paid} fee={fee} spent={spent} \
+         rounding={rounding}"
+    );
     assert!(rounding < MICRO_UNIT, "rounding {rounding}");
     assert_eq!(Balances::free_balance(payee), top_up + value);
     assert_eq!(System::account_nonce(payee), nonce);
@@ -466,7 +471,7 @@ fn an_evm_payment_to_a_swept_signed_account_is_topped_up_below_the_ed() {
             let before = Balances::free_balance(&payer_id);
             let pay = eth_value(&payer, 0, payee.address(), value);
             assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-            assert_paid(&payer_id, before, &payee_id, value, top_up, 1);
+            assert_paid(&payer_id, before, &payee_id, value, top_up, 0, 1);
         });
     }
 }
@@ -504,7 +509,15 @@ fn an_evm_payment_to_a_swept_payee_holding_a_deposit_is_topped_up() {
         let before = Balances::free_balance(&payer_id);
         let pay = eth_value(&payer, 0, payee.address(), value);
         assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 2);
+        assert_paid(
+            &payer_id,
+            before,
+            &payee_id,
+            value,
+            EXISTENTIAL_DEPOSIT,
+            0,
+            2,
+        );
         assert_eq!(Balances::reserved_balance(&payee_id), held);
     });
 }
@@ -548,6 +561,22 @@ fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
         let before = Balances::free_balance(&payer_id);
         let pay = eth_value(&payer, 0, contract, value);
         assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 1);
+        // stable2612 (#14151): the forwarder was instantiated without value, so it holds a
+        // provider but no ED; the value it receives first makes the origin pay its ED, which
+        // stays on the contract. The payee's top-up is the second ED.
+        let contract_id =
+            <<Runtime as pallet_revive::Config>::AddressMapper as pallet_revive::AddressMapper<
+                Runtime,
+            >>::to_account_id(&contract);
+        assert_eq!(Balances::free_balance(&contract_id), EXISTENTIAL_DEPOSIT);
+        assert_paid(
+            &payer_id,
+            before,
+            &payee_id,
+            value,
+            EXISTENTIAL_DEPOSIT,
+            EXISTENTIAL_DEPOSIT,
+            1,
+        );
     });
 }
