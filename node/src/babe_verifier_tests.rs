@@ -98,13 +98,12 @@ fn incoming(
         hash: header.hash(),
         header: Some(header),
         body: Some(body),
-        indexed_body: None,
         justifications: None,
         origin: None,
         allow_missing_state: false,
         skip_execution: false,
         import_existing: false,
-        state: None,
+        state_synced: false,
     }
 }
 
