@@ -7477,3 +7477,351 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     );
     assert_runs_as_upgrade(&chain, &code, "(o) Foundation");
 }
+
+// ---------------------------------------------------------------------------
+// (p) Family proofs: the Wasm heap of `submit_proof` on a family topology
+// (architect decision on claude_reviewer's F-L1, before step B). main's family
+// path regenerates the instance in dispatch, and 257911a builds the W1-004
+// canonicalizer over it, so neither shows in (f)'s plain-topology baseline.
+// One row per weight class, on the benchmarks' worst-case fixture under the
+// runtime bounds (5,000 nodes, 50,000 edges): ice (ice-glass on the lattice
+// with the most edges), routing (two-commodity routing), square (polariton
+// with the largest side and the most charge pairs). Each row submits an
+// accepted proof of `MaxSolutions` distinct witnesses, and measures the
+// author's heap for the extrinsic and the importer's net heap for the block.
+// ---------------------------------------------------------------------------
+
+mod family_census {
+    use super::*;
+    use quantum_validation::{
+        derive_nonce,
+        families::{
+            instance_canonicalizer, zephyr_lattice, AdvertisedLimits, FamilyChallenge, Instance,
+            CONTRACTS,
+        },
+        AllowedValueSpec, MilliValue, MILLI_SCALE,
+    };
+
+    type QuantumPow = pallet_quantum_pow::Pallet<Runtime>;
+    type Descriptor = pallet_quantum_pow::types::FamilyDescriptor;
+    const SCALE: MilliValue = MILLI_SCALE as MilliValue;
+
+    fn bounded<T, S: Get<u32>>(items: Vec<T>) -> BoundedVec<T, S> {
+        items.try_into().ok().expect("fits the runtime bounds")
+    }
+
+    fn set<S: Get<u32>>(values: &[MilliValue]) -> AllowedValueSpec<BoundedVec<MilliValue, S>> {
+        AllowedValueSpec::Set(bounded(values.to_vec()))
+    }
+
+    /// The canonical parameter encoding: the format byte, then every field as
+    /// `tag` (u16 LE), payload length (u32 LE), payload (as the benchmarks).
+    fn params(fields: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0x01];
+        for (tag, payload) in fields {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn descriptor(family_id: &[u8], params: Vec<u8>) -> Descriptor {
+        Descriptor {
+            family_id: bounded(family_id.to_vec()),
+            revision: 1,
+            params: bounded(params),
+        }
+    }
+
+    fn ice_glass(m: u16, t: u8) -> Descriptor {
+        descriptor(
+            b"quip/ice-glass",
+            params(&[(1, &m.to_le_bytes()), (2, &[t]), (3, &200u16.to_le_bytes())]),
+        )
+    }
+
+    fn routing(m: u16, t: u8) -> Descriptor {
+        descriptor(
+            b"quip/two-commodity-routing",
+            params(&[(1, &m.to_le_bytes()), (2, &[t]), (3, &16u16.to_le_bytes())]),
+        )
+    }
+
+    fn polariton(m: u16, t: u8, side: u16, pairs: u16) -> Descriptor {
+        descriptor(
+            b"quip/polariton-static",
+            params(&[
+                (1, &m.to_le_bytes()),
+                (2, &[t]),
+                (3, &side.to_le_bytes()),
+                (4, &pairs.to_le_bytes()),
+            ]),
+        )
+    }
+
+    fn limits() -> AdvertisedLimits {
+        AdvertisedLimits {
+            max_nodes: u64::from(<Runtime as pallet_quantum_pow::Config>::MaxNodes::get()),
+            max_edges: u64::from(<Runtime as pallet_quantum_pow::Config>::MaxEdges::get()),
+            max_degree: 0,
+        }
+    }
+
+    fn admit<'a>(
+        d: &'a Descriptor,
+        nodes: &[u32],
+        edges: &[(u32, u32)],
+    ) -> Option<FamilyChallenge<'a>> {
+        FamilyChallenge::admit(
+            CONTRACTS,
+            &d.family_id,
+            d.revision,
+            &d.params,
+            nodes,
+            edges,
+            &limits(),
+        )
+        .ok()
+    }
+
+    type Lattice = (u16, u8, Vec<u32>, Vec<(u32, u32)>);
+
+    /// Every full Zephyr lattice within the runtime bounds, most edges first.
+    fn lattices() -> Vec<Lattice> {
+        let min_nodes = u64::from(<Runtime as pallet_quantum_pow::Config>::MinNodes::get());
+        let max_nodes = u64::from(<Runtime as pallet_quantum_pow::Config>::MaxNodes::get());
+        let max_edges = <Runtime as pallet_quantum_pow::Config>::MaxEdges::get() as usize;
+        let mut out = Vec::new();
+        for t in 1..=8u8 {
+            for m in 1..=32u16 {
+                let count = 4 * u64::from(t) * u64::from(m) * (2 * u64::from(m) + 1);
+                if count > max_nodes {
+                    break;
+                }
+                if count < min_nodes {
+                    continue;
+                }
+                if let Some((nodes, edges)) = zephyr_lattice(m, t) {
+                    if edges.len() <= max_edges {
+                        out.push((m, t, nodes, edges));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|lattice| core::cmp::Reverse(lattice.3.len()));
+        out
+    }
+
+    /// The benchmarks' worst-case fixture of each weight class.
+    fn fixtures() -> Vec<(&'static str, Descriptor, Vec<u32>, Vec<(u32, u32)>)> {
+        let lattices = lattices();
+        let ice = lattices
+            .iter()
+            .find_map(|(m, t, n, e)| {
+                let d = ice_glass(*m, *t);
+                admit(&d, n, e)
+                    .is_some()
+                    .then(|| ("ice", d.clone(), n.clone(), e.clone()))
+            })
+            .expect("an ice-glass lattice admits");
+        let route = lattices.iter().find_map(|(m, t, n, e)| {
+            let d = routing(*m, *t);
+            admit(&d, n, e)
+                .is_some()
+                .then(|| ("routing", d.clone(), n.clone(), e.clone()))
+        });
+        let mut by_width: Vec<_> = lattices.iter().collect();
+        by_width.sort_by_key(|lattice| core::cmp::Reverse((lattice.0, lattice.1)));
+        let square = by_width.iter().find_map(|(m, t, n, e)| {
+            (2..=64u16).rev().find_map(|side| {
+                let interior = u32::from(side.saturating_sub(2)).pow(2);
+                let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
+                let d = polariton(*m, *t, side, pairs);
+                admit(&d, n, e)
+                    .is_some()
+                    .then(|| ("square", d.clone(), n.clone(), e.clone()))
+            })
+        });
+        let mut out = vec![ice];
+        out.extend(route);
+        out.extend(square);
+        out
+    }
+
+    /// Register `fixture` as a mineable family topology with an easy threshold
+    /// asking for `MaxSolutions` answers, register the miner, and return the
+    /// seeded state, the topology hash and the salt and instance of an accepted
+    /// nonce at block 1.
+    fn seed(
+        chain: &Chain,
+        d: &Descriptor,
+        nodes: &[u32],
+        edges: &[(u32, u32)],
+    ) -> Option<(Storage, H256, [u8; 32], Instance)> {
+        use quip_protocol_runtime::RuntimeOrigin;
+        let mut ext = TestExternalities::new(chain.genesis.clone());
+        let miner = account_id_from_public(&chain.attacker.public());
+        let found = ext.execute_with(|| {
+            assert!(QuantumPow::register_topology(
+                RuntimeOrigin::root(),
+                bounded(nodes.to_vec()),
+                bounded(edges.to_vec()),
+                set(&[0]),
+                set(&[-SCALE, SCALE]),
+                set(&[-SCALE, SCALE]),
+                Some(d.clone()),
+            )
+            .is_ok());
+            let hash = pallet_quantum_pow::RegisteredTopologies::<Runtime>::iter_keys()
+                .find(|hash| {
+                    pallet_quantum_pow::RegisteredTopologies::<Runtime>::get(hash)
+                        .is_some_and(|meta| meta.family.as_ref() == Some(d))
+                })
+                .expect("the family topology is registered");
+            assert!(QuantumPow::set_topology_energy_band(
+                RuntimeOrigin::root(),
+                hash,
+                pallet_quantum_pow::difficulty::EnergyBand {
+                    hard_milli: -2_000_000,
+                    easy_milli: -1_000_000,
+                },
+            )
+            .is_ok());
+            pallet_quantum_pow::Difficulties::<Runtime>::insert(
+                hash,
+                pallet_quantum_pow::types::DifficultyConfig {
+                    min_solutions: <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get(),
+                    max_energy_milli: i64::MAX,
+                    min_diversity_milli: 0,
+                },
+            );
+            pallet_quantum_pow::MineableTopologies::<Runtime>::insert(hash, ());
+            assert!(QuantumPow::register_miner(RuntimeOrigin::signed(miner.clone())).is_ok());
+            // The nonce `submit_proof` derives in block 1.
+            frame_system::Pallet::<Runtime>::set_block_number(1);
+            let seed_hash = pallet_quantum_pow::LastProofBlockHash::<Runtime>::get().0;
+            let miner_bytes = QuantumPow::account_to_bytes(&miner);
+            let challenge = admit(d, nodes, edges).expect("admitted");
+            (0u8..=255).find_map(|counter| {
+                let mut salt = [0u8; 32];
+                salt[0] = counter;
+                let nonce = derive_nonce(&seed_hash, &miner_bytes, &salt);
+                challenge
+                    .regenerate(nonce.to_big_endian())
+                    .ok()
+                    .map(|instance| (hash, salt, instance))
+            })
+        });
+        let (hash, salt, instance) = found?;
+        ext.execute_with(|| frame_system::Pallet::<Runtime>::set_block_number(0));
+        Some((snapshot(&mut ext), hash, salt, instance))
+    }
+
+    /// `MaxSolutions` distinct answers on `instance` (all-up, then single
+    /// flips, deduplicated by the W1-004 canonicalizer), compact-encoded.
+    fn witnesses(challenge: &FamilyChallenge<'_>, instance: &Instance) -> Option<Vec<Vec<u8>>> {
+        let codec = challenge.prepare_witness_codec(instance).ok()?;
+        let canonicalizer = instance_canonicalizer(instance).ok()?;
+        let want = <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize;
+        let up = vec![1i8; codec.spin_count()];
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for row in core::iter::once(up.clone()).chain((0..codec.spin_count()).map(|p| {
+            let mut row = up.clone();
+            row[p] = -1;
+            row
+        })) {
+            if out.len() == want {
+                break;
+            }
+            let canonical = canonicalizer.canonical(&row).ok()?;
+            if seen.contains(&canonical) {
+                continue;
+            }
+            if let Ok(bytes) = codec.encode(&row) {
+                seen.push(canonical);
+                out.push(bytes);
+            }
+        }
+        (out.len() == want).then_some(out)
+    }
+
+    #[test]
+    #[ignore = "family-proof heap census: slow, run manually (release)"]
+    fn p_family_proof_heap_per_weight_class() {
+        let chain = Chain::new();
+        let miner = account_id_from_public(&chain.attacker.public());
+        let mut rows = Vec::new();
+        for (class, d, nodes, edges) in fixtures() {
+            let challenge = admit(&d, &nodes, &edges).expect("admitted");
+            let Some((genesis, hash, salt, instance)) = seed(&chain, &d, &nodes, &edges) else {
+                println!("(p) {class}: no salt in 256 gives an instance; skipped");
+                continue;
+            };
+            let Some(solutions) = witnesses(&challenge, &instance) else {
+                println!(
+                    "(p) {class}: the instance ({} nodes) has fewer than MaxSolutions encodable distinct answers; skipped",
+                    instance.node_ids().len()
+                );
+                continue;
+            };
+            let seed_hash = {
+                let mut ext = TestExternalities::new(genesis.clone());
+                ext.execute_with(|| pallet_quantum_pow::LastProofBlockHash::<Runtime>::get().0)
+            };
+            let proof = pallet_quantum_pow::types::QuantumProof {
+                topology_hash: hash,
+                nonce: derive_nonce(
+                    &seed_hash,
+                    &pallet_quantum_pow::Pallet::<Runtime>::account_to_bytes(&miner),
+                    &salt,
+                ),
+                salt,
+                solutions: bounded(solutions.into_iter().map(bounded).collect()),
+                device_access_time_us: 0,
+            };
+            let call: RuntimeCall =
+                pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into();
+            let sub = Chain {
+                executor: Executor::builder().build(),
+                genesis,
+                genesis_hash: chain.genesis_hash,
+                attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
+                programs: vec![],
+            };
+            let (empty, _) = sub.author(vec![]);
+            let (_, empty_import) = sub.import(&empty);
+            let (block, applied) = sub.author(vec![call]);
+            let (imported, import_heap) = sub.import(&block);
+            let net = import_heap.saturating_sub(empty_import);
+            println!(
+                "(p) {class}: {} ({} base nodes, {} base edges; instance {} nodes, {} edges), {} witnesses: author heap {:.3} MiB, {} | importer net {:.3} MiB, import {}",
+                String::from_utf8_lossy(&d.family_id),
+                nodes.len(),
+                edges.len(),
+                instance.node_ids().len(),
+                instance.edges().len(),
+                <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get(),
+                mib(applied[0].1),
+                outcome(&applied[0].0),
+                mib(net),
+                if imported.is_ok() { "ok" } else { "FAILED" }
+            );
+            assert!(imported.is_ok(), "(p) {class}: the block imports");
+            assert!(
+                matches!(applied[0].0, Ok(Ok(()))),
+                "(p) {class}: the proof is accepted: {}",
+                outcome(&applied[0].0)
+            );
+            rows.push((class, applied[0].1, net));
+        }
+        assert!(!rows.is_empty(), "(p) at least the ice class is measured");
+        let peak = rows.iter().map(|(_, a, n)| (*a).max(*n)).max().unwrap();
+        println!(
+            "(p) FAMILY PEAK {:.3} MiB over {} classes",
+            mib(peak),
+            rows.len()
+        );
+    }
+}
