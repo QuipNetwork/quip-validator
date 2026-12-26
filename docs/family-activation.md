@@ -97,6 +97,29 @@ old block re-derives from the stored proof hash. The test
 `switching_the_mineable_topology_from_legacy_to_family_keeps_history` covers
 that sequence.
 
+## Families not to activate
+
+Do not take these three families through the activation steps. A CPU
+computes the exact optimum of every instance, so mining one would be a
+classical race to a known answer, and no energy band can set a difficulty.
+
+| Family | Why the optimum is classical |
+|--------|------------------------------|
+| polariton-static | One max flow on the public instance data gives a feasible state, and every feasible state has energy 0, the minimum. |
+| flow-static | A min-cost flow solver returns the exact optimum. |
+| defects-static | The side is at most 3, so an instance has 24 spins and exhaustive search finds the minimum. |
+
+The runtime allowlist, `QuantumPowFamilies`, admits all three, so Root can
+register a topology for each. Nothing in the code stops the Root sequence in
+step 5. The activation steps are the only guard: step 1 requires registry
+status `accepted`, and the Root holders must not run step 5 for these
+families.
+
+This is an accepted risk (owner, 2026-12-26): the families stay on the
+allowlist and the safeguard is governance. The evidence is the family review
+in `../audit-evidence/2026-12-25-validator-reconcile/claude_reviewer/family-r8/`
+in the cross-repository workspace (finding FR-G1).
+
 ## Compact witnesses and archived winners
 
 `QuantumProof::solutions` contains compact family witnesses in the
