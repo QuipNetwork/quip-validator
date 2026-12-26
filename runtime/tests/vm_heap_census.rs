@@ -6599,7 +6599,12 @@ fn remark_excess(m: u32) -> u64 {
 /// `(k, m)` for `padded_batch`: `k` empty remarks and a tail remark of `m`
 /// bytes counting `k x NESTED_EMPTY_REMARK_COUNTED + remark_excess(m) = t`.
 /// The tail's excess is even below 64 B and odd from 64 B, so one of the
-/// four largest `k` always leaves a reachable remainder.
+/// four largest `k` leaves a reachable remainder for every `t` above 370
+/// (checked for every `t` up to 4,300,000, above the 4 MiB limit); 186 `t`
+/// from 1 to 370 have no split (odd below 128, even from 128). The searches
+/// bisect from `t = 0` toward the decode limit, so every `t` they probe
+/// besides 0 is far above 370, and a missing split panics rather than padding
+/// wrongly (codex R8).
 fn pad_split(t: u32) -> (u32, u32) {
     let per = NESTED_EMPTY_REMARK_COUNTED;
     let top = u64::from(t) / per;
