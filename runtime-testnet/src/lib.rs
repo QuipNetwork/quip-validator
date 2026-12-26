@@ -1037,7 +1037,9 @@ mod tests {
                 // former is `BadOrigin`).
                 System::reset_events();
                 frame_support::assert_ok!(Executive::apply_extrinsic(xt).unwrap());
-                let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                 assert!(
                     pallet_collective::Proposals::<Runtime, pallet_collective::Instance1>::get()
                         .contains(&hash)
@@ -1219,7 +1221,9 @@ mod tests {
                     assert!(validate(xt.clone()).is_ok(), "{:?}", validate(xt));
                     System::reset_events();
                     assert_ok!(Executive::apply_extrinsic(xt).unwrap());
-                    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                     assert!(
                         pallet_collective::Proposals::<Runtime, pallet_collective::Instance1>::get(
                         )
@@ -1259,7 +1263,9 @@ mod tests {
                 let (proposal, propose) =
                     upgrade_motion(SystemCall::authorize_upgrade { code_hash }.into());
                 assert_ok!(propose.dispatch(RuntimeOrigin::signed(who.clone())));
-                let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                 // Four ayes of six (the proposer's own aye is not implied).
                 for voter in [who.clone()]
                     .into_iter()

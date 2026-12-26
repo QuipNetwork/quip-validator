@@ -7515,7 +7515,10 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         "(o) Foundation block 1: {:.3} MiB leaves less than 25 % free",
         mib(heap)
     );
-    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal(code.clone()));
+    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+        &proposal(code.clone()),
+        4,
+    );
     assert!(events_in(&mut peer).iter().any(|e| matches!(
         e,
         RuntimeEvent::Foundation(pallet_collective::Event::Proposed { proposal_hash, .. })
@@ -7706,7 +7709,9 @@ fn the_two_step_upgrade_carries_the_real_spec_bumped_blob() {
     // Block 1: the motion to authorize the code's hash.
     let (proposal, propose) =
         motion(frame_system::Call::<Runtime>::authorize_upgrade { code_hash }.into());
-    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+        &proposal, 4,
+    );
     let mut author = chain.state();
     let mut sign_state = chain.state();
     let propose = chain.sign_by(&mut sign_state, &chain.attacker, propose, 0);
