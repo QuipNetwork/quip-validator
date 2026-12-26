@@ -332,7 +332,9 @@ Deploy a stable2612-compatible eth-rpc proxy in lockstep with this runtime:
 revision this tree pins. `ReviveApi` v2 uses the SDK's versioned
 payload/result types, and stable2612 changed revive's storage hashers
 (`AccountInfoOf`, `NativeDepositOf`) and `eth_call`'s signature, so an older
-proxy does not work against this runtime.
+proxy does not work against this runtime. The hasher change holds for the
+relaunch's fresh genesis only: on a chain with revive state it would orphan
+every existing entry without a storage migration.
 
 Since stable2612 a contract gets a provider reference when it is created,
 not an existential deposit (ED): one instantiated without value holds no
