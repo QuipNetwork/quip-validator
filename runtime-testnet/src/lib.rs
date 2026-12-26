@@ -473,6 +473,54 @@ pub const ETH_TRANSACT_RLP_OVERHEAD: u32 = 64 * 1024;
 ///   a list is about 3.7M gas, well inside an Ethereum block.
 pub const MAX_ETH_TRANSACT_PAYLOAD: u32 =
     REVIVE_BLOB_BYTES + REVIVE_CALLDATA_BYTES + ETH_TRANSACT_RLP_OVERHEAD;
+/// The most EIP-7702 authorizations an `eth_transact` may carry: 0, so every
+/// type-4 transaction is refused (owner decision 2026-12-27, mythos M1;
+/// revive refuses a type-4 transaction with an empty list itself).
+///
+/// stable2612 added EIP-7702 to revive: a type-4 transaction lets an ECDSA
+/// account delegate its code to an existing contract. The delegations persist
+/// when the call fails, a delegated account runs Foundation-deployed code at
+/// its own address with its own storage without `InstantiateOrigin`
+/// (QUI-2549; claude_reviewer's probe), revive weighs authorizations with the
+/// SDK's `SubstrateWeight`, and revive decodes and clones the unbounded
+/// `authorization_list` in the extrinsic check, outside the SCALE decode
+/// limit. The count is taken from the RLP (`authorization_list_too_long`)
+/// before that decode, without allocating.
+///
+/// Enabling EIP-7702 is raising this to a measured `N`, which also bounds
+/// the list; `docs/eip7702.md` lists what that change needs.
+pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 0;
+
+/// Whether `payload` is an EIP-7702 (type 4) transaction with more than `max`
+/// authorizations. The count comes from the RLP headers: `Rlp::at` skips the
+/// eight fields before the access list by their headers and the access list
+/// as one item, and `item_count` walks the authorization list's item headers,
+/// so the cost is linear in the number of entries, within the payload cap, and
+/// nothing is allocated. A type-4 payload that is not an RLP list with a list
+/// in field 9 is refused as malformed (revive would refuse it with the same
+/// `Call` when decoding it). Other payloads are not inspected.
+fn authorization_list_too_long(
+    payload: &[u8],
+    max: u32,
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::rlp::Rlp;
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    let Some((&pallet_revive::evm::TYPE_EIP7702, body)) = payload.split_first() else {
+        return Ok(());
+    };
+    // Fields of a signed type-4 transaction: chain_id, nonce,
+    // max_priority_fee_per_gas, max_fee_per_gas, gas, to, value, input,
+    // access_list, authorization_list, y_parity, r, s (revive rlp_codec).
+    let authorizations = Rlp::new(body)
+        .at(9)
+        .and_then(|list| list.item_count())
+        .map_err(|_| InvalidTransaction::Call)?;
+    if authorizations > max as usize {
+        return Err(InvalidTransaction::Call);
+    }
+    Ok(())
+}
+
 /// `InvalidTransaction::Custom` code for an `eth_transact` payload over
 /// [`MAX_ETH_TRANSACT_PAYLOAD`]. Custom rather than `ExhaustsResources`: the
 /// payload is invalid in every block, not too large for this one, and block
@@ -504,6 +552,9 @@ impl EthExtra for ReviveEthExtra {
 /// Builds the normal transaction extensions used by an Ethereum transaction
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
+/// It also refuses an EIP-7702 (type 4) transaction carrying more than
+/// [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, counting them before revive
+/// decodes the transaction.
 /// `Checkable::check` calls this for every unsigned `eth_transact`, so the cap
 /// holds in pool validation, block building and block import alike.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -539,6 +590,7 @@ impl EthExtra for EthExtraImpl {
                 ),
             );
         }
+        authorization_list_too_long(payload, MAX_EIP7702_AUTHORIZATIONS)?;
         <ReviveEthExtra as EthExtra>::try_into_checked_extrinsic(payload, encoded_len)
     }
 }
@@ -1749,6 +1801,109 @@ mod tests {
                     validate(bare(of_len(CAP + 1))),
                     Err(InvalidTransaction::Custom(ETH_TRANSACT_PAYLOAD_TOO_LARGE).into())
                 );
+            });
+        }
+
+        /// A signed EIP-7702 (type 4) call from `eth` to `to` carrying `authorizations` copies of
+        /// a dummy authorization, at a gas limit at which the one-authorization transaction is
+        /// admitted with the cap removed (the NC; below 10^10 its fee checks refuse it with
+        /// `Payment`).
+        fn payload_7702(eth: &EthAccount, to: H160, authorizations: usize) -> Vec<u8> {
+            use frame_support::traits::Get as _;
+            let chain_id = U256::from(<Runtime as pallet_revive::Config>::ChainId::get());
+            let entry = pallet_revive::evm::AuthorizationListEntry {
+                chain_id,
+                address: H160::repeat_byte(0x22),
+                nonce: U256::zero(),
+                y_parity: U256::zero(),
+                r: U256::one(),
+                s: U256::one(),
+            };
+            let tx = pallet_revive::evm::Transaction7702Unsigned {
+                authorization_list: vec![entry; authorizations],
+                chain_id,
+                gas: U256::from(100_000_000_000u64),
+                max_fee_per_gas: pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+                max_priority_fee_per_gas: U256::zero(),
+                nonce: U256::zero(),
+                to,
+                ..Default::default()
+            };
+            eth.sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
+                .signed_payload()
+        }
+
+        /// mythos M1 (owner decision 2026-12-27): with `MAX_EIP7702_AUTHORIZATIONS = 0` a type-4
+        /// transaction is refused with `Invalid(Call)` in validation, with one authorization (the
+        /// cap) and with none (revive itself), while the same call as EIP-1559 is admitted.
+        #[test]
+        fn eip7702_transactions_are_refused() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                assert_eq!(MAX_EIP7702_AUTHORIZATIONS, 0);
+                let to = H160::repeat_byte(0x11);
+                assert!(
+                    [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
+                        .into_iter()
+                        .map(U256::from)
+                        .any(|gas| validate(bare(payload_1559(
+                            &eth,
+                            Some(to),
+                            vec![],
+                            Vec::new(),
+                            gas
+                        )))
+                        .is_ok()),
+                    "some gas limit admits the EIP-1559 call"
+                );
+                for authorizations in [1, 0] {
+                    let p = payload_7702(&eth, to, authorizations);
+                    assert_eq!(p.first(), Some(&pallet_revive::evm::TYPE_EIP7702));
+                    assert_eq!(
+                        validate(bare(p)),
+                        Err(InvalidTransaction::Call.into()),
+                        "{authorizations} authorizations"
+                    );
+                }
+            });
+        }
+
+        /// The cap counts a type-4 transaction's authorizations from its RLP: at a cap of 1 one
+        /// authorization passes and two are refused, at 0 one is refused; other transaction
+        /// types are not inspected; a type-4 payload without a list in field 9 is refused.
+        #[test]
+        fn the_authorization_cap_counts_the_rlp_list() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                let to = H160::repeat_byte(0x11);
+                let refused = Err(InvalidTransaction::Call);
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 1), 1),
+                    Ok(())
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 2), 1),
+                    refused
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 1), 0),
+                    refused
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 0), 0),
+                    Ok(())
+                );
+                let typed = payload_1559(&eth, Some(to), vec![], Vec::new(), U256::from(1u64));
+                assert_eq!(authorization_list_too_long(&typed, 0), Ok(()));
+                let legacy = payload(&eth, Some(to), vec![], U256::from(1u64));
+                assert_eq!(authorization_list_too_long(&legacy, 0), Ok(()));
+                for malformed in [vec![0x04], vec![0x04, 0xc0], vec![0x04, 0xff, 0x00]] {
+                    assert_eq!(
+                        authorization_list_too_long(&malformed, 1),
+                        refused,
+                        "{malformed:?}"
+                    );
+                }
             });
         }
 

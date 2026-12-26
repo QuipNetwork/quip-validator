@@ -334,7 +334,11 @@ payload/result types, and stable2612 changed revive's storage hashers
 (`AccountInfoOf`, `NativeDepositOf`) and `eth_call`'s signature, so an older
 proxy does not work against this runtime. The hasher change holds for the
 relaunch's fresh genesis only: on a chain with revive state it would orphan
-every existing entry without a storage migration.
+every existing entry without a storage migration. EIP-7702 (type 4)
+transactions, which stable2612 added to revive, are refused on the relaunch
+line by design (`MAX_EIP7702_AUTHORIZATIONS = 0`, `Invalid(Call)` in
+validation); the owner wants them enabled soon, and
+[docs/eip7702.md](docs/eip7702.md) lists what that change needs.
 
 Since stable2612 a contract gets a provider reference when it is created,
 not an existential deposit (ED): one instantiated without value holds no

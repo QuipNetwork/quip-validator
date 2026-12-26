@@ -580,3 +580,99 @@ fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
         );
     });
 }
+
+/// mythos M1 / claude_reviewer M1 (port-pin-b R8): stable2612 revive would let an eth key
+/// outside the Foundation delegate its own account to Foundation-deployed code through an
+/// EIP-7702 (type 4) transaction, getting an instance of that code with its own storage without
+/// `InstantiateOrigin` (QUI-2549). claude_reviewer's probe, adopted: Root deploys
+/// `SSTORE(0, 0x2a); LOG0(0, 0); STOP`, an outsider signs a valid authorization for it, and a
+/// second outsider submits the type-4 transaction. `MAX_EIP7702_AUTHORIZATIONS = 0` refuses it
+/// with `Invalid(Call)` when the block applies it, so nothing is delegated or stored. With the
+/// cap removed (the NC, and the probe at ebd08f1) the same transaction applies `Ok(Ok(()))` at
+/// this gas limit and the outsider's account carries the delegation indicator and its own slot 0.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn an_outsiders_eip7702_delegation_to_foundation_code_is_refused() {
+    use pallet_revive::evm::{AuthorizationListEntry, Transaction7702Unsigned};
+    use sp_core::{Pair as _, U256};
+    revive_ext().execute_with(|| {
+        let council: RuntimeOrigin =
+            pallet_collective::RawOrigin::<AccountId, pallet_collective::Instance1>::Members(4, 6)
+                .into();
+        funded(&configs::ReviveRootDeployer::get());
+        let runtime = vec![
+            0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
+        ];
+        assert_ok!(ValidatorAdmission::dispatch_as_root(
+            council,
+            Box::new(instantiate_call(evm_initcode(&runtime), 9).into())
+        ));
+        let target = System::events()
+            .into_iter()
+            .find_map(|record| match record.event {
+                RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+                    Some(contract)
+                }
+                _ => None,
+            })
+            .expect("target deployed");
+
+        let secret = [0x77u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let payer = Account::from_secret_key([9; 32]);
+        deposit(&authority.substrate_account(), 10 * UNIT);
+        funded(&payer.substrate_account());
+        let foundation = pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get();
+        assert!(!foundation.contains(&authority.substrate_account()));
+        assert!(!foundation.contains(&payer.substrate_account()));
+
+        let chain_id: U256 = <Runtime as pallet_revive::Config>::ChainId::get().into();
+        let mut auth = AuthorizationListEntry {
+            chain_id,
+            address: target,
+            nonce: U256::zero(),
+            ..Default::default()
+        };
+        let mut message = vec![0x05];
+        message.extend_from_slice(&auth.rlp_encode_unsigned());
+        let pair = sp_core::ecdsa::Pair::from_seed(&secret);
+        let signature = pair.sign_prehashed(&sp_io::hashing::keccak_256(&message));
+        let sig: &[u8] = signature.as_ref();
+        auth.r = U256::from_big_endian(&sig[..32]);
+        auth.s = U256::from_big_endian(&sig[32..64]);
+        auth.y_parity = U256::from(sig[64]);
+
+        let tx = Transaction7702Unsigned {
+            chain_id,
+            nonce: 0u64.into(),
+            gas: 10_000_000_000u64.into(),
+            max_fee_per_gas: Revive::evm_base_fee(),
+            to: authority.address(),
+            authorization_list: vec![auth],
+            ..Default::default()
+        };
+        let payload = payer
+            .sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
+            .signed_payload();
+        let xt: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+            pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
+        )
+        .into();
+        assert_eq!(
+            Executive::apply_extrinsic(xt),
+            Err(InvalidTransaction::Call.into()),
+            "the type-4 transaction is refused before dispatch"
+        );
+        assert!(
+            Revive::code(&authority.address()).is_empty(),
+            "no delegation"
+        );
+        assert!(
+            matches!(
+                Revive::get_storage(authority.address(), [0; 32]),
+                Ok(None) | Err(_)
+            ),
+            "nothing stored at the outsider's address"
+        );
+    });
+}
