@@ -1,7 +1,7 @@
 //! Weights for `frame_system_extensions` (the transaction extensions of `frame_system`, and
 //! `decode_extrinsic`, which `CheckWeight` books for every extrinsic since stable2612 #14359).
 //!
-//! PLACEHOLDER, NOT A MEASUREMENT: these are the SDK's `()` values (polkadot-sdk `caefca14a5e7`,
+//! BENCHMARK-PLACEHOLDER(port-pin-b), NOT A MEASUREMENT: these are the SDK's `()` values (polkadot-sdk `caefca14a5e7`,
 //! `substrate/frame/system/src/extensions/weights.rs`), so wiring this file changes no weight.
 //! The bench-bot run (`scripts/run-benchmarks.sh`, `frame_system_extensions`) overwrites it with
 //! the reference machine's numbers, and both runtimes get the same file.
