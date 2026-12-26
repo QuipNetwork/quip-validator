@@ -2406,19 +2406,20 @@ fn runtime_pallets_call_is_capped_at_64_kib_in_wasm() {
 
 /// QUI-2790 E3, in Wasm: the executive charges an extrinsic what its decode
 /// allocates when that is more than its encoding (`DecodedLength`), in the
-/// pool and in the builder alike. A batch of 17,000 empty remarks is about
-/// 51 KB encoded but counts a 224-B `RuntimeCall` per remark, 3.8 MB, more
-/// than the Normal length: both refuse it (`ExhaustsResources`), though it
-/// decodes (under the 4 MiB limit). A batch of 1,000 is accepted by both.
+/// pool and in the builder alike. A batch of 16,000 empty remarks is about
+/// 48 KB encoded but counts 243 B per remark (a 240-B `CachedCall` slot and its
+/// 3-B kept copy), 3.9 MB, more than the Normal length: both refuse it
+/// (`ExhaustsResources`), though it decodes (under the 4 MiB limit). A batch of
+/// 1,000 is accepted by both.
 #[test]
 fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
     use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
     let chain = Chain::new();
     let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as u64;
     let batch = |n: u32| remark_batch(BatchKind::Batch, n);
-    let over = 17_000;
-    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES > normal);
-    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES < u64::from(DECODE_LIMIT));
+    let over = 16_000;
+    assert!(u64::from(over) * NESTED_EMPTY_REMARK_COUNTED > normal);
+    assert!(u64::from(over) * NESTED_EMPTY_REMARK_COUNTED < u64::from(DECODE_LIMIT));
     let big = chain.sign(batch(over), 0);
     assert!((big.encode().len() as u64) < normal / 32, "small encoded");
     let exhausts = TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources);
@@ -2428,14 +2429,14 @@ fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
     assert!(chain.pool_validity(&mut chain.state(), &small).is_ok());
     assert_eq!(chain.apply_alone(batch(1_000)), Ok(Ok(Ok(()))));
     // At the boundary (mythos, E3 nit): a batch of n empty remarks counts
-    // exactly n x 224 B (the preamble counts nothing), so the largest the
+    // exactly n x 243 B (the preamble counts nothing), so the largest the
     // builder includes beside block 1's header and timestamp is the room over
-    // 224, and one more is refused. This pins RUNTIME_CALL_WASM_BYTES.
+    // 243, and one more is refused. This pins NESTED_EMPTY_REMARK_COUNTED.
     let room = normal - block_one_used(&chain) as u64;
-    let n_max = u32::try_from(room / RUNTIME_CALL_WASM_BYTES).expect("fits");
+    let n_max = u32::try_from(room / NESTED_EMPTY_REMARK_COUNTED).expect("fits");
     assert_eq!(
         chain.charged_len(&chain.sign(batch(n_max), 0)),
-        n_max * RUNTIME_CALL_WASM_BYTES as u32,
+        n_max * NESTED_EMPTY_REMARK_COUNTED as u32,
         "the charged length is the call's count"
     );
     // Included (its dispatch fails, TooManyCalls, past utility's call limit,
@@ -4605,11 +4606,19 @@ fn mask_parenthesized_numbers_masks_only_inside_parentheses() {
 /// rounded up to a power of two.
 const ALLOC_HEADER: u64 = 8;
 
-/// `size_of::<RuntimeCall>()` in the Wasm runtime (wasm32), measured as the
-/// searched batch limit gave it at the SDK's 16 MiB default: 16 MiB / 74,898
-/// empty remarks = 224 B. At the runtime's 4 MiB, census n's pad calibration
-/// asserts the same 224 B.
-const RUNTIME_CALL_WASM_BYTES: u64 = 224;
+/// `size_of::<CachedCall<RuntimeCall>>()` in the Wasm runtime (wasm32): the slot a call nested in
+/// a batch, proxy, multisig or proposal takes in its `Vec` or `Box` since stable2612 (#14309).
+/// (A plain `RuntimeCall` was 224 B: 16 MiB / 74,898 empty remarks at the SDK's default limit.)
+const CACHED_CALL_WASM_BYTES: u64 = 240;
+
+/// An empty remark's encoding: pallet index, call index, compact length 0.
+const EMPTY_REMARK_ENCODED_BYTES: u64 = 3;
+
+/// What the decode counts for one empty remark nested in a batch: its `CachedCall` slot and the
+/// copy of its encoding that its outermost `CachedCall` keeps (stable2612 #14309: the
+/// `RecordingInput` counts each byte it copies). Measured: the batch limit at the runtime's
+/// 4 MiB is 17,260 empty remarks, 4 MiB / 17,260 = 243.007 B (it was 18,724 at 224 B each).
+const NESTED_EMPTY_REMARK_COUNTED: u64 = CACHED_CALL_WASM_BYTES + EMPTY_REMARK_ENCODED_BYTES;
 
 /// The fewest `item`-byte elements whose buffer, with the allocator header,
 /// is over `top >> j` bytes, where `top` is the allocator order that `n`
@@ -5300,20 +5309,22 @@ fn m_decode_expansion_family() {
         }
     }
 
-    // RUNTIME_CALL_WASM_BYTES sizes the batch compositions, and RuntimeCall
+    // NESTED_EMPTY_REMARK_COUNTED sizes the batch compositions, and the call
     // grows when a pallet adds a bigger call (mythos, D1o). Both searched
     // limits measure the same decode limit, so the BABE one (20 B per digest,
-    // guarded by the split assertion below) implies the RuntimeCall size:
-    // 838,801 x 20 / 74,898 = 223.98 at 01b1cfa. The BABE report's other
+    // guarded by the split assertion below) implies what one nested empty
+    // remark counts: 209,656 x 20 / 17,260 = 242.94 at stable2612 (a 240-B
+    // `CachedCall` slot and its 3-B kept copy; 838,801 x 20 / 74,898 = 223.98,
+    // a plain 224-B `RuntimeCall`, at 01b1cfa). The BABE report's other
     // allocations (about 1.2 KB counted) keep it a little under, so compare
     // rounded rather than to one item.
     {
         let babe_bytes = u64::from(limits[idx("BABE report, one header")]) * DIGEST_ITEM_WASM_BYTES;
         let implied = babe_bytes as f64 / f64::from(limits[idx("utility::batch")]);
         assert!(
-            (implied - RUNTIME_CALL_WASM_BYTES as f64).abs() < 0.5,
-            "(m) the searched limits imply size_of::<RuntimeCall>() = {implied:.2} B in Wasm, \
-             not RUNTIME_CALL_WASM_BYTES = {RUNTIME_CALL_WASM_BYTES}: update the constant"
+            (implied - NESTED_EMPTY_REMARK_COUNTED as f64).abs() < 0.5,
+            "(m) the searched limits imply {implied:.2} B per nested empty remark in Wasm, \
+             not NESTED_EMPTY_REMARK_COUNTED = {NESTED_EMPTY_REMARK_COUNTED}: update the constants"
         );
     }
 
@@ -5418,7 +5429,7 @@ fn m_decode_expansion_family() {
         let mut n = limits[idx("utility::batch")];
         let rounding = |n: u32| -> Vec<u32> {
             (1..=3)
-                .map(|j| items_over_order(n, RUNTIME_CALL_WASM_BYTES, j))
+                .map(|j| items_over_order(n, CACHED_CALL_WASM_BYTES, j))
                 .collect()
         };
         let fits = |m: &[u32]| {
@@ -5436,9 +5447,9 @@ fn m_decode_expansion_family() {
         };
         while !fits(&rounding(n)) {
             n = u32::try_from(
-                (u64::from(n) * RUNTIME_CALL_WASM_BYTES).next_power_of_two()
+                (u64::from(n) * CACHED_CALL_WASM_BYTES).next_power_of_two()
                     / 2
-                    / RUNTIME_CALL_WASM_BYTES,
+                    / CACHED_CALL_WASM_BYTES,
             )
             .expect("fits");
         }
@@ -5860,7 +5871,7 @@ fn m_decode_expansion_family() {
     //     builds the block from what fits, and the block imports.
     {
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("an inner batch length fits u32")
         };
         let per_order = |e: u32| {
@@ -5884,11 +5895,18 @@ fn m_decode_expansion_family() {
                     inner(e),
                     chain.sign(build(c), 0).encode().len()
                 );
-                // What the decode counts for it (as_multi's box and
-                // signatories, then c x (one call slot + s calls)): over the
-                // Normal length, so the refusal below is the charged length's.
-                let counted =
-                    256 + RUNTIME_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(inner(e)));
+                // What the decode counts for it (as_multi's call slot and
+                // signatories, the copy of the batch's encoding its outermost
+                // `CachedCall` keeps, then c x (one call slot + s calls)): over
+                // the Normal length, so the refusal below is the charged length's.
+                let batch_encoding = RuntimeCall::from(pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![remark_batch(BatchKind::Batch, inner(e)).into(); c as usize],
+                })
+                .encoded_size() as u64;
+                let counted = CACHED_CALL_WASM_BYTES
+                    + 32
+                    + batch_encoding
+                    + CACHED_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(inner(e)));
                 assert!(
                     counted > u64::from(quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH),
                     "(m) F48 order 2^{e}: counts {counted} B, over the Normal length"
@@ -5957,7 +5975,7 @@ fn m_decode_expansion_family() {
     {
         let orders = [19u32, 18, 17, 16, 15, 14, 13];
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("an inner batch length fits u32")
         };
         let per_order = |e: u32, c: u32| -> RuntimeCall {
@@ -5971,15 +5989,15 @@ fn m_decode_expansion_family() {
         let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH;
         let room = normal - u32::try_from(block_one_used(&chain)).expect("fits");
         let share = u64::from(room) / orders.len() as u64;
-        // A share of inner batches per order (each counts (s + 1) x 224 B),
-        // scaled down together until the builder includes all seven.
+        // A share of inner batches per order (each counts (s + 1) x 240 B of
+        // slots and about 3s B of kept copy), scaled down together until the
+        // builder includes all seven.
         let full: Vec<u32> = orders
             .iter()
             .map(|&e| {
-                u32::try_from(
-                    (share / ((u64::from(inner(e)) + 1) * RUNTIME_CALL_WASM_BYTES)).max(1),
-                )
-                .expect("fits")
+                let per_batch = (u64::from(inner(e)) + 1) * CACHED_CALL_WASM_BYTES
+                    + u64::from(inner(e)) * EMPTY_REMARK_ENCODED_BYTES;
+                u32::try_from((share / per_batch).max(1)).expect("fits")
             })
             .collect();
         let head = |s: u32| -> Vec<RuntimeCall> {
@@ -6038,10 +6056,20 @@ fn m_decode_expansion_family() {
                 .into(),
             )
         };
-        // as_multi's box (224) + other_signatories (32) + c x (224 + s x 224).
-        let batches_count = |s: u32, c: u32| 256 + 224 * u64::from(c) * (1 + u64::from(s));
+        // as_multi's call slot (240) + other_signatories (32) + the copy of the
+        // batch's encoding its outermost `CachedCall` keeps + c x (240 + s x 240).
+        let batches_count = |s: u32, c: u32| {
+            let encoding = RuntimeCall::from(pallet_utility::Call::<Runtime>::batch {
+                calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
+            })
+            .encoded_size() as u64;
+            CACHED_CALL_WASM_BYTES
+                + 32
+                + encoding
+                + CACHED_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(s))
+        };
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("fits")
         };
         let key_vecs = |b: usize, k: usize| -> RuntimeCall {
@@ -6056,7 +6084,11 @@ fn m_decode_expansion_family() {
         let mut capped: Vec<(String, RuntimeCall)> = Vec::new();
         for e in 8u32..=16 {
             let s = inner(e);
-            let c = u32::try_from((CAP - 256) / (224 * (1 + u64::from(s)))).expect("fits");
+            let mut c = u32::try_from((CAP - 272) / (CACHED_CALL_WASM_BYTES * (1 + u64::from(s))))
+                .expect("fits");
+            while c > 0 && batches_count(s, c) > CAP {
+                c -= 1;
+            }
             if c == 0 {
                 continue;
             }
@@ -6515,30 +6547,58 @@ impl Chain {
     }
 }
 
-/// A batch of `head` and then a pad of exactly `t` counted bytes: `t / 224`
-/// empty remarks (one `RuntimeCall` slot each, nothing else) and one remark
-/// of `t % 224` bytes. Codec counts a `Vec<RuntimeCall>` as `len x 224` and a
-/// remark's `Vec<u8>` as its length, so each step of `t` adds exactly one
-/// counted byte, while the encoding stays small (3 B per empty remark).
+/// A batch of `head` and then a pad that counts exactly `t` bytes beyond one
+/// nested empty remark (`NESTED_EMPTY_REMARK_COUNTED`): `k` empty remarks
+/// (243 B each: a 240-B `CachedCall` slot and the 3-B copy of its encoding the
+/// outermost `CachedCall` keeps) and one remark of `m` bytes, which counts
+/// its slot, its `m` bytes and its kept copy (`2 + compact(m) + m`). A remark
+/// byte counts twice, so `k` and `m` are chosen together (`pad_split`) to hit
+/// every `t` exactly, while the encoding stays small (3 B per empty remark).
 /// Large raw byte vectors cannot probe the limit through the pool: a
 /// top-level remark over about 8 MiB runs the Wasm allocator out in
 /// `validate_transaction` (input copy plus decode copies) before the decode
 /// limit counts it.
 fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
-    let per = RUNTIME_CALL_WASM_BYTES as u32;
     let remark = |m: u32| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: vec![0u8; m as usize],
         }
         .into()
     };
+    let (k, m) = pad_split(t);
     let mut calls = head.to_vec();
-    calls.extend(vec![remark(0); (t / per) as usize]);
-    calls.push(remark(t % per));
+    calls.extend(vec![remark(0); k as usize]);
+    calls.push(remark(m));
     pallet_utility::Call::<Runtime>::batch {
         calls: calls.into_iter().map(Into::into).collect(),
     }
     .into()
+}
+
+/// What a nested remark of `m` bytes counts beyond a nested empty remark: its
+/// `m` bytes and the `m + compact(m) - 1` more bytes of its kept copy.
+fn remark_excess(m: u32) -> u64 {
+    let compact = codec::Compact(m).encoded_size() as u64;
+    2 * u64::from(m) + compact - 1
+}
+
+/// `(k, m)` for `padded_batch`: `k` empty remarks and a tail remark of `m`
+/// bytes counting `k x NESTED_EMPTY_REMARK_COUNTED + remark_excess(m) = t`.
+/// The tail's excess is even below 64 B and odd from 64 B, so one of the
+/// four largest `k` always leaves a reachable remainder.
+fn pad_split(t: u32) -> (u32, u32) {
+    let per = NESTED_EMPTY_REMARK_COUNTED;
+    let top = u64::from(t) / per;
+    for k in (top.saturating_sub(3)..=top).rev() {
+        let rest = u64::from(t) - k * per;
+        for m in [rest / 2, rest.saturating_sub(1) / 2] {
+            let m = u32::try_from(m).expect("fits");
+            if remark_excess(m) == rest {
+                return (u32::try_from(k).expect("fits"), m);
+            }
+        }
+    }
+    panic!("no pad split for t = {t}")
 }
 
 /// What the decode limit counts for `call` as an extrinsic's call: the
@@ -6547,12 +6607,14 @@ fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
 /// (sp-runtime unchecked_extrinsic.rs:416), which counts the allocations
 /// inside the call and not the call itself, so this is measured in Wasm, by
 /// difference: `t0` is the largest pad that decodes alone, `t1` the largest
-/// beside `call`. `call` adds one `RuntimeCall` slot and its own
-/// allocations, so `inner = t0 - t1 - RUNTIME_CALL_WASM_BYTES`.
+/// beside `call`. Nested in the pad's batch, `call` adds one `CachedCall` slot,
+/// the kept copy of its encoding and its own allocations; as an extrinsic's
+/// call it has neither the slot nor the copy, so
+/// `inner = t0 - t1 - CACHED_CALL_WASM_BYTES - encoded_size(call)`.
 fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
     let head = [call.clone()];
     let t1 = chain.largest_decodable_in(&|t| padded_batch(&head, t), 0, t0 + 1);
-    u64::from(t0 - t1) - RUNTIME_CALL_WASM_BYTES
+    u64::from(t0 - t1) - CACHED_CALL_WASM_BYTES - call.encoded_size() as u64
 }
 
 /// The decode limit the runtime applies: its `MAX_CALL_SIZE`, passed to
@@ -6576,14 +6638,14 @@ fn n_legitimate_maxima_decode_limit() {
         }
         .into()
     };
-    // Calibration: the pad alone counts its remark's slot plus t, so the
-    // largest that decodes is the limit less one slot -- the runtime's limit,
-    // to the byte.
+    // Calibration: the pad alone counts one nested empty remark plus t, so
+    // the largest that decodes is the limit less one nested empty remark --
+    // the runtime's limit, to the byte.
     let t0 = chain.largest_decodable_in(&|t| padded_batch(&[], t), 0, limit);
     assert_eq!(
         u64::from(limit - t0),
-        RUNTIME_CALL_WASM_BYTES,
-        "(n) the pad alone decodes up to the limit less one RuntimeCall slot"
+        NESTED_EMPTY_REMARK_COUNTED,
+        "(n) the pad alone decodes up to the limit less one nested empty remark"
     );
     // A call with no allocations needs nothing: the method's zero.
     let empty: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
@@ -6863,14 +6925,14 @@ fn n_legitimate_maxima_decode_limit() {
     }
 
     // 6. The largest batch utility dispatches: batched_calls_limit() calls,
-    //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<RuntimeCall>() rounded up to
+    //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<CachedCall<RuntimeCall>>() rounded up to
     //    CALL_ALIGN (1024), evaluated with the Wasm size (frame/utility
     //    lib.rs:143). Two rows: transfers, and the same count of calls with
     //    one remark filling Normal's length (the most a legitimate batch can
     //    carry).
     let calls_limit = (sp_core::MAX_POSSIBLE_ALLOCATION as u64
         / 3
-        / RUNTIME_CALL_WASM_BYTES.div_ceil(1024)
+        / CACHED_CALL_WASM_BYTES.div_ceil(1024)
         / 1024) as usize;
     let transfer: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
         dest: Address::Id(quip_testnet_runtime::AccountId::new([1; 32])),
@@ -6938,7 +7000,10 @@ fn n_legitimate_maxima_decode_limit() {
             _ => unreachable!("the filled batch is a batch"),
         }
     };
-    let counted = (u64::from(k) + 1) * RUNTIME_CALL_WASM_BYTES + filled_r(k);
+    // k nested empty remarks and the tail remark: its slot, bytes and copy.
+    let counted = u64::from(k) * NESTED_EMPTY_REMARK_COUNTED
+        + NESTED_EMPTY_REMARK_COUNTED
+        + remark_excess(u32::try_from(filled_r(k)).expect("fits"));
     assert_eq!(
         chain.sign(filled(k), 0).encode().len(),
         normal,
@@ -6958,8 +7023,8 @@ fn n_legitimate_maxima_decode_limit() {
     let builder_trap = refused.expect_err("(n) the builder refuses k + 1 at decode");
     assert_decode_refusal(&builder_trap, "(n) at k + 1, the builder");
     assert!(
-        counted <= u64::from(limit) && u64::from(limit) - counted < RUNTIME_CALL_WASM_BYTES,
-        "(n) the filled batch at k = {k} counts {counted} B, within one call slot of the limit"
+        counted <= u64::from(limit) && u64::from(limit) - counted < NESTED_EMPTY_REMARK_COUNTED,
+        "(n) the filled batch at k = {k} counts {counted} B, within one nested empty remark of the limit"
     );
     println!(
         "(n) filled batch: {k} empty remarks + a {} B remark decode (counting {counted} B, \
