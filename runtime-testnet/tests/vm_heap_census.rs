@@ -6622,13 +6622,38 @@ fn pad_split(t: u32) -> (u32, u32) {
 /// inside the call and not the call itself, so this is measured in Wasm, by
 /// difference: `t0` is the largest pad that decodes alone, `t1` the largest
 /// beside `call`. Nested in the pad's batch, `call` adds one `CachedCall` slot,
-/// the kept copy of its encoding and its own allocations; as an extrinsic's
-/// call it has neither the slot nor the copy, so
-/// `inner = t0 - t1 - CACHED_CALL_WASM_BYTES - encoded_size(call)`.
+/// the kept copy of its whole encoding and its own allocations, its own nested
+/// calls sharing that copy. As an extrinsic's call it has neither the slot nor
+/// that copy, but each call nested directly in it keeps its own
+/// (`top_level_kept_copies`), so
+/// `inner = t0 - t1 - CACHED_CALL_WASM_BYTES - encoded_size(call) + kept copies`.
 fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
     let head = [call.clone()];
     let t1 = chain.largest_decodable_in(&|t| padded_batch(&head, t), 0, t0 + 1);
     u64::from(t0 - t1) - CACHED_CALL_WASM_BYTES - call.encoded_size() as u64
+        + top_level_kept_copies(call)
+}
+
+/// The bytes the calls nested directly in `call` keep as copies of their
+/// encodings when `call` is an extrinsic's call (each is an outermost
+/// `CachedCall`; calls nested deeper share their copy), for the shapes census
+/// (n) measures.
+fn top_level_kept_copies(call: &RuntimeCall) -> u64 {
+    match call {
+        RuntimeCall::Foundation(pallet_collective::Call::propose { proposal, .. }) => {
+            proposal.encoded_size() as u64
+        }
+        RuntimeCall::Proxy(pallet_proxy::Call::proxy { call, .. }) => call.encoded_size() as u64,
+        RuntimeCall::Multisig(pallet_multisig::Call::as_multi { call, .. }) => {
+            call.encoded_size() as u64
+        }
+        RuntimeCall::Utility(
+            pallet_utility::Call::batch { calls }
+            | pallet_utility::Call::batch_all { calls }
+            | pallet_utility::Call::force_batch { calls },
+        ) => calls.iter().map(|call| call.encoded_size() as u64).sum(),
+        _ => 0,
+    }
 }
 
 /// The decode limit the runtime applies: its `MAX_CALL_SIZE`, passed to
@@ -7051,7 +7076,16 @@ fn n_legitimate_maxima_decode_limit() {
 
     let mut needs: Vec<(String, u64)> = Vec::new();
     for (label, call) in cases {
-        let need = counted_decode_bytes(&chain, t0, &call);
+        // The bare upgrade's code is one `Vec<u8>` and nothing else allocates,
+        // so it counts its length. Nested in the pad's batch it would also
+        // count its kept copy, twice the limit's worth, and not decode at all
+        // (stable2612), so its need is read off the call.
+        let need = match &call {
+            RuntimeCall::System(frame_system::Call::apply_authorized_upgrade { code }) => {
+                code.len() as u64
+            }
+            _ => counted_decode_bytes(&chain, t0, &call),
+        };
         let len = chain.sign(call.clone(), 0).encode().len();
         let applied = chain.apply_alone(call.clone());
         // D4: for every row the builder includes, the executive charges what
@@ -7077,14 +7111,16 @@ fn n_legitimate_maxima_decode_limit() {
         needs.push((label, need));
     }
     // Pinned in case order (D2 at 01b1cfa; the upgrade routes and F29 rows at
-    // D3c). Each is what the decode limit counts for the call; the
+    // D3c; the nested rows re-measured at stable2612, where a call nested
+    // directly in the extrinsic's call keeps a copy of its encoding that the
+    // decode counts). Each is what the decode limit counts for the call; the
     // extrinsic's own bytes are not counted. The bare upgrade's "builder
     // alone" verdict above is for its signed form, which is longer; the bare
     // form's inclusion is what `apply_bare_authorized` checks.
     // None depends on the limit, and each is under it.
     let pinned: [u64; 12] = [
-        3_930_727, // Foundation upgrade proposal (code 3,930,279 B)
-        3_930_915, // the proposal through a proxy (F28)
+        3_931_996, // Foundation upgrade proposal (code 1,965,762 B: the code and its kept copy)
+        3_931_995, // the proposal through a proxy (F28; code 1,965,638 B)
         3_931_985, // bare apply_authorized_upgrade (F28): the largest upgrade call
         1_245_184, // eth_transact at its cap
         160_384,   // submit_proof, 32 x 5000
@@ -7094,7 +7130,7 @@ fn n_legitimate_maxima_decode_limit() {
         1_048_576, // upload_code at REVIVE_BLOB_BYTES (F29)
         1_179_648, // instantiate_with_code at blob + calldata (F29)
         3_320,     // set_keys: a 1,462 B proof + the boxed SessionKeys (F29)
-        1_722_112, // batch of 7,688 transfers
+        1_716_168, // batch of 6,218 transfers (276 B each: a 240-B slot and its 36-B copy)
     ];
     let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
     assert_eq!(
