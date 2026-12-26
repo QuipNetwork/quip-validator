@@ -787,6 +787,11 @@ impl pallet_revive::Config for Runtime {
     type MaxRuntimePalletsCallSize = ReviveMaxRuntimePalletsCallSize;
     type DebugEnabled = ConstBool<false>;
     type GasScale = ConstU32<1_000>;
+    /// Logs emitted outside any Ethereum transaction are not buffered for the block's synthetic
+    /// transaction: they stay Substrate events, and the block bloom omits them. This is
+    /// asset-hub-westend's value. A non-zero value is a separate change: it needs census rows for
+    /// the buffer and a check that the eth-rpc serving this chain reads receipt data V2.
+    type MaxOutsideFrameLogs = ConstU32<0>;
 }
 
 parameter_types! {
