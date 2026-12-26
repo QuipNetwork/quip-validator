@@ -650,6 +650,92 @@ const _: () = assert!(
             + frame_support::MAX_EXTRINSIC_DEPTH as usize * core::mem::size_of::<RuntimeCall>()
 );
 
+/// What the decode of `decode_extrinsic`'s benchmark batch may count, below
+/// [`MAX_CALL_SIZE`]: a 4 KiB margin for the counting this formula leaves out.
+#[cfg(feature = "runtime-benchmarks")]
+const DECODE_BENCHMARK_BUDGET: usize = MAX_CALL_SIZE - 4 * 1024;
+
+/// The batch for `frame_system_benchmarking::Config::batch_call`, kept within
+/// this runtime's decode limit.
+///
+/// stable2612's `decode_extrinsic` benchmark builds `l / 3` empty remarks, the
+/// first padded up to `l` bytes, as many as fit the SDK's
+/// `DEFAULT_MAX_CALL_SIZE` (16 MiB). This runtime decodes calls against
+/// [`MAX_CALL_SIZE`] (4 MiB). Each nested empty remark counts a
+/// `CachedCall` slot plus the 3-B copy of its encoding it keeps (243 B in
+/// Wasm, census `NESTED_EMPTY_REMARK_COUNTED`), and the first remark's `m`
+/// bytes count twice (its data and its copy, census `remark_excess`). At
+/// `l = 100_000` the SDK's 33,333 remarks count about 8.1 MB and the decode is
+/// refused. So, if the batch would count more than
+/// [`DECODE_BENCHMARK_BUDGET`], drop empty remarks until it fits and move
+/// their bytes into the first remark's padding, keeping the encoded length of
+/// the batch equal to the SDK's (up to a few bytes where a compact prefix
+/// cannot be matched). At large `l` the benchmark then decodes fewer nested
+/// calls per byte, as upstream does at its own limit. The unit comes from
+/// `size_of`, so it holds natively and in Wasm.
+///
+/// Any other shape of `calls` is batched unchanged.
+#[cfg(feature = "runtime-benchmarks")]
+pub fn decode_benchmark_batch(calls: Vec<RuntimeCall>) -> RuntimeCall {
+    use codec::{Compact, Encode};
+    let batch = |calls: Vec<RuntimeCall>| -> RuntimeCall {
+        pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into()
+    };
+    let remark = |m: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec![0; m],
+        }
+        .into()
+    };
+    let empty = remark(0);
+    let Some(RuntimeCall::System(frame_system::Call::remark { remark: first })) = calls.first()
+    else {
+        return batch(calls);
+    };
+    if calls[1..].iter().any(|call| *call != empty) {
+        return batch(calls);
+    }
+    let unit = core::mem::size_of::<frame_support::dispatch::CachedCall<RuntimeCall>>()
+        + empty.encoded_size();
+    // `n` remarks, the first of `m` bytes: n slots and copies, plus the first's
+    // bytes beyond an empty remark's (its data and the longer copy).
+    let counted = |n: usize, m: usize| {
+        n * unit + 2 * m + Compact(u32::try_from(m).unwrap_or(u32::MAX)).encoded_size() - 1
+    };
+    let (n0, m0) = (calls.len(), first.len());
+    if counted(n0, m0) <= DECODE_BENCHMARK_BUDGET {
+        return batch(calls);
+    }
+    let target = batch(calls).encoded_size();
+    let e = empty.encoded_size();
+    let moved = |n: usize| m0 + (n0 - n) * e;
+    // Each dropped remark saves `unit` and moves its `e` bytes, counted twice,
+    // into the padding: counted(n, moved(n)) = n (unit - 2e) + 2 (m0 + e n0)
+    // + compact - 1, with the compact at most 5 B.
+    let fixed = 2 * (m0 + e * n0) + 4;
+    let mut n = (DECODE_BENCHMARK_BUDGET.saturating_sub(fixed) / (unit - 2 * e)).clamp(1, n0);
+    while n > 1 && counted(n, moved(n)) > DECODE_BENCHMARK_BUDGET {
+        n -= 1;
+    }
+    let build = |n: usize, m: usize| {
+        let mut calls = alloc::vec![empty.clone(); n];
+        calls[0] = remark(m);
+        batch(calls)
+    };
+    let mut m = moved(n);
+    for _ in 0..4 {
+        let len = build(n, m).encoded_size();
+        if len == target {
+            break;
+        }
+        m = (m + target).saturating_sub(len);
+    }
+    build(n, m)
+}
+
 /// Unchecked extrinsic type as expected by this runtime.
 pub type UncheckedExtrinsic = pallet_revive::evm::runtime::UncheckedExtrinsic<
     Address,

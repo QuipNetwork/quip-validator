@@ -1850,6 +1850,78 @@ mod tests {
         }
     }
 
+    /// The `decode_extrinsic` benchmark's own construction (stable2612
+    /// `frame-system-benchmarking/src/extensions.rs:310-341`: `l / 3` empty remarks, as many as
+    /// fit `DEFAULT_MAX_CALL_SIZE`, the first padded up to `l`), through this runtime's hook,
+    /// decodes as the benchmark decodes it across the benchmark's range `0..=100_000`, and keeps
+    /// the SDK batch's encoded length within 3 B. Above the knee the hook drops remarks (the
+    /// preflight failure at bfc804d: 33,333 remarks at `l = 100_000` count about twice the
+    /// 4 MiB limit).
+    #[cfg(feature = "runtime-benchmarks")]
+    #[test]
+    fn the_decode_benchmark_batch_decodes_across_its_range() {
+        use frame_support::{
+            decode_depth::decode_all_with_depth_limit, dispatch::CachedCall, MAX_EXTRINSIC_DEPTH,
+        };
+        use sp_runtime::generic::DEFAULT_MAX_CALL_SIZE;
+        let remark = |m: usize| -> RuntimeCall {
+            frame_system::Call::<Runtime>::remark { remark: vec![0; m] }.into()
+        };
+        let sdk_calls = |length: usize| -> Vec<RuntimeCall> {
+            let remark_size = remark(0).encoded_size();
+            let max_remarks = DEFAULT_MAX_CALL_SIZE.saturating_sub(2 * length)
+                / core::mem::size_of::<CachedCall<RuntimeCall>>();
+            let remarks = (length / remark_size).min(max_remarks);
+            let mut calls = vec![remark(0); remarks];
+            if let Some(first) = calls.first_mut() {
+                *first = remark(length.saturating_sub(remarks * remark_size));
+            }
+            calls
+        };
+        let uncapped = |calls: &[RuntimeCall]| -> usize {
+            RuntimeCall::from(pallet_utility::Call::<Runtime>::batch {
+                calls: calls.iter().cloned().map(Into::into).collect(),
+            })
+            .encoded_size()
+        };
+        let (mut capped, mut kept) = (0, 0);
+        let lengths = [0usize, 1, 2, 3, 1_000]
+            .into_iter()
+            .chain((5_000..=100_000).step_by(5_000));
+        for l in lengths {
+            let calls = sdk_calls(l);
+            let (sdk_remarks, sdk_len) = (calls.len(), uncapped(&calls));
+            let call = <Runtime as frame_system_benchmarking::Config>::batch_call(calls)
+                .expect("the hook builds a batch");
+            let RuntimeCall::Utility(pallet_utility::Call::batch { calls: ref nested }) = call
+            else {
+                panic!("l {l}: not a utility::batch");
+            };
+            if nested.len() < sdk_remarks {
+                capped += 1;
+            } else {
+                kept += 1;
+            }
+            assert!(
+                call.encoded_size().abs_diff(sdk_len) <= 3,
+                "l {l}: {} B against the SDK's {sdk_len} B",
+                call.encoded_size()
+            );
+            let xt: crate::UncheckedExtrinsic =
+                sp_runtime::generic::UncheckedExtrinsic::new_bare(call).into();
+            let encoded = xt.encode();
+            assert!(
+                decode_all_with_depth_limit::<crate::UncheckedExtrinsic>(
+                    MAX_EXTRINSIC_DEPTH,
+                    &mut &encoded[..]
+                )
+                .is_ok(),
+                "l {l}: the benchmark's decode is refused"
+            );
+        }
+        assert!(capped > 0 && kept > 0, "{capped} capped, {kept} kept");
+    }
+
     #[test]
     fn runtime_block_weight_limits_preserve_sensible_defaults() {
         let weights = RuntimeBlockWeights::get();

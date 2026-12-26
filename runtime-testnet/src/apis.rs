@@ -490,11 +490,10 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 
             impl frame_system_benchmarking::Config for Runtime {
                 // `decode_extrinsic` (stable2612 #14359) decodes a batch of calls; without this it
-                // falls back to `kill_storage` keys and does not measure nested `CachedCall`s.
+                // falls back to `kill_storage` keys and does not measure nested `CachedCall`s. The
+                // batch is kept within this runtime's 4 MiB decode limit (`decode_benchmark_batch`).
                 fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
-                    Some(RuntimeCall::Utility(pallet_utility::Call::batch {
-                        calls: calls.into_iter().map(Into::into).collect(),
-                    }))
+                    Some(crate::decode_benchmark_batch(calls))
                 }
             }
             impl baseline::Config for Runtime {}
