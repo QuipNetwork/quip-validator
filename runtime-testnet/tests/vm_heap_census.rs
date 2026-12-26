@@ -7831,8 +7831,8 @@ fn the_two_step_upgrade_carries_the_real_spec_bumped_blob() {
 // with the most edges), routing (two-commodity routing), square (polariton
 // with the largest side and the most charge pairs). Each class submits an
 // accepted proof of `MaxSolutions` distinct witnesses; for the square class
-// that is the uncharged descriptor on the same graph, because no salt gives
-// the charged one an instance, plus a skipped-nonce row for its costliest
+// that is the uncharged descriptor on the same graph, because no salt of the
+// 256 tried gives the charged one an instance, plus a skipped-nonce row for its costliest
 // refusal. Each row measures the author's heap for the extrinsic and the
 // importer's net heap for the block.
 // ---------------------------------------------------------------------------
