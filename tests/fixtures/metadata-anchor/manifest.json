@@ -4,28 +4,28 @@
   "files": {
     "quip-storage.json": {
       "bytes": 9329,
-      "sha256": "aaaef3397690eacb075ed45e51f1a33af479bffce82ea6cadf277c95593c1bc0"
+      "sha256": "e1d1123e401b9e3be4018495028634319297facf70dc8430fdb4d9962305781c"
     },
     "quip-testnet-storage.json": {
       "bytes": 9345,
-      "sha256": "c2bfd20191f63b74cc890bd7240741a3805e0d042766904f28888d547fe25ed8"
+      "sha256": "f85b583fd2cda2dcec6f42ec7f4f3d21eee7ef38d4c203c4f6103395c3eaccd7"
     },
     "quip-testnet.scale": {
-      "bytes": 306579,
-      "sha256": "6f99c56a85fc997190c6ab2e8c6515a9a93afe31f24df5f2fb9961f19f842956"
+      "bytes": 317855,
+      "sha256": "a0f7560799292095b94c5417bd14f58bf6c0e40c0e3957637cb42b2af7ade82d"
     },
     "quip.scale": {
-      "bytes": 306583,
-      "sha256": "abc7ca3629d70df92f1f188b5e64bd5cd610a24fda4cf8966ca083d3eb8e185d"
+      "bytes": 317860,
+      "sha256": "fa05dba70e19360e30cc66162a61e546432b301a537c4ed3ab1fd1731a5f9541"
     }
   },
   "metadata_version": 16,
   "native_wasm_metadata_equal": true,
   "provenance": {
-    "base_commit": "bd88ac8 (reconcile/main-pin-a: main 8c454ce merged into audit-october-2026-reconciled e12fe31, polkadot-sdk a4b51661, xqvm 0.7.1, admission pause lifted)",
-    "capture_command": "RUSTUP_TOOLCHAIN=1.95.0 SKIP_WASM_BUILD=1 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture",
-    "cargo_lock_sha256": "88ea756e2c6d3b340f3a8371a02a4680caa2aab937cc6ea295f4250610aead93",
-    "change": "Re-anchor for the reconciled relaunch (spec 122 / transaction 8), replacing main's native-2609 capture (d763e2e base, runtime 121). Captured at the tree above; the review diff against the native-2609 anchor is `cargo run -p metadata-surface -- --types OLD.scale NEW.scale` with OLD from `git show 8c454ce:tests/fixtures/native-2609/<runtime>.scale`.",
+    "base_commit": "f771627 (reconcile/port-pin-b: audit-october-2026-reconciled a390439 repinned to polkadot-sdk caefca14a5e7, SDK step B: polkadot-stable2612; WASM_BUILD_TYPE=release)",
+    "capture_command": "env -u SKIP_WASM_BUILD WASM_BUILD_TYPE=release RUSTUP_TOOLCHAIN=1.95.0 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture",
+    "cargo_lock_sha256": "a444e154b2ff94f30328ee62e888da04d83a7f31b88d555ebca49091853eea90",
+    "change": "Re-anchor for the stable2612 port (spec 122 / transaction 8 unchanged), replacing the reconciled relaunch capture (bd88ac8). The review diff is `cargo run -p metadata-surface -- [--types] OLD.scale NEW.scale` with OLD from `git show a390439:tests/fixtures/metadata-anchor/<runtime>.scale`: System.BlockWeights (max_extrinsic includes base_extrinsic, #14359); Balances drops MaxFreezes and FreezeIdentifier, gains RuntimeFreezeReason (#12900) and call 11 force_unreserve_named; Revive: eth_call's signature, errors 68-70, MaxOutsideFrameLogs = 0, AccountInfoOf and NativeDepositOf hashed Blake2_128Concat (were Identity), new SyntheticReceiptInfo, ReceiptLogsCommitted, OutsideFrameLogs, OutsideFrameLogsBytes. Default genesis: two pallet storage versions (keys 3c118a67...a429: 4 -> 5; 735f040a...a429: 0 -> 6).",
     "enforced": false,
     "features": [
       "default",
@@ -36,13 +36,13 @@
   "storage_format": "Sorted [hex key, hex value] pairs from RuntimeGenesisConfig::default().build_storage().top, no excluded keys; child storage must be empty",
   "wasm_verification": {
     "SKIP_WASM_BUILD": "unset",
-    "build_profile": "test (embedded Wasm from substrate-wasm-builder)",
-    "command": "env -u SKIP_WASM_BUILD RUSTUP_TOOLCHAIN=1.95.0 CI=true cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16",
+    "build_profile": "test (embedded release Wasm from substrate-wasm-builder)",
+    "command": "env -u SKIP_WASM_BUILD WASM_BUILD_TYPE=release RUSTUP_TOOLCHAIN=1.95.0 CI=true cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16",
     "features": [
       "default",
       "std"
     ],
-    "result": "Both runtimes: 24 passed, 0 failed, 1 capture test ignored; Metadata_metadata and Metadata_metadata_at_version(16) reproduce the anchor byte for byte (quip 306583 bytes, quip-testnet 306579 bytes). Run locally (aarch64-apple-darwin) at the re-anchor tree.",
+    "result": "Both runtimes: 24 passed, 0 failed, 1 capture test ignored; Metadata_metadata and Metadata_metadata_at_version(16) reproduce the anchor byte for byte (quip 317860 bytes, quip-testnet 317855 bytes). Run locally (aarch64-apple-darwin) at the re-anchor tree.",
     "runtime_apis": [
       "Metadata_metadata",
       "Metadata_metadata_at_version(16)"
