@@ -453,8 +453,9 @@ parameter_types! {
     /// planck per byte (`IdentityFee`), so a block filled with bytes cost
     /// almost nothing beyond weight: one remark the size of a 3.5 MiB Normal
     /// block cost about 0.041 QUIP, now about 0.41 QUIP (0.37 of it length).
-    /// Measured on real signed extrinsics (release runtime, 2026-11-26), at
-    /// the floor fee multiplier (F1: the weight parts scale with it, up to 50x):
+    /// Measured on real signed extrinsics (release runtime, 2026-11-26, before
+    /// the stable2612 port, so without the decode weight below), at the floor
+    /// fee multiplier (F1: the call-weight parts scale with it, up to 50x):
     /// - every signed extrinsic carries about 1,700 B of hybrid H4 signature
     ///   and extensions, so it pays at least about 0.00017 QUIP for length: a
     ///   transfer is about 0.0012 QUIP (was 0.00098);
@@ -487,10 +488,14 @@ parameter_types! {
     ///
     /// Since QUI-2790 E3 the length fee is charged on an extrinsic's charged
     /// length, its encoded length or what its decode counts, whichever is
-    /// larger: calls that expand on decode pay for their decoded size. A
-    /// `utility::batch` of 7,688 transfers (the largest the builder includes)
-    /// counts 1,722,112 B against 278,474 B encoded, so its length fee rises
-    /// about 6.2 times; a plain transfer is unchanged.
+    /// larger: calls that expand on decode pay for their decoded size. Since
+    /// stable2612 a call nested in another also counts the copy of its
+    /// encoding it keeps. A `utility::batch` of 6,218 transfers (the largest
+    /// the builder includes, census (n)) counts 1,716,168 B against 225,554 B
+    /// encoded, so its length fee rises about 7.6 times; a plain transfer is
+    /// unchanged. Since stable2612 (#14359) every extrinsic's base weight also
+    /// includes the runtime's `decode_extrinsic` of its charged length, whose
+    /// fee is part of the base fee: not scaled by the multiplier.
     ///
     /// Hacken WP2 F-2026-20527 asked for the same rate.
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
