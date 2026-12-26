@@ -488,7 +488,15 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
             use crate::configs::key_owner_proof_benchmarking::Pallet as KeyOwnerProofBench;
             use super::*;
 
-            impl frame_system_benchmarking::Config for Runtime {}
+            impl frame_system_benchmarking::Config for Runtime {
+                // `decode_extrinsic` (stable2612 #14359) decodes a batch of calls; without this it
+                // falls back to `kill_storage` keys and does not measure nested `CachedCall`s.
+                fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
+                    Some(RuntimeCall::Utility(pallet_utility::Call::batch {
+                        calls: calls.into_iter().map(Into::into).collect(),
+                    }))
+                }
+            }
             impl baseline::Config for Runtime {}
 
             use frame_support::traits::WhitelistedStorageKeys;

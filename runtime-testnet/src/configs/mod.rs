@@ -1820,6 +1820,24 @@ mod tests {
         }
     }
 
+    /// `decode_extrinsic`'s benchmark decodes the batch `batch_call` builds (codex R8): the hook
+    /// returns a `utility::batch` of the calls, so the benchmark measures nested `CachedCall`s
+    /// rather than its `kill_storage` fallback.
+    #[cfg(feature = "runtime-benchmarks")]
+    #[test]
+    fn the_decode_benchmark_decodes_a_utility_batch() {
+        let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
+        let call =
+            <Runtime as frame_system_benchmarking::Config>::batch_call(vec![remark.clone(); 3]);
+        match call {
+            Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls })) => {
+                assert_eq!(calls.len(), 3);
+                assert!(calls.iter().all(|c| **c == remark));
+            }
+            other => panic!("batch_call must build a utility::batch, got {other:?}"),
+        }
+    }
+
     #[test]
     fn runtime_block_weight_limits_preserve_sensible_defaults() {
         let weights = RuntimeBlockWeights::get();
