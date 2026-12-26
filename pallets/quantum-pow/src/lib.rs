@@ -14,6 +14,8 @@ pub mod weights;
 mod benchmarking;
 
 #[cfg(test)]
+mod family_tests;
+#[cfg(test)]
 mod mock;
 #[cfg(test)]
 mod tests;
@@ -51,7 +53,10 @@ sp_api::decl_runtime_apis! {
     /// Version 2 adds the per-topology `difficulty_for` and the
     /// `mineable_topologies` whitelist query. Clients can feature-detect
     /// these via the reported API version against older runtimes.
-    #[api_version(2)]
+    ///
+    /// Version 3 adds the `family` field to `MiningSnapshot` and
+    /// `TopologyMeta`, so their encodings differ from version 2.
+    #[api_version(3)]
     pub trait QuantumPowApi<BlockNumber, AccountId, Balance, Nodes, Edges, AllowedValues>
     where
         BlockNumber: codec::Codec,
@@ -137,12 +142,14 @@ pub mod pallet {
         BoundedBTreeSet,
     };
     use frame_system::pallet_prelude::*;
+    pub use quantum_validation::families::Contract;
     use quantum_validation::{
         calculate_diversity, derive_nonce, distinct_solutions, energy_of_solution_indexed,
+        families::{AdvertisedLimits, FamilyChallenge, FamilyError},
         generate_ising_model_indexed,
         packed::{packed_solution_byte_len, spin_signs, unpack_solution},
         select_diverse, validate_topology_consistency, AllowedValueSpec, AnswerCanonicalizer,
-        MilliValue, TopologyIndex,
+        MilliValue, TopologyIndex, MILLI_SCALE,
     };
     use sp_core::H256;
     use sp_runtime::traits::{One, SaturatedConversion, Saturating, Zero};
@@ -245,6 +252,12 @@ pub mod pallet {
         #[pallet::constant]
         type CurveCHardMilli: Get<u32>;
 
+        /// The family revisions that `register_topology` admits for proof of
+        /// work. A contract absent from this list cannot be registered, so
+        /// changing it is a runtime upgrade. Root still chooses which
+        /// registered topology is mineable.
+        type PowFamilies: Get<&'static [Contract]>;
+
         type WeightInfo: WeightInfo;
     }
 
@@ -281,6 +294,15 @@ pub mod pallet {
     #[pallet::storage]
     pub type TopologyCurveC<T: Config> =
         StorageMap<_, Blake2_128Concat, H256, crate::difficulty::CurveC>;
+
+    /// Root-set energy band of a family topology, set via
+    /// `set_topology_energy_band`. `energy_curve_for` runs the controller on
+    /// this band because a family's coefficients do not follow the
+    /// `expected_gse` model. A family topology cannot become mineable
+    /// without one.
+    #[pallet::storage]
+    pub type TopologyEnergyBand<T: Config> =
+        StorageMap<_, Blake2_128Concat, H256, crate::difficulty::EnergyBand>;
 
     /// Root-controlled whitelist of topologies that may be mined: a topology
     /// must have an entry here for `submit_proof` to accept its solutions.
@@ -420,6 +442,12 @@ pub mod pallet {
             energy_milli: i64,
             submitted_at: BlockNumberFor<T>,
         },
+        /// Root set the energy band a family topology's difficulty
+        /// controller runs on. Appended last so the earlier event indices
+        /// stay as the pre-family metadata recorded them.
+        TopologyEnergyBandSet {
+            topology_hash: H256,
+        },
     }
 
     #[pallet::error]
@@ -491,6 +519,26 @@ pub mod pallet {
         /// is valid but its energy is not strictly below the block's best
         /// (W3-009). The validation it caused is charged in full.
         ProofNotBetterThanBest,
+        /// Admission refused the family descriptor or the topology: the
+        /// family is not in `PowFamilies`, the parameters are malformed or
+        /// out of bounds, or the topology does not fit the family.
+        FamilyRejected,
+        /// A family topology must register the two-value spin set, because
+        /// every family is a `±1` model.
+        FamilySpinSetRequired,
+        /// The energy band is not ordered (`hard_milli < easy_milli`).
+        InvalidEnergyBand,
+        /// A family topology cannot become mineable before root sets its
+        /// energy band; the difficulty controller has no curve without one.
+        EnergyBandMissing,
+        /// The nonce gives no instance for this family (code 13 or 14); the
+        /// miner must try another salt.
+        FamilyNonceSkipped,
+        /// A witness has the wrong length, a spin outside `±1`, breaks a hard
+        /// constraint of the family, or its energy overflows.
+        FamilyWitnessInvalid,
+        /// A compact family witness has invalid length, padding, symbols, or constraints.
+        FamilyCodecInvalid,
     }
 
     #[pallet::hooks]
@@ -692,13 +740,23 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(<T as Config>::WeightInfo::register_topology(
-            nodes.len() as u32,
-            edges.len() as u32,
-            Pallet::<T>::allowed_value_input_count(&allowed_h_values)
-                .saturating_add(Pallet::<T>::allowed_value_input_count(&allowed_j_values))
-                .saturating_add(Pallet::<T>::allowed_value_input_count(&allowed_spin_values)),
-        ))]
+        #[pallet::weight({
+            let legacy = <T as Config>::WeightInfo::register_topology(
+                nodes.len() as u32,
+                edges.len() as u32,
+                Pallet::<T>::allowed_value_input_count(&allowed_h_values)
+                    .saturating_add(Pallet::<T>::allowed_value_input_count(&allowed_j_values))
+                    .saturating_add(Pallet::<T>::allowed_value_input_count(&allowed_spin_values)),
+            );
+            // Family admission runs the family's topology check on the whole
+            // graph. It is benchmarked at the largest admitted lattice and
+            // charged in full on top of the legacy registration work.
+            if family.is_some() {
+                legacy.saturating_add(<T as Config>::WeightInfo::register_family_topology())
+            } else {
+                legacy
+            }
+        })]
         pub fn register_topology(
             origin: OriginFor<T>,
             nodes: NodesOf<T>,
@@ -706,6 +764,7 @@ pub mod pallet {
             allowed_h_values: AllowedValueSpec<AllowedValueSetOf<T>>,
             allowed_j_values: AllowedValueSpec<AllowedValueSetOf<T>>,
             allowed_spin_values: AllowedValueSpec<AllowedValueSetOf<T>>,
+            family: Option<types::FamilyDescriptor>,
         ) -> DispatchResult {
             ensure_root(origin)?;
 
@@ -730,21 +789,6 @@ pub mod pallet {
             let allowed_j_values = Self::canonicalize_spec(allowed_j_values)?;
             let allowed_spin_values = Self::canonicalize_spec(allowed_spin_values)?;
 
-            // A submitted solution is a `BoundedVec<u8, MaxNodes>` per the
-            // PackedSpinBytesOf type alias. Indexed spin specs (Set,
-            // IntegerRange) pack <= 8 bits per spin so num_nodes spins always
-            // fit, but ContinuousRange uses 32 bits per spin (4 bytes), making
-            // any topology with num_nodes > MaxNodes/4 unmineable. Reject at
-            // registration so the operator gets a clear error instead of
-            // silently shipping a dead topology.
-            let packed_bytes =
-                packed_solution_byte_len(nodes.len(), &allowed_spin_values.as_slice())
-                    .map_err(|_| Error::<T>::InvalidTopology)?;
-            ensure!(
-                packed_bytes <= T::MaxNodes::get() as usize,
-                Error::<T>::PackedSolutionTooLarge
-            );
-
             ensure!(
                 validate_topology_consistency(
                     &nodes,
@@ -758,18 +802,55 @@ pub mod pallet {
                 Error::<T>::InvalidTopology
             );
 
-            let topology_hash = crate::topology::hash_topology(
+            let legacy_hash = crate::topology::hash_topology(
                 &nodes,
                 &edges,
                 &allowed_h_values.as_slice(),
                 &allowed_j_values.as_slice(),
                 &allowed_spin_values.as_slice(),
             );
+            let topology_hash = match &family {
+                None => {
+                    let packed_bytes =
+                        packed_solution_byte_len(nodes.len(), &allowed_spin_values.as_slice())
+                            .map_err(|_| Error::<T>::InvalidTopology)?;
+                    ensure!(
+                        packed_bytes <= T::MaxNodes::get() as usize,
+                        Error::<T>::PackedSolutionTooLarge
+                    );
+                    legacy_hash
+                }
+                Some(descriptor) => {
+                    // Every family is a `±1` model. Its codec supplies the wire format.
+                    ensure!(
+                        allowed_spin_values.as_slice() == Self::binary_spin_spec(),
+                        Error::<T>::FamilySpinSetRequired
+                    );
+                    // Admission runs once here, so an unknown family, bad
+                    // parameters, or an unfit topology fail at registration
+                    // and never reach a proof.
+                    let challenge = Self::admit_family(descriptor, &nodes, &edges)?;
+                    // Bound every nonce, including the soft codecs' raw fallback.
+                    ensure!(
+                        challenge.max_witness_len() <= u64::from(T::MaxNodes::get()),
+                        Error::<T>::PackedSolutionTooLarge
+                    );
+                    crate::topology::hash_family_topology(
+                        legacy_hash,
+                        challenge.descriptor_digest(),
+                        challenge.topology_order_digest(),
+                    )
+                }
+            };
             ensure!(
                 !TopologySummary::<T>::contains_key(topology_hash),
                 Error::<T>::TopologyAlreadyRegistered
             );
 
+            let is_family = family.is_some();
+            // The fixed-size summary carries the family id, so the proof weight
+            // and the difficulty controller never decode the full topology
+            // (W1-007), also for family topologies.
             TopologySummary::<T>::insert(
                 topology_hash,
                 TopologySummaryInfoOf::<T> {
@@ -777,6 +858,9 @@ pub mod pallet {
                     edges: edges.len() as u32,
                     allowed_h_values: allowed_h_values.clone(),
                     allowed_j_values: allowed_j_values.clone(),
+                    family_id: family
+                        .as_ref()
+                        .map(|descriptor| descriptor.family_id.clone()),
                 },
             );
             RegisteredTopologies::<T>::insert(
@@ -787,11 +871,14 @@ pub mod pallet {
                     allowed_h_values,
                     allowed_j_values,
                     allowed_spin_values,
+                    family,
                     registered_at: frame_system::Pallet::<T>::block_number(),
                 },
             );
 
-            if DefaultTopology::<T>::get().is_none() {
+            // A family topology is never auto-whitelisted: it cannot be mined
+            // before root sets its energy band (see `add_mineable_topology`).
+            if !is_family && DefaultTopology::<T>::get().is_none() {
                 DefaultTopology::<T>::put(topology_hash);
                 // The default topology must always be mineable (the invariant
                 // set_default_topology enforces). Auto-whitelist the first-registered
@@ -910,6 +997,30 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Set (or replace) the energy band of a family topology (root only).
+        ///
+        /// The difficulty controller eases and hardens within this band at
+        /// the module's fixed rates; `set_difficulty` sets the starting
+        /// point. The band must be ordered, `hard_milli < easy_milli`. A
+        /// legacy topology is refused: its curve comes from `expected_gse`
+        /// and `set_topology_curve`.
+        #[pallet::call_index(11)]
+        #[pallet::weight(<T as Config>::WeightInfo::set_topology_energy_band())]
+        pub fn set_topology_energy_band(
+            origin: OriginFor<T>,
+            topology_hash: H256,
+            band: crate::difficulty::EnergyBand,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let topology = RegisteredTopologies::<T>::get(topology_hash)
+                .ok_or(Error::<T>::TopologyNotRegistered)?;
+            ensure!(topology.family.is_some(), Error::<T>::FamilyRejected);
+            ensure!(band.curve().is_some(), Error::<T>::InvalidEnergyBand);
+            TopologyEnergyBand::<T>::insert(topology_hash, band);
+            Self::deposit_event(Event::TopologyEnergyBandSet { topology_hash });
+            Ok(())
+        }
+
         /// Set the qblock reward paid to the winning miner.
         ///
         /// Council business, not Root: the payout is a protocol parameter with a
@@ -981,11 +1092,25 @@ pub mod pallet {
             // cost observed on node02, not a claim of literal O(n·e) complexity.
             // TopologyIndex uses BTreeMap construction and lookups, whose structural
             // behavior is closer to n·log(n) + e·log(n).
-            let (nodes, edges) = TopologySummary::<T>::get(proof.topology_hash)
-                .map(|summary| (summary.nodes, summary.edges))
-                .unwrap_or((0, 0));
+            // Read from the fixed-size summary, never the full topology (W1-007).
             let solutions = proof.solutions.len() as u32;
-            <T as Config>::WeightInfo::submit_proof(nodes, edges, solutions)
+            match TopologySummary::<T>::get(proof.topology_hash) {
+                Some(summary) => match &summary.family_id {
+                    // Admission caps every family instance at `MaxNodes` and
+                    // `MaxEdges`, and each weight class is benchmarked at the
+                    // largest lattice those bounds admit, so the class weight
+                    // covers every registered topology of that class.
+                    Some(family_id) => crate::weights::family_proof_weight::<
+                        <T as Config>::WeightInfo,
+                    >(family_id, solutions),
+                    None => <T as Config>::WeightInfo::submit_proof(
+                        summary.nodes,
+                        summary.edges,
+                        solutions,
+                    ),
+                },
+                None => <T as Config>::WeightInfo::submit_proof(0, 0, solutions),
+            }
         })]
         pub fn submit_proof(origin: OriginFor<T>, proof: QuantumProofOf<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
@@ -1051,25 +1176,30 @@ pub mod pallet {
                 derive_nonce(&last_proof_block_hash_bytes, &miner_bytes, &proof.salt);
             ensure!(proof.nonce == expected_nonce, Error::<T>::InvalidNonce);
 
-            let topology_index =
-                TopologyIndex::new(topology.nodes.as_slice(), topology.edges.as_slice())
-                    .map_err(|_| Error::<T>::InvalidTopology)?;
-            let (h, j) = generate_ising_model_indexed(
-                proof.nonce,
-                topology.nodes.as_slice(),
-                topology.edges.as_slice(),
-                &topology.allowed_h_values.as_slice(),
-                &topology.allowed_j_values.as_slice(),
-                &topology_index,
-            )
-            .map_err(|_| Error::<T>::InvalidTopology)?;
-
             let current = Self::current_difficulty_for(
                 proof.topology_hash,
                 frame_system::Pallet::<T>::block_number(),
             );
-            let validation =
-                Self::validate_proof(&proof, &topology, &topology_index, &h, &j, &current)?;
+            let validation = match &topology.family {
+                None => {
+                    let topology_index =
+                        TopologyIndex::new(topology.nodes.as_slice(), topology.edges.as_slice())
+                            .map_err(|_| Error::<T>::InvalidTopology)?;
+                    let (h, j) = generate_ising_model_indexed(
+                        proof.nonce,
+                        topology.nodes.as_slice(),
+                        topology.edges.as_slice(),
+                        &topology.allowed_h_values.as_slice(),
+                        &topology.allowed_j_values.as_slice(),
+                        &topology_index,
+                    )
+                    .map_err(|_| Error::<T>::InvalidTopology)?;
+                    Self::validate_proof(&proof, &topology, &topology_index, &h, &j, &current)?
+                }
+                Some(descriptor) => {
+                    Self::validate_family_proof(&proof, &topology, descriptor, &current)?
+                }
+            };
 
             ensure!(
                 validation.best_energy_milli < current.max_energy_milli,
@@ -1138,9 +1268,16 @@ pub mod pallet {
         #[pallet::weight(<T as Config>::WeightInfo::add_mineable_topology())]
         pub fn add_mineable_topology(origin: OriginFor<T>, topology_hash: H256) -> DispatchResult {
             ensure_root(origin)?;
+            // The fixed-size summary is enough here (W1-007): it carries the
+            // family id.
+            let topology = TopologySummary::<T>::get(topology_hash)
+                .ok_or(Error::<T>::TopologyNotRegistered)?;
+            // A family topology has no `expected_gse` curve, so the
+            // controller needs the root-set band before any proof can win.
             ensure!(
-                TopologySummary::<T>::contains_key(topology_hash),
-                Error::<T>::TopologyNotRegistered
+                topology.family_id.is_none()
+                    || TopologyEnergyBand::<T>::contains_key(topology_hash),
+                Error::<T>::EnergyBandMissing
             );
             if !MineableTopologies::<T>::contains_key(topology_hash) {
                 // Model A: enforce at most one non-default mineable topology
@@ -1272,6 +1409,7 @@ pub mod pallet {
                 allowed_h_values: topology.allowed_h_values,
                 allowed_j_values: topology.allowed_j_values,
                 allowed_spin_values: topology.allowed_spin_values,
+                family: topology.family,
             })
         }
 
@@ -1297,6 +1435,38 @@ pub mod pallet {
         /// produces a deterministic 32-byte digest.
         pub fn account_to_bytes(account: &T::AccountId) -> [u8; 32] {
             sp_io::hashing::blake2_256(&account.encode())
+        }
+
+        /// The two-value spin set every family topology registers.
+        fn binary_spin_spec() -> AllowedValueSpec<&'static [MilliValue]> {
+            const SCALE: MilliValue = MILLI_SCALE as MilliValue;
+            AllowedValueSpec::Set(&[-SCALE, SCALE])
+        }
+
+        /// Admit `descriptor` on the base topology against `PowFamilies`.
+        ///
+        /// The pallet's `MaxNodes` and `MaxEdges` cap every instance, so the
+        /// same bounds that size a legacy proof also size a family proof.
+        fn admit_family<'a>(
+            descriptor: &'a types::FamilyDescriptor,
+            nodes: &[u32],
+            edges: &[(u32, u32)],
+        ) -> Result<FamilyChallenge<'a>, Error<T>> {
+            let limits = AdvertisedLimits {
+                max_nodes: u64::from(T::MaxNodes::get()),
+                max_edges: u64::from(T::MaxEdges::get()),
+                max_degree: 0,
+            };
+            FamilyChallenge::admit(
+                T::PowFamilies::get(),
+                &descriptor.family_id,
+                descriptor.revision,
+                &descriptor.params,
+                nodes,
+                edges,
+                &limits,
+            )
+            .map_err(|_| Error::<T>::FamilyRejected)
         }
 
         /// Look up a persisted qblock and re-derive its nonce.
@@ -1403,6 +1573,11 @@ pub mod pallet {
             // Fixed-size summary only: on_finalize and the difficulty API run
             // this, and must not decode the full topology (W1-007).
             let topology = TopologySummary::<T>::get(topology_hash)?;
+            // A family topology runs on its root-set band; `expected_gse`
+            // does not model generator-drawn coefficients.
+            if topology.family_id.is_some() {
+                return TopologyEnergyBand::<T>::get(topology_hash)?.curve();
+            }
             // Prefer a per-topology override; fall back to the runtime
             // constants when none is set (the legacy calibration).
             let curve_c = TopologyCurveC::<T>::get(topology_hash).unwrap_or_else(|| {
@@ -1430,25 +1605,7 @@ pub mod pallet {
             j: &[MilliValue],
             difficulty: &types::DifficultyConfig,
         ) -> Result<types::ProofValidation, DispatchError> {
-            let spin_spec = topology.allowed_spin_values.as_slice();
-            let num_spins = topology.nodes.len();
-            let mut decoded: Vec<Vec<i8>> = Vec::with_capacity(proof.solutions.len());
-
-            for packed in proof.solutions.iter() {
-                let milli =
-                    unpack_solution(packed.as_slice(), num_spins, &spin_spec).map_err(|err| {
-                        match err {
-                            quantum_validation::ValidationError::PackedSolutionLengthMismatch {
-                                ..
-                            } => DispatchError::from(Error::<T>::PackedSolutionLengthMismatch),
-                            quantum_validation::ValidationError::InvalidEncodedValue { .. } => {
-                                DispatchError::from(Error::<T>::InvalidEncodedSpin)
-                            }
-                            _ => DispatchError::from(Error::<T>::InvalidTopology),
-                        }
-                    })?;
-                decoded.push(spin_signs(&milli).map_err(|_| Error::<T>::InvalidSpinValues)?);
-            }
+            let decoded = Self::decode_solutions(proof, topology, topology.nodes.len())?;
 
             let mut energies = Vec::with_capacity(decoded.len());
             for spins in decoded.iter() {
@@ -1466,6 +1623,90 @@ pub mod pallet {
                 energies.push(energy);
             }
 
+            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
+                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
+            Self::score_solutions(&decoded, &energies, &canonicalizer, difficulty)
+        }
+
+        /// Verify a proof against a family topology.
+        ///
+        /// The instance is rebuilt from the chain's own descriptor and the
+        /// derived nonce; the proof contributes only witnesses. Each witness
+        /// is sized by the instance, not the base topology, and must pass the
+        /// family's hard constraints before its energy counts.
+        fn validate_family_proof(
+            proof: &QuantumProofOf<T>,
+            topology: &TopologyMetaOf<T>,
+            descriptor: &types::FamilyDescriptor,
+            difficulty: &types::DifficultyConfig,
+        ) -> Result<types::ProofValidation, DispatchError> {
+            let challenge = Self::admit_family(descriptor, &topology.nodes, &topology.edges)?;
+            // The canonicalizer comes from the same on-chain regeneration the
+            // witnesses were verified on, never from the proof (W1-004).
+            let witnesses = challenge
+                .decode_witnesses(
+                    proof.nonce.to_big_endian(),
+                    proof.solutions.iter().map(|bytes| bytes.as_slice()),
+                )
+                .map_err(|err| match err {
+                    FamilyError::Skipped(_) => Error::<T>::FamilyNonceSkipped,
+                    FamilyError::Codec(_) => Error::<T>::FamilyCodecInvalid,
+                    FamilyError::Rejected(_)
+                    | FamilyError::InvalidTopology
+                    | FamilyError::GeneratorDefect(_)
+                    | FamilyError::ForeignInstance => Error::<T>::FamilyRejected,
+                    FamilyError::WitnessLength { .. }
+                    | FamilyError::InvalidSpin { .. }
+                    | FamilyError::Infeasible
+                    | FamilyError::ArithmeticOverflow => Error::<T>::FamilyWitnessInvalid,
+                })?;
+
+            Self::score_solutions(
+                &witnesses.spins,
+                &witnesses.energies,
+                &witnesses.canonicalizer,
+                difficulty,
+            )
+        }
+
+        /// Unpack every submitted solution under the topology's spin spec
+        /// into `±1` spin vectors of `num_spins` entries.
+        fn decode_solutions(
+            proof: &QuantumProofOf<T>,
+            topology: &TopologyMetaOf<T>,
+            num_spins: usize,
+        ) -> Result<Vec<Vec<i8>>, DispatchError> {
+            let spin_spec = topology.allowed_spin_values.as_slice();
+            let mut decoded: Vec<Vec<i8>> = Vec::with_capacity(proof.solutions.len());
+
+            for packed in proof.solutions.iter() {
+                let milli =
+                    unpack_solution(packed.as_slice(), num_spins, &spin_spec).map_err(|err| {
+                        match err {
+                            quantum_validation::ValidationError::PackedSolutionLengthMismatch {
+                                ..
+                            } => DispatchError::from(Error::<T>::PackedSolutionLengthMismatch),
+                            quantum_validation::ValidationError::InvalidEncodedValue { .. } => {
+                                DispatchError::from(Error::<T>::InvalidEncodedSpin)
+                            }
+                            _ => DispatchError::from(Error::<T>::InvalidTopology),
+                        }
+                    })?;
+                decoded.push(spin_signs(&milli).map_err(|_| Error::<T>::InvalidSpinValues)?);
+            }
+            Ok(decoded)
+        }
+
+        /// Apply the energy threshold, keep one row per distinct answer under
+        /// `canonicalizer` (W1-004/W1-012), pick the diverse subset, and
+        /// summarize. Plain and family proofs share this rule; each passes the
+        /// canonicalizer of the instance its rows were verified on.
+        fn score_solutions(
+            decoded: &[Vec<i8>],
+            energies: &[i64],
+            canonicalizer: &AnswerCanonicalizer,
+            difficulty: &types::DifficultyConfig,
+        ) -> Result<types::ProofValidation, DispatchError> {
             let energy_valid_indices: Vec<usize> = energies
                 .iter()
                 .enumerate()
@@ -1488,8 +1729,6 @@ pub mod pallet {
             // Isolation is syntactic: a spin with no field whose only couplings
             // are a self-loop or duplicate edges that cancel stays non-isolated
             // (owner, 2026-11-23).
-            let canonicalizer = AnswerCanonicalizer::new(h, j, topology_index)
-                .map_err(|_| DispatchError::from(Error::<T>::InvalidTopology))?;
             let valid_rows: Vec<&[i8]> = energy_valid_indices
                 .iter()
                 .map(|&index| decoded[index].as_slice())
@@ -1498,7 +1737,7 @@ pub mod pallet {
                 .iter()
                 .map(|&index| energies[index])
                 .collect();
-            let distinct = distinct_solutions(&valid_rows, &valid_energies, &canonicalizer)
+            let distinct = distinct_solutions(&valid_rows, &valid_energies, canonicalizer)
                 .map_err(|_| DispatchError::from(Error::<T>::InvalidSpinValues))?;
             let best_energy_milli = distinct
                 .iter()

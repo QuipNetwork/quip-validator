@@ -1419,7 +1419,8 @@ pub mod pallet {
         /// and a warning is logged; under `try-runtime`, `pre_upgrade` refuses
         /// it.
         ///
-        /// Precondition: runtime 120 launches from a fresh genesis, and the
+        /// Precondition: the runtime launches from a fresh genesis (122 on the
+        /// reconciled line), and the
         /// mempool is never upgraded in place under live orders. No migration
         /// is written because an existing solution's arrival order (`seq`)
         /// cannot be reconstructed, and clearing live orders instead would be
@@ -2119,7 +2120,7 @@ pub mod pallet {
                 let canonical = canonicalizer
                     .canonical(&valid_solutions[index])
                     .map_err(Self::map_validation_error)?;
-                let hash = sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()));
+                let hash = sp_core::H256(sp_io::hashing::blake2_256(&canonical.encode()));
                 if let Some((owner, since, _)) = owners.get(&hash) {
                     if owner != &solver {
                         if *since <= effective_at {
@@ -2658,8 +2659,8 @@ pub mod pallet {
             payee: &Option<types::WinnerPayee>,
             salt: &[u8; 32],
         ) -> sp_core::H256 {
-            let solutions_hash = sp_core::hashing::blake2_256(&solutions.encode());
-            sp_core::H256(sp_core::hashing::blake2_256(
+            let solutions_hash = sp_io::hashing::blake2_256(&solutions.encode());
+            sp_core::H256(sp_io::hashing::blake2_256(
                 &(
                     b"quip-answer-commit-v1",
                     order_id,

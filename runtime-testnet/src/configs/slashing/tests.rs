@@ -1066,7 +1066,7 @@ fn vv_assigned_secondary_slot(authority_index: u32, after: Slot) -> Slot {
     (1..=super::super::EpochDuration::get())
         .map(|delta| after + Slot::from(delta))
         .find(|slot| {
-            let hash = (randomness, *slot).using_encoded(sp_core::hashing::blake2_256);
+            let hash = (randomness, *slot).using_encoded(sp_io::hashing::blake2_256);
             let assigned =
                 sp_core::U256::from_big_endian(&hash) % sp_core::U256::from(authorities.len());
             assigned == sp_core::U256::from(authority_index)

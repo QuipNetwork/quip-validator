@@ -11,7 +11,8 @@
 
 use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
 use quip_transaction_crypto::{account_id_from_public, HybridPair as HybridTxPair};
-use sp_core::{crypto::DEV_PHRASE, hashing::blake2_256, Pair as _};
+use sp_core::{crypto::DEV_PHRASE, Pair as _};
+use sp_io::hashing::blake2_256;
 use sp_keyring::Sr25519Keyring;
 use std::{collections::BTreeSet, env, fs, path::PathBuf};
 

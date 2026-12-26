@@ -3,7 +3,9 @@
 //! The finding's PoC, ported to the fixed runtime. It runs the compiled Wasm
 //! runtime through `sc_executor::WasmExecutor` with the node's default heap,
 //! as nodes do: the pool's `validate_transaction`, one call per extrinsic for
-//! the author, and one `Core_execute_block` for a peer's import. Before the
+//! the author, and one `Core_execute_block` for a peer's import. (On
+//! polkadot-stable2609 a real peer imports on twice that heap, #11557; these
+//! calls use the single heap, the stricter of the two.) Before the
 //! fix, the pool accepted a 458,753-entry signed GRANDPA report that then
 //! trapped the author ("Requested allocation size is too large"). A mixed
 //! 458,752-entry report was included by the author, but no peer could import
@@ -197,11 +199,17 @@ impl Harness {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
         RUNTIME_LOG.lock().unwrap().clear();
         self.executor
-            .call(&mut state.ext(), &code, method, data, CallContext::Onchain)
+            .call(
+                &mut state.ext(),
+                &code,
+                method,
+                data,
+                CallContext::Onchain { import: false },
+            )
             .0
             .map_err(|error| {
                 let log = RUNTIME_LOG.lock().unwrap().join("\n");
@@ -229,7 +237,7 @@ impl Harness {
         });
         let payload = (Raw(call), &ext, &implicit).encode();
         let signature: Signature = if payload.len() > 256 {
-            HybridTxSignature::sign(&self.sender, &sp_core::blake2_256(&payload))
+            HybridTxSignature::sign(&self.sender, &sp_io::hashing::blake2_256(&payload))
         } else {
             HybridTxSignature::sign(&self.sender, &payload)
         };

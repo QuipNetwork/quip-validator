@@ -278,7 +278,7 @@ fn an_old_multisig_opening_cannot_be_replayed() {
         signatories.sort();
         let multi = pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 2);
         let inner = pay(&AccountId::new([4; 32]));
-        let call_hash = sp_core::hashing::blake2_256(&inner.encode());
+        let call_hash = sp_io::hashing::blake2_256(&inner.encode());
         let max_weight = inner.get_dispatch_info().call_weight;
         let open = pallet_multisig::Call::<Runtime>::as_multi {
             threshold: 2,

@@ -50,14 +50,19 @@ fn metadata_v16_bytes() -> Vec<u8> {
     })
 }
 
-fn metadata_v16() -> RuntimeMetadataV16 {
-    let bytes = metadata_v16_bytes();
-    let prefixed =
-        RuntimeMetadataPrefixed::decode(&mut &bytes[..]).expect("metadata blob SCALE-decodes");
-    match prefixed.1 {
-        RuntimeMetadata::V16(v16) => v16,
+fn decode_metadata_v16(bytes: &[u8]) -> RuntimeMetadataV16 {
+    let mut input = bytes;
+    let metadata = RuntimeMetadataPrefixed::decode(&mut input).expect("metadata SCALE-decodes");
+    assert!(input.is_empty(), "metadata has trailing bytes");
+    assert_eq!(metadata.0, frame_metadata::META_RESERVED);
+    match metadata.1 {
+        RuntimeMetadata::V16(metadata) => metadata,
         other => panic!("expected Metadata V16, got a different variant: {other:?}"),
     }
+}
+
+fn metadata_v16() -> RuntimeMetadataV16 {
+    decode_metadata_v16(&metadata_v16_bytes())
 }
 
 fn resolve_type(registry: &PortableRegistry, id: u32) -> &Type<PortableForm> {
@@ -133,8 +138,28 @@ fn metadata_at_version_16_returns_v16() {
     );
 }
 
+fn wasm_for_metadata_test(wasm: Option<&[u8]>, in_ci: bool) -> Option<&[u8]> {
+    if wasm.is_none() {
+        assert!(
+            !in_ci,
+            "CI requires a runtime Wasm binary; unset SKIP_WASM_BUILD"
+        );
+        eprintln!("skipping: runtime wasm binary not built (SKIP_WASM_BUILD)");
+    }
+    wasm
+}
+
 #[test]
-fn legacy_metadata_runtime_api_publishes_v16() {
+fn missing_wasm_is_fatal_in_ci_but_skippable_locally() {
+    assert!(wasm_for_metadata_test(None, false).is_none());
+    assert!(std::panic::catch_unwind(|| wasm_for_metadata_test(None, true)).is_err());
+    assert_eq!(
+        wasm_for_metadata_test(Some(b"wasm"), true),
+        Some(b"wasm".as_slice())
+    );
+}
+
+fn wasm_metadata_bytes(version: Option<u32>) -> Option<Vec<u8>> {
     // Regression pin: `state_getMetadata` is served by the legacy
     // `sp_api::Metadata::metadata()` runtime API implemented in
     // `runtime/src/apis.rs`, which must publish V16. The std-side trait impl
@@ -144,37 +169,87 @@ fn legacy_metadata_runtime_api_publishes_v16() {
     // point — the same code path a node takes. Reverting `metadata()` to the
     // old V14 one-liner `OpaqueMetadata::new(Runtime::metadata().into())`
     // makes this test fail.
-    let Some(wasm_binary) = quip_testnet_runtime::WASM_BINARY else {
-        // The wasm blob is only embedded when the runtime was built without
-        // SKIP_WASM_BUILD; CI builds it, local quick iterations may not.
-        eprintln!("skipping: runtime wasm binary not built (SKIP_WASM_BUILD)");
-        return;
-    };
+    let wasm_binary = wasm_for_metadata_test(
+        quip_testnet_runtime::WASM_BINARY,
+        std::env::var_os("CI").is_some(),
+    )?;
 
     let mut ext =
         sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap());
     let mut ext = ext.ext();
     let executor = sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
+    let (method, input) = match version {
+        Some(version) => ("Metadata_metadata_at_version", version.encode()),
+        None => ("Metadata_metadata", Vec::new()),
+    };
     let encoded = executor
         .uncached_call(
             sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm_binary)
                 .expect("runtime wasm blob is valid"),
             &mut ext,
             false,
-            "Metadata_metadata",
-            &[],
+            method,
+            &input,
         )
-        .expect("Metadata_metadata runtime API call succeeds");
-    let opaque =
-        sp_core::OpaqueMetadata::decode(&mut &encoded[..]).expect("runtime API returns metadata");
+        .unwrap_or_else(|error| panic!("{method} runtime API call failed: {error:?}"));
+    let mut output = &encoded[..];
+    let opaque = if version.is_some() {
+        Option::<sp_core::OpaqueMetadata>::decode(&mut output)
+            .expect("versioned API returns Option<OpaqueMetadata>")
+            .expect("requested metadata version is supported")
+    } else {
+        sp_core::OpaqueMetadata::decode(&mut output).expect("legacy API returns OpaqueMetadata")
+    };
+    assert!(output.is_empty(), "{method} returned trailing bytes");
 
-    let bytes: &[u8] = &opaque;
-    let prefixed = RuntimeMetadataPrefixed::decode(&mut &bytes[..])
-        .expect("legacy metadata blob SCALE-decodes");
-    assert!(
-        matches!(prefixed.1, RuntimeMetadata::V16(_)),
-        "legacy metadata() runtime API must publish Metadata V16",
-    );
+    Some(opaque.to_vec())
+}
+
+#[test]
+fn legacy_metadata_runtime_api_publishes_v16() {
+    let Some(bytes) = wasm_metadata_bytes(None) else {
+        return;
+    };
+    decode_metadata_v16(&bytes);
+}
+
+#[test]
+fn native_embedded_and_wasm_core_versions_agree() {
+    let Some(wasm_binary) = wasm_for_metadata_test(
+        quip_testnet_runtime::WASM_BINARY,
+        std::env::var_os("CI").is_some(),
+    ) else {
+        return;
+    };
+    let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm_binary)
+        .expect("runtime wasm blob is valid");
+    let embedded = sc_executor::read_embedded_version(&blob)
+        .expect("embedded version decodes")
+        .expect("runtime wasm must embed a version");
+    let executor = sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
+    let mut ext =
+        sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap());
+    // Execute the actual export: reading the executor's cached version would
+    // merely trust the embedded section and miss a disagreement with the code.
+    let encoded = executor
+        .uncached_call(blob, &mut ext.ext(), false, "Core_version", &[])
+        .expect("Wasm Core_version succeeds");
+    let mut input = encoded.as_slice();
+    let actual = sp_version::RuntimeVersion::decode(&mut input)
+        .expect("Core_version returns RuntimeVersion");
+    assert!(input.is_empty(), "Core_version returned trailing bytes");
+
+    // The embedded API section may order entries differently. Preserve every
+    // entry (including duplicates) and compare all other version fields as-is.
+    let normalize = |mut version: sp_version::RuntimeVersion| {
+        let mut apis = version.apis.to_vec();
+        apis.sort();
+        version.apis = apis.into();
+        version
+    };
+    let native = normalize(quip_testnet_runtime::VERSION);
+    assert_eq!(native, normalize(embedded), "native vs embedded version");
+    assert_eq!(native, normalize(actual), "native vs Wasm Core_version");
 }
 
 #[test]
@@ -510,352 +585,213 @@ mod unchecked_upgrade_tests {
     }
 }
 
-// Immutable metadata captured from integration parent ba20b1e, before Vesting.
-// Both metadata-hash builds matched their real Wasm APIs; provenance is in the
-// shared fixture manifest. Later changes need reviewed, enumerated deltas;
-// the captured baseline is never automatically updated.
+// Native metadata captured at the reconciled relaunch tree (spec 122 / tx 8).
+// Future changes require a deliberate re-anchor, with provenance recorded
+// alongside the SCALE files (tests/fixtures/metadata-anchor/manifest.json).
 #[cfg(not(feature = "runtime-benchmarks"))]
-#[path = "support/vesting_metadata_delta.rs"]
-mod vesting_metadata_delta;
+#[path = "support/metadata_anchor.rs"]
+mod metadata_anchor;
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn before_vesting_metadata() -> RuntimeMetadataV16 {
-    let bytes: &[u8] = if quip_testnet_runtime::VERSION.spec_name.as_ref() == "quip" {
-        include_bytes!("../../tests/fixtures/pre-vesting/quip.scale")
-    } else {
-        include_bytes!("../../tests/fixtures/pre-vesting/quip-testnet.scale")
-    };
-    match RuntimeMetadataPrefixed::decode(&mut &bytes[..]).unwrap().1 {
-        RuntimeMetadata::V16(metadata) => metadata,
-        _ => panic!("baseline must be V16"),
-    }
+fn metadata_anchor_path() -> std::path::PathBuf {
+    let spec_name = quip_testnet_runtime::VERSION.spec_name;
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/metadata-anchor")
+        .join(format!("{spec_name}.scale"))
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-#[test]
-fn reviewed_audit_changes_are_only_semantic_metadata_deltas() {
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let after = serde_json::to_value(metadata_v16()).unwrap();
-    vesting_metadata_delta::check(&before, &after).unwrap();
-    // Two-sided contract: restoring ANY declared weight value to the baseline
-    // must fail too, so the list describes the exact changed set, not a subset.
-    let mut baseline = before.clone();
-    for &(pallet, constant) in vesting_metadata_delta::REGENERATED_WEIGHT_VALUES {
-        let mut wrong = after.clone();
-        *vesting_metadata_delta::constant_value(&mut wrong, pallet, constant).unwrap() =
-            vesting_metadata_delta::constant_value(&mut baseline, pallet, constant)
-                .unwrap()
-                .clone();
-        assert_eq!(
-            vesting_metadata_delta::check(&before, &wrong),
-            Err(format!(
-                "missing required regenerated-weight delta: {pallet}.{constant}.value"
-            ))
-        );
-    }
+fn metadata_anchor_storage_path() -> std::path::PathBuf {
+    let spec_name = quip_testnet_runtime::VERSION.spec_name;
+    metadata_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-#[test]
-fn approved_staking_constant_deltas_require_exact_values_on_both_sides() {
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let after = serde_json::to_value(metadata_v16()).unwrap();
-    vesting_metadata_delta::check(&before, &after).unwrap();
-    for delta in vesting_metadata_delta::APPROVED_CONSTANT_DELTAS {
-        let mut wrong = after.clone();
-        *delta.value(&mut wrong).unwrap() = serde_json::json!(delta.baseline);
-        assert_eq!(
-            vesting_metadata_delta::check(&before, &wrong),
-            Err(format!(
-                "missing or incorrect approved constant delta: {}",
-                delta.path()
-            ))
-        );
-
-        // Neither an adjacent value nor a shorter policy window is approved.
-        for first_byte in [delta.candidate[0] + 1, 1] {
-            let mut unexpected = delta.candidate.to_vec();
-            unexpected[0] = first_byte;
-            *delta.value(&mut wrong).unwrap() = serde_json::json!(unexpected);
-            assert_eq!(
-                vesting_metadata_delta::check(&before, &wrong),
-                Err(format!(
-                    "missing or incorrect approved constant delta: {}",
-                    delta.path()
-                ))
-            );
-        }
-
-        let mut wrong_baseline = before.clone();
-        *delta.value(&mut wrong_baseline).unwrap() = serde_json::json!(delta.candidate);
-        assert_eq!(
-            vesting_metadata_delta::check(&wrong_baseline, &after),
-            Err(format!("unexpected baseline constant: {}", delta.path()))
-        );
-    }
-}
-
-#[cfg(not(feature = "runtime-benchmarks"))]
-#[test]
-fn vesting_metadata_comparison_rejects_unrelated_changes() {
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let after = serde_json::to_value(metadata_v16()).unwrap();
-    vesting_metadata_delta::check(&before, &after).unwrap();
-    let mut wrong = after.clone();
-    wrong["pallets"][0]["index"] = serde_json::json!(99);
-    assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
-    let mut wrong = after.clone();
-    let old_calls = wrong["pallets"][0]["calls"]["ty"].as_u64().unwrap() as usize;
-    let old_index = wrong["types"]["types"][old_calls]["type"]["def"]["variant"]["variants"][0]
-        ["index"]
-        .as_u64()
-        .unwrap();
-    wrong["types"]["types"][old_calls]["type"]["def"]["variant"]["variants"][0]["index"] =
-        serde_json::json!(old_index ^ 1);
-    assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
-    let mut wrong = after.clone();
-    let vesting = wrong["pallets"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|p| p["name"] == "Vesting")
-        .unwrap();
-    vesting["index"] = serde_json::json!(33);
-    assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
-    let mut wrong = after.clone();
-    wrong["extrinsic"]["transaction_extensions"][0]["identifier"] =
-        serde_json::json!("unexpected-extension");
-    assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
-    let mut wrong = after;
-    // BlockHashCount is not derived from benchmark weights. Mutate a scratch
-    // candidate by NAME, not the first constant (which is now an allowed delta).
-    let constant =
-        vesting_metadata_delta::constant_value(&mut wrong, "System", "BlockHashCount").unwrap();
-    let byte = constant[0].as_u64().unwrap();
-    constant[0] = serde_json::json!(byte ^ 1);
-    let error = vesting_metadata_delta::check(&before, &wrong).unwrap_err();
-    assert_eq!(
-        error,
-        "metadata.pallets[0].constants[2].value[0]: metadata value changed"
+fn default_genesis_storage_bytes() -> Vec<u8> {
+    let storage = RuntimeGenesisConfig::default().build_storage().unwrap();
+    assert!(
+        storage.children_default.is_empty(),
+        "default genesis gained child storage; extend the anchor format deliberately"
     );
-    eprintln!("System.BlockHashCount mutation rejected: {error}");
-}
-
-#[cfg(not(feature = "runtime-benchmarks"))]
-#[test]
-fn vesting_metadata_comparison_rejects_out_of_bounds_call_type() {
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let mut after = serde_json::to_value(metadata_v16()).unwrap();
-    let invalid_call_type = after["types"]["types"].as_array().unwrap().len() + 1;
-    let vesting = after["pallets"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|p| p["name"] == "Vesting")
-        .unwrap();
-    vesting["calls"]["ty"] = serde_json::json!(invalid_call_type);
-    assert_eq!(
-        vesting_metadata_delta::check(&before, &after),
-        Err("Vesting call type is outside candidate registry".into())
-    );
-}
-
-#[cfg(not(feature = "runtime-benchmarks"))]
-#[test]
-fn empty_vesting_and_removed_legacy_genesis_charge_are_only_deltas() {
-    use sp_runtime::BuildStorage;
-    let baseline = if quip_testnet_runtime::VERSION.spec_name.as_ref() == "quip" {
-        include_str!("../../tests/fixtures/pre-vesting/quip-storage.json")
-    } else {
-        include_str!("../../tests/fixtures/pre-vesting/quip-testnet-storage.json")
-    };
-    let mut before: Vec<(String, String)> = serde_json::from_str(baseline).unwrap();
-    let mut after = quip_testnet_runtime::RuntimeGenesisConfig::default()
-        .build_storage()
-        .unwrap()
-        .top;
-    // The stock genesis builder writes this release marker even without schedules.
-    let release = frame_support::storage::storage_prefix(b"Vesting", b"StorageVersion");
-    assert_eq!(
-        after.remove(release.as_slice()).unwrap(),
-        pallet_vesting::Releases::V1.encode()
-    );
-    // FRAME writes an independent default pallet version under its colon-delimited key.
-    let frame_version = frame_support::storage::storage_prefix(
-        b"Vesting",
-        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
-    );
-    assert_eq!(
-        after.remove(frame_version.as_slice()).unwrap(),
-        0u16.encode()
-    );
-    // The old fixture includes the pre-existing genesis election charge.
-    // Production genesis now removes all off-chain election weight.
-    // Require deletion of exactly that legacy key; recapture no fixture.
-    let weight_key = frame_support::storage::storage_prefix(b"System", b"BlockWeight");
-    let old_weight = "0000000007407fac630d02701700";
-    assert_eq!(
-        before
-            .iter()
-            .find(|(key, _)| *key == hex::encode(weight_key))
-            .map(|(_, value)| value.as_str()),
-        Some(old_weight)
-    );
-    assert!(!after.contains_key(weight_key.as_slice()));
-    before.retain(|(key, _)| *key != hex::encode(weight_key));
-    // W1-009: MinerRegistry's storage version moves 2 -> 3 (the new PruneCursor;
-    // no migration). Require exactly that value change at its key.
-    let miner_version = frame_support::storage::storage_prefix(
-        b"MinerRegistry",
-        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
-    );
-    assert_eq!(
-        after.get(miner_version.as_slice()),
-        Some(&3u16.encode()),
-        "MinerRegistry genesis storage version must be 3"
-    );
-    let baseline_version = before
-        .iter_mut()
-        .find(|(key, _)| *key == hex::encode(miner_version))
-        .expect("baseline MinerRegistry storage version");
-    assert_eq!(baseline_version.1, hex::encode(2u16.encode()));
-    baseline_version.1 = hex::encode(3u16.encode());
-    // W1-007: QuantumPow's storage version moves 6 -> 7 (the new
-    // TopologySummary; no migration).
-    let pow_version = frame_support::storage::storage_prefix(
-        b"QuantumPow",
-        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
-    );
-    assert_eq!(
-        after.get(pow_version.as_slice()),
-        Some(&7u16.encode()),
-        "QuantumPow genesis storage version must be 7"
-    );
-    let baseline_pow = before
-        .iter_mut()
-        .find(|(key, _)| *key == hex::encode(pow_version))
-        .expect("baseline QuantumPow storage version");
-    assert_eq!(baseline_pow.1, hex::encode(6u16.encode()));
-    baseline_pow.1 = hex::encode(7u16.encode());
-    // W1-012 then W3-001: QuantumComputeMempool's storage version moves
-    // 4 -> 5 (the `answer` fields and the OrderAnswers index) -> 6 (the
-    // ordering key, the AnswerOwner index value and NextSubmissionSeq); no
-    // migration either time.
-    let mempool_version = frame_support::storage::storage_prefix(
-        b"QuantumComputeMempool",
-        frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX,
-    );
-    assert_eq!(
-        after.get(mempool_version.as_slice()),
-        Some(&6u16.encode()),
-        "QuantumComputeMempool genesis storage version must be 6"
-    );
-    let baseline_mempool = before
-        .iter_mut()
-        .find(|(key, _)| *key == hex::encode(mempool_version))
-        .expect("baseline QuantumComputeMempool storage version");
-    assert_eq!(baseline_mempool.1, hex::encode(4u16.encode()));
-    baseline_mempool.1 = hex::encode(6u16.encode());
-    let after: Vec<_> = after
-        .iter()
-        .map(|(k, v)| (hex::encode(k), hex::encode(v)))
+    let entries: Vec<_> = storage
+        .top
+        .into_iter()
+        .map(|(key, value)| (hex::encode(key), hex::encode(value)))
         .collect();
-    assert_eq!(after, before);
+    let mut bytes = serde_json::to_vec_pretty(&entries).unwrap();
+    bytes.push(b'\n');
+    bytes
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn commission_error_delta_is_exact_on_both_sides() {
-    // Addressed by name: QUI-2811's `BondLockedForElection` now follows it.
-    fn commission(variants: &mut [serde_json::Value]) -> &mut serde_json::Value {
-        variants
-            .iter_mut()
-            .find(|v| v["name"] == "CommissionChangeDuringElection")
-            .unwrap()
+fn default_genesis_storage_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_storage_path())
+        .expect("checked-in default-genesis storage anchor");
+    assert!(
+        default_genesis_storage_bytes() == anchor,
+        "default-genesis key/value storage must reproduce its anchor exactly"
+    );
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn anchored_metadata() -> RuntimeMetadataV16 {
+    let bytes = std::fs::read(metadata_anchor_path()).expect("checked-in metadata anchor");
+    decode_metadata_v16(&bytes)
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn metadata_anchor_manifest_pins_match_its_files() {
+    let path = metadata_anchor_path();
+    let directory = path.parent().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.join("manifest.json")).expect("anchor manifest must exist"),
+    )
+    .expect("anchor manifest must be valid JSON");
+    for name in metadata_anchor::ANCHOR_FILES {
+        let bytes = std::fs::read(directory.join(name))
+            .unwrap_or_else(|error| panic!("cannot read anchor {name}: {error}"));
+        metadata_anchor::check_anchor_pin(&manifest, name, &bytes).unwrap();
     }
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let after = serde_json::to_value(metadata_v16()).unwrap();
-    vesting_metadata_delta::check(&before, &after).unwrap();
-    for (field, value) in [
-        ("name", serde_json::json!("Unexpected")),
-        ("index", serde_json::json!(36)),
-        ("fields", serde_json::json!([{"type": 0}])),
-        ("docs", serde_json::json!([])),
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn native_metadata_satisfies_anchor_invariants() {
+    // Check independent invariants before requiring exact SCALE bytes.
+    let anchor = serde_json::to_value(anchored_metadata()).unwrap();
+    let candidate = serde_json::to_value(metadata_v16()).unwrap();
+    metadata_anchor::check_invariants(&anchor, &candidate).unwrap();
+    let anchor_bytes = std::fs::read(metadata_anchor_path()).unwrap();
+    assert_metadata_bytes_match(&anchor_bytes, &metadata_v16_bytes(), "native metadata");
+}
+
+// Surface output is diagnostic only: docs and other omitted fields still fail
+// the exact byte comparison even when the rendered diff is empty.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn assert_metadata_bytes_match(anchor: &[u8], bytes: &[u8], source: &str) {
+    assert!(
+        bytes == anchor,
+        "{source} must reproduce the anchor byte for byte; surface diff (may omit the differing field):\n{}",
+        metadata_surface::diff(
+            &metadata_surface::surface(&decode_metadata_v16(anchor), true),
+            &metadata_surface::surface(&decode_metadata_v16(bytes), true),
+        ).join("\n")
+    );
+}
+
+// The anchor must describe what the chain actually reports, not only the
+// native build. Local SKIP_WASM_BUILD iterations may skip this; CI must have Wasm.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn wasm_metadata_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_path()).unwrap();
+    for (version, api) in [
+        (None, "Metadata_metadata"),
+        (Some(16), "Metadata_metadata_at_version(16)"),
     ] {
-        let mut wrong = after.clone();
-        commission(vesting_metadata_delta::staking_error_variants(&mut wrong).unwrap())[field] =
-            value;
-        assert!(vesting_metadata_delta::check(&before, &wrong).is_err());
+        let Some(bytes) = wasm_metadata_bytes(version) else {
+            return;
+        };
+        metadata_anchor::check_invariants(
+            &serde_json::to_value(decode_metadata_v16(&anchor)).unwrap(),
+            &serde_json::to_value(decode_metadata_v16(&bytes)).unwrap(),
+        )
+        .unwrap_or_else(|error| panic!("{api}: {error}"));
+        assert_metadata_bytes_match(&anchor, &bytes, api);
+        println!("{api}: {} bytes match the checked-in anchor", bytes.len());
     }
-    let mut missing = after.clone();
-    vesting_metadata_delta::staking_error_variants(&mut missing)
-        .unwrap()
-        .retain(|v| v["name"] != "CommissionChangeDuringElection");
-    assert!(vesting_metadata_delta::check(&before, &missing).is_err());
-    let mut wrong_baseline = before.clone();
-    let mut candidate = after.clone();
-    let extra =
-        commission(vesting_metadata_delta::staking_error_variants(&mut candidate).unwrap()).clone();
-    vesting_metadata_delta::staking_error_variants(&mut wrong_baseline)
-        .unwrap()
-        .push(extra);
-    assert!(vesting_metadata_delta::check(&wrong_baseline, &after).is_err());
+}
+
+// Explicit write path; never run by the normal suite or during comparison.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+#[ignore = "capture only"]
+fn capture_metadata_anchor() {
+    let path = metadata_anchor_path();
+    let bytes = metadata_v16_bytes();
+    let metadata = serde_json::to_value(decode_metadata_v16(&bytes)).unwrap();
+    metadata_anchor::check_invariants(&metadata, &metadata)
+        .expect("capture must satisfy independent invariants");
+    let directory = path.parent().unwrap();
+    let manifest_path = directory.join("manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&manifest_path).expect("capture provenance manifest must exist"),
+    )
+    .unwrap();
+    let storage_path = metadata_anchor_storage_path();
+    for (file, contents) in [
+        (&path, bytes),
+        (&storage_path, default_genesis_storage_bytes()),
+    ] {
+        std::fs::write(file, &contents).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        manifest["files"][name] = serde_json::json!({
+            "sha256": hex::encode(sp_io::hashing::sha2_256(&contents)),
+            "bytes": contents.len(),
+        });
+        println!(
+            "captured {} bytes at {}; updated manifest pin",
+            contents.len(),
+            file.display()
+        );
+    }
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    manifest_bytes.push(b'\n');
+    std::fs::write(manifest_path, manifest_bytes).unwrap();
+}
+
+// The audit's reviewed metadata changes as absolute assertions (Q1 (b+)).
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[path = "support/audit_metadata.rs"]
+mod audit_metadata;
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn audit_constants_hold_their_decided_values() {
+    audit_metadata::check_constant_values(&serde_json::to_value(metadata_v16()).unwrap());
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn bond_lock_and_self_vote_error_deltas_are_exact_on_both_sides() {
-    // QUI-2811: staking's appended `BondLockedForElection` (F2) and the multi-block verifier's
-    // appended `FeasibilityError::SelfVoteMissing` (F4) are the only new variants, exactly.
-    let before = serde_json::to_value(before_vesting_metadata()).unwrap();
-    let after = serde_json::to_value(metadata_v16()).unwrap();
-    vesting_metadata_delta::check(&before, &after).unwrap();
-    let staking = vesting_metadata_delta::staking_error_variants;
-    let feasibility = vesting_metadata_delta::feasibility_error_variants;
+fn audit_errors_calls_events_and_storage_are_present() {
+    audit_metadata::check_surface(&serde_json::to_value(metadata_v16()).unwrap());
+}
+
+/// Default genesis: vesting is empty (only its two version keys), the legacy
+/// genesis election charge is gone, and the audit's storage versions hold
+/// (MinerRegistry 3, W1-009; QuantumPow 7, W1-007; QuantumComputeMempool 6,
+/// W1-012 then W3-001), none with a migration.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn default_genesis_has_empty_vesting_no_election_charge_and_audit_versions() {
+    use frame_support::storage::storage_prefix;
+    use frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX;
+    let storage = RuntimeGenesisConfig::default().build_storage().unwrap().top;
+    let vesting: Vec<_> = storage
+        .keys()
+        .filter(|key| key.starts_with(&sp_io::hashing::twox_128(b"Vesting")))
+        .collect();
+    let release = storage_prefix(b"Vesting", b"StorageVersion");
+    let version = storage_prefix(b"Vesting", STORAGE_VERSION_STORAGE_KEY_POSTFIX);
+    assert_eq!(vesting.len(), 2, "only the two version keys");
     assert_eq!(
-        staking(&mut after.clone()).unwrap().last().unwrap()["name"],
-        "BondLockedForElection"
+        storage.get(release.as_slice()),
+        Some(&pallet_vesting::Releases::V1.encode())
     );
-    assert_eq!(
-        feasibility(&mut after.clone()).unwrap().last().unwrap()["name"],
-        "SelfVoteMissing"
-    );
-    type Variants = fn(&mut serde_json::Value) -> Result<&mut Vec<serde_json::Value>, String>;
-    let cases: [(Variants, &[(&str, serde_json::Value)]); 2] = [
-        (
-            staking,
-            &[
-                ("name", serde_json::json!("Unexpected")),
-                ("index", serde_json::json!(36)),
-                ("fields", serde_json::json!([{"type": 0}])),
-                ("docs", serde_json::json!([])),
-            ],
-        ),
-        (
-            feasibility,
-            &[
-                ("name", serde_json::json!("Unexpected")),
-                ("index", serde_json::json!(12)),
-                ("fields", serde_json::json!([{"type": 0}])),
-                ("docs", serde_json::json!(["undocumented"])),
-            ],
-        ),
-    ];
-    for (variants, fields) in cases {
-        for (field, value) in fields {
-            let mut wrong = after.clone();
-            variants(&mut wrong).unwrap().last_mut().unwrap()[*field] = value.clone();
-            assert!(
-                vesting_metadata_delta::check(&before, &wrong).is_err(),
-                "{field}"
-            );
-        }
-        let mut missing = after.clone();
-        variants(&mut missing).unwrap().pop();
-        assert!(vesting_metadata_delta::check(&before, &missing).is_err());
-        let mut extra = after.clone();
-        let last = variants(&mut extra).unwrap().last().unwrap().clone();
-        variants(&mut extra).unwrap().push(last);
-        assert!(vesting_metadata_delta::check(&before, &extra).is_err());
+    assert_eq!(storage.get(version.as_slice()), Some(&0u16.encode()));
+    assert!(!storage.contains_key(storage_prefix(b"System", b"BlockWeight").as_slice()));
+    for (pallet, want) in [
+        (&b"MinerRegistry"[..], 3u16),
+        (b"QuantumPow", 7),
+        (b"QuantumComputeMempool", 6),
+    ] {
+        assert_eq!(
+            storage.get(storage_prefix(pallet, STORAGE_VERSION_STORAGE_KEY_POSTFIX).as_slice()),
+            Some(&want.encode()),
+            "{}",
+            String::from_utf8_lossy(pallet)
+        );
     }
 }

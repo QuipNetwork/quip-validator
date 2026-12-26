@@ -630,7 +630,7 @@ mod real_proofs {
         let mut out = Vec::with_capacity(len + 32);
         let mut counter = 0u32;
         while out.len() < len {
-            out.extend(sp_core::hashing::blake2_256(&(seed, counter).encode()));
+            out.extend(sp_io::hashing::blake2_256(&(seed, counter).encode()));
             counter += 1;
         }
         out.truncate(len);
@@ -687,7 +687,7 @@ mod real_proofs {
         sp_io::TestExternalities::new_empty().execute_with(|| {
             assert_eq!(babe.len() as u32, MAX_SESSION_VALIDATORS);
             let validators: Vec<AccountId> = (0..MAX_SESSION_VALIDATORS)
-                .map(|i| AccountId::from(sp_core::hashing::blake2_256(&(7u8, i).encode())))
+                .map(|i| AccountId::from(sp_io::hashing::blake2_256(&(7u8, i).encode())))
                 .collect();
             let mut authorities = Vec::new();
             for (i, who) in validators.iter().enumerate() {

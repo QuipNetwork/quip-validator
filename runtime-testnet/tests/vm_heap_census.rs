@@ -4,10 +4,11 @@
 //! `sc_executor::WasmExecutor` with the node's default heap, the way the
 //! author (one runtime call per extrinsic) and the importer (one
 //! `Core_execute_block`) do, and reports `address_space_used` from the
-//! executor's own freeing-bump allocator.
+//! executor's own freeing-bump allocator. On polkadot-stable2609 a real
+//! importer runs on twice the configured heap (#11557); the census measures
+//! the single heap (`CallContext::Onchain { import: false }`), the stricter.
 //!
-//! Programs are written into `pallet_xqvm::Programs` at genesis, for speed
-//! (on main, e40cfba filters `Xqvm::store_program`). `execute` reads only
+//! Programs are written into `pallet_xqvm::Programs` at genesis, for speed. `execute` reads only
 //! that map.
 //!
 //! A candidate cap L' is emulated by inputs whose total charge stays <= L': the
@@ -1404,11 +1405,15 @@ impl Chain {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
-        let (result, _) =
-            self.executor
-                .call(&mut state.ext(), &code, method, data, CallContext::Onchain);
+        let (result, _) = self.executor.call(
+            &mut state.ext(),
+            &code,
+            method,
+            data,
+            CallContext::Onchain { import: false },
+        );
         result.unwrap_or_else(|e| panic!("{method}: {e}"))
     }
 
@@ -3966,6 +3971,8 @@ fn f_non_vm_baseline_submit_proof() {
         allowed_j_values: AllowedValueSpec::IntegerRange { min: -1, max: 1 },
         allowed_spin_values: AllowedValueSpec::IntegerRange { min: -1, max: 1 },
         registered_at: 0u32,
+        // A plain topology (main's families, merged into the reconciled line).
+        family: None,
     };
     let meta_enc = meta.encode();
     let topology_hash = BlakeTwo256::hash(&meta_enc);
@@ -4009,6 +4016,7 @@ fn f_non_vm_baseline_submit_proof() {
             edges: meta.edges.len() as u32,
             allowed_h_values: meta.allowed_h_values.clone(),
             allowed_j_values: meta.allowed_j_values.clone(),
+            family_id: None,
         }
         .encode(),
     );
@@ -4686,10 +4694,16 @@ impl Chain {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
         self.executor
-            .call(&mut state.ext(), &code, method, data, CallContext::Onchain)
+            .call(
+                &mut state.ext(),
+                &code,
+                method,
+                data,
+                CallContext::Onchain { import: false },
+            )
             .0
             .map_err(|e| e.to_string())
     }
@@ -7082,7 +7096,7 @@ fn assert_runs_as_upgrade(chain: &Chain, code: &[u8], what: &str) {
     let runtime = RuntimeCode {
         code_fetcher: &fetcher,
         heap_pages: None,
-        hash: sp_core::blake2_256(code).to_vec(),
+        hash: sp_io::hashing::blake2_256(code).to_vec(),
     };
     let mut state = chain.state();
     let (out, _) = chain.executor.call(
@@ -7292,7 +7306,10 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         "(o) bare: the upgrade is not rejected: {events:?}"
     );
     assert!(
-        events.contains(&RuntimeEvent::System(frame_system::Event::CodeUpdated)),
+        events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
+        )),
         "(o) bare: CodeUpdated"
     );
     assert_eq!(
@@ -7447,7 +7464,10 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         "(o) Foundation: set_code dispatches as Root"
     );
     assert!(
-        events.contains(&RuntimeEvent::System(frame_system::Event::CodeUpdated)),
+        events.iter().any(|event| matches!(
+            event,
+            RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
+        )),
         "(o) Foundation: CodeUpdated"
     );
     assert_eq!(

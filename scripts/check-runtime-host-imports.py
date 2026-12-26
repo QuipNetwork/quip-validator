@@ -2,8 +2,8 @@
 """Fail if a runtime Wasm imports a host function nobody declared (Hacken WP2 F-2026-20586).
 
 Every function the runtime imports must be either a host function that a stock
-polkadot-sdk `polkadot-stable2603` executor registers
-(scripts/host-functions/upstream-polkadot-stable2603.txt) or a documented Quip
+polkadot-sdk `polkadot-stable2609-1` executor registers
+(scripts/host-functions/upstream-polkadot-stable2609-1.txt) or a documented Quip
 host function (scripts/host-functions/quip-allowlist.txt). The check is a subset
 test, not equality: a runtime imports only the host functions it uses.
 
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 LISTS = Path(__file__).resolve().parent / "host-functions"
-UPSTREAM = LISTS / "upstream-polkadot-stable2603.txt"
+UPSTREAM = LISTS / "upstream-polkadot-stable2609-1.txt"
 QUIP = LISTS / "quip-allowlist.txt"
 
 KIND_FUNCTION, KIND_TABLE, KIND_MEMORY, KIND_GLOBAL = 0, 1, 2, 3

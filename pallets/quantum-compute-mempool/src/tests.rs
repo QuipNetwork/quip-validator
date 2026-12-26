@@ -239,68 +239,57 @@ fn propose_job_works_with_genesis_default_ising_spec() {
 }
 
 #[test]
-fn propose_job_rejects_positive_diversity_with_explicitly_fewer_than_two_solutions() {
-    for min_solutions in [0, 1] {
+fn positive_diversity_requires_an_explicit_minimum_of_at_least_two_when_set() {
+    // (name, min_solutions, accepted)
+    let cases: [(&str, Option<u32>, bool); 4] = [
+        ("unset minimum", None, true),
+        ("explicit zero", Some(0), false),
+        ("explicit one", Some(1), false),
+        ("exactly two", Some(2), true),
+    ];
+    for (name, min_solutions, accepted) in cases {
         new_test_ext().execute_with(|| {
+            assert_ok!(QuantumComputeMempool::register_solver(
+                RuntimeOrigin::signed(2),
+                MinerType::Cpu
+            ));
             let spec_id = register_spec();
             let mut params = sample_params();
-            params.min_diversity_milli = Some(1);
-            params.min_solutions = Some(min_solutions);
+            params.min_diversity_milli = Some(500);
+            params.min_solutions = min_solutions;
 
-            assert_noop!(
-                QuantumComputeMempool::propose_job(
-                    RuntimeOrigin::signed(1),
-                    spec_id,
-                    params,
-                    100,
-                    JobMode::Open,
-                    RewardResolution::SingleBest,
-                    10,
-                    5,
-                    ResultDelivery::OnChainOnly,
-                ),
-                crate::Error::<Test>::InvalidDiversityConfig
+            let result = QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec_id,
+                params,
+                100,
+                JobMode::Open,
+                RewardResolution::SingleBest,
+                10,
+                5,
+                ResultDelivery::OnChainOnly,
             );
-            assert_eq!(NextOrderId::<Test>::get(), 0);
+            if !accepted {
+                assert_noop!(result, crate::Error::<Test>::InvalidDiversityConfig);
+                assert_eq!(NextOrderId::<Test>::get(), 0, "{name}");
+                return;
+            }
+            assert_ok!(result);
+            assert_eq!(
+                JobOrders::<Test>::get(0)
+                    .expect("order was stored")
+                    .ising_params
+                    .min_solutions,
+                min_solutions,
+                "{name}"
+            );
+            assert_ok!(QuantumComputeMempool::submit_solution(
+                RuntimeOrigin::signed(2),
+                0,
+                bounded(vec![bounded(vec![1, 1]), bounded(vec![1, -1])]),
+            ));
         });
     }
-}
-
-#[test]
-fn propose_job_allows_positive_diversity_without_explicit_solution_minimum() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let mut params = sample_params();
-        params.min_diversity_milli = Some(500);
-
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            params,
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            10,
-            5,
-            ResultDelivery::OnChainOnly,
-        ));
-        assert_eq!(
-            JobOrders::<Test>::get(0)
-                .expect("order was stored")
-                .ising_params
-                .min_solutions,
-            None
-        );
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            bounded(vec![bounded(vec![1, 1]), bounded(vec![1, -1])]),
-        ));
-    });
 }
 
 #[test]
@@ -1038,262 +1027,192 @@ fn claim_reward_top_n_weighted_splits_by_rank() {
     });
 }
 
-#[test]
-fn expiry_emits_result_ready_for_callback_delivery() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let endpoint = bounded::<u8, frame_support::traits::ConstU32<256>>(
-            b"https://solver.example/callback".to_vec(),
-        );
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            sample_params(),
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            2,
-            1,
-            ResultDelivery::Callback {
-                endpoint: endpoint.clone(),
-            },
-        ));
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
-
-        run_to_block(2);
-
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::QuantumComputeMempool(
-                    QuantumComputeMempoolEvent::ResultReady {
-                        order_id: 0,
-                        winners: ref summaries,
-                        endpoint: ref emitted,
-                    }
-                ) if emitted == &endpoint
-                    && summaries.len() == 1
-                    && summaries[0].solver == 2
-                    && summaries[0].energy_milli == -1_000
-                    && summaries[0].amount == 100
-            )
-        });
-
-        assert!(found);
-
-        let result_before = crate::OrderResults::<Test>::get(0);
-        System::reset_events();
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_ok!(QuantumComputeMempool::claim_reward(
-            RuntimeOrigin::signed(4),
-            0
-        ));
-        assert_eq!(Balances::free_balance(4), 1_000_000);
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_eq!(crate::OrderResults::<Test>::get(0), result_before);
-        assert!(!System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::ResultReady { .. })
-        )));
-    });
+/// One row of the expiry delivery matrix.
+struct DeliveryCase {
+    name: &'static str,
+    mode: crate::JobModeOf<Test>,
+    resolution: RewardResolution,
+    reward: u128,
+    delivery: ResultDelivery,
+    endpoint: &'static [u8],
+    solvers: &'static [(AccountId, MinerType, bool)],
+    /// Expected `(solver, energy_milli, amount)` per winner.
+    winners: &'static [(AccountId, i64, u128)],
+    /// `Some(true)` requires a `ResultReady` event, `None` does not check.
+    event_emitted: Option<bool>,
+    /// `Some(true)` requires a stored poll result, `Some(false)` forbids it.
+    result_stored: Option<bool>,
 }
 
 #[test]
-fn expiry_emits_all_winners_for_callback_delivery() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(3),
-            MinerType::Gpu
-        ));
-        let spec_id = register_spec();
-        let endpoint = bounded::<u8, frame_support::traits::ConstU32<256>>(
-            b"https://solver.example/callback".to_vec(),
-        );
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            sample_params(),
-            101,
-            JobMode::Open,
-            RewardResolution::TopNEqual { n: 2 },
-            2,
-            1,
-            ResultDelivery::Callback {
-                endpoint: endpoint.clone(),
+fn expiry_delivers_results_according_to_the_delivery_mode() {
+    let callback = b"https://solver.example/callback";
+    let poll = b"https://solver.example/poll";
+    let cases = [
+        DeliveryCase {
+            name: "callback emits one winner",
+            mode: JobMode::Open,
+            resolution: RewardResolution::SingleBest,
+            reward: 100,
+            delivery: ResultDelivery::Callback {
+                endpoint: bounded(callback.to_vec()),
             },
-        ));
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(3),
-            0,
-            alternate_solution(),
-        ));
-
-        run_to_block(2);
-
-        let found = System::events().into_iter().any(|record| {
-            matches!(
-                record.event,
-                RuntimeEvent::QuantumComputeMempool(
-                    QuantumComputeMempoolEvent::ResultReady {
-                        order_id: 0,
-                        winners: ref summaries,
-                        endpoint: ref emitted,
-                    }
-                ) if emitted == &endpoint
-                    && summaries.len() == 2
-                    && summaries[0].solver == 2
-                    && summaries[0].energy_milli == -1_000
-                    && summaries[0].amount == 51
-                    && summaries[1].solver == 3
-                    && summaries[1].energy_milli == 1_000
-                    && summaries[1].amount == 50
-            )
-        });
-
-        assert!(found);
-
-        let result_before = crate::OrderResults::<Test>::get(0);
-        System::reset_events();
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_ok!(QuantumComputeMempool::claim_reward(
-            RuntimeOrigin::signed(4),
-            0
-        ));
-        assert_eq!(Balances::free_balance(4), 1_000_000);
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_eq!(crate::OrderResults::<Test>::get(0), result_before);
-        assert!(!System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::ResultReady { .. })
-        )));
-    });
-}
-
-#[test]
-fn expiry_persists_result_for_callback_with_poll() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let endpoint = bounded::<u8, frame_support::traits::ConstU32<256>>(
-            b"https://solver.example/poll".to_vec(),
-        );
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            sample_params(),
-            100,
-            JobMode::Bid {
+            endpoint: callback,
+            solvers: &[(2, MinerType::Cpu, false)],
+            winners: &[(2, -1_000, 100)],
+            event_emitted: Some(true),
+            result_stored: None,
+        },
+        DeliveryCase {
+            name: "callback emits all winners",
+            mode: JobMode::Open,
+            resolution: RewardResolution::TopNEqual { n: 2 },
+            reward: 101,
+            delivery: ResultDelivery::Callback {
+                endpoint: bounded(callback.to_vec()),
+            },
+            endpoint: callback,
+            solvers: &[(2, MinerType::Cpu, false), (3, MinerType::Gpu, true)],
+            winners: &[(2, -1_000, 51), (3, 1_000, 50)],
+            event_emitted: Some(true),
+            result_stored: None,
+        },
+        DeliveryCase {
+            name: "callback with poll persists the result",
+            mode: JobMode::Bid {
                 miners: Some(bounded(vec![2])),
                 miner_types: None,
             },
-            RewardResolution::SingleBest,
-            2,
-            1,
-            ResultDelivery::CallbackWithPoll {
-                endpoint: endpoint.clone(),
+            resolution: RewardResolution::SingleBest,
+            reward: 100,
+            delivery: ResultDelivery::CallbackWithPoll {
+                endpoint: bounded(poll.to_vec()),
             },
-        ));
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
+            endpoint: poll,
+            solvers: &[(2, MinerType::Cpu, false)],
+            winners: &[(2, -1_000, 100)],
+            event_emitted: None,
+            result_stored: Some(true),
+        },
+        DeliveryCase {
+            name: "callback only does not persist the result",
+            mode: JobMode::Open,
+            resolution: RewardResolution::SingleBest,
+            reward: 100,
+            delivery: ResultDelivery::Callback {
+                endpoint: bounded(callback.to_vec()),
+            },
+            endpoint: callback,
+            solvers: &[(2, MinerType::Cpu, false)],
+            winners: &[(2, -1_000, 100)],
+            event_emitted: None,
+            result_stored: Some(false),
+        },
+    ];
 
-        run_to_block(2);
+    for case in cases {
+        let name = case.name;
+        new_test_ext().execute_with(|| {
+            for (account, miner_type, _) in case.solvers {
+                assert_ok!(QuantumComputeMempool::register_solver(
+                    RuntimeOrigin::signed(*account),
+                    *miner_type
+                ));
+            }
+            let spec_id = register_spec();
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec_id,
+                sample_params(),
+                case.reward,
+                case.mode,
+                case.resolution,
+                2,
+                1,
+                case.delivery,
+            ));
+            for (account, _, alternate) in case.solvers {
+                let solution = if *alternate {
+                    alternate_solution()
+                } else {
+                    sample_solution()
+                };
+                assert_ok!(QuantumComputeMempool::submit_solution(
+                    RuntimeOrigin::signed(*account),
+                    0,
+                    solution,
+                ));
+            }
 
-        let result = QuantumComputeMempool::result_for_order(0).unwrap();
-        assert_eq!(result.endpoint, endpoint);
-        assert_eq!(result.resolution, RewardResolution::SingleBest);
-        assert_eq!(result.settled_at, 2);
-        assert_eq!(result.winners.len(), 1);
-        assert_eq!(result.winners[0].solver, 2);
-        assert_eq!(result.winners[0].energy_milli, -1_000);
-        assert_eq!(result.winners[0].amount, 100);
+            run_to_block(2);
 
-        let result_before = crate::OrderResults::<Test>::get(0);
-        System::reset_events();
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_ok!(QuantumComputeMempool::claim_reward(
-            RuntimeOrigin::signed(4),
-            0
-        ));
-        assert_eq!(Balances::free_balance(4), 1_000_000);
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_eq!(crate::OrderResults::<Test>::get(0), result_before);
-        assert!(!System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::ResultReady { .. })
-        )));
-    });
-}
+            let endpoint =
+                bounded::<u8, frame_support::traits::ConstU32<256>>(case.endpoint.to_vec());
+            if case.event_emitted == Some(true) {
+                let found = System::events().into_iter().any(|record| {
+                    matches!(
+                        record.event,
+                        RuntimeEvent::QuantumComputeMempool(
+                            QuantumComputeMempoolEvent::ResultReady {
+                                order_id: 0,
+                                winners: ref summaries,
+                                endpoint: ref emitted,
+                            }
+                        ) if emitted == &endpoint
+                            && summaries
+                                .iter()
+                                .map(|w| (w.solver, w.energy_milli, w.amount))
+                                .collect::<Vec<_>>()
+                                == case.winners
+                    )
+                });
+                assert!(found, "{name}: ResultReady event with the expected winners");
+            }
+            match case.result_stored {
+                Some(true) => {
+                    let result = QuantumComputeMempool::result_for_order(0).unwrap();
+                    assert_eq!(result.endpoint, endpoint, "{name}");
+                    assert_eq!(result.resolution, case.resolution, "{name}");
+                    assert_eq!(result.settled_at, 2, "{name}");
+                    assert_eq!(
+                        result
+                            .winners
+                            .iter()
+                            .map(|w| (w.solver, w.energy_milli, w.amount))
+                            .collect::<Vec<_>>(),
+                        case.winners,
+                        "{name}"
+                    );
+                }
+                Some(false) => assert!(
+                    QuantumComputeMempool::result_for_order(0).is_none(),
+                    "{name}: no stored result"
+                ),
+                None => {}
+            }
 
-#[test]
-fn expiry_does_not_persist_result_for_callback_only() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let endpoint = bounded::<u8, frame_support::traits::ConstU32<256>>(
-            b"https://solver.example/callback".to_vec(),
-        );
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            sample_params(),
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            2,
-            1,
-            ResultDelivery::Callback { endpoint },
-        ));
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
-
-        run_to_block(2);
-
-        assert!(QuantumComputeMempool::result_for_order(0).is_none());
-
-        let result_before = crate::OrderResults::<Test>::get(0);
-        System::reset_events();
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_ok!(QuantumComputeMempool::claim_reward(
-            RuntimeOrigin::signed(4),
-            0
-        ));
-        assert_eq!(Balances::free_balance(4), 1_000_000);
-        assert!(!Solvers::<Test>::contains_key(4));
-        assert_eq!(crate::OrderResults::<Test>::get(0), result_before);
-        assert!(!System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::QuantumComputeMempool(QuantumComputeMempoolEvent::ResultReady { .. })
-        )));
-    });
+            // A later claim neither pays a stranger nor re-emits or rewrites the result.
+            let result_before = crate::OrderResults::<Test>::get(0);
+            System::reset_events();
+            assert!(!Solvers::<Test>::contains_key(4), "{name}");
+            assert_ok!(QuantumComputeMempool::claim_reward(
+                RuntimeOrigin::signed(4),
+                0
+            ));
+            assert_eq!(Balances::free_balance(4), 1_000_000, "{name}");
+            assert!(!Solvers::<Test>::contains_key(4), "{name}");
+            assert_eq!(crate::OrderResults::<Test>::get(0), result_before, "{name}");
+            assert!(
+                !System::events().iter().any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::QuantumComputeMempool(
+                        QuantumComputeMempoolEvent::ResultReady { .. }
+                    )
+                )),
+                "{name}: claim must not emit ResultReady"
+            );
+        });
+    }
 }
 
 #[test]
@@ -1448,115 +1367,74 @@ fn submit_solution_dispatch_info_charges_configured_maxima() {
 }
 
 #[test]
-fn submit_solution_drops_vectors_above_max_energy() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let mut params = sample_params();
-        // sample_solution() scores -1_000; alternate_solution() scores +1_000.
-        params.max_energy_milli = Some(0);
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            params,
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            5,
-            2,
-            ResultDelivery::OnChainOnly,
-        ));
-
-        assert_noop!(
-            QuantumComputeMempool::submit_solution(
+fn submit_solution_enforces_the_energy_ceiling() {
+    // sample_solution() scores -1_000; alternate_solution() scores +1_000.
+    // (name, max_energy_milli, submitted, kept or the error)
+    let both: crate::SolutionsOf<Test> = bounded(vec![
+        alternate_solution()[0].clone(),
+        sample_solution()[0].clone(),
+    ]);
+    let cases: [(
+        &str,
+        i64,
+        crate::SolutionsOf<Test>,
+        Option<crate::SolutionsOf<Test>>,
+    ); 3] = [
+        ("above the ceiling", 0, alternate_solution(), None),
+        (
+            "at the ceiling",
+            -1_000,
+            sample_solution(),
+            Some(sample_solution()),
+        ),
+        (
+            "mixed keeps only the vector within it",
+            0,
+            both,
+            Some(sample_solution()),
+        ),
+    ];
+    for (name, ceiling, submitted, kept) in cases {
+        new_test_ext().execute_with(|| {
+            assert_ok!(QuantumComputeMempool::register_solver(
                 RuntimeOrigin::signed(2),
-                0,
-                alternate_solution(),
-            )
-            .map_err(|error| error.error),
-            crate::Error::<Test>::InsufficientEnergy
-        );
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
-    });
-}
+                MinerType::Cpu
+            ));
+            let spec_id = register_spec();
+            let mut params = sample_params();
+            params.max_energy_milli = Some(ceiling);
+            assert_ok!(QuantumComputeMempool::propose_job(
+                RuntimeOrigin::signed(1),
+                spec_id,
+                params,
+                100,
+                JobMode::Open,
+                RewardResolution::SingleBest,
+                5,
+                2,
+                ResultDelivery::OnChainOnly,
+            ));
 
-#[test]
-fn submit_solution_keeps_vectors_at_the_energy_ceiling() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let mut params = sample_params();
-        params.max_energy_milli = Some(-1_000);
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            params,
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            5,
-            2,
-            ResultDelivery::OnChainOnly,
-        ));
-
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            sample_solution(),
-        ));
-        assert_eq!(
-            OrderSolutions::<Test>::get(0, 2).unwrap().solutions,
-            sample_solution()
-        );
-    });
-}
-
-#[test]
-fn submit_solution_keeps_only_vectors_within_the_ceiling_from_a_mixed_submission() {
-    new_test_ext().execute_with(|| {
-        assert_ok!(QuantumComputeMempool::register_solver(
-            RuntimeOrigin::signed(2),
-            MinerType::Cpu
-        ));
-        let spec_id = register_spec();
-        let mut params = sample_params();
-        params.max_energy_milli = Some(0);
-        assert_ok!(QuantumComputeMempool::propose_job(
-            RuntimeOrigin::signed(1),
-            spec_id,
-            params,
-            100,
-            JobMode::Open,
-            RewardResolution::SingleBest,
-            5,
-            2,
-            ResultDelivery::OnChainOnly,
-        ));
-        let solutions: crate::SolutionsOf<Test> = bounded(vec![
-            alternate_solution()[0].clone(),
-            sample_solution()[0].clone(),
-        ]);
-
-        assert_ok!(QuantumComputeMempool::submit_solution(
-            RuntimeOrigin::signed(2),
-            0,
-            solutions,
-        ));
-        assert_eq!(
-            OrderSolutions::<Test>::get(0, 2).unwrap().solutions,
-            sample_solution()
-        );
-    });
+            let result =
+                QuantumComputeMempool::submit_solution(RuntimeOrigin::signed(2), 0, submitted);
+            match kept {
+                None => {
+                    assert_noop!(
+                        result.map_err(|error| error.error),
+                        crate::Error::<Test>::InsufficientEnergy
+                    );
+                }
+                Some(expected) => {
+                    assert_ok!(result);
+                    assert_eq!(
+                        OrderSolutions::<Test>::get(0, 2).unwrap().solutions,
+                        expected,
+                        "{name}"
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// Free balance of order `order_id`'s reward escrow account (W1-006).
@@ -2821,6 +2699,18 @@ fn required_payee_proposal_reuses_native_checks_and_has_no_partial_writes() {
         assert_eq!(crate::OrderPayeeRequirements::<Test>::iter().count(), 0);
         assert_eq!(crate::OrderPayees::<Test>::iter().count(), 0);
         assert_eq!(Balances::reserved_balance(1), 0);
+    });
+}
+
+#[test]
+fn genesis_writes_the_storage_version() {
+    new_test_ext().execute_with(|| {
+        // Individual pallet genesis builders omit the runtime on_genesis hook.
+        <QuantumComputeMempool as frame_support::traits::OnGenesis>::on_genesis();
+        assert_eq!(
+            frame_support::traits::StorageVersion::get::<QuantumComputeMempool>(),
+            frame_support::traits::StorageVersion::new(6)
+        );
     });
 }
 
@@ -4291,7 +4181,7 @@ mod w1_012 {
     /// No raw key remains under twox128(pallet) ++ twox128(OrderAnswers) ++
     /// blake2_128_concat(order), with the prefix built from literals.
     fn assert_no_answer_keys(id: u64) {
-        use sp_core::hashing::{blake2_128, twox_128};
+        use sp_io::hashing::{blake2_128, twox_128};
         let mut prefix = Vec::new();
         prefix.extend(twox_128(b"QuantumComputeMempool"));
         prefix.extend(twox_128(b"OrderAnswers"));
@@ -4306,7 +4196,7 @@ mod w1_012 {
 
     #[test]
     fn answer_index_key_layout_is_pinned() {
-        use sp_core::hashing::{blake2_128, twox_128};
+        use sp_io::hashing::{blake2_128, twox_128};
         new_test_ext().execute_with(|| {
             let (id, answer) = (7_u64, sp_core::H256::repeat_byte(0xAB));
             let mut expected = Vec::new();
@@ -4598,7 +4488,7 @@ mod w1_012 {
                 .unwrap();
                 assert_eq!(
                     entry.answer,
-                    sp_core::H256(sp_core::hashing::blake2_256(&canonical.encode()))
+                    sp_core::H256(sp_io::hashing::blake2_256(&canonical.encode()))
                 );
             }
         });
@@ -6905,8 +6795,7 @@ mod w3_001_eviction {
         use codec::Encode;
         new_test_ext().execute_with(|| {
             let id = two_winners(chain_params(6));
-            let hash =
-                |k| sp_core::H256(sp_core::hashing::blake2_256(&chain_row(6, k)[0].encode()));
+            let hash = |k| sp_core::H256(sp_io::hashing::blake2_256(&chain_row(6, k)[0].encode()));
             // The oldest rows are both live, including an unranked row.
             submit(2, id, &rows(6, &[0, 1]));
             run_to_block(2);

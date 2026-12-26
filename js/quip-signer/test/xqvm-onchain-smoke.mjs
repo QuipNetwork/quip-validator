@@ -66,13 +66,21 @@ async function submit (api, tx, account, signer) {
   return new Promise((resolve, reject) => {
     let unsubscribe = () => undefined;
     let settled = false;
+    let finished = false;
+    const finish = (error, result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      unsubscribe();
+      error ? reject(error) : resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error('extrinsic inclusion timed out')), 180_000);
 
     api.rpc.author.submitAndWatchExtrinsic.raw(submittedHex, (rawStatus) => {
       const status = api.createType('ExtrinsicStatus', rawStatus);
 
       if (status.isInvalid || status.isDropped || status.isUsurped || status.isFinalityTimeout) {
-        unsubscribe();
-        reject(new Error(`submission failed with ${status.type}`));
+        finish(new Error(`submission failed with ${status.type}`));
       } else if (status.isInBlock && !settled) {
         settled = true;
         const blockHash = status.asInBlock;
@@ -100,18 +108,12 @@ async function submit (api, tx, account, signer) {
 
           return { ok, failed, events: mine.map(({ event }) => event), blockHash };
         })()
-          .then((result) => {
-            unsubscribe();
-            resolve(result);
-          })
-          .catch((error) => {
-            unsubscribe();
-            reject(error);
-          });
+          .then((result) => finish(undefined, result))
+          .catch(finish);
       }
     })
-      .then((unsub) => { unsubscribe = unsub; })
-      .catch(reject);
+      .then((unsub) => { unsubscribe = unsub; if (finished) unsub(); })
+      .catch(finish);
   });
 }
 
@@ -150,6 +152,15 @@ try {
   console.log('== node liveness ==');
   const runtime = api.runtimeVersion;
   console.log(`    chain: ${await api.rpc.system.chain()}  runtime: ${runtime.specName}/${runtime.specVersion}`);
+  // The signed uploads below are built for this runtime identity: the
+  // reconciled relaunch, spec 122 / transaction 8 (pqhybridsign 0.2.0 framing).
+  if (runtime.specName.toString() !== 'quip'
+    || runtime.specVersion.toNumber() !== 122
+    || runtime.transactionVersion.toNumber() !== 8) {
+    throw new Error(
+      `expected the quip 122/8 dev runtime, got ${runtime.specName}/${runtime.specVersion}/${runtime.transactionVersion}`
+    );
+  }
 
   const startHead = await api.rpc.chain.getHeader();
   const start = startHead.number.toNumber();

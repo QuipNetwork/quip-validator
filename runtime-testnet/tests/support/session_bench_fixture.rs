@@ -11,7 +11,8 @@
 
 use codec::Encode;
 use quip_crypto_primitives::substrate::{ed25519_fndsa512, sr25519_fndsa512};
-use sp_core::{blake2_256, proof_of_possession::ProofOfPossessionGenerator, Pair};
+use sp_core::{proof_of_possession::ProofOfPossessionGenerator, Pair};
+use sp_io::hashing::blake2_256;
 use sp_runtime::AccountId32;
 
 /// Label hashed into the fixed benchmark caller account.

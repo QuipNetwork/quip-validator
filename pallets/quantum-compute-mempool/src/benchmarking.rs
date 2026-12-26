@@ -1921,7 +1921,7 @@ mod benchmarks {
         let count = achievable_distinct(n, s).min(types::MAX_SOLVERS_PER_OPEN_ORDER);
         let mut owners = OrderRowOwners::<T>::get(order_id);
         for (index, row) in (0..count).zip(&solutions) {
-            let hash = sp_core::H256(sp_core::hashing::blake2_256(&row.encode()));
+            let hash = sp_core::H256(sp_io::hashing::blake2_256(&row.encode()));
             let mut owner = OrderAnswers::<T>::take(order_id, synthetic_answer(index)).unwrap();
             owner.effective_at = copied_at;
             // Replace the incumbent's current identity, preserving the

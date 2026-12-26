@@ -1479,6 +1479,9 @@ pub(crate) mod tests {
             assert_eq!(pallet_grandpa::Authorities::<Runtime>::get().len(), 2);
         });
     }
+    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
+    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
+    #[allow(deprecated)]
     #[test]
     fn vv_poc_status_change_between_snapshots_breaks_desired_count() {
         use frame_support::traits::Hooks;
@@ -1530,6 +1533,9 @@ pub(crate) mod tests {
         });
     }
 
+    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
+    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
+    #[allow(deprecated)]
     #[test]
     fn vv_control_chill_before_snapshots_reduces_desired_count() {
         use frame_support::traits::Hooks;
@@ -1557,6 +1563,9 @@ pub(crate) mod tests {
         });
     }
 
+    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
+    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
+    #[allow(deprecated)]
     #[test]
     fn vv_disprover_chill_after_voter_snapshot_keeps_round_valid() {
         use frame_support::traits::Hooks;

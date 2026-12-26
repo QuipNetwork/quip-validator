@@ -1,27 +1,5 @@
-// This is free and unencumbered software released into the public domain.
-//
-// Anyone is free to copy, modify, publish, use, compile, sell, or
-// distribute this software, either in source code form or as a compiled
-// binary, for any purpose, commercial or non-commercial, and by any
-// means.
-//
-// In jurisdictions that recognize copyright laws, the author or authors
-// of this software dedicate any and all copyright interest in the
-// software to the public domain. We make this dedication for the benefit
-// of the public at large and to the detriment of our heirs and
-// successors. We intend this dedication to be an overt act of
-// relinquishment in perpetuity of all present and future rights to this
-// software under copyright law.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-// IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
-// OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-// ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-// OTHER DEALINGS IN THE SOFTWARE.
-//
-// For more information, please refer to <http://unlicense.org>
+// SPDX-License-Identifier: AGPL-3.0-only
+// See LICENSE in the repository root for the full license text.
 
 // Substrate and Polkadot dependencies
 use alloc::vec::Vec;
@@ -158,6 +136,9 @@ impl frame_system::SetCode<Runtime> for NetworkIdentityGuard {
 impl frame_system::Config for Runtime {
     /// The block type for the runtime.
     type Block = Block;
+    // Only the session-key cutoff. Runtime 121's XQVM admission pause
+    // (`e40cfba`) is lifted: program storage is open on every path and
+    // pallet-xqvm's own admission checks decide (see `xqvm_admission`).
     type BaseCallFilter = session_keys::SessionKeyCallFilter;
     /// Block & extrinsics weights: base values and limits.
     type BlockWeights = RuntimeBlockWeights;
@@ -713,7 +694,7 @@ parameter_types! {
     /// **Governance must fund it before a Root deploy**; unfunded, the deploy
     /// fails on its storage deposit.
     pub ReviveRootDeployer: AccountId = {
-        let hash = sp_core::hashing::keccak_256(b"quip/revive-root-deployer");
+        let hash = sp_io::hashing::keccak_256(b"quip/revive-root-deployer");
         let mut bytes = [0xEE_u8; 32];
         bytes[..20].copy_from_slice(&hash[12..]);
         AccountId::new(bytes)
@@ -774,6 +755,23 @@ impl pallet_revive::Config for Runtime {
     type DepositPerItem = StorageDepositPerItem;
     type DepositPerChildTrieItem = ReviveDepositPerChildTrieItem;
     type CodeHashLockupDepositPercent = ReviveCodeHashLockupDepositPercent;
+    /// The native backend mints each contract's ED and marks it inactive;
+    /// the deployer is not charged and dry-run storage deposits exclude it.
+    /// Deployment charges and dry-run deposit estimates drop by one ED.
+    /// Termination attempts to burn/reactivate that ED only when it is the
+    /// account's sole balance with no dust; otherwise it stays. It is never
+    /// refunded to the terminating caller. This differs from the pre-2609 SDK.
+    type Deposit = ();
+    /// Explicit mapping is the default; account hooks do not use `AutoMapper`.
+    /// Accepted 2609 behavior: `batch_map_accounts` is not gated by `AutoMap`.
+    /// Any signed non-contract caller can map eligible existing third-party
+    /// accounts without a deposit. It is fee-free when at least 90% of entries
+    /// are useful (new mappings or released mapping deposits). A batch caller
+    /// may release an existing mapping's deposit to its owner without unmapping.
+    /// With `OnKilledAccount = ()`, mappings survive account reaping. An account's
+    /// owner can reverse the mapping with `unmap_account`; a later batch can
+    /// map it again. We deliberately keep this permissionless batch path.
+    type AutoMap = ConstBool<false>;
     type AddressMapper = pallet_revive::AccountId32Mapper<Runtime>;
     type AllowEVMBytecode = ConstBool<true>;
     // QUI-2549: deployment is restricted to Root and Foundation members; see
@@ -791,12 +789,6 @@ impl pallet_revive::Config for Runtime {
     type MaxRuntimePalletsCallSize = ReviveMaxRuntimePalletsCallSize;
     type DebugEnabled = ConstBool<false>;
     type GasScale = ConstU32<1_000>;
-}
-
-/// Configure the pallet-template in pallets/template.
-impl pallet_template::Config for Runtime {
-    type RuntimeEvent = RuntimeEvent;
-    type WeightInfo = pallet_template::weights::SubstrateWeight<Runtime>;
 }
 
 parameter_types! {
@@ -1322,6 +1314,19 @@ parameter_types! {
     pub const MinerRegistryMaxParticipationPrunePerBlock: u32 = 1_000;
 }
 
+/// Family revisions that `register_topology` admits for proof of work.
+///
+/// Every canonical family. Listing a contract lets Root register a topology
+/// for it; Root still decides which topology is mineable. The benchmarks
+/// register their worst-case fixtures from the same list. See
+/// `docs/family-activation.md`.
+pub struct QuantumPowFamilies;
+impl frame_support::traits::Get<&'static [pallet_quantum_pow::Contract]> for QuantumPowFamilies {
+    fn get() -> &'static [pallet_quantum_pow::Contract] {
+        quantum_validation::families::CONTRACTS
+    }
+}
+
 /// The source owns bounded, content-addressed bytes admitted by pallet-xqvm's
 /// size, basic-block and loop-depth guards. No program storage is duplicated.
 pub struct QuantumProgramSource;
@@ -1424,6 +1429,7 @@ impl pallet_quantum_pow::Config for Runtime {
     type CurveCEasyMilli = QuantumPowCurveCEasyMilli;
     type CurveCKneeMilli = QuantumPowCurveCKneeMilli;
     type CurveCHardMilli = QuantumPowCurveCHardMilli;
+    type PowFamilies = QuantumPowFamilies;
     type WeightInfo = pallet_quantum_pow::weights::SubstrateWeight<Runtime>;
 }
 
@@ -1811,6 +1817,26 @@ mod tests {
             Some(max_block - initialization - ExtrinsicBaseWeight::get())
         );
         assert_eq!(weights.get(DispatchClass::Mandatory).max_total, None);
+    }
+
+    #[test]
+    fn every_allowed_family_proof_fits_the_normal_extrinsic_limit() {
+        let limit = RuntimeBlockWeights::get()
+            .get(DispatchClass::Normal)
+            .max_extrinsic
+            .expect("normal class has an extrinsic limit");
+        let families = <QuantumPowFamilies as frame_support::traits::Get<_>>::get();
+        assert!(!families.is_empty(), "the family allowlist is empty");
+        for contract in families {
+            let weight = pallet_quantum_pow::weights::family_proof_weight::<
+                <Runtime as pallet_quantum_pow::Config>::WeightInfo,
+            >(contract.family_id.as_bytes(), QuantumPowMaxSolutions::get());
+            assert!(
+                weight.all_lte(limit),
+                "{} charges {weight:?}, over the normal extrinsic limit {limit:?}",
+                contract.family_id,
+            );
+        }
     }
 
     #[test]
@@ -2403,3 +2429,5 @@ pub mod key_owner_proof_benchmarking;
 pub mod session_keys;
 pub mod slashing;
 pub mod vesting;
+
+pub mod xqvm_admission;

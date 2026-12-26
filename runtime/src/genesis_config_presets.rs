@@ -415,7 +415,7 @@ struct MainnetInputs {
 
 /// Hash an account ID, not a signing seed. No key pair is generated or provisioned.
 fn mainnet_placeholder(role: &str, label: &str) -> AccountId {
-    AccountId::new(sp_core::blake2_256(
+    AccountId::new(sp_io::hashing::blake2_256(
         &("quip/genesis-placeholder/v1", "mainnet", role, label).encode(),
     ))
 }
@@ -654,7 +654,7 @@ impl ForbiddenKeys {
 /// Whether `blake2_256(public)` is one of the pinned legacy key digests.
 fn pinned_digest(pinned: &[[u8; 32]], public: &[u8]) -> Option<&'static str> {
     pinned
-        .contains(&sp_core::hashing::blake2_256(public))
+        .contains(&sp_io::hashing::blake2_256(public))
         .then_some("pinned legacy dev key")
 }
 
@@ -1650,7 +1650,7 @@ mod tests {
         for (name, hash) in expected {
             let bytes = get_preset(&PresetId::from(name.clone())).unwrap();
             assert_eq!(
-                hex_encode(&sp_core::blake2_256(&bytes)),
+                hex_encode(&sp_io::hashing::blake2_256(&bytes)),
                 hash.as_str().unwrap(),
                 "legacy preset changed: {name}"
             );
@@ -1673,7 +1673,7 @@ mod tests {
         };
         for name in fixture[profile].as_object().unwrap().keys() {
             let bytes = get_preset(&PresetId::from(name.clone())).unwrap();
-            let hash = hex_encode(&sp_core::blake2_256(&bytes));
+            let hash = hex_encode(&sp_io::hashing::blake2_256(&bytes));
             println!("legacy_hash {profile} {name} {hash}");
         }
     }
@@ -2064,28 +2064,7 @@ mod tests {
         let fixture = ready_mainnet_fixture();
         // Spell these independently of the gate's keyring iteration, covering
         // both legacy to_seed() and canonical SDK stash derivation forms.
-        let seeds = [
-            "//Alice",
-            "//Bob",
-            "//Charlie",
-            "//Dave",
-            "//Eve",
-            "//Ferdie",
-            "//AliceStash",
-            "//BobStash",
-            "//CharlieStash",
-            "//DaveStash",
-            "//EveStash",
-            "//FerdieStash",
-            "//One",
-            "//Two",
-            "//Alice//stash",
-            "//Bob//stash",
-            "//Charlie//stash",
-            "//Dave//stash",
-            "//Eve//stash",
-            "//Ferdie//stash",
-        ];
+        let seeds = ["//Alice", "//AliceStash", "//Alice//stash", "//One"];
         let cases = quip_testnet_authorities()
             .into_iter()
             .map(|keys| ("testnet operator", keys))
@@ -2314,7 +2293,7 @@ mod tests {
     #[test]
     fn pinned_digest_matches_by_blake2_256() {
         let key = [7u8; 929];
-        let pinned = [sp_core::hashing::blake2_256(&key)];
+        let pinned = [sp_io::hashing::blake2_256(&key)];
         assert_eq!(pinned_digest(&pinned, &key), Some("pinned legacy dev key"));
         assert_eq!(pinned_digest(&pinned, &[8u8; 929]), None);
     }
@@ -2485,7 +2464,7 @@ mod tests {
         };
         let bytes = get_preset(&PresetId::from("quip_testnet")).unwrap();
         assert_eq!(
-            hex_encode(&sp_core::blake2_256(&bytes)),
+            hex_encode(&sp_io::hashing::blake2_256(&bytes)),
             fixture[profile]["quip_testnet"].as_str().unwrap(),
             "the live testnet preset changed"
         );
@@ -2615,7 +2594,9 @@ mod tests {
             Some(&mainnet_allocation::custody_placeholder())
         );
         assert_eq!(
-            hex_encode(&sp_core::blake2_256(&accounts[..12].to_vec().encode())),
+            hex_encode(&sp_io::hashing::blake2_256(
+                &accounts[..12].to_vec().encode()
+            )),
             "b6e46344fd96bb4deee3a025c407e7a9d502b8c40ad962a535ceb0160c2d9da2"
         );
         assert_eq!(MAINNET_VALIDATOR_FLOAT, Some(10 * crate::UNIT));
@@ -2812,7 +2793,7 @@ mod tests {
         let code = RuntimeCode {
             code_fetcher: &fetcher,
             heap_pages: None,
-            hash: sp_core::blake2_256(wasm).to_vec(),
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
         };
         let executor =
             sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();

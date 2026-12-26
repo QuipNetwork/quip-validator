@@ -17,11 +17,23 @@ Omit `--chain` to join the live public Quip Testnet (EIP-155 `20033`).
 
 Aliases for the public testnet: `quip_testnet`, `testnet`. A path argument loads that JSON file and uses the chain ID in its genesis.
 
-Runtime 117 is the H2/H4 chain-wipe relaunch. It starts from fresh genesis and
-is not an in-place upgrade of the earlier H1/H3 network. Operators must use a
-fresh chain database, re-insert the H4 BABE and H2 GRANDPA keys, and sync from
-the new genesis; old signed extrinsics are incompatible (`transaction_version`
-is 7).
+Runtime 117 was the H2/H4 chain-wipe relaunch (history): it started from fresh
+genesis rather than upgrading the earlier H1/H3 network, with fresh chain
+databases, re-inserted H4 BABE and H2 GRANDPA keys, and `transaction_version` 7.
+This line's runtime is spec 122 / `transaction_version` 8, a relaunch in the
+same sense: fresh genesis and databases, and transactions signed for 7 are
+not valid.
+
+This line is relaunch only. Its runtime starts from fresh genesis; it is never
+enacted as an in-place upgrade of the live testnet's spec 120/121 runtime, and
+no existing chain database may be pointed at it. The runtime-121 in-place
+hotfix notes (`docs/runtime-120-compatibility.md`) are retired with that path.
+
+XQVM program admission is open. Runtime 121 paused it in the base call
+filter (`Xqvm.store_program` returned `system.CallFiltered`); runtime 122 lifts
+the pause after the xqvm 0.7.1 bump, and `store_program` is decided by
+pallet-xqvm's own checks: the structural gate (W1-011), the program size,
+block and loop-depth bounds, and the deposit.
 
 ## Getting Started
 
@@ -246,8 +258,8 @@ today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
 `sp_io::SubstrateHostFunctions`.
 
 CI checks that every host function the release runtime Wasm imports is either
-an upstream `polkadot-stable2603` host function
-([list](./scripts/host-functions/upstream-polkadot-stable2603.txt)) or in the
+an upstream `polkadot-stable2609-1` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2609-1.txt)) or in the
 documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
 
 ```sh
@@ -282,25 +294,67 @@ the cost of filling an account's 28 schedule slots: at the former ED floor,
 The higher floor prices this attack; it does not prevent it. Completed schedules
 can be cleaned up with `vest`/`vest_other`; merging requires the recipient.
 
-The immutable pre-vesting evidence is in
-[`tests/fixtures/pre-vesting/manifest.json`](tests/fixtures/pre-vesting/manifest.json).
-The original `f7da5ec` post-vesting capture is preserved in
-[`tests/fixtures/post-vesting-f7da5ec/manifest.json`](tests/fixtures/post-vesting-f7da5ec/manifest.json);
-its validation claims predate the review corrections above. The corrected
-100×ED capture is recorded separately in
-[`tests/fixtures/post-vesting-fix/manifest.json`](tests/fixtures/post-vesting-fix/manifest.json).
-SDK weights remain provisional until the reference-machine run and final
-metadata/storage/signing review tracked by
-[QUI-2101](https://linear.app/quip-network/issue/QUI-2101/vesting-release-gate-reference-machine-weights-and-metadata-re),
-owned by `roman@postquant.xyz`.
+The metadata gate is anchored at the reconciled relaunch tree (spec 122 /
+transaction 8) in
+[`tests/fixtures/metadata-anchor/manifest.json`](tests/fixtures/metadata-anchor/manifest.json).
+It compares every metadata field exactly, including docs, paths, type names and
+registry IDs, with no historical delta allowances. Future metadata changes
+require a deliberate re-anchor. Reproduce the anchors with:
+
+```bash
+env -u SKIP_WASM_BUILD cargo test --locked \
+  -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 \
+  capture_metadata_anchor -- --ignored --exact --nocapture
+```
+
+This explicit capture overwrites each runtime's SCALE metadata and sorted
+`*-storage.json` default-genesis key/value fixture, and writes their SHA-256
+hashes and byte sizes into the manifest. Update capture provenance deliberately
+when accepting a new baseline. Normal tests rebuild default-genesis storage
+and require exact equality, with no omitted top-level keys; unexpected child
+storage fails until the capture format is deliberately extended.
+Normal tests only read the anchors and verify byte-for-byte reproduction from
+both native metadata and the Wasm `Metadata_metadata` and
+`Metadata_metadata_at_version(16)` APIs. Before accepting a
+new capture, run `wasm_metadata_matches_metadata_anchor` in both runtimes
+with `SKIP_WASM_BUILD` unset and record that result in the manifest.
+The manifest test checks all four anchor SHA-256 digests and byte sizes and fails
+on missing files or pins. The compiler and lockfile hash under `provenance`
+are historical capture information only; they are not machine-enforced.
+If `CI` is set, missing Wasm is a test failure; local builds may soft-skip it.
+
+Attach `cargo run -p metadata-surface -- OLD.scale NEW.scale` output to the
+re-anchor MR; add `--types` before the paths to expose named type layouts
+(see [tool usage and limitations](crates/metadata-surface/README.md)).
+
+Deploy a stable2609-compatible eth-rpc proxy in lockstep with this runtime;
+`ReviveApi` v2 uses the SDK's versioned payload/result types.
+
+Revive's native `Deposit = ()` backend now mints a contract's existential
+deposit (ED) and marks that issuance inactive. The deployer no longer pays
+this ED as a metered storage deposit, so deployment charges and dry-run
+storage-deposit estimates drop by one ED. On termination, the SDK attempts
+to burn/reactivate it only when the account holds exactly the ED and no dust;
+otherwise it remains. It is never refunded to the terminating caller.
+
+We deliberately keep the SDK's permissionless `Revive.batch_map_accounts`
+call. Explicit mapping remains the default with `AutoMap = false`, but this
+batch call is not gated by that setting: any signed non-contract caller can
+map eligible existing third-party accounts without a deposit. The call is
+fee-free when at least 90% of entries create mappings or release held mapping
+deposits. A batch caller may also release an existing mapping's held deposit
+back to its owner; the mapping remains. With `OnKilledAccount = ()`, a mapping
+outlives its account being reaped. Each account's owner can reverse its
+mapping with `unmap_account`,
+although a later batch can map it again. This is an accepted property;
+`Revive.batch_map_accounts` remains permitted.
 
 ### Pallets
 
 The runtime in this project is constructed using many FRAME pallets that ship
 with [the Substrate
-repository](https://github.com/paritytech/polkadot-sdk/tree/master/substrate/frame) and a
-template pallet that is [defined in the
-`pallets`](./pallets/template/src/lib.rs) directory.
+repository](https://github.com/paritytech/polkadot-sdk/tree/master/substrate/frame) and
+Quip-specific pallets defined in the [`pallets`](./pallets) directory.
 
 A FRAME pallet is comprised of a number of blockchain primitives, including:
 
@@ -681,8 +735,8 @@ are the VM's at `execute`, where the caller pays. The release also adds a
 run-time fault, `NonBinaryModel`, for a constraint opcode applied to a model
 that is not declared binary; the pallet reports it as `VmNonBinaryModel`.
 
-On main, program admission stays behind the runtime-121 pause (`e40cfba`);
-this branch predates it, and integration keeps it. The `store_program` weight
+Program admission was paused on main in runtime 121 (`e40cfba`); the
+reconciled line lifts that pause in runtime 122, after xqvm 0.7.1. The `store_program` weight
 still needs the reference-machine pass tracked by QUI-2353; dependency-only
 changes do not trigger the pallet source staleness warning.
 
@@ -800,7 +854,7 @@ also checks the window recursively, including utility calls that change
 the dispatch origin, and rejects a blocked motion with `RootCallDenied`.
 Governance can still replace runtime code through its existing upgrade
 powers. The cutoff changes no storage layout, signed extensions, or call
-indices; the unshipped runtime remains spec 120 / transaction version 7.
+indices. This line's runtime is spec 122 / transaction version 8.
 
 Session call weights add a conservative allowance for the filter's five
 storage reads, 8,000 proof bytes and 5,000,000 picoseconds of arithmetic.
@@ -815,3 +869,9 @@ reviewed QUIP-12 commission guard at `3e74664a`. Both fixes are present in this
 one revision. The validator pin includes the reviewed commission metadata
 gates and economic regressions. The original QUIP-12 and isolated F1 branches
 remain available at their reviewed heads.
+
+## License
+
+Quip Validator is licensed under the GNU Affero General Public License,
+version 3 only (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full text.
+Files carrying separate third-party license notices retain those notices.

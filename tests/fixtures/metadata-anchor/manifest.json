@@ -1,0 +1,52 @@
+{
+  "capture_kind": "Native Runtime::metadata_at_version(16) and complete default-genesis top-level storage; native capture followed by embedded-Wasm verification",
+  "captured_from": "native",
+  "files": {
+    "quip-storage.json": {
+      "bytes": 9329,
+      "sha256": "aaaef3397690eacb075ed45e51f1a33af479bffce82ea6cadf277c95593c1bc0"
+    },
+    "quip-testnet-storage.json": {
+      "bytes": 9345,
+      "sha256": "c2bfd20191f63b74cc890bd7240741a3805e0d042766904f28888d547fe25ed8"
+    },
+    "quip-testnet.scale": {
+      "bytes": 306579,
+      "sha256": "6f99c56a85fc997190c6ab2e8c6515a9a93afe31f24df5f2fb9961f19f842956"
+    },
+    "quip.scale": {
+      "bytes": 306583,
+      "sha256": "abc7ca3629d70df92f1f188b5e64bd5cd610a24fda4cf8966ca083d3eb8e185d"
+    }
+  },
+  "metadata_version": 16,
+  "native_wasm_metadata_equal": true,
+  "provenance": {
+    "base_commit": "bd88ac8 (reconcile/main-pin-a: main 8c454ce merged into audit-october-2026-reconciled e12fe31, polkadot-sdk a4b51661, xqvm 0.7.1, admission pause lifted)",
+    "capture_command": "RUSTUP_TOOLCHAIN=1.95.0 SKIP_WASM_BUILD=1 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture",
+    "cargo_lock_sha256": "88ea756e2c6d3b340f3a8371a02a4680caa2aab937cc6ea295f4250610aead93",
+    "change": "Re-anchor for the reconciled relaunch (spec 122 / transaction 8), replacing main's native-2609 capture (d763e2e base, runtime 121). Captured at the tree above; the review diff against the native-2609 anchor is `cargo run -p metadata-surface -- --types OLD.scale NEW.scale` with OLD from `git show 8c454ce:tests/fixtures/native-2609/<runtime>.scale`.",
+    "enforced": false,
+    "features": [
+      "default",
+      "std"
+    ],
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: aarch64-apple-darwin\nrelease: 1.95.0\nLLVM version: 22.1.2\n"
+  },
+  "storage_format": "Sorted [hex key, hex value] pairs from RuntimeGenesisConfig::default().build_storage().top, no excluded keys; child storage must be empty",
+  "wasm_verification": {
+    "SKIP_WASM_BUILD": "unset",
+    "build_profile": "test (embedded Wasm from substrate-wasm-builder)",
+    "command": "env -u SKIP_WASM_BUILD RUSTUP_TOOLCHAIN=1.95.0 CI=true cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16",
+    "features": [
+      "default",
+      "std"
+    ],
+    "result": "Both runtimes: 24 passed, 0 failed, 1 capture test ignored; Metadata_metadata and Metadata_metadata_at_version(16) reproduce the anchor byte for byte (quip 306583 bytes, quip-testnet 306579 bytes). Run locally (aarch64-apple-darwin) at the re-anchor tree.",
+    "runtime_apis": [
+      "Metadata_metadata",
+      "Metadata_metadata_at_version(16)"
+    ],
+    "timing": "Post-capture verification against the checked-in anchor bytes"
+  }
+}
