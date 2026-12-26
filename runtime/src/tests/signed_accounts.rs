@@ -241,7 +241,7 @@ fn an_old_threshold_1_multisig_call_cannot_be_replayed() {
         let multi = pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 1);
         let call = pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
             other_signatories: vec![other],
-            call: Box::new(pay(&carol)),
+            call: Box::new(pay(&carol).into()),
         };
         let xt = signed_test_extrinsic(&sender, who.clone().into(), call.into(), 0);
         deposit(&who, 10 * UNIT);
@@ -284,7 +284,7 @@ fn an_old_multisig_opening_cannot_be_replayed() {
             threshold: 2,
             other_signatories: others.clone(),
             maybe_timepoint: None,
-            call: Box::new(inner),
+            call: Box::new(inner.into()),
             max_weight,
         };
         let open_xt = signed_test_extrinsic(&sender, who.clone().into(), open.into(), 0);
@@ -341,7 +341,7 @@ fn a_first_signature_refunded_as_pays_no_still_pins() {
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(proposer),
             2,
-            Box::new(motion),
+            Box::new(motion.into()),
             len
         ));
         let vote = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {

@@ -571,7 +571,7 @@ pub(crate) mod tests {
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(members[0].clone()),
             threshold,
-            alloc::boxed::Box::new(call.clone()),
+            alloc::boxed::Box::new(call.clone().into()),
             call.encoded_size() as u32,
         ));
         for member in members.iter().take(ayes) {
@@ -866,7 +866,8 @@ pub(crate) mod tests {
             let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
                 calls: vec![RuntimeCall::Staking(pallet_staking::Call::nominate {
                     targets: vec![crate::Address::Id(target)],
-                })],
+                })
+                .into()],
             });
             assert_ok!(call.dispatch(RuntimeOrigin::signed(batched.clone())));
             assert!(pallet_staking::Nominators::<Runtime>::contains_key(&direct));
@@ -1175,7 +1176,7 @@ pub(crate) mod tests {
             assert_ok!(Foundation::propose(
                 RuntimeOrigin::signed(member),
                 1,
-                alloc::boxed::Box::new(call),
+                alloc::boxed::Box::new(call.into()),
                 len
             ));
             assert_eq!(pallet_staking::ValidatorCount::<Runtime>::get(), 1);
@@ -1377,14 +1378,17 @@ pub(crate) mod tests {
                         RuntimeCall::Staking(pallet_staking::Call::bond {
                             value: 2_000 * UNIT,
                             payee: pallet_staking::RewardDestination::Staked,
-                        }),
+                        })
+                        .into(),
                         RuntimeCall::Session(pallet_session::Call::set_keys {
                             keys: keys.clone(),
                             proof,
-                        }),
+                        })
+                        .into(),
                         RuntimeCall::Staking(pallet_staking::Call::validate {
                             prefs: Default::default(),
-                        }),
+                        })
+                        .into(),
                     ],
                 })
             };

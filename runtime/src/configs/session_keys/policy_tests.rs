@@ -22,8 +22,9 @@ fn council_cannot_change_babe_configuration_directly_or_through_nested_calls() {
                 let nested = RuntimeCall::Utility(pallet_utility::Call::batch_all {
                     calls: vec![RuntimeCall::Utility(pallet_utility::Call::dispatch_as {
                         as_origin: Box::new(frame_system::RawOrigin::Root.into()),
-                        call: Box::new(call.clone()),
-                    })],
+                        call: Box::new(call.clone().into()),
+                    })
+                    .into()],
                 });
                 for call in [call, nested] {
                     assert_eq!(

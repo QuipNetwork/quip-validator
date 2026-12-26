@@ -910,7 +910,7 @@ mod tests {
                 sign(
                     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                         threshold: 2,
-                        proposal: Box::new(remark(p)),
+                        proposal: Box::new(remark(p).into()),
                         // What a submitter would pass; `u32::MAX` would inflate
                         // `propose`'s weight past the Operational limit.
                         length_bound: remark(p).encoded_size() as u32,
@@ -1009,7 +1009,7 @@ mod tests {
                     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                         threshold: 4,
                         length_bound: proposal.encoded_size() as u32,
-                        proposal: Box::new(proposal.clone()),
+                        proposal: Box::new(proposal.clone().into()),
                     }
                     .into(),
                     0,
@@ -1172,7 +1172,7 @@ mod tests {
             let propose =
                 pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                     threshold: 4,
-                    proposal: Box::new(proposal.clone()),
+                    proposal: Box::new(proposal.clone().into()),
                     length_bound: proposal.encoded_size() as u32,
                 }
                 .into();
@@ -2886,7 +2886,10 @@ mod tests {
                     consumed() - before
                 };
                 let batch_all = |calls: Vec<RuntimeCall>| -> RuntimeCall {
-                    pallet_utility::Call::<Runtime>::batch_all { calls }.into()
+                    pallet_utility::Call::<Runtime>::batch_all {
+                        calls: calls.into_iter().map(Into::into).collect(),
+                    }
+                    .into()
                 };
                 // Ceiling from two batches of `small` and `large` commits; the
                 // marginal it fits is kept in `fitted` for the pins below.
@@ -2928,7 +2931,7 @@ mod tests {
                 frame_system::BlockWeight::<Runtime>::kill();
                 forms.push(("single", normal / apply(true, commit(0, 0))));
                 let wrapped = |form: usize, i: u16| -> RuntimeCall {
-                    let call = Box::new(commit(0, i));
+                    let call = Box::new(commit(0, i).into());
                     match form {
                         0 => {
                             pallet_utility::Call::<Runtime>::as_derivative { index: i, call }.into()
@@ -2974,7 +2977,7 @@ mod tests {
                                     index: i,
                                     call: Box::new(
                                         pallet_utility::Call::<Runtime>::batch {
-                                            calls: (0..K).map(|o| commit(o, i)).collect(),
+                                            calls: (0..K).map(|o| commit(o, i).into()).collect(),
                                         }
                                         .into(),
                                     ),
@@ -3285,7 +3288,9 @@ mod tests {
                         },
                     ),
                 ];
-                let call = RuntimeCall::Utility(pallet_utility::Call::batch_all { calls });
+                let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                    calls: calls.into_iter().map(Into::into).collect(),
+                });
                 let xt = signed_test_extrinsic(&signer, Address::Id(caller.clone()), call, nonce);
                 let result = Executive::apply_extrinsic(xt).unwrap();
                 if nonce == 0 {
@@ -3472,7 +3477,7 @@ mod tests {
                 other_signatories: final_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: inner.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(inner),
+                call: alloc::boxed::Box::new(inner.into()),
             }
             .into();
             let final_xt =
@@ -3510,10 +3515,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, recipient)| {
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(recipient.clone()),
                         value: (index as Balance + 1) * UNIT,
-                    }
+                    })
                     .into()
                 })
                 .collect();
@@ -3532,10 +3537,10 @@ mod tests {
             let derivative_call: RuntimeCall = pallet_utility::Call::as_derivative {
                 index: 7,
                 call: alloc::boxed::Box::new(
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(derivative_target.clone()),
                         value: 2 * UNIT,
-                    }
+                    })
                     .into(),
                 ),
             }
@@ -3589,10 +3594,10 @@ mod tests {
                 calls: recipients
                     .iter()
                     .map(|recipient| {
-                        BalancesCall::transfer_allow_death {
+                        RuntimeCall::from(BalancesCall::transfer_allow_death {
                             dest: Address::Id(recipient.clone()),
                             value: 2 * UNIT,
-                        }
+                        })
                         .into()
                     })
                     .collect(),
@@ -3634,7 +3639,7 @@ mod tests {
                 other_signatories: bob_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: inner.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(inner),
+                call: alloc::boxed::Box::new(inner.into()),
             }
             .into();
             let execution_xt = signed_test_extrinsic(&bob, Address::Id(bob_account), execution, 0);
@@ -3688,7 +3693,7 @@ mod tests {
             let proxied_transfer: RuntimeCall = pallet_proxy::Call::proxy {
                 real: Address::Id(alice_account.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
-                call: alloc::boxed::Box::new(transfer),
+                call: alloc::boxed::Box::new(transfer.into()),
             }
             .into();
             let transfer_xt =
@@ -3699,7 +3704,9 @@ mod tests {
             let rejected: RuntimeCall = pallet_proxy::Call::proxy {
                 real: Address::Id(alice_account.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
-                call: alloc::boxed::Box::new(SystemCall::remark { remark: vec![1] }.into()),
+                call: alloc::boxed::Box::new(
+                    RuntimeCall::from(SystemCall::remark { remark: vec![1] }).into(),
+                ),
             }
             .into();
             let rejected_xt =
@@ -3848,7 +3855,7 @@ mod tests {
                 other_signatories: bob_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: add_proxy.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(add_proxy),
+                call: alloc::boxed::Box::new(add_proxy.into()),
             }
             .into();
             let execute_add_xt =
@@ -3862,10 +3869,10 @@ mod tests {
                 real: Address::Id(multisig.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
                 call: alloc::boxed::Box::new(
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(recipient.clone()),
                         value: 3 * UNIT,
-                    }
+                    })
                     .into(),
                 ),
             }

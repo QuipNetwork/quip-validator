@@ -1023,10 +1023,11 @@ mod tests {
                         crate::Utility::batch_all(
                             RuntimeOrigin::signed(validator.clone()),
                             vec![
-                                exit,
+                                exit.into(),
                                 RuntimeCall::Staking(pallet_staking::Call::validate {
                                     prefs: high_prefs
                                 })
+                                .into()
                             ],
                         )
                         .map_err(|error| error.error),
@@ -1316,7 +1317,9 @@ mod tests {
                     },
                 ));
             }
-            let call = RuntimeCall::Utility(pallet_utility::Call::batch_all { calls });
+            let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                calls: calls.into_iter().map(Into::into).collect(),
+            });
             let member = pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get()
                 [0]
             .clone();
@@ -1324,7 +1327,7 @@ mod tests {
             assert_ok!(crate::Foundation::propose(
                 RuntimeOrigin::signed(member),
                 1,
-                alloc::boxed::Box::new(call),
+                alloc::boxed::Box::new(call.into()),
                 len,
             ));
             System::assert_has_event(pallet_utility::Event::BatchCompleted.into());
@@ -1780,10 +1783,11 @@ mod tests {
                 .active;
             let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
                 calls: vec![
-                    RuntimeCall::Staking(pallet_staking::Call::chill {}),
+                    RuntimeCall::Staking(pallet_staking::Call::chill {}).into(),
                     RuntimeCall::Staking(pallet_staking::Call::unbond {
                         value: active - crate::EXISTENTIAL_DEPOSIT,
-                    }),
+                    })
+                    .into(),
                 ],
             });
             let result = call.dispatch(RuntimeOrigin::signed(victim.clone()));

@@ -653,80 +653,81 @@ fn council_cannot_bypass_manual_slash_filter_through_nested_wrappers() {
             }),
             RuntimeCall::Revive(pallet_revive::Call::eth_substrate_call {
                 transaction_encoded: vec![],
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Revive(pallet_revive::Call::dispatch_as_fallback_account {
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Foundation(pallet_collective::Call::execute {
-                proposal: Box::new(denied.clone()),
+                proposal: Box::new(denied.clone().into()),
                 length_bound: u32::MAX,
             }),
             RuntimeCall::Foundation(pallet_collective::Call::propose {
                 threshold: 4,
-                proposal: Box::new(denied.clone()),
+                proposal: Box::new(denied.clone().into()),
                 length_bound: u32::MAX,
             }),
             RuntimeCall::Proxy(pallet_proxy::Call::proxy {
                 real: crate::Address::Id(crate::AccountId::new([3; 32])),
                 force_proxy_type: None,
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Proxy(pallet_proxy::Call::proxy_announced {
                 delegate: crate::Address::Id(crate::AccountId::new([4; 32])),
                 real: crate::Address::Id(crate::AccountId::new([3; 32])),
                 force_proxy_type: None,
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Multisig(pallet_multisig::Call::as_multi {
                 threshold: 2,
                 other_signatories: vec![crate::AccountId::new([3; 32])],
                 maybe_timepoint: None,
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
                 max_weight: Weight::MAX,
             }),
             RuntimeCall::Multisig(pallet_multisig::Call::as_multi_threshold_1 {
                 other_signatories: vec![crate::AccountId::new([3; 32])],
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Utility(pallet_utility::Call::batch {
-                calls: vec![denied.clone()],
+                calls: vec![denied.clone().into()],
             }),
             RuntimeCall::Utility(pallet_utility::Call::batch_all {
-                calls: vec![denied.clone()],
+                calls: vec![denied.clone().into()],
             }),
             RuntimeCall::Utility(pallet_utility::Call::force_batch {
-                calls: vec![denied.clone()],
+                calls: vec![denied.clone().into()],
             }),
             RuntimeCall::Utility(pallet_utility::Call::as_derivative {
                 index: 0,
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Utility(pallet_utility::Call::dispatch_as {
                 as_origin: Box::new(frame_system::RawOrigin::Root.into()),
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Utility(pallet_utility::Call::dispatch_as_fallible {
                 as_origin: Box::new(frame_system::RawOrigin::Root.into()),
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Utility(pallet_utility::Call::with_weight {
-                call: Box::new(denied.clone()),
+                call: Box::new(denied.clone().into()),
                 weight: Weight::zero(),
             }),
             RuntimeCall::Utility(pallet_utility::Call::if_else {
-                main: Box::new(remark.clone()),
-                fallback: Box::new(denied.clone()),
+                main: Box::new(remark.clone().into()),
+                fallback: Box::new(denied.clone().into()),
             }),
             RuntimeCall::Utility(pallet_utility::Call::if_else {
-                main: Box::new(denied),
-                fallback: Box::new(remark.clone()),
+                main: Box::new(denied.into()),
+                fallback: Box::new(remark.clone().into()),
             }),
         ];
         for call in wrappers {
             // Two nested wrappers exercise recursion as well as each immediate variant.
-            let nested =
-                RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: vec![call] });
+            let nested = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                calls: vec![call.into()],
+            });
             assert!(!is_allowed(&nested));
             assert_noop!(
                 crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(nested)),
@@ -757,12 +758,14 @@ fn root_filter_retains_slash_veto_and_unstake_and_bounds_traversal() {
     )));
     let remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
     let deep = (0..9).fold(remark.clone(), |call, _| {
-        RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] })
+        RuntimeCall::Utility(pallet_utility::Call::batch {
+            calls: vec![call.into()],
+        })
     });
     assert!(!is_allowed(&deep));
     assert!(!is_allowed(&RuntimeCall::Utility(
         pallet_utility::Call::batch {
-            calls: vec![remark; 256]
+            calls: vec![remark.into(); 256]
         }
     )));
 }
@@ -936,7 +939,9 @@ fn raw_storage_is_refused_bare_and_nested_without_changing_any_state() {
                 crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(call.clone())),
                 pallet_validator_admission::Error::<Runtime>::RootCallDenied
             );
-            let nested = RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] });
+            let nested = RuntimeCall::Utility(pallet_utility::Call::batch {
+                calls: vec![call.into()],
+            });
             assert_noop!(
                 crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(nested)),
                 pallet_validator_admission::Error::<Runtime>::RootCallDenied
@@ -951,21 +956,23 @@ fn root_dispatch_reports_distinct_depth_and_call_count_limits() {
     ext().execute_with(|| {
         let remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
         let at_limit = (0..8).fold(remark.clone(), |call, _| {
-            RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] })
+            RuntimeCall::Utility(pallet_utility::Call::batch {
+                calls: vec![call.into()],
+            })
         });
         assert_ok!(crate::ValidatorAdmission::dispatch_as_root(
             council(),
             Box::new(at_limit.clone())
         ));
         let beyond = RuntimeCall::Utility(pallet_utility::Call::batch {
-            calls: vec![at_limit],
+            calls: vec![at_limit.into()],
         });
         assert_noop!(
             crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(beyond)),
             pallet_validator_admission::Error::<Runtime>::RootCallTooDeep
         );
         let too_many = RuntimeCall::Utility(pallet_utility::Call::batch {
-            calls: vec![remark; 256],
+            calls: vec![remark.into(); 256],
         });
         assert_noop!(
             crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(too_many)),

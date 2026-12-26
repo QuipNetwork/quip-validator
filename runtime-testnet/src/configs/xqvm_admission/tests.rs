@@ -138,12 +138,16 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
         Path::Signed => signed(&who, call),
         Path::BatchAll => signed(
             &who,
-            RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: vec![call] }),
+            RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                calls: vec![call.into()],
+            }),
         ),
         Path::Batch => {
             signed(
                 &who,
-                RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] }),
+                RuntimeCall::Utility(pallet_utility::Call::batch {
+                    calls: vec![call.into()],
+                }),
             )?;
             match event(|e| match e {
                 RuntimeEvent::Utility(pallet_utility::Event::BatchInterrupted {
@@ -158,7 +162,9 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
         Path::ForceBatch => {
             signed(
                 &who,
-                RuntimeCall::Utility(pallet_utility::Call::force_batch { calls: vec![call] }),
+                RuntimeCall::Utility(pallet_utility::Call::force_batch {
+                    calls: vec![call.into()],
+                }),
             )?;
             match event(|e| match e {
                 RuntimeEvent::Utility(pallet_utility::Event::ItemFailed { error }) => Some(*error),
@@ -174,7 +180,7 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                 &who,
                 RuntimeCall::Utility(pallet_utility::Call::as_derivative {
                     index: 0,
-                    call: Box::new(call),
+                    call: Box::new(call.into()),
                 }),
             )
         }
@@ -184,10 +190,10 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
             signed(
                 &who,
                 RuntimeCall::Utility(pallet_utility::Call::if_else {
-                    main: Box::new(call),
-                    fallback: Box::new(RuntimeCall::System(frame_system::Call::remark {
-                        remark: vec![],
-                    })),
+                    main: Box::new(call.into()),
+                    fallback: Box::new(
+                        RuntimeCall::System(frame_system::Call::remark { remark: vec![] }).into(),
+                    ),
                 }),
             )?;
             match event(|e| match e {
@@ -217,13 +223,13 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                     delegate: Address::Id(other()),
                     real: Address::Id(who.clone()),
                     force_proxy_type: None,
-                    call: Box::new(call),
+                    call: Box::new(call.into()),
                 })
             } else {
                 RuntimeCall::Proxy(pallet_proxy::Call::proxy {
                     real: Address::Id(who.clone()),
                     force_proxy_type: None,
-                    call: Box::new(call),
+                    call: Box::new(call.into()),
                 })
             };
             System::reset_events();
@@ -245,7 +251,7 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                 &who,
                 RuntimeCall::Multisig(pallet_multisig::Call::as_multi_threshold_1 {
                     other_signatories: vec![other()],
-                    call: Box::new(call),
+                    call: Box::new(call.into()),
                 }),
             )
         }
@@ -262,7 +268,7 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                 2,
                 vec![other()],
                 None,
-                Box::new(call.clone()),
+                Box::new(call.clone().into()),
                 Weight::MAX,
             ));
             System::reset_events();
@@ -271,7 +277,7 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                 2,
                 vec![who],
                 Some(timepoint),
-                Box::new(call),
+                Box::new(call.into()),
                 Weight::MAX,
             ));
             event(|e| match e {
@@ -285,7 +291,7 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
         Path::ReviveEthereum => {
             assert_ok!(crate::Revive::eth_substrate_call(
                 pallet_revive::Origin::<Runtime>::EthTransaction(who).into(),
-                Box::new(call),
+                Box::new(call.into()),
                 vec![],
             ));
             match event(|e| match e {
@@ -305,9 +311,12 @@ fn via(path: Path, call: RuntimeCall) -> Result<(), DispatchError> {
                     &<Runtime as pallet_revive::Config>::AddressMapper::to_address(&who),
                 ),
             );
-            crate::Revive::dispatch_as_fallback_account(RuntimeOrigin::signed(who), Box::new(call))
-                .map(|_| ())
-                .map_err(|e| e.error)
+            crate::Revive::dispatch_as_fallback_account(
+                RuntimeOrigin::signed(who),
+                Box::new(call.into()),
+            )
+            .map(|_| ())
+            .map_err(|e| e.error)
         }
         Path::BlockApplication => {
             let nonce = frame_system::Pallet::<Runtime>::account_nonce(&who);
@@ -551,7 +560,7 @@ fn root_reorigination_stays_root_only() {
             } else {
                 vec![HALT]
             };
-            let call = Box::new(store(container(code)));
+            let call = Box::new(store(container(code)).into());
             let as_origin = Box::new(frame_system::RawOrigin::Signed(who.clone()).into());
             let outer = RuntimeCall::Utility(if fallible {
                 pallet_utility::Call::dispatch_as_fallible { as_origin, call }
