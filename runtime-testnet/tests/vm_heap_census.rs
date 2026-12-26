@@ -7486,9 +7486,12 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
 // One row per weight class, on the benchmarks' worst-case fixture under the
 // runtime bounds (5,000 nodes, 50,000 edges): ice (ice-glass on the lattice
 // with the most edges), routing (two-commodity routing), square (polariton
-// with the largest side and the most charge pairs). Each row submits an
-// accepted proof of `MaxSolutions` distinct witnesses, and measures the
-// author's heap for the extrinsic and the importer's net heap for the block.
+// with the largest side and the most charge pairs). Each class submits an
+// accepted proof of `MaxSolutions` distinct witnesses; for the square class
+// that is the uncharged descriptor on the same graph, because no salt gives
+// the charged one an instance, plus a skipped-nonce row for its costliest
+// refusal. Each row measures the author's heap for the extrinsic and the
+// importer's net heap for the block.
 // ---------------------------------------------------------------------------
 
 mod family_census {
@@ -7762,9 +7765,89 @@ mod family_census {
         Some((snapshot(&mut ext), hash, salt, instance))
     }
 
+    /// The side and the dense position of each link of a square-lattice
+    /// instance, from its metadata region: a section count (u16 LE), then per
+    /// section the kind (u16 LE), the payload length (u32 LE) and the payload.
+    /// Kind 4 (charges) starts with the side (u16 LE); kind 5 (incidence) is
+    /// the window origin (two u16 LE), then one u32 LE position per link.
+    /// `None` for an instance without both sections.
+    fn square_links(instance: &Instance) -> Option<(u16, Vec<u32>)> {
+        let md = instance.metadata();
+        let u16_at = |at: usize| Some(u16::from_le_bytes(md.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(md.get(at..at + 4)?.try_into().ok()?));
+        let (mut side, mut positions) = (None, None);
+        let mut at = 2;
+        for _ in 0..u16_at(0)? {
+            let (kind, len) = (u16_at(at)?, u32_at(at + 2)? as usize);
+            let payload = md.get(at + 6..at + 6 + len)?;
+            match kind {
+                4 => side = Some(u16::from_le_bytes(payload.get(..2)?.try_into().ok()?)),
+                5 => {
+                    positions = Some(
+                        payload
+                            .get(4..)?
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect(),
+                    )
+                }
+                _ => {}
+            }
+            at += 6 + len;
+        }
+        Some((side?, positions?))
+    }
+
+    /// Line flips of all-up on a square-lattice instance. The open lattice of
+    /// side `L` has `(L + 1)^2` vertices, `y * (L + 1) + x`; each vertex owns a
+    /// `+x` link when `x < L` and a `+y` link when `y < L`, `+x` first, and spin
+    /// +1 points along the axis. On the uncharged polariton every interior
+    /// label is 0, and all-up meets it: an interior vertex has one arrow in and
+    /// one out on each axis. Flipping every link of an interior row (or
+    /// column) swaps the in-link and out-link of each interior vertex on it, so
+    /// their charges stay 0, and only the free boundary ends change. Each line
+    /// is another feasible witness (energy 0, like all-up). This is the
+    /// open-boundary form of claude_reviewer's B2 p4 plaquette flips: from
+    /// all-up no plaquette is a directed cycle, but each boundary-to-boundary
+    /// line is a directed path. Empty for any other instance.
+    fn line_flips(instance: &Instance) -> Vec<Vec<i8>> {
+        let Some((side, positions)) = square_links(instance) else {
+            return Vec::new();
+        };
+        let side = u32::from(side);
+        let mut links = Vec::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                if x < side {
+                    links.push((x, y, 'x'));
+                }
+                if y < side {
+                    links.push((x, y, 'y'));
+                }
+            }
+        }
+        if links.len() != positions.len() {
+            return Vec::new();
+        }
+        let up = vec![1i8; instance.node_ids().len()];
+        let line = |axis: char, at: u32| {
+            let mut row = up.clone();
+            for (&(x, y, a), &p) in links.iter().zip(&positions) {
+                if a == axis && (if axis == 'x' { y } else { x }) == at {
+                    row[p as usize] = -1;
+                }
+            }
+            row
+        };
+        (1..side)
+            .flat_map(|at| [line('x', at), line('y', at)])
+            .collect()
+    }
+
     /// Up to `MaxSolutions` distinct encodable answers on `instance` (all-up,
-    /// then single flips, deduplicated by the W1-004 canonicalizer),
-    /// compact-encoded; `None` when not even one encodes.
+    /// then the square lattice's line flips, then single flips, deduplicated
+    /// by the W1-004 canonicalizer), compact-encoded; `None` when not even
+    /// one encodes.
     fn witnesses(challenge: &FamilyChallenge<'_>, instance: &Instance) -> Option<Vec<Vec<u8>>> {
         let codec = challenge.prepare_witness_codec(instance).ok()?;
         let canonicalizer = instance_canonicalizer(instance).ok()?;
@@ -7772,11 +7855,15 @@ mod family_census {
         let up = vec![1i8; codec.spin_count()];
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for row in core::iter::once(up.clone()).chain((0..codec.spin_count()).map(|p| {
+        let singles = (0..codec.spin_count()).map(|p| {
             let mut row = up.clone();
             row[p] = -1;
             row
-        })) {
+        });
+        for row in core::iter::once(up.clone())
+            .chain(line_flips(instance))
+            .chain(singles)
+        {
             if out.len() == want {
                 break;
             }
@@ -7882,13 +7969,11 @@ mod family_census {
                     "(p) {class}: the proof is accepted: {}",
                     outcome(&result)
                 );
-                if f.uncharged.is_none() {
-                    assert_eq!(
-                        count,
-                        <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize,
-                        "(p) {class}: the proof carries MaxSolutions witnesses"
-                    );
-                }
+                assert_eq!(
+                    count,
+                    <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize,
+                    "(p) {class}: the proof carries MaxSolutions witnesses"
+                );
                 rows.push((class, author, net));
                 accepted = true;
                 break;
