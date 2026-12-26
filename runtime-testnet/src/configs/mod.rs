@@ -763,12 +763,14 @@ impl pallet_revive::Config for Runtime {
     type DepositPerItem = StorageDepositPerItem;
     type DepositPerChildTrieItem = ReviveDepositPerChildTrieItem;
     type CodeHashLockupDepositPercent = ReviveCodeHashLockupDepositPercent;
-    /// The native backend mints each contract's ED and marks it inactive;
-    /// the deployer is not charged and dry-run storage deposits exclude it.
-    /// Deployment charges and dry-run deposit estimates drop by one ED.
-    /// Termination attempts to burn/reactivate that ED only when it is the
-    /// account's sole balance with no dust; otherwise it stays. It is never
-    /// refunded to the terminating caller. This differs from the pre-2609 SDK.
+    /// The native backend (stable2612): a contract account is kept alive by
+    /// the pallet's provider and consumer references, not an existential
+    /// deposit (ED). Creating one mints and charges no ED, and a contract
+    /// instantiated without value holds no balance; storage deposits go on
+    /// hold whether or not it has a free balance. The first value sent to a
+    /// zero-balance contract makes the transaction's origin pay its ED, which
+    /// stays on the contract (#14151). Destroying a contract does nothing in
+    /// the backend.
     type Deposit = ();
     /// Explicit mapping is the default; account hooks do not use `AutoMapper`.
     /// Accepted 2609 behavior: `batch_map_accounts` is not gated by `AutoMap`.
