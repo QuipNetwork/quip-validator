@@ -1134,8 +1134,10 @@ mod tests {
         /// N, and length fees that differ by exactly N x the rate; each length
         /// fee is its whole length (signature included) x the rate. The same
         /// call charged at two lengths differs in total fee by exactly N x the
-        /// rate (a remark's weight also grows with its payload, so two
-        /// different remarks' totals do not).
+        /// rate plus the fee of N more bytes of decode weight: since
+        /// stable2612 (#14359) the base weight books the runtime's
+        /// `decode_extrinsic(len)` (a remark's weight also grows with its
+        /// payload, so two different remarks' totals do not).
         #[test]
         fn the_length_fee_is_a_tenth_of_a_micro_unit_per_byte() {
             assert_eq!(configs::TransactionByteFee::get(), MICRO_UNIT / 10);
@@ -1163,7 +1165,32 @@ mod tests {
                 assert_eq!(len_fee(&long) - len_fee(&short), N as Balance * rate);
                 let info = short.0.get_dispatch_info();
                 let at = |len: usize| TransactionPayment::compute_fee(len as u32, &info, 0);
-                assert_eq!(at(short_len + N) - at(short_len), N as Balance * rate);
+                let decode_fee = {
+                    use frame_support::weights::WeightToFee as _;
+                    use frame_system::ExtensionsWeightInfo as _;
+                    use sp_runtime::FixedPointNumber as _;
+                    let decode = |len: usize| {
+                        <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                            len as u32,
+                        )
+                    };
+                    let fee = |len: usize| {
+                        pallet_transaction_payment::NextFeeMultiplier::<Runtime>::get()
+                            .saturating_mul_int(
+                                <Runtime as pallet_transaction_payment::Config>::WeightToFee::weight_to_fee(
+                                    &decode(len),
+                                ),
+                            )
+                    };
+                    fee(short_len + N) - fee(short_len)
+                };
+                assert!(decode_fee > 0, "the decode weight grows with length");
+                assert!(
+                    (at(short_len + N) - at(short_len)).abs_diff(N as Balance * rate + decode_fee) <= 1,
+                    "{} for {N} more bytes: {} of length fee and {decode_fee} of decode weight",
+                    at(short_len + N) - at(short_len),
+                    N as Balance * rate
+                );
             });
         }
 
@@ -2956,6 +2983,26 @@ mod tests {
                 // Ceiling from two batches of `small` and `large` commits; the
                 // marginal it fits is kept in `fitted` for the pins below.
                 let fitted = core::cell::Cell::new(0u64);
+                // The decode weight each commit of a batch adds: the
+                // runtime's `decode_extrinsic` over the charged length the
+                // batch grows by per commit.
+                let decode_slope = |small: RuntimeCall, large: RuntimeCall, n: u64| -> u64 {
+                    use frame_system::ExtensionsWeightInfo as _;
+                    let charged = |call: RuntimeCall| {
+                        Executive::charged_len(&signed_test_extrinsic(
+                            &sender,
+                            alice.clone().into(),
+                            call,
+                            0,
+                        ))
+                    };
+                    let grown = charged(large) - charged(small);
+                    <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                        u32::try_from(grown).expect("fits"),
+                    )
+                    .ref_time()
+                        / n
+                };
                 let ceiling = |small: u64, large: u64, w_small: u64, w_large: u64| {
                     let marginal = (w_large - w_small) / (large - small);
                     fitted.set(marginal);
@@ -2966,7 +3013,11 @@ mod tests {
                 // fit that drifts low errs toward passing the bound test.
                 // Plain: a commit's call weight plus `batch_all`'s per-call
                 // slope. `as_derivative`: that plus `as_derivative`'s own
-                // weight and the read-write it adds.
+                // weight and the read-write it adds. Both also pay, per
+                // commit, the decode weight of the length the commit adds
+                // to the extrinsic's charged length (stable2612 #14359:
+                // `CheckWeight` books `decode_extrinsic(charged length)`),
+                // `decode_slope` below.
                 let pin = |form: &str, expected: u64| {
                     let marginal = fitted.get();
                     assert!(
@@ -3026,7 +3077,12 @@ mod tests {
                     );
                     let fit = ceiling(64, u64::from(N) - 64, small, large);
                     if form == 0 {
-                        pin(name, derivative_marginal);
+                        let decode = decode_slope(
+                            batch_all((0..64).map(|i| wrapped(form, i)).collect()),
+                            batch_all((64..N).map(|i| wrapped(form, i)).collect()),
+                            u64::from(N) - 128,
+                        );
+                        pin(name, derivative_marginal + decode);
                     }
                     forms.push((name, fit));
                 }
@@ -3058,7 +3114,12 @@ mod tests {
                 let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
                 let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
                 let plain = ceiling(32, 543, small, large);
-                pin("plain", plain_marginal);
+                let decode = decode_slope(
+                    batch_all((1..33).map(|o| commit(o, 1)).collect()),
+                    batch_all((33..576).map(|o| commit(o, 1)).collect()),
+                    543 - 32,
+                );
+                pin("plain", plain_marginal + decode);
                 forms.push(("plain", plain));
                 forms
             })
