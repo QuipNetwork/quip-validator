@@ -6080,7 +6080,15 @@ fn m_decode_expansion_family() {
                 .into(),
             )
         };
-        let keys_count = |b: usize, k: usize| 256 + (12 + b as u64) * k as u64;
+        // as_multi's call slot (240) + other_signatories (32) + the copy of the
+        // kill_storage encoding its outermost `CachedCall` keeps + k x (12 + b).
+        let keys_count = |b: usize, k: usize| {
+            let encoding = RuntimeCall::from(frame_system::Call::<Runtime>::kill_storage {
+                keys: vec![vec![0u8; b]; k],
+            })
+            .encoded_size() as u64;
+            CACHED_CALL_WASM_BYTES + 32 + encoding + (12 + b as u64) * k as u64
+        };
         let mut capped: Vec<(String, RuntimeCall)> = Vec::new();
         for e in 8u32..=16 {
             let s = inner(e);
@@ -6096,7 +6104,10 @@ fn m_decode_expansion_family() {
             capped.push((format!("2^{e}: {c} batches of {s}"), batches(s, c)));
         }
         for (e, b) in [(3u32, 1usize), (4, 9), (5, 17), (6, 33), (7, 65)] {
-            let k = usize::try_from((CAP - 256) / (12 + b as u64)).expect("fits");
+            let mut k = usize::try_from((CAP - 272) / (12 + b as u64)).expect("fits");
+            while k > 0 && keys_count(b, k) > CAP {
+                k -= 1;
+            }
             assert!(keys_count(b, k) <= CAP);
             capped.push((format!("2^{e}: {k} keys of {b} B"), key_vecs(b, k)));
         }
@@ -6679,18 +6690,19 @@ fn n_legitimate_maxima_decode_limit() {
         }
         .into()
     };
-    let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
-    let p0 = 3_800_000;
-    let p = p0 + op - chain.sign(upgrade(p0), 0).encode().len();
+    // Since stable2612 the proposal's kept copy counts its code a second time,
+    // in the decode and in the charged length, so the charged length binds at
+    // census (o)'s ceiling, below the decode limit (an encoding-sized proposal
+    // filling the Operational length no longer decodes): what must decode is
+    // the largest the builder includes, searched below the decode limit.
+    let p = chain.largest_included_alone(
+        &|p| upgrade(p as usize),
+        FOUNDATION_ONE_STEP_CODE_CEILING as u32 + 1,
+    ) as usize;
     assert_eq!(
-        chain.sign(upgrade(p), 0).encode().len(),
-        op,
-        "(n) the upgrade extrinsic fills the Operational length"
+        p, FOUNDATION_ONE_STEP_CODE_CEILING,
+        "(n) the upgrade proposal's largest is census (o)'s"
     );
-    // Filling the whole Operational length leaves no room for the timestamp,
-    // so the builder refuses it (ExhaustsResources): what must decode is the
-    // largest it includes.
-    let p = chain.largest_included_alone(&|p| upgrade(p as usize), p as u32) as usize;
     cases.push((
         format!("Foundation upgrade proposal, the largest the builder includes (code {p} B)"),
         upgrade(p),
@@ -6706,7 +6718,7 @@ fn n_legitimate_maxima_decode_limit() {
         }
         .into()
     };
-    let pp = chain.largest_included_alone(&|q| proxied(q as usize), p as u32) as usize;
+    let pp = chain.largest_included_alone(&|q| proxied(q as usize), p as u32 + 1) as usize;
     cases.push((
         format!(
             "the upgrade proposal through a proxy, the largest the builder includes (code {pp} B)"
@@ -6724,6 +6736,7 @@ fn n_legitimate_maxima_decode_limit() {
             Err(e) => panic!("(n) the bare upgrade of {q} B traps in the builder: {e}"),
         }
     };
+    let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
     let (mut lo, mut hi) = (op - 8192, op);
     assert!(
         bare_included(lo),
