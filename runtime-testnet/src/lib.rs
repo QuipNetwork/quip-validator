@@ -871,15 +871,23 @@ mod tests {
             Executive::validate_transaction(TransactionSource::External, xt, System::block_hash(0))
         }
 
-        /// The payload that makes `make(payload)`'s encoding exactly `len`
-        /// bytes: from 2^14 up every compact prefix is four bytes, so the
-        /// encoding grows byte for byte with the payload.
-        fn payload_for_len(make: &dyn Fn(usize) -> UncheckedExtrinsic, len: usize) -> usize {
-            let probe = 64 * 1024;
-            let overhead = make(probe).encode().len() - probe;
-            let payload = len - overhead;
-            assert_eq!(make(payload).encode().len(), len);
-            payload
+        /// The largest payload whose extrinsic the executive charges (`DecodedLength`)
+        /// at most `len`. For a payload nested in another call that is about half
+        /// what its encoding would allow: since stable2612 the nested call keeps a
+        /// copy of its encoding, which the decode counts too.
+        fn payload_for_charged(make: &dyn Fn(usize) -> UncheckedExtrinsic, len: usize) -> usize {
+            let charged = |p: usize| Executive::charged_len(&make(p));
+            let (mut lo, mut hi) = (0usize, len);
+            assert!(charged(lo) <= len && charged(hi) > len);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if charged(mid) <= len {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
         }
 
         #[test]
@@ -890,13 +898,17 @@ mod tests {
             assert_eq!(*lengths.max.get(DispatchClass::Mandatory), 5_242_880);
         }
 
-        /// Each class admits an extrinsic that fills its limit exactly and
-        /// refuses one byte more with `ExhaustsResources`: a signed `set_code`
-        /// and a `Foundation::propose` wrapping a remark (both Operational, and
-        /// both included even when they fail at dispatch), and a plain remark
-        /// (Normal). `CheckWeight` counts the whole block against the limit:
-        /// the empty header and digest that `frame_system::initialize` books
-        /// (`BlockSize`), plus every extrinsic.
+        /// Each class admits an extrinsic whose charged length fills its limit and
+        /// refuses one payload byte more with `ExhaustsResources`: a signed
+        /// `set_code` and a `Foundation::propose` wrapping a remark (both
+        /// Operational, and both included even when they fail at dispatch), and a
+        /// plain remark (Normal). `CheckWeight` counts the whole block against the
+        /// limit: the empty header and digest that `frame_system::initialize`
+        /// books (`BlockSize`), plus every extrinsic at its charged length
+        /// (`DecodedLength`). A plain call is charged its encoding, exactly; the
+        /// wrapped remark about twice its payload (stable2612: the nested call's
+        /// kept copy counts), so a payload byte adds two charged bytes and the
+        /// largest admitted may leave one byte of the limit unused.
         #[test]
         fn extrinsics_over_their_class_block_length_are_refused_at_validation() {
             let sender = HybridPair::from_string("//Alice", None).unwrap();
@@ -961,7 +973,11 @@ mod tests {
                     );
                     let overhead =
                         header.encoded_size() + sp_runtime::Digest::default().encoded_size();
-                    let fits = payload_for_len(make, cap as usize - overhead);
+                    let fits = payload_for_charged(make, cap as usize - overhead);
+                    assert!(
+                        Executive::charged_len(&make(fits)) + 1 >= cap as usize - overhead,
+                        "{label}: the largest admitted fills the limit to within a byte"
+                    );
                     assert_eq!(
                         make(fits).0.function.get_dispatch_info().class,
                         class,
