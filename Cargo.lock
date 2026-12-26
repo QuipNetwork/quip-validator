@@ -2693,7 +2693,7 @@ dependencies = [
  "async-trait",
  "cumulus-primitives-core",
  "futures",
- "jsonrpsee-core 0.26.2",
+ "jsonrpsee-core",
  "parity-scale-codec",
  "polkadot-overseer",
  "sc-client-api",
@@ -5684,27 +5684,15 @@ dependencies = [
 
 [[package]]
 name = "jsonrpsee"
-version = "0.24.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72c4b1f204b655b36b24dc4939af20366c649431d4711863bbbae5c495f3eeb4"
-dependencies = [
- "jsonrpsee-core 0.24.11",
- "jsonrpsee-server 0.24.11",
- "jsonrpsee-types 0.24.11",
- "tokio",
-]
-
-[[package]]
-name = "jsonrpsee"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3769133682899672859b79e20d975ce26a5dd04cf945162de29c094eef217ea2"
 dependencies = [
  "jsonrpsee-client-transport",
- "jsonrpsee-core 0.26.2",
+ "jsonrpsee-core",
  "jsonrpsee-proc-macros",
- "jsonrpsee-server 0.26.2",
- "jsonrpsee-types 0.26.2",
+ "jsonrpsee-server",
+ "jsonrpsee-types",
  "jsonrpsee-ws-client",
  "tokio",
  "tracing",
@@ -5719,7 +5707,7 @@ dependencies = [
  "base64",
  "futures-util",
  "http 1.4.0",
- "jsonrpsee-core 0.26.2",
+ "jsonrpsee-core",
  "pin-project",
  "rustls",
  "rustls-pki-types",
@@ -5735,29 +5723,6 @@ dependencies = [
 
 [[package]]
 name = "jsonrpsee-core"
-version = "0.24.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f49bfa9334963e1c85866b39dff3ffcc81f1c286eb23334267c5cb97677543a4"
-dependencies = [
- "async-trait",
- "bytes",
- "futures-util",
- "http 1.4.0",
- "http-body 1.0.1",
- "http-body-util",
- "jsonrpsee-types 0.24.11",
- "parking_lot 0.12.5",
- "rand 0.8.8",
- "rustc-hash 2.1.2",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-core"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c49b1d295df10c352966ec9840127498707171fe59904d0bfaf0f3809737099"
@@ -5769,7 +5734,7 @@ dependencies = [
  "http 1.4.0",
  "http-body 1.0.1",
  "http-body-util",
- "jsonrpsee-types 0.26.2",
+ "jsonrpsee-types",
  "parking_lot 0.12.5",
  "pin-project",
  "rand 0.9.2",
@@ -5779,7 +5744,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
- "tower 0.5.3",
+ "tower",
  "tracing",
 ]
 
@@ -5798,33 +5763,6 @@ dependencies = [
 
 [[package]]
 name = "jsonrpsee-server"
-version = "0.24.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c625c78b8d545478370b6e7a2a191b0d921f831a9eef38dc1e7efb57e7a5472f"
-dependencies = [
- "futures-util",
- "http 1.4.0",
- "http-body 1.0.1",
- "http-body-util",
- "hyper 1.9.0",
- "hyper-util",
- "jsonrpsee-core 0.24.11",
- "jsonrpsee-types 0.24.11",
- "pin-project",
- "route-recognizer",
- "serde",
- "serde_json",
- "soketto",
- "thiserror 1.0.69",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower 0.4.13",
- "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-server"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d48af0e99382cba624723fb432ea4baea43330287013c22ebb06c2b881a076a"
@@ -5835,8 +5773,8 @@ dependencies = [
  "http-body-util",
  "hyper 1.9.0",
  "hyper-util",
- "jsonrpsee-core 0.26.2",
- "jsonrpsee-types 0.26.2",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "pin-project",
  "route-recognizer",
  "serde",
@@ -5846,20 +5784,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-types"
-version = "0.24.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d86fc943f81dab0ecdd6c0240b6e0f55ad57a2ea9ad8ad7efe8456fb9cc7a4"
-dependencies = [
- "http 1.4.0",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -5882,9 +5808,9 @@ checksum = "18458bb6f13042c6cd91d6d49950be7967a06a54a7f4975701dae9f059e5a5cb"
 dependencies = [
  "http 1.4.0",
  "jsonrpsee-client-transport",
- "jsonrpsee-core 0.26.2",
- "jsonrpsee-types 0.26.2",
- "tower 0.5.3",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
+ "tower",
  "url",
 ]
 
@@ -8241,7 +8167,7 @@ name = "pallet-transaction-payment-rpc"
 version = "55.0.0"
 source = "git+https://github.com/QuipNetwork/polkadot-sdk.git?rev=caefca14a5e7c32db353b9732719299d2f06fca2#caefca14a5e7c32db353b9732719299d2f06fca2"
 dependencies = [
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "pallet-transaction-payment-rpc-runtime-api",
  "parity-scale-codec",
  "sp-api",
@@ -9727,7 +9653,7 @@ dependencies = [
  "frame-metadata-hash-extension",
  "frame-system",
  "futures",
- "jsonrpsee 0.24.11",
+ "jsonrpsee",
  "pallet-transaction-payment",
  "pallet-transaction-payment-rpc",
  "quip-crypto-primitives",
@@ -11605,7 +11531,7 @@ source = "git+https://github.com/QuipNetwork/polkadot-sdk.git?rev=caefca14a5e7c3
 dependencies = [
  "async-channel 1.9.0",
  "futures",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "log",
  "parity-scale-codec",
  "parking_lot 0.12.5",
@@ -11637,7 +11563,7 @@ name = "sc-rpc-api"
 version = "0.63.0"
 source = "git+https://github.com/QuipNetwork/polkadot-sdk.git?rev=caefca14a5e7c32db353b9732719299d2f06fca2#caefca14a5e7c32db353b9732719299d2f06fca2"
 dependencies = [
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "parity-scale-codec",
  "sc-chain-spec",
  "sc-mixnet",
@@ -11666,7 +11592,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.9.0",
  "ip_network",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "log",
  "prometheus",
  "sc-rpc-api",
@@ -11676,7 +11602,7 @@ dependencies = [
  "sp-core",
  "substrate-prometheus-endpoint",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tower-http",
 ]
 
@@ -11691,7 +11617,7 @@ dependencies = [
  "futures-util",
  "hex",
  "itertools 0.11.0",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "log",
  "multihash-codetable",
  "parity-scale-codec",
@@ -11743,7 +11669,7 @@ dependencies = [
  "exit-future",
  "futures",
  "futures-timer",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "log",
  "parity-scale-codec",
  "parking_lot 0.12.5",
@@ -13990,7 +13916,7 @@ dependencies = [
  "docify",
  "frame-system-rpc-runtime-api",
  "futures",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "log",
  "parity-scale-codec",
  "sc-rpc-api",
@@ -14221,7 +14147,7 @@ dependencies = [
  "futures",
  "hex",
  "impl-serde",
- "jsonrpsee 0.26.2",
+ "jsonrpsee",
  "parity-scale-codec",
  "primitive-types 0.13.1",
  "serde",
@@ -14796,21 +14722,6 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
-name = "tower"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
-dependencies = [
- "futures-core",
- "futures-util",
- "pin-project",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
- "tracing",
-]
 
 [[package]]
 name = "tower"

@@ -66,7 +66,7 @@ pqhybridsign = { version = "=0.2.0", default-features = false, features = ["allo
 futures = { version = "0.3.31" }
 getrandom = { version = "0.2.17", default-features = false }
 hkdf = { version = "0.12", default-features = false }
-jsonrpsee = { version = "0.24.11" }
+jsonrpsee = { version = "0.26.2" }
 rpassword = { version = "7.4.0" }
 pallet-transaction-payment = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", rev = "caefca14a5e7c32db353b9732719299d2f06fca2", default-features = false }
 pallet-utility = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", rev = "caefca14a5e7c32db353b9732719299d2f06fca2", default-features = false }
