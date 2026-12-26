@@ -853,7 +853,12 @@ obtain Root on their own. The council's two-thirds `dispatch_as_root` path
 also checks the window recursively, including utility calls that change
 the dispatch origin, and rejects a blocked motion with `RootCallDenied`.
 Governance can still replace runtime code through its existing upgrade
-powers. The cutoff changes no storage layout, signed extensions, or call
+powers. Runtime upgrades take two steps: a two-thirds Foundation motion
+`dispatch_as_root(authorize_upgrade(code_hash))`, then the code itself as an
+unsigned `system.applyAuthorizedUpgrade(code)`. The one-step
+`dispatch_as_root(set_code(code))` motion carries at most 1,965,762 B of code
+on this SDK line (stable2612 counts a wrapped call's encoding twice), less
+than a real runtime. The cutoff changes no storage layout, signed extensions, or call
 indices. This line's runtime is spec 122 / transaction version 8.
 
 Session call weights add a conservative allowance for the filter's five

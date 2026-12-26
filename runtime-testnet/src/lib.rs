@@ -551,8 +551,14 @@ impl EthExtra for EthExtraImpl {
 /// heap, so the runtime sets 4 MiB, a quarter of the default and above every
 /// legitimate maximum the census measures. The largest is the runtime upgrade:
 /// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
-/// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
-/// B under). That size was measured in a block whose header carries a BABE
+/// 262,319 B under the limit. That is the upgrade route (owner decision
+/// 2026-12-26): a Foundation motion authorizes the code's hash, then the code
+/// goes in bare. Since stable2612 a call nested in another (a proposal, a
+/// batch, a proxy) keeps a copy of its encoding that the decode and the
+/// charged length count, so a wrapped payload is charged about twice its
+/// bytes: the one-step `propose(dispatch_as_root(set_code))` carries at most
+/// 1,965,762 B of code, less than a real runtime, and a batched remark at
+/// most 1,834,803 B (census (o)). That size was measured in a block whose header carries a BABE
 /// secondary-plain pre-digest; frame_system counts the header into the block
 /// length, so it is not a usable maximum (F40, F43, F49): a primary slot's
 /// pre-digest is 840 B against the census's 13 B, and an epoch-change block

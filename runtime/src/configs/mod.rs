@@ -456,14 +456,15 @@ parameter_types! {
     ///   transfer is about 0.0012 QUIP (was 0.00098);
     /// - a runtime upgrade is a 2/3 Foundation motion (`FoundationOrigin` is a
     ///   collective origin; a member's own signed `dispatch_as_root` is
-    ///   `BadOrigin`). Through `dispatch_as_root(set_code)` the member who
-    ///   proposes carries the ~1.6 MB Wasm and pays about 0.17 QUIP for
-    ///   `propose` (fee + ED needed: the fee is withdrawn keeping the account
-    ///   alive), `close` about 0.17 (its weight bound) and each vote about
-    ///   0.0012. Through `dispatch_as_root(authorize_upgrade(hash))` `propose`
-    ///   is about 0.0018 QUIP and each other extrinsic as above, and the code
-    ///   then goes in as an unsigned `apply_authorized_upgrade`, which pays no
-    ///   fee;
+    ///   `BadOrigin`), in two steps (owner decision 2026-12-26):
+    ///   `dispatch_as_root(authorize_upgrade(hash))`, whose `propose` is about
+    ///   0.0018 QUIP, `close` and each vote about 0.0012, then the code itself
+    ///   as an unsigned `apply_authorized_upgrade`, which pays no fee. The
+    ///   one-step `dispatch_as_root(set_code)` no longer carries a real
+    ///   runtime: since stable2612 the nested proposal keeps a copy of its
+    ///   encoding that the charged length counts, so its code is charged
+    ///   twice and the route carries at most 1,965,762 B of code (census (o));
+    ///   the spec-bumped runtime is about 2.4 MB;
     /// - a quantum-pow proof of 20 solutions (`QuantumMaxSolutions`) over the
     ///   Advantage2 counts (4,577 nodes, 41,515 edges, about 13 KB) is about
     ///   0.13 QUIP, 12.8% of the default 1 QUIP block reward; over an empty
