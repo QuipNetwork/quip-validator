@@ -6371,7 +6371,10 @@ fn m_decode_expansion_family() {
             "(m) the Foundation chain's empty block imports: {empty_ok:?}"
         );
         let op = quip_protocol_runtime::configs::OPERATIONAL_BLOCK_LENGTH;
-        // The largest proposal the charged length leaves beside `head`.
+        // The largest proposal the charged length leaves beside `head`,
+        // searched up to census (o)'s ceiling for the proposal alone: since
+        // stable2612 its kept copy counts the code twice, so a larger one is
+        // refused at decode (and a search past it would hit that refusal).
         let largest_beside = |head: &[RuntimeCall]| -> u32 {
             council.largest_fitting(
                 &|p| {
@@ -6379,7 +6382,7 @@ fn m_decode_expansion_family() {
                     calls.push(upgrade_proposal(p as usize));
                     calls
                 },
-                op,
+                (FOUNDATION_ONE_STEP_CODE_CEILING as u32).min(op),
             )
         };
         let r9_vm =
@@ -6969,26 +6972,29 @@ fn n_legitimate_maxima_decode_limit() {
         transfers(n),
     ));
     // Then k empty remarks and one remark that fills the rest of Normal's
-    // length: each empty remark counts a whole RuntimeCall slot, the remark
-    // its bytes, so this is the most a batch can count per encoded byte.
-    // The longest signed Normal extrinsic the builder includes beside the
-    // timestamp, from a plain remark: Normal's length less the timestamp's.
+    // charged length: each empty remark counts its slot and kept copy (243 B),
+    // the remark its bytes twice (stable2612: in its `Vec<u8>` and in the copy
+    // its outermost `CachedCall` keeps), so this is the most a batch can count
+    // per encoded byte. The tail is the largest remark the builder includes
+    // alone in a batch (its charged length fills Normal's), searched below
+    // about half the decode limit so that every probe decodes; the empty
+    // remarks then push the count past the Normal length up to the limit.
     let normal = quip_protocol_runtime::configs::NORMAL_BLOCK_LENGTH as usize;
-    let r_max = chain.largest_included_alone(&remark, normal as u32);
-    let normal = chain.sign(remark(r_max), 0).encode().len();
-    let filled = |k: u32| -> RuntimeCall {
-        let with = |r: usize| -> RuntimeCall {
-            let mut calls = vec![remark(0); k as usize];
-            calls.push(remark(r as u32));
-            pallet_utility::Call::<Runtime>::batch {
-                calls: calls.into_iter().map(Into::into).collect(),
-            }
-            .into()
-        };
-        let r0 = 1_000_000;
-        let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
-        with(r)
+    let with = |k: u32, r: usize| -> RuntimeCall {
+        let mut calls = vec![remark(0); k as usize];
+        calls.push(remark(r as u32));
+        pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into()
     };
+    let r = chain.largest_included_alone(&|r| with(0, r as usize), (normal / 2 + 16_384) as u32)
+        as usize;
+    assert!(
+        !chain.included_alone(with(0, r + 1)),
+        "(n) the filled batch's tail is the largest remark the builder includes in a batch"
+    );
+    let filled = |k: u32| -> RuntimeCall { with(k, r) };
     // At the SDK's 16 MiB limit the builder included such a batch of 10,920
     // empty remarks (D2 at 01b1cfa), counting 6,081,684 B. It is valid and
     // dispatches, but no real sender builds it -- two independent payloads
@@ -7017,11 +7023,6 @@ fn n_legitimate_maxima_decode_limit() {
     let counted = u64::from(k) * NESTED_EMPTY_REMARK_COUNTED
         + NESTED_EMPTY_REMARK_COUNTED
         + remark_excess(u32::try_from(filled_r(k)).expect("fits"));
-    assert_eq!(
-        chain.sign(filled(k), 0).encode().len(),
-        normal,
-        "(n) the filled batch is as long as the longest included remark"
-    );
     assert_eq!(
         chain.apply_alone(filled(k)),
         Ok(Err(
