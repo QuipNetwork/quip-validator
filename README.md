@@ -327,15 +327,18 @@ Attach `cargo run -p metadata-surface -- OLD.scale NEW.scale` output to the
 re-anchor MR; add `--types` before the paths to expose named type layouts
 (see [tool usage and limitations](crates/metadata-surface/README.md)).
 
-Deploy a stable2609-compatible eth-rpc proxy in lockstep with this runtime;
-`ReviveApi` v2 uses the SDK's versioned payload/result types.
+Deploy a stable2612-compatible eth-rpc proxy in lockstep with this runtime:
+`docker/revive-eth-rpc.Dockerfile` builds it from the same polkadot-sdk
+revision this tree pins. `ReviveApi` v2 uses the SDK's versioned
+payload/result types, and stable2612 changed revive's storage hashers
+(`AccountInfoOf`, `NativeDepositOf`) and `eth_call`'s signature, so an older
+proxy does not work against this runtime.
 
-Revive's native `Deposit = ()` backend now mints a contract's existential
-deposit (ED) and marks that issuance inactive. The deployer no longer pays
-this ED as a metered storage deposit, so deployment charges and dry-run
-storage-deposit estimates drop by one ED. On termination, the SDK attempts
-to burn/reactivate it only when the account holds exactly the ED and no dust;
-otherwise it remains. It is never refunded to the terminating caller.
+Since stable2612 a contract gets a provider reference when it is created,
+not an existential deposit (ED): one instantiated without value holds no
+balance, and the first value sent to it makes the transaction's origin pay
+its ED, which stays on the contract (upstream #14151). A signed account
+emptied to zero is still topped up by the sender (QUI-2810).
 
 We deliberately keep the SDK's permissionless `Revive.batch_map_accounts`
 call. Explicit mapping remains the default with `AutoMap = false`, but this
