@@ -1184,8 +1184,10 @@ mod tests {
         /// The Foundation's runtime upgrade is a 2/3 motion (`FoundationOrigin`
         /// is a collective origin: a member's own signed `dispatch_as_root` is
         /// `BadOrigin`). The member proposing `dispatch_as_root(set_code)` with
-        /// this runtime's real Wasm carries the code and pays for its length
-        /// (about 0.16 QUIP at a tenth of a micro-QUIP per byte). The fee is withdrawn
+        /// this runtime's real Wasm carries the code and pays for its charged
+        /// length, about twice the code since stable2612 (the nested proposal
+        /// keeps a copy of its encoding), so about twice the fee it paid before;
+        /// upgrades take the two-step route instead (owner decision 2026-12-26). The fee is withdrawn
         /// keeping the account alive (`Preservation::Preserve`), so the
         /// proposer needs fee + ED: with one planck less validation refuses
         /// it (`Payment`); with fee + ED it validates and applies, and the
@@ -1209,9 +1211,14 @@ mod tests {
                     );
                     let xt = signed_test_extrinsic(&sender, who.clone().into(), propose, 0);
                     let len = xt.encode().len() as Balance;
-                    let fee = TransactionPayment::query_info(xt.clone(), len as u32).partial_fee;
+                    // Charged at what its decode counts (`DecodedLength`): since
+                    // stable2612 the nested proposal's kept copy counts the code
+                    // a second time.
+                    let charged = Executive::charged_len(&xt) as Balance;
+                    assert!(charged > 2 * wasm.len() as Balance, "charged {charged}");
+                    let fee = TransactionPayment::query_info(xt.clone(), charged as u32).partial_fee;
                     assert_eq!(len_fee(&xt), len * rate);
-                    assert!(fee > len * rate, "fee {fee}");
+                    assert!(fee > charged * rate, "fee {fee}");
                     let funds = fee + EXISTENTIAL_DEPOSIT - Balance::from(short);
                     Balances::make_free_balance_be(&who, funds);
                     if short {
