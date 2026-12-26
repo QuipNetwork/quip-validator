@@ -7643,29 +7643,49 @@ mod family_census {
                     .then(|| fixture("ice", d.clone(), n, e, None))
             })
             .expect("an ice-glass lattice admits");
-        let route = lattices.iter().find_map(|(m, t, n, e)| {
-            let d = routing(*m, *t);
-            admit(&d, n, e)
-                .is_some()
-                .then(|| fixture("routing", d.clone(), n, e, None))
-        });
+        let route = lattices
+            .iter()
+            .find_map(|(m, t, n, e)| {
+                let d = routing(*m, *t);
+                admit(&d, n, e)
+                    .is_some()
+                    .then(|| fixture("routing", d.clone(), n, e, None))
+            })
+            .expect("a two-commodity routing lattice admits");
         let mut by_width: Vec<_> = lattices.iter().collect();
         by_width.sort_by_key(|lattice| core::cmp::Reverse((lattice.0, lattice.1)));
-        let square = by_width.iter().find_map(|(m, t, n, e)| {
-            (2..=64u16).rev().find_map(|side| {
-                let interior = u32::from(side.saturating_sub(2)).pow(2);
-                let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
-                let d = polariton(*m, *t, side, pairs);
-                admit(&d, n, e).is_some().then(|| {
-                    let uncharged = polariton(*m, *t, side, 0);
-                    fixture("square", d.clone(), n, e, Some(uncharged))
+        let square = by_width
+            .iter()
+            .find_map(|(m, t, n, e)| {
+                (2..=64u16).rev().find_map(|side| {
+                    let interior = u32::from(side.saturating_sub(2)).pow(2);
+                    let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
+                    let d = polariton(*m, *t, side, pairs);
+                    admit(&d, n, e).is_some().then(|| {
+                        let uncharged = polariton(*m, *t, side, 0);
+                        fixture("square", d.clone(), n, e, Some(uncharged))
+                    })
                 })
             })
-        });
-        let mut out = vec![ice];
-        out.extend(route);
-        out.extend(square);
-        out
+            .expect("a polariton lattice admits");
+        vec![ice, route, square]
+    }
+
+    /// Whether `result` is the dispatch error `expected` of pallet-quantum-pow
+    /// (by pallet index and error bytes; the decoded result has no message).
+    fn is_pow_error(
+        result: &ApplyExtrinsicResult,
+        expected: pallet_quantum_pow::Error<Runtime>,
+    ) -> bool {
+        let sp_runtime::DispatchError::Module(want) = sp_runtime::DispatchError::from(expected)
+        else {
+            return false;
+        };
+        matches!(
+            result,
+            Ok(Err(sp_runtime::DispatchError::Module(got)))
+                if got.index == want.index && got.error == want.error
+        )
     }
 
     /// Register the family topology, mineable with an easy threshold (one
@@ -7835,7 +7855,7 @@ mod family_census {
             if let Some(u) = &f.uncharged {
                 accept.push((u.clone(), " uncharged"));
             }
-            let mut measured = false;
+            let mut accepted = false;
             for (d, tag) in accept {
                 let Some((genesis, hash, salt, Some(instance))) =
                     seed(&chain, &d, &f.nodes, &f.edges, false)
@@ -7854,6 +7874,7 @@ mod family_census {
                     instance.edges().len()
                 );
                 let class = format!("{}{tag}", f.class);
+                let count = solutions.len();
                 let (author, net, result) =
                     measure(&chain, &class, &d, genesis, hash, salt, solutions, shape);
                 assert!(
@@ -7861,36 +7882,48 @@ mod family_census {
                     "(p) {class}: the proof is accepted: {}",
                     outcome(&result)
                 );
+                if f.uncharged.is_none() {
+                    assert_eq!(
+                        count,
+                        <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize,
+                        "(p) {class}: the proof carries MaxSolutions witnesses"
+                    );
+                }
                 rows.push((class, author, net));
-                measured = true;
+                accepted = true;
                 break;
             }
+            assert!(accepted, "(p) {}: an accepted proof is measured", f.class);
             // The square class's costliest path: a nonce the charged
             // construction skips after every draw failed. Refused, but only
             // after the regeneration runs.
             if f.uncharged.is_some() {
-                if let Some((genesis, hash, salt, None)) =
+                let Some((genesis, hash, salt, None)) =
                     seed(&chain, &f.descriptor, &f.nodes, &f.edges, true)
-                {
-                    let class = format!("{} skipped nonce", f.class);
-                    let (author, net, result) = measure(
-                        &chain,
-                        &class,
-                        &f.descriptor,
-                        genesis,
-                        hash,
-                        salt,
-                        vec![vec![0]],
-                        base.clone(),
-                    );
-                    println!("(p) {class}: refused as expected: {}", outcome(&result));
-                    rows.push((class, author, net));
-                    measured = true;
-                } else {
-                    println!("(p) {}: no salt in 256 gives a skipped nonce", f.class);
-                }
+                else {
+                    panic!("(p) {}: no salt in 256 gives a skipped nonce", f.class);
+                };
+                let class = format!("{} skipped nonce", f.class);
+                let (author, net, result) = measure(
+                    &chain,
+                    &class,
+                    &f.descriptor,
+                    genesis,
+                    hash,
+                    salt,
+                    vec![vec![0]],
+                    base.clone(),
+                );
+                // Only `FamilyNonceSkipped` shows the nonce check passed and
+                // the regeneration ran; any earlier refusal measures less.
+                assert!(
+                    is_pow_error(&result, pallet_quantum_pow::Error::FamilyNonceSkipped),
+                    "(p) {class}: refused with FamilyNonceSkipped: {}",
+                    outcome(&result)
+                );
+                println!("(p) {class}: refused with FamilyNonceSkipped as expected");
+                rows.push((class, author, net));
             }
-            assert!(measured, "(p) {}: at least one row is measured", f.class);
         }
         let peak = rows.iter().map(|(_, a, n)| (*a).max(*n)).max().unwrap();
         println!(
