@@ -117,8 +117,9 @@ families.
 
 This is an accepted risk (owner, 2026-12-26): the families stay on the
 allowlist and the safeguard is governance. The evidence is the family review
-in `../audit-evidence/2026-12-25-validator-reconcile/claude_reviewer/family-r8/`
-in the cross-repository workspace (finding FR-G1).
+in `../audit-evidence/2026-12-25-validator-reconcile/claude_reviewer/family-r8/`,
+a path from the repository root into the cross-repository workspace (finding
+FR-G1).
 
 ## Compact witnesses and archived winners
 

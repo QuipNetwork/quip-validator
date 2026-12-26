@@ -7486,9 +7486,12 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
 // One row per weight class, on the benchmarks' worst-case fixture under the
 // runtime bounds (5,000 nodes, 50,000 edges): ice (ice-glass on the lattice
 // with the most edges), routing (two-commodity routing), square (polariton
-// with the largest side and the most charge pairs). Each row submits an
-// accepted proof of `MaxSolutions` distinct witnesses, and measures the
-// author's heap for the extrinsic and the importer's net heap for the block.
+// with the largest side and the most charge pairs). Each class submits an
+// accepted proof of `MaxSolutions` distinct witnesses; for the square class
+// that is the uncharged descriptor on the same graph, because no salt gives
+// the charged one an instance, plus a skipped-nonce row for its costliest
+// refusal. Each row measures the author's heap for the extrinsic and the
+// importer's net heap for the block.
 // ---------------------------------------------------------------------------
 
 mod family_census {
@@ -7643,35 +7646,56 @@ mod family_census {
                     .then(|| fixture("ice", d.clone(), n, e, None))
             })
             .expect("an ice-glass lattice admits");
-        let route = lattices.iter().find_map(|(m, t, n, e)| {
-            let d = routing(*m, *t);
-            admit(&d, n, e)
-                .is_some()
-                .then(|| fixture("routing", d.clone(), n, e, None))
-        });
+        let route = lattices
+            .iter()
+            .find_map(|(m, t, n, e)| {
+                let d = routing(*m, *t);
+                admit(&d, n, e)
+                    .is_some()
+                    .then(|| fixture("routing", d.clone(), n, e, None))
+            })
+            .expect("a two-commodity routing lattice admits");
         let mut by_width: Vec<_> = lattices.iter().collect();
         by_width.sort_by_key(|lattice| core::cmp::Reverse((lattice.0, lattice.1)));
-        let square = by_width.iter().find_map(|(m, t, n, e)| {
-            (2..=64u16).rev().find_map(|side| {
-                let interior = u32::from(side.saturating_sub(2)).pow(2);
-                let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
-                let d = polariton(*m, *t, side, pairs);
-                admit(&d, n, e).is_some().then(|| {
-                    let uncharged = polariton(*m, *t, side, 0);
-                    fixture("square", d.clone(), n, e, Some(uncharged))
+        let square = by_width
+            .iter()
+            .find_map(|(m, t, n, e)| {
+                (2..=64u16).rev().find_map(|side| {
+                    let interior = u32::from(side.saturating_sub(2)).pow(2);
+                    let pairs = u16::try_from(interior / 2).unwrap_or(u16::MAX).min(2048);
+                    let d = polariton(*m, *t, side, pairs);
+                    admit(&d, n, e).is_some().then(|| {
+                        let uncharged = polariton(*m, *t, side, 0);
+                        fixture("square", d.clone(), n, e, Some(uncharged))
+                    })
                 })
             })
-        });
-        let mut out = vec![ice];
-        out.extend(route);
-        out.extend(square);
-        out
+            .expect("a polariton lattice admits");
+        vec![ice, route, square]
+    }
+
+    /// Whether `result` is the dispatch error `expected` of pallet-quantum-pow
+    /// (by pallet index and error bytes; the decoded result has no message).
+    fn is_pow_error(
+        result: &ApplyExtrinsicResult,
+        expected: pallet_quantum_pow::Error<Runtime>,
+    ) -> bool {
+        let sp_runtime::DispatchError::Module(want) = sp_runtime::DispatchError::from(expected)
+        else {
+            return false;
+        };
+        matches!(
+            result,
+            Ok(Err(sp_runtime::DispatchError::Module(got)))
+                if got.index == want.index && got.error == want.error
+        )
     }
 
     /// Register the family topology, mineable with an easy threshold (one
-    /// answer; every submitted witness is still decoded, canonicalized and
-    /// scored), register the miner, and return the seeded state, the topology
-    /// hash, and the first salt whose block-1 nonce gives an instance or, with
+    /// answer: every submitted witness is still decoded, verified, given an
+    /// energy and canonicalized, while the diverse selection runs on one row),
+    /// register the miner, and return the seeded state, the topology hash, and
+    /// the first salt whose block-1 nonce gives an instance or, with
     /// `want_skip`, a skipped nonce.
     fn seed(
         chain: &Chain,
@@ -7742,9 +7766,89 @@ mod family_census {
         Some((snapshot(&mut ext), hash, salt, instance))
     }
 
+    /// The side and the dense position of each link of a square-lattice
+    /// instance, from its metadata region: a section count (u16 LE), then per
+    /// section the kind (u16 LE), the payload length (u32 LE) and the payload.
+    /// Kind 4 (charges) starts with the side (u16 LE); kind 5 (incidence) is
+    /// the window origin (two u16 LE), then one u32 LE position per link.
+    /// `None` for an instance without both sections.
+    fn square_links(instance: &Instance) -> Option<(u16, Vec<u32>)> {
+        let md = instance.metadata();
+        let u16_at = |at: usize| Some(u16::from_le_bytes(md.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(md.get(at..at + 4)?.try_into().ok()?));
+        let (mut side, mut positions) = (None, None);
+        let mut at = 2;
+        for _ in 0..u16_at(0)? {
+            let (kind, len) = (u16_at(at)?, u32_at(at + 2)? as usize);
+            let payload = md.get(at + 6..at + 6 + len)?;
+            match kind {
+                4 => side = Some(u16::from_le_bytes(payload.get(..2)?.try_into().ok()?)),
+                5 => {
+                    positions = Some(
+                        payload
+                            .get(4..)?
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect(),
+                    )
+                }
+                _ => {}
+            }
+            at += 6 + len;
+        }
+        Some((side?, positions?))
+    }
+
+    /// Line flips of all-up on a square-lattice instance. The open lattice of
+    /// side `L` has `(L + 1)^2` vertices, `y * (L + 1) + x`; each vertex owns a
+    /// `+x` link when `x < L` and a `+y` link when `y < L`, `+x` first, and spin
+    /// +1 points along the axis. On the uncharged polariton every interior
+    /// label is 0, and all-up meets it: an interior vertex has one arrow in and
+    /// one out on each axis. Flipping every link of an interior row (or
+    /// column) swaps the in-link and out-link of each interior vertex on it, so
+    /// their charges stay 0, and only the free boundary ends change. Each line
+    /// is another feasible witness (energy 0, like all-up). This is the
+    /// open-boundary form of claude_reviewer's B2 p4 plaquette flips: from
+    /// all-up no plaquette is a directed cycle, but each boundary-to-boundary
+    /// line is a directed path. Empty for any other instance.
+    fn line_flips(instance: &Instance) -> Vec<Vec<i8>> {
+        let Some((side, positions)) = square_links(instance) else {
+            return Vec::new();
+        };
+        let side = u32::from(side);
+        let mut links = Vec::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                if x < side {
+                    links.push((x, y, 'x'));
+                }
+                if y < side {
+                    links.push((x, y, 'y'));
+                }
+            }
+        }
+        if links.len() != positions.len() {
+            return Vec::new();
+        }
+        let up = vec![1i8; instance.node_ids().len()];
+        let line = |axis: char, at: u32| {
+            let mut row = up.clone();
+            for (&(x, y, a), &p) in links.iter().zip(&positions) {
+                if a == axis && (if axis == 'x' { y } else { x }) == at {
+                    row[p as usize] = -1;
+                }
+            }
+            row
+        };
+        (1..side)
+            .flat_map(|at| [line('x', at), line('y', at)])
+            .collect()
+    }
+
     /// Up to `MaxSolutions` distinct encodable answers on `instance` (all-up,
-    /// then single flips, deduplicated by the W1-004 canonicalizer),
-    /// compact-encoded; `None` when not even one encodes.
+    /// then the square lattice's line flips, then single flips, deduplicated
+    /// by the W1-004 canonicalizer), compact-encoded; `None` when not even
+    /// one encodes.
     fn witnesses(challenge: &FamilyChallenge<'_>, instance: &Instance) -> Option<Vec<Vec<u8>>> {
         let codec = challenge.prepare_witness_codec(instance).ok()?;
         let canonicalizer = instance_canonicalizer(instance).ok()?;
@@ -7752,11 +7856,15 @@ mod family_census {
         let up = vec![1i8; codec.spin_count()];
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for row in core::iter::once(up.clone()).chain((0..codec.spin_count()).map(|p| {
+        let singles = (0..codec.spin_count()).map(|p| {
             let mut row = up.clone();
             row[p] = -1;
             row
-        })) {
+        });
+        for row in core::iter::once(up.clone())
+            .chain(line_flips(instance))
+            .chain(singles)
+        {
             if out.len() == want {
                 break;
             }
@@ -7835,7 +7943,7 @@ mod family_census {
             if let Some(u) = &f.uncharged {
                 accept.push((u.clone(), " uncharged"));
             }
-            let mut measured = false;
+            let mut accepted = false;
             for (d, tag) in accept {
                 let Some((genesis, hash, salt, Some(instance))) =
                     seed(&chain, &d, &f.nodes, &f.edges, false)
@@ -7854,6 +7962,7 @@ mod family_census {
                     instance.edges().len()
                 );
                 let class = format!("{}{tag}", f.class);
+                let count = solutions.len();
                 let (author, net, result) =
                     measure(&chain, &class, &d, genesis, hash, salt, solutions, shape);
                 assert!(
@@ -7861,36 +7970,46 @@ mod family_census {
                     "(p) {class}: the proof is accepted: {}",
                     outcome(&result)
                 );
+                assert_eq!(
+                    count,
+                    <Runtime as pallet_quantum_pow::Config>::MaxSolutions::get() as usize,
+                    "(p) {class}: the proof carries MaxSolutions witnesses"
+                );
                 rows.push((class, author, net));
-                measured = true;
+                accepted = true;
                 break;
             }
+            assert!(accepted, "(p) {}: an accepted proof is measured", f.class);
             // The square class's costliest path: a nonce the charged
             // construction skips after every draw failed. Refused, but only
             // after the regeneration runs.
             if f.uncharged.is_some() {
-                if let Some((genesis, hash, salt, None)) =
+                let Some((genesis, hash, salt, None)) =
                     seed(&chain, &f.descriptor, &f.nodes, &f.edges, true)
-                {
-                    let class = format!("{} skipped nonce", f.class);
-                    let (author, net, result) = measure(
-                        &chain,
-                        &class,
-                        &f.descriptor,
-                        genesis,
-                        hash,
-                        salt,
-                        vec![vec![0]],
-                        base.clone(),
-                    );
-                    println!("(p) {class}: refused as expected: {}", outcome(&result));
-                    rows.push((class, author, net));
-                    measured = true;
-                } else {
-                    println!("(p) {}: no salt in 256 gives a skipped nonce", f.class);
-                }
+                else {
+                    panic!("(p) {}: no salt in 256 gives a skipped nonce", f.class);
+                };
+                let class = format!("{} skipped nonce", f.class);
+                let (author, net, result) = measure(
+                    &chain,
+                    &class,
+                    &f.descriptor,
+                    genesis,
+                    hash,
+                    salt,
+                    vec![vec![0]],
+                    base.clone(),
+                );
+                // Only `FamilyNonceSkipped` shows the nonce check passed and
+                // the regeneration ran; any earlier refusal measures less.
+                assert!(
+                    is_pow_error(&result, pallet_quantum_pow::Error::FamilyNonceSkipped),
+                    "(p) {class}: refused with FamilyNonceSkipped: {}",
+                    outcome(&result)
+                );
+                println!("(p) {class}: refused with FamilyNonceSkipped as expected");
+                rows.push((class, author, net));
             }
-            assert!(measured, "(p) {}: at least one row is measured", f.class);
         }
         let peak = rows.iter().map(|(_, a, n)| (*a).max(*n)).max().unwrap();
         println!(
