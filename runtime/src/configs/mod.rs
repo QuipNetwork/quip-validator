@@ -1854,8 +1854,10 @@ mod tests {
     /// runtime's decode limit stops fitting one nested empty remark per 3 B (Wasm: a 240-B
     /// `CachedCall` slot plus the 3-B kept copy, census `NESTED_EMPTY_REMARK_COUNTED`), so the
     /// fit sees the dense, straight curve. Fails if `DECODE_EXTRINSIC_HIGH` in either script
-    /// reaches the knee (a smaller `MAX_CALL_SIZE` or a larger slot moves it down), or if a
-    /// script stops passing it to the `frame_system_extensions` run.
+    /// reaches the knee, or if a script stops passing it to the `frame_system_extensions` run. A
+    /// smaller `MAX_CALL_SIZE` moves the knee down and this test sees it; a larger Wasm slot
+    /// would too, but the slot is hard-coded here (the census's `CACHED_CALL_WASM_BYTES`, which
+    /// names this test, is where a slot change shows), so update both together (mythos N2).
     #[test]
     fn decode_extrinsic_is_benchmarked_below_the_knee() {
         const NESTED_EMPTY_REMARK_COUNTED_WASM: usize = 240 + 3;

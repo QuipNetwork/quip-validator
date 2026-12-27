@@ -4609,6 +4609,9 @@ const ALLOC_HEADER: u64 = 8;
 /// `size_of::<CachedCall<RuntimeCall>>()` in the Wasm runtime (wasm32): the slot a call nested in
 /// a batch, proxy, multisig or proposal takes in its `Vec` or `Box` since stable2612 (#14309).
 /// (A plain `RuntimeCall` was 224 B: 16 MiB / 74,898 empty remarks at the SDK's default limit.)
+/// The runtime test `decode_extrinsic_is_benchmarked_below_the_knee` hard-codes the same 240 B
+/// (it cannot read this file): if this changes, update it and the bench scripts'
+/// `DECODE_EXTRINSIC_HIGH` with it.
 const CACHED_CALL_WASM_BYTES: u64 = 240;
 
 /// An empty remark's encoding: pallet index, call index, compact length 0.
