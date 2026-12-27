@@ -44,9 +44,14 @@ Owner decision, 2026-12-27. Details and reasons are in `docs/eip7702.md`.
 - **Governance:** every Foundation-deployed contract is reviewed as if anyone holds an instance of it
   through EIP-7702, with the constructor not run, in any storage state that deployed code can write. A
   delegated account keeps its storage across revocations and re-delegations, so earlier targets with
-  other layouts may have written it. Storage guards set by a constructor (an owner, an `initialized`
-  flag) don't protect a delegated instance. Immutables are shared by every instance and can't mark one
-  as initialized.
+  other layouts may have written it.
+  - Storage guards set by a constructor (an owner, an `initialized` flag) don't protect a delegated
+    instance, and a `CREATE` whose inputs come from storage counts as caller-supplied.
+  - Code constants and immutables still guard. Immutables are shared by every instance and can't mark
+    one as initialized.
+  - `address(this) == <immutable SELF>` refuses every delegated instance.
+  - Smart-account code must authenticate its initializer, because the relayer of a delegation could
+    otherwise initialize it first.
 - **Keep the storage deposit prices non-zero.** A delegated account is kept, and its old
   authorizations can't be replayed, only because its deposit stays held (`KeepSignedAccounts` doc).
   The runtime doesn't compile with either price at zero.

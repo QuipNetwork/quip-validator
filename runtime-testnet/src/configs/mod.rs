@@ -786,9 +786,16 @@ parameter_types! {
 /// write, and in first use with no constructor run. A guard the constructor
 /// writes to storage (an owner slot, an `initialized` flag) protects nothing
 /// in a delegated instance, so a `CREATE` path behind such a guard counts as
-/// open and falls under the rule above. Immutables are the target's, the same
-/// in every delegated instance: they can constrain the code, but they cannot
-/// record that one instance was initialized.
+/// open and falls under the rule above, and so does a `CREATE` whose init code
+/// or parameters come from storage: they count as caller-supplied. What still
+/// guards a delegated instance is what storage cannot change: code constants,
+/// and immutables, which are the target's and the same in every instance
+/// (they cannot record that one instance was initialized). A check
+/// `address(this) == <immutable SELF>` refuses every delegated instance (and
+/// `DELEGATECALL`); use it in Foundation code with a `CREATE` path. Code meant
+/// as a smart account must authenticate its initializer (the caller is the
+/// account itself, or a signature by it): the relayer of a delegation chooses
+/// the outer call and could otherwise initialize it first.
 ///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
