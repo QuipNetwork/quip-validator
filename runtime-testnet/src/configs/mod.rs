@@ -267,6 +267,15 @@ parameter_types! {
     pub const StorageDepositPerByte: Balance = 10 * MICRO_UNIT;
 }
 
+// A delegated EIP-7702 account is kept from being reaped (so its nonce, and with it every
+// authorization it signed, can't be replayed) only by revive's deposit for its account entry,
+// held on it for good. A zero deposit setting would remove that hold: see `KeepSignedAccounts`.
+const _: () = assert!(
+    StorageDepositPerItem::get() > 0 && StorageDepositPerByte::get() > 0,
+    "a zero storage deposit lets a delegated EIP-7702 account be reaped and its authorizations \
+     replayed: see KeepSignedAccounts"
+);
+
 // Keep the former Revive names as compatibility aliases for downstream runtime
 // assertions. Revive consumes the shared chain storage price directly below.
 pub type ReviveDepositPerItem = StorageDepositPerItem;
@@ -572,6 +581,20 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   deposit, or keep a deposit reserved, for example its revive mapping), or
 ///   its key must be retired for a fresh one, which is pinned at its first
 ///   signature.
+/// - A third path advances a nonce without the pin: an EIP-7702 authorization.
+///   pallet-revive's `process_authorizations` raises the authority's nonce, and a
+///   relayer can delegate a never-used account (authorization nonce 0), whose
+///   nonce then moves 0 -> 1 unpinned. It is covered by the delegation instead:
+///   revive keeps a delegated account `DelegatedEOA` for good, with the deposit
+///   for its account entry held on it (charged to the payer, about 0.20 QUIP at
+///   these deposit settings: `DepositPerItem` + `DepositPerByte` x the entry's
+///   125 bytes), and the hold is a consumer reference, so the account can never
+///   be reaped and its nonce never returns to 0. That rests on revive never
+///   releasing that deposit and on `StorageDepositPerItem` /
+///   `StorageDepositPerByte` staying non-zero (asserted at compile time below).
+///   The test `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`
+///   fails if either changes; then reinstate a nonce-0 rule for authorizations
+///   or pin the authority in the SDK (docs/eip7702.md).
 /// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
 ///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
 ///   key `CheckNonce` has already touched, and on the first transaction one

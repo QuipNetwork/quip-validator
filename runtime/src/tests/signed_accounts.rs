@@ -581,98 +581,344 @@ fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
     });
 }
 
-/// mythos M1 / claude_reviewer M1 (port-pin-b R8): stable2612 revive would let an eth key
-/// outside the Foundation delegate its own account to Foundation-deployed code through an
-/// EIP-7702 (type 4) transaction, getting an instance of that code with its own storage without
-/// `InstantiateOrigin` (QUI-2549). claude_reviewer's probe, adopted: Root deploys
-/// `SSTORE(0, 0x2a); LOG0(0, 0); STOP`, an outsider signs a valid authorization for it, and a
-/// second outsider submits the type-4 transaction. `MAX_EIP7702_AUTHORIZATIONS = 0` refuses it
-/// with `Invalid(Call)` when the block applies it, so nothing is delegated or stored. With the
-/// cap removed (the NC, and the probe at ebd08f1) the same transaction applies `Ok(Ok(()))` at
-/// this gas limit and the outsider's account carries the delegation indicator and its own slot 0.
+// EIP-7702 at relaunch (owner decision 2026-12-27): one authorization, this chain's id, nonce >= 1.
+// The end-to-end shapes, through the real extensions and revive's authorization processing.
+
+/// Root deploys claude_reviewer's probe contract `SSTORE(0, 0x2a); LOG0(0, 0); STOP` and returns
+/// its address: the delegation target of the tests below.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn deploy_probe_target() -> sp_core::H160 {
+    let council: RuntimeOrigin =
+        pallet_collective::RawOrigin::<AccountId, pallet_collective::Instance1>::Members(4, 6)
+            .into();
+    funded(&configs::ReviveRootDeployer::get());
+    let runtime = vec![
+        0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
+    ];
+    assert_ok!(ValidatorAdmission::dispatch_as_root(
+        council,
+        Box::new(instantiate_call(evm_initcode(&runtime), 9).into())
+    ));
+    System::events()
+        .into_iter()
+        .find_map(|record| match record.event {
+            RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+                Some(contract)
+            }
+            _ => None,
+        })
+        .expect("target deployed")
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+/// An authorization by the key `secret` for `chain_id`, delegating to `address` at `nonce`.
+fn signed_authorization(
+    secret: [u8; 32],
+    chain_id: u64,
+    address: sp_core::H160,
+    nonce: u64,
+) -> pallet_revive::evm::AuthorizationListEntry {
+    use sp_core::{Pair as _, U256};
+    let mut auth = pallet_revive::evm::AuthorizationListEntry {
+        chain_id: chain_id.into(),
+        address,
+        nonce: nonce.into(),
+        ..Default::default()
+    };
+    let mut message = vec![0x05];
+    message.extend_from_slice(&auth.rlp_encode_unsigned());
+    let pair = sp_core::ecdsa::Pair::from_seed(&secret);
+    let signature = pair.sign_prehashed(&sp_io::hashing::keccak_256(&message));
+    let sig: &[u8] = signature.as_ref();
+    auth.r = U256::from_big_endian(&sig[..32]);
+    auth.s = U256::from_big_endian(&sig[32..64]);
+    auth.y_parity = U256::from(sig[64]);
+    auth
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+/// The signed payload of a type-4 transaction from `sender` at `nonce` to `to`, carrying
+/// `authorization_list`.
+fn type4_payload(
+    sender: &Account,
+    nonce: u64,
+    to: sp_core::H160,
+    authorization_list: Vec<pallet_revive::evm::AuthorizationListEntry>,
+) -> Vec<u8> {
+    let tx = pallet_revive::evm::Transaction7702Unsigned {
+        chain_id: <Runtime as pallet_revive::Config>::ChainId::get().into(),
+        nonce: nonce.into(),
+        gas: 10_000_000_000u64.into(),
+        max_fee_per_gas: Revive::evm_base_fee(),
+        to,
+        authorization_list,
+        ..Default::default()
+    };
+    sender
+        .sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
+        .signed_payload()
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn bare_eth(payload: Vec<u8>) -> UncheckedExtrinsic {
+    // Each type-4 transaction here reserves a large weight (gas 10^10); start every one in an
+    // empty block so several fit in one test.
+    frame_system::BlockWeight::<Runtime>::kill();
+    generic::UncheckedExtrinsic::new_bare(
+        pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
+    )
+    .into()
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+/// Applies `payload` through revive's own conversion (`ReviveEthExtra`), that is, without this
+/// runtime's authorization walk: the in-test negative control for the walk's rules.
+fn apply_without_the_walk(payload: Vec<u8>) -> sp_runtime::ApplyExtrinsicResult {
+    use sp_runtime::traits::Applyable;
+    let len = bare_eth(payload.clone()).encoded_size();
+    let checked =
+        <ReviveEthExtra as pallet_revive::evm::runtime::EthExtra>::try_into_checked_extrinsic(
+            &payload, len,
+        )?;
+    let info = checked.get_dispatch_info();
+    checked
+        .apply::<Runtime>(&info, len)
+        .map(|result| result.map(|_| ()).map_err(|e| e.error))
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn delegation_of(address: sp_core::H160) -> Option<sp_core::H160> {
+    pallet_revive::AccountInfo::<Runtime>::get_delegation_target(&address)
+}
+
+/// A relayer's delegation of a never-used account (authorization nonce 0) is admitted: claude_reviewer's
+/// probe from the port-pin-b R8, an outsider signing an authorization for Foundation code and a
+/// second outsider submitting it, now applies. The account carries the delegation, its own slot 0
+/// is 0x2a, and its nonce has moved 0 -> 1 without the `KeepSignedAccounts` pin. What keeps it
+/// is revive's account-entry deposit, held on it and charged to the relayer (the consumer
+/// reference below), not the pin (architect decision A′, msg_20261227_175013_4018fb3b; see
+/// `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`).
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn an_outsiders_eip7702_delegation_to_foundation_code_is_refused() {
-    use pallet_revive::evm::{AuthorizationListEntry, Transaction7702Unsigned};
-    use sp_core::{Pair as _, U256};
+fn a_relayed_delegation_of_a_never_used_account_is_admitted() {
     revive_ext().execute_with(|| {
-        let council: RuntimeOrigin =
-            pallet_collective::RawOrigin::<AccountId, pallet_collective::Instance1>::Members(4, 6)
-                .into();
-        funded(&configs::ReviveRootDeployer::get());
-        let runtime = vec![
-            0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
-        ];
-        assert_ok!(ValidatorAdmission::dispatch_as_root(
-            council,
-            Box::new(instantiate_call(evm_initcode(&runtime), 9).into())
-        ));
-        let target = System::events()
-            .into_iter()
-            .find_map(|record| match record.event {
-                RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
-                    Some(contract)
-                }
-                _ => None,
-            })
-            .expect("target deployed");
-
+        let target = deploy_probe_target();
         let secret = [0x77u8; 32];
         let authority = Account::from_secret_key(secret);
         let payer = Account::from_secret_key([9; 32]);
-        deposit(&authority.substrate_account(), 10 * UNIT);
         funded(&payer.substrate_account());
         let foundation = pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get();
         assert!(!foundation.contains(&authority.substrate_account()));
         assert!(!foundation.contains(&payer.substrate_account()));
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let auth = signed_authorization(secret, chain_id, target, 0);
+        let payload = type4_payload(&payer, 0, authority.address(), vec![auth]);
 
-        let chain_id: U256 = <Runtime as pallet_revive::Config>::ChainId::get().into();
-        let mut auth = AuthorizationListEntry {
-            chain_id,
-            address: target,
-            nonce: U256::zero(),
-            ..Default::default()
-        };
-        let mut message = vec![0x05];
-        message.extend_from_slice(&auth.rlp_encode_unsigned());
-        let pair = sp_core::ecdsa::Pair::from_seed(&secret);
-        let signature = pair.sign_prehashed(&sp_io::hashing::keccak_256(&message));
-        let sig: &[u8] = signature.as_ref();
-        auth.r = U256::from_big_endian(&sig[..32]);
-        auth.s = U256::from_big_endian(&sig[32..64]);
-        auth.y_parity = U256::from(sig[64]);
-
-        let tx = Transaction7702Unsigned {
-            chain_id,
-            nonce: 0u64.into(),
-            gas: 10_000_000_000u64.into(),
-            max_fee_per_gas: Revive::evm_base_fee(),
-            to: authority.address(),
-            authorization_list: vec![auth],
-            ..Default::default()
-        };
-        let payload = payer
-            .sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
-            .signed_payload();
-        let xt: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
-            pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
-        )
-        .into();
+        assert_eq!(Executive::apply_extrinsic(bare_eth(payload)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), Some(target));
+        let mut slot = vec![0u8; 32];
+        slot[31] = 0x2a;
         assert_eq!(
-            Executive::apply_extrinsic(xt),
-            Err(InvalidTransaction::Call.into()),
-            "the type-4 transaction is refused before dispatch"
+            Revive::get_storage(authority.address(), [0; 32]),
+            Ok(Some(slot))
         );
-        assert!(
-            Revive::code(&authority.address()).is_empty(),
-            "no delegation"
+        let account = frame_system::Account::<Runtime>::get(authority.substrate_account());
+        assert_eq!(account.nonce, 1, "the authorization moved the nonce 0 -> 1");
+        assert_eq!(account.providers, 1, "without the signer pin");
+        assert_eq!(account.consumers, 1, "the deposit hold keeps the account");
+    });
+}
+
+/// (A) leaves an account's own first delegation open (architect a): a fresh account's own type-4
+/// transaction (transaction nonce 0) carries its own authorization at nonce 1, because
+/// `CheckNonce` has used the transaction's nonce by the time revive reads the authority's. It is
+/// admitted, the delegation is set, the call through it runs the target's code against the
+/// account's own storage, and the account is pinned by `KeepSignedAccounts`: a sweep leaves it in
+/// place with its nonce. A revocation (address 0) at the next nonce clears the delegation.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn an_account_delegates_itself_in_its_first_transaction_and_revokes() {
+    revive_ext().execute_with(|| {
+        let target = deploy_probe_target();
+        let secret = [0x78u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        funded(&id);
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let providers = frame_system::Account::<Runtime>::get(&id).providers;
+        assert_eq!(System::account_nonce(&id), 0);
+
+        let auth = signed_authorization(secret, chain_id, target, 1);
+        let first = type4_payload(&authority, 0, authority.address(), vec![auth]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(first)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), Some(target));
+        let mut slot = vec![0u8; 32];
+        slot[31] = 0x2a;
+        assert_eq!(
+            Revive::get_storage(authority.address(), [0; 32]),
+            Ok(Some(slot))
         );
-        assert!(
-            matches!(
-                Revive::get_storage(authority.address(), [0; 32]),
-                Ok(None) | Err(_)
+        let account = frame_system::Account::<Runtime>::get(&id);
+        assert_eq!(
+            account.nonce, 2,
+            "the transaction's nonce, then the authorization's"
+        );
+        assert_eq!(
+            account.providers,
+            providers + 1,
+            "pinned by its first signature"
+        );
+
+        // A sweep cannot reap it: the pin keeps the account and its nonce.
+        let elsewhere = Account::from_secret_key([0x79; 32]).substrate_account();
+        let _ = sp_runtime::traits::Dispatchable::dispatch(
+            sweep(&elsewhere),
+            RuntimeOrigin::signed(id.clone()),
+        );
+        assert!(System::account_exists(&id));
+        assert_eq!(System::account_nonce(&id), 2);
+
+        // Revocation: address 0 at the account's next nonce, in its own transaction.
+        funded(&id);
+        let revoke = signed_authorization(secret, chain_id, sp_core::H160::zero(), 3);
+        let second = type4_payload(&authority, 2, elsewhere_address(), vec![revoke]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(second)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), None, "cleared");
+        assert_eq!(System::account_nonce(&id), 4);
+    });
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn elsewhere_address() -> sp_core::H160 {
+    sp_core::H160::repeat_byte(0x11)
+}
+
+/// With properly signed authorizations, the block refuses two of them, chain id 0 and a foreign
+/// chain id with `Invalid(Call)` when it applies the transaction; revive alone would apply each
+/// (the NC, through its own conversion): two delegations, the chain-0 one (replayable from any
+/// chain), and the foreign one skipped silently.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn authorization_rules_hold_when_the_block_applies_the_transaction() {
+    revive_ext().execute_with(|| {
+        let target = deploy_probe_target();
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let cases: [(&str, [u8; 32], Vec<(u64, u64)>); 3] = [
+            (
+                "two authorizations",
+                [0x81; 32],
+                vec![(chain_id, 1), (chain_id, 2)],
             ),
-            "nothing stored at the outsider's address"
+            ("chain id 0", [0x82; 32], vec![(0, 1)]),
+            ("a foreign chain id", [0x83; 32], vec![(chain_id + 1, 1)]),
+        ];
+        for (what, secret, auths) in cases {
+            let sender = Account::from_secret_key(secret);
+            funded(&sender.substrate_account());
+            let list = auths
+                .iter()
+                .map(|(chain, nonce)| signed_authorization(secret, *chain, target, *nonce))
+                .collect();
+            let payload = type4_payload(&sender, 0, elsewhere_address(), list);
+            assert_eq!(
+                Executive::apply_extrinsic(bare_eth(payload.clone())),
+                Err(InvalidTransaction::Call.into()),
+                "{what}"
+            );
+            assert_eq!(
+                delegation_of(sender.address()),
+                None,
+                "{what}: nothing delegated"
+            );
+            assert_eq!(apply_without_the_walk(payload), Ok(Ok(())), "NC {what}");
+        }
+    });
+}
+
+/// The invariant that replaces a nonce-0 rule (architect decision A′, msg_20261227_175013_4018fb3b),
+/// on the real path: a relayer delegates a never-used account (authorization nonce 0), so its
+/// nonce moves 0 -> 1 without the `KeepSignedAccounts` pin, and the delegation is revoked
+/// (relayed, at nonce 1). The account still cannot be reaped: revive keeps it `DelegatedEOA`
+/// after a revocation, with the deposit for its account entry held on it (`StorageDepositReserve`,
+/// charged to the payer), and a hold is a consumer reference. A sweep leaves the existential
+/// deposit and the nonce, so the original nonce-0 authorization no longer matches and a third
+/// party's replay of it delegates nothing.
+///
+/// **This test is the guard.** It fails if
+/// - revive ever releases a `DelegatedEOA`'s account-entry deposit (on a revocation or
+///   otherwise), or
+/// - `StorageDepositPerItem` / `StorageDepositPerByte` (revive's `DepositPerItem` /
+///   `DepositPerByte`) become zero (also a compile-time assertion in `configs`).
+///
+/// If it ever fails, reinstate the nonce-0 rule in `authorization_list_refused`, or pin the
+/// authority in `process_authorizations` (an SDK hook): see `docs/eip7702.md`.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed() {
+    revive_ext().execute_with(|| {
+        let target = deploy_probe_target();
+        let secret = [0x90u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        let relayer = Account::from_secret_key([0x91; 32]);
+        let third = Account::from_secret_key([0x92; 32]);
+        funded(&relayer.substrate_account());
+        funded(&third.substrate_account());
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let original = signed_authorization(secret, chain_id, target, 0);
+
+        let delegate = type4_payload(&relayer, 0, elsewhere_address(), vec![original.clone()]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(delegate)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), Some(target));
+        let account = frame_system::Account::<Runtime>::get(&id);
+        assert_eq!(
+            (account.nonce, account.providers),
+            (1, 1),
+            "unpinned at nonce 1"
+        );
+
+        let revocation = signed_authorization(secret, chain_id, sp_core::H160::zero(), 1);
+        let revoke = type4_payload(&relayer, 1, elsewhere_address(), vec![revocation]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(revoke)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), None, "revoked");
+        let held = pallet_balances::Holds::<Runtime>::get(&id);
+        let deposit = held
+            .iter()
+            .find(|h| {
+                h.id == RuntimeHoldReason::Revive(pallet_revive::HoldReason::StorageDepositReserve)
+            })
+            .map(|h| h.amount)
+            .unwrap_or_default();
+        println!(
+            "after the revocation: {:?}; account-entry deposit held {deposit} planck",
+            frame_system::Account::<Runtime>::get(&id)
+        );
+        assert!(
+            deposit > 0,
+            "the account entry's deposit stays held after the revocation"
+        );
+
+        let sink = Account::from_secret_key([0x93; 32]).substrate_account();
+        assert_ok!(sp_runtime::traits::Dispatchable::dispatch(
+            sweep(&sink),
+            RuntimeOrigin::signed(id.clone())
+        ));
+        assert!(
+            System::account_exists(&id),
+            "the hold keeps the account: not reaped"
+        );
+        assert_eq!(System::account_nonce(&id), 2, "its nonce stays");
+
+        let replay = type4_payload(&third, 0, elsewhere_address(), vec![original]);
+        assert_eq!(
+            Executive::apply_extrinsic(bare_eth(replay)),
+            Ok(Ok(())),
+            "applies; revive skips the stale tuple"
+        );
+        assert_eq!(
+            delegation_of(authority.address()),
+            None,
+            "the nonce-0 authorization no longer matches the account's nonce"
         );
     });
 }

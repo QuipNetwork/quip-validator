@@ -473,35 +473,44 @@ pub const ETH_TRANSACT_RLP_OVERHEAD: u32 = 64 * 1024;
 ///   a list is about 3.7M gas, well inside an Ethereum block.
 pub const MAX_ETH_TRANSACT_PAYLOAD: u32 =
     REVIVE_BLOB_BYTES + REVIVE_CALLDATA_BYTES + ETH_TRANSACT_RLP_OVERHEAD;
-/// The most EIP-7702 authorizations an `eth_transact` may carry: 0, so every
-/// type-4 transaction is refused (owner decision 2026-12-27, mythos M1;
-/// revive refuses a type-4 transaction with an empty list itself).
+/// The most EIP-7702 authorizations an `eth_transact` may carry: 1 (owner decision
+/// 2026-12-27, EIP-7702 enabled at relaunch with one authorization per transaction).
 ///
-/// stable2612 added EIP-7702 to revive: a type-4 transaction lets an ECDSA
-/// account delegate its code to an existing contract. The delegations persist
-/// when the call fails, a delegated account runs Foundation-deployed code at
-/// its own address with its own storage without `InstantiateOrigin`
-/// (QUI-2549; claude_reviewer's probe), revive weighs authorizations with the
-/// SDK's `SubstrateWeight`, and revive decodes and clones the unbounded
-/// `authorization_list` in the extrinsic check, outside the SCALE decode
-/// limit. The count is taken from the RLP (`authorization_list_too_long`)
-/// before that decode, without allocating.
-///
-/// Enabling EIP-7702 is raising this to a measured `N`, which also bounds
-/// the list; `docs/eip7702.md` lists what that change needs.
-pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 0;
+/// stable2612 added EIP-7702 to revive: a type-4 transaction lets an ECDSA account delegate its
+/// code to any address, so calls to the account run the target's code against the account's
+/// own storage. Revive decodes and clones the `authorization_list` in the extrinsic check,
+/// outside the SCALE decode limit, so the count is taken from the RLP first
+/// ([`authorization_list_refused`]), without allocating. Revive refuses a type-4 transaction
+/// with an empty list itself. `docs/eip7702.md` has the full rules and their reasons.
+pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 1;
 
-/// Whether `payload` is an EIP-7702 (type 4) transaction with more than `max`
-/// authorizations. The count comes from the RLP headers: `Rlp::at` skips the
-/// eight fields before the access list by their headers and the access list
-/// as one item, and `item_count` walks the authorization list's item headers,
-/// so the cost is linear in the number of entries, within the payload cap, and
-/// nothing is allocated. A type-4 payload that is not an RLP list with a list
-/// in field 9 is refused as malformed (revive would refuse it with the same
-/// `Call` when decoding it). Other payloads are not inspected.
-fn authorization_list_too_long(
+/// Whether a type-4 (EIP-7702) `payload` breaks this runtime's authorization rules. Each
+/// authorization is the RLP list `[chain_id, address, nonce, y_parity, r, s]`; the transaction is
+/// refused with `InvalidTransaction::Call` when
+/// - it carries more than `max` authorizations;
+/// - an authorization is not a list of six items, or its `chain_id` is not a string;
+/// - an authorization's `chain_id` is not `chain_id` in canonical big-endian (no leading zero
+///   byte). That refuses `chain_id` 0, which revive's `process_authorizations` accepts as "any
+///   chain", so an authorization signed for another chain can't be replayed here, and a foreign
+///   chain id, which revive would skip silently.
+///
+/// The address and the nonce are not inspected: any target is allowed, and address 0
+/// (revocation) too. A relayed delegation of a never-used account (nonce 0) is allowed: it
+/// moves the account's nonce without the signer pin of `KeepSignedAccounts`, but revive keeps a
+/// delegated account `DelegatedEOA` for good, with its account-entry deposit held on it, so it
+/// can never be reaped and its nonce never returns to 0 (see `KeepSignedAccounts` and the
+/// test `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`).
+///
+/// The walk uses only `Rlp` views of the payload: `at` skips the eight fields before the
+/// access list by their headers, and the access list as one item; `iter` walks the
+/// authorization list's item headers. Nothing is allocated, and the work is linear in the
+/// number of entries, which the payload cap bounds. A type-4 payload that is not an RLP list
+/// with a list in field 9 is refused as malformed (revive would refuse it with the same `Call`
+/// when decoding it). Other transaction types are not inspected.
+fn authorization_list_refused(
     payload: &[u8],
     max: u32,
+    chain_id: u64,
 ) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
     use pallet_revive::evm::rlp::Rlp;
     use sp_runtime::transaction_validity::InvalidTransaction;
@@ -511,12 +520,34 @@ fn authorization_list_too_long(
     // Fields of a signed type-4 transaction: chain_id, nonce,
     // max_priority_fee_per_gas, max_fee_per_gas, gas, to, value, input,
     // access_list, authorization_list, y_parity, r, s (revive rlp_codec).
-    let authorizations = Rlp::new(body)
-        .at(9)
-        .and_then(|list| list.item_count())
-        .map_err(|_| InvalidTransaction::Call)?;
-    if authorizations > max as usize {
+    let list = Rlp::new(body).at(9).map_err(|_| InvalidTransaction::Call)?;
+    if !list.is_list() {
         return Err(InvalidTransaction::Call);
+    }
+    // `chain_id` as canonical big-endian bytes: the u64 without its leading zero bytes.
+    let chain_be = chain_id.to_be_bytes();
+    let chain_bytes = &chain_be[chain_be.iter().take_while(|b| **b == 0).count()..];
+    let mut count: u32 = 0;
+    for entry in list.iter() {
+        count = count.saturating_add(1);
+        if count > max {
+            return Err(InvalidTransaction::Call);
+        }
+        let well_formed = entry.is_list() && matches!(entry.item_count(), Ok(6));
+        if !well_formed {
+            return Err(InvalidTransaction::Call);
+        }
+        let string = |index| {
+            entry
+                .at(index)
+                .ok()
+                .filter(|item| item.is_data())
+                .and_then(|item| item.data().ok())
+                .ok_or(InvalidTransaction::Call)
+        };
+        if string(0)? != chain_bytes {
+            return Err(InvalidTransaction::Call);
+        }
     }
     Ok(())
 }
@@ -552,9 +583,9 @@ impl EthExtra for ReviveEthExtra {
 /// Builds the normal transaction extensions used by an Ethereum transaction
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
-/// It also refuses an EIP-7702 (type 4) transaction carrying more than
-/// [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, counting them before revive
-/// decodes the transaction.
+/// It also refuses an EIP-7702 (type 4) transaction that breaks
+/// [`authorization_list_refused`] (more than [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, a
+/// malformed one, or another chain's), before revive decodes the transaction.
 /// `Checkable::check` calls this for every unsigned `eth_transact`, so the cap
 /// holds in pool validation, block building and block import alike.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -590,7 +621,11 @@ impl EthExtra for EthExtraImpl {
                 ),
             );
         }
-        authorization_list_too_long(payload, MAX_EIP7702_AUTHORIZATIONS)?;
+        authorization_list_refused(
+            payload,
+            MAX_EIP7702_AUTHORIZATIONS,
+            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get(),
+        )?;
         <ReviveEthExtra as EthExtra>::try_into_checked_extrinsic(payload, encoded_len)
     }
 }
@@ -1897,23 +1932,35 @@ mod tests {
             });
         }
 
-        /// A signed EIP-7702 (type 4) call from `eth` to `to` carrying `authorizations` copies of
-        /// a dummy authorization, at a gas limit at which the one-authorization transaction is
-        /// admitted with the cap removed (the NC; below 10^10 its fee checks refuse it with
-        /// `Payment`).
-        fn payload_7702(eth: &EthAccount, to: H160, authorizations: usize) -> Vec<u8> {
-            use frame_support::traits::Get as _;
-            let chain_id = U256::from(<Runtime as pallet_revive::Config>::ChainId::get());
-            let entry = pallet_revive::evm::AuthorizationListEntry {
-                chain_id,
+        /// This runtime's revive chain id.
+        fn chain_id() -> u64 {
+            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get()
+        }
+
+        /// A dummy authorization (unsigned, `r = s = 1`) for `chain_id` at `nonce`. The walk and
+        /// pool validation do not recover the authority; revive does that at dispatch.
+        fn authorization(chain_id: u64, nonce: u64) -> pallet_revive::evm::AuthorizationListEntry {
+            pallet_revive::evm::AuthorizationListEntry {
+                chain_id: U256::from(chain_id),
                 address: H160::repeat_byte(0x22),
-                nonce: U256::zero(),
+                nonce: U256::from(nonce),
                 y_parity: U256::zero(),
                 r: U256::one(),
                 s: U256::one(),
-            };
+            }
+        }
+
+        /// A signed EIP-7702 (type 4) call from `eth` to `to` carrying `authorization_list`, at a
+        /// gas limit at which a one-authorization transaction is admitted (below 10^10 its fee
+        /// checks refuse it with `Payment`).
+        fn payload_7702(
+            eth: &EthAccount,
+            to: H160,
+            authorization_list: Vec<pallet_revive::evm::AuthorizationListEntry>,
+        ) -> Vec<u8> {
+            let chain_id = U256::from(chain_id());
             let tx = pallet_revive::evm::Transaction7702Unsigned {
-                authorization_list: vec![entry; authorizations],
+                authorization_list,
                 chain_id,
                 gas: U256::from(100_000_000_000u64),
                 max_fee_per_gas: pallet_revive::Pallet::<Runtime>::evm_base_fee(),
@@ -1926,14 +1973,69 @@ mod tests {
                 .signed_payload()
         }
 
-        /// mythos M1 (owner decision 2026-12-27): with `MAX_EIP7702_AUTHORIZATIONS = 0` a type-4
-        /// transaction is refused with `Invalid(Call)` in validation, with one authorization (the
-        /// cap) and with none (revive itself), while the same call as EIP-1559 is admitted.
+        /// `payload` (a type-4 transaction) with its authorization list (field 9) replaced by
+        /// `list`, a raw RLP item. The signature no longer matches; the walk does not check it.
+        fn with_authorization_list(payload: &[u8], list: &[u8]) -> Vec<u8> {
+            use pallet_revive::evm::rlp::{Rlp, RlpStream};
+            let body = Rlp::new(&payload[1..]);
+            let fields = body.item_count().expect("a list");
+            let mut out = RlpStream::new_list(fields);
+            for index in 0..fields {
+                if index == 9 {
+                    out.append_raw(list, 1);
+                } else {
+                    out.append_raw(body.at(index).expect("field").as_raw(), 1);
+                }
+            }
+            [&[pallet_revive::evm::TYPE_EIP7702][..], &out.out()].concat()
+        }
+
+        /// An RLP list of authorization entries, each given as its raw RLP items.
+        fn raw_list(entries: &[Vec<Vec<u8>>]) -> Vec<u8> {
+            use pallet_revive::evm::rlp::RlpStream;
+            let mut list = RlpStream::new_list(entries.len());
+            for items in entries {
+                let mut entry = RlpStream::new_list(items.len());
+                for item in items {
+                    entry.append_raw(item, 1);
+                }
+                list.append_raw(&entry.out(), 1);
+            }
+            list.out().to_vec()
+        }
+
+        /// The RLP string holding `bytes` as they are (no canonicalisation).
+        fn string(bytes: &[u8]) -> Vec<u8> {
+            use pallet_revive::evm::rlp::RlpStream;
+            let mut s = RlpStream::new();
+            s.append(&bytes);
+            s.out().to_vec()
+        }
+
+        /// An authorization entry's six raw items with `chain_id` and `nonce` given as their
+        /// big-endian bytes, unmodified.
+        fn raw_entry(chain_id: &[u8], nonce: &[u8]) -> Vec<Vec<u8>> {
+            vec![
+                string(chain_id),
+                string(&[0x22; 20]),
+                string(nonce),
+                string(&[]),
+                string(&[1]),
+                string(&[1]),
+            ]
+        }
+
+        /// Owner decision 2026-12-27 (EIP-7702 at relaunch, one authorization, chain id pinned):
+        /// in validation, a type-4 transaction with one authorization for this chain is admitted,
+        /// at any nonce, like the same call as EIP-1559; two authorizations, chain id 0 and a
+        /// foreign chain id are refused with `Invalid(Call)`; an empty list is refused by revive
+        /// itself.
         #[test]
-        fn eip7702_transactions_are_refused() {
+        fn eip7702_authorization_rules() {
             let eth = EthAccount::default();
             eth_ext(&eth).execute_with(|| {
-                assert_eq!(MAX_EIP7702_AUTHORIZATIONS, 0);
+                assert_eq!(MAX_EIP7702_AUTHORIZATIONS, 1);
+                let own = chain_id();
                 let to = H160::repeat_byte(0x11);
                 assert!(
                     [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
@@ -1949,53 +2051,109 @@ mod tests {
                         .is_ok()),
                     "some gas limit admits the EIP-1559 call"
                 );
-                for authorizations in [1, 0] {
-                    let p = payload_7702(&eth, to, authorizations);
-                    assert_eq!(p.first(), Some(&pallet_revive::evm::TYPE_EIP7702));
+                for nonce in [0, 1] {
+                    let admitted = payload_7702(&eth, to, vec![authorization(own, nonce)]);
+                    assert_eq!(admitted.first(), Some(&pallet_revive::evm::TYPE_EIP7702));
+                    assert!(
+                        validate(bare(admitted.clone())).is_ok(),
+                        "one authorization for this chain at nonce {nonce}: {:?}",
+                        validate(bare(admitted))
+                    );
+                }
+                for (what, list) in [
+                    ("two", vec![authorization(own, 1), authorization(own, 2)]),
+                    ("chain id 0", vec![authorization(0, 1)]),
+                    ("a foreign chain id", vec![authorization(own + 1, 1)]),
+                    ("none (revive)", vec![]),
+                ] {
                     assert_eq!(
-                        validate(bare(p)),
+                        validate(bare(payload_7702(&eth, to, list))),
                         Err(InvalidTransaction::Call.into()),
-                        "{authorizations} authorizations"
+                        "{what}"
                     );
                 }
             });
         }
 
-        /// The cap counts a type-4 transaction's authorizations from its RLP: at a cap of 1 one
-        /// authorization passes and two are refused, at 0 one is refused; other transaction
-        /// types are not inspected; a type-4 payload without a list in field 9 is refused.
+        /// The walk itself, on the RLP: the count against caps 0, 1 and 2; the chain id compared
+        /// as canonical big-endian bytes (a zero-padded form of this chain's id is refused); the
+        /// nonce not inspected (0 and a zero-padded nonce pass the walk; revive matches it against
+        /// the account's); malformed entries refused; other transaction types not inspected; a
+        /// type-4 payload without a list in field 9 refused.
         #[test]
-        fn the_authorization_cap_counts_the_rlp_list() {
+        fn the_authorization_walk() {
             let eth = EthAccount::default();
             eth_ext(&eth).execute_with(|| {
+                let own = chain_id();
                 let to = H160::repeat_byte(0x11);
                 let refused = Err(InvalidTransaction::Call);
+                let walk = |payload: &[u8], max: u32| authorization_list_refused(payload, max, own);
+                let one = payload_7702(&eth, to, vec![authorization(own, 1)]);
+                let two =
+                    payload_7702(&eth, to, vec![authorization(own, 1), authorization(own, 5)]);
+                assert_eq!(walk(&one, 1), Ok(()));
+                assert_eq!(walk(&one, 0), refused);
+                assert_eq!(walk(&two, 1), refused);
+                assert_eq!(walk(&two, 2), Ok(()));
                 assert_eq!(
-                    authorization_list_too_long(&payload_7702(&eth, to, 1), 1),
+                    walk(&payload_7702(&eth, to, vec![]), 0),
+                    Ok(()),
+                    "revive refuses it"
+                );
+                // The list rebuilt from raw items reads the same as the encoder's.
+                let be = own.to_be_bytes();
+                let own_be = &be[be.iter().take_while(|b| **b == 0).count()..];
+                assert_eq!(
+                    walk(
+                        &with_authorization_list(&one, &raw_list(&[raw_entry(own_be, &[1])])),
+                        1
+                    ),
                     Ok(())
                 );
-                assert_eq!(
-                    authorization_list_too_long(&payload_7702(&eth, to, 2), 1),
-                    refused
-                );
-                assert_eq!(
-                    authorization_list_too_long(&payload_7702(&eth, to, 1), 0),
-                    refused
-                );
-                assert_eq!(
-                    authorization_list_too_long(&payload_7702(&eth, to, 0), 0),
-                    Ok(())
-                );
+                let padded_chain = [&[0u8][..], own_be].concat();
+                let foreign = (own + 1).to_be_bytes();
+                for (what, entry) in [
+                    ("chain id 0 (the empty string)", raw_entry(&[], &[1])),
+                    ("chain id 0 as one zero byte", raw_entry(&[0], &[1])),
+                    ("a zero-padded chain id", raw_entry(&padded_chain, &[1])),
+                    (
+                        "a foreign chain id",
+                        raw_entry(
+                            &foreign[foreign.iter().take_while(|b| **b == 0).count()..],
+                            &[1],
+                        ),
+                    ),
+                ] {
+                    let p = with_authorization_list(&one, &raw_list(&[entry]));
+                    assert_eq!(walk(&p, 1), refused, "{what}");
+                }
+                let mut short = raw_entry(own_be, &[1]);
+                short.pop();
+                let mut long = raw_entry(own_be, &[1]);
+                long.push(string(&[1]));
+                let mut list_chain = raw_entry(own_be, &[1]);
+                list_chain[0] = raw_list(&[]);
+                for (what, entry_list) in [
+                    ("five items", raw_list(&[short])),
+                    ("seven items", raw_list(&[long])),
+                    ("chain id is a list", raw_list(&[list_chain])),
+                    ("an entry that is a string", string(&[1, 2, 3])),
+                ] {
+                    let p = with_authorization_list(&one, &entry_list);
+                    assert_eq!(walk(&p, 1), refused, "{what}");
+                }
+                for nonce in [&[][..], &[0][..], &[0, 1][..]] {
+                    let p = with_authorization_list(&one, &raw_list(&[raw_entry(own_be, nonce)]));
+                    assert_eq!(walk(&p, 1), Ok(()), "nonce {nonce:?} is not inspected");
+                }
+                let not_a_list = with_authorization_list(&one, &string(&[1]));
+                assert_eq!(walk(&not_a_list, 1), refused, "field 9 is a string");
                 let typed = payload_1559(&eth, Some(to), vec![], Vec::new(), U256::from(1u64));
-                assert_eq!(authorization_list_too_long(&typed, 0), Ok(()));
+                assert_eq!(walk(&typed, 0), Ok(()));
                 let legacy = payload(&eth, Some(to), vec![], U256::from(1u64));
-                assert_eq!(authorization_list_too_long(&legacy, 0), Ok(()));
+                assert_eq!(walk(&legacy, 0), Ok(()));
                 for malformed in [vec![0x04], vec![0x04, 0xc0], vec![0x04, 0xff, 0x00]] {
-                    assert_eq!(
-                        authorization_list_too_long(&malformed, 1),
-                        refused,
-                        "{malformed:?}"
-                    );
+                    assert_eq!(walk(&malformed, 1), refused, "{malformed:?}");
                 }
             });
         }
