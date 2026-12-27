@@ -1634,6 +1634,35 @@ impl Chain {
         (block, applied.into_iter().map(|(r, _)| r).collect())
     }
 
+    /// The first call `author_with` would drop, and why: authoring `calls` in order, the index
+    /// and refusal of the first whose apply returns `Err` (the builder keeps only the count).
+    fn first_refusal(
+        &self,
+        calls: Vec<RuntimeCall>,
+    ) -> Option<(
+        usize,
+        sp_runtime::transaction_validity::TransactionValidityError,
+    )> {
+        let mut sign_state = self.state();
+        let mut state = self.state();
+        self.call(
+            &mut state,
+            "Core_initialize_block",
+            &self.header(1).encode(),
+        );
+        let (ts, _) = self.apply_in_transaction(&mut state, &Self::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let mut included = 0usize;
+        for (index, call) in calls.into_iter().enumerate() {
+            let xt = self.sign_in(&mut sign_state, call, included as Nonce);
+            match self.apply_in_transaction(&mut state, &xt, false) {
+                (Err(refusal), _) => return Some((index, refusal)),
+                _ => included += 1,
+            }
+        }
+        None
+    }
+
     fn import(&self, block: &Block) -> (Result<Vec<u8>, String>, u32) {
         self.measured(&mut self.state(), "Core_execute_block", &block.encode())
     }
@@ -3553,6 +3582,7 @@ fn census_k_vm_runs(
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn k_combined_block_with_holders_at_cap() {
+    use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
     let chain = Chain::new();
     let ms = max_steps();
     assert_eq!(max_vm_memory(), SHIPPED_CAP, "pins the shipped 1 MiB cap");
@@ -3615,65 +3645,107 @@ fn k_combined_block_with_holders_at_cap() {
             l / KIB
         );
         sigma.push((l, ratio));
-        for (order, calls) in [
-            ("remark-first", {
-                let mut v = vec![big.clone()];
-                v.extend(vm_calls.clone());
-                v.extend(fillers.clone());
-                v
-            }),
-            ("vm-first", {
-                let mut v = vm_calls.clone();
-                v.push(big.clone());
-                v.extend(fillers.clone());
-                v
-            }),
-        ] {
+        // The combined blocks (option (a): architect, mythos and claude_reviewer, 2026-12-27,
+        // at bench-bot `7be4441`). Since the stable2612 decode weight, the 2 MiB + 1 KiB remark
+        // books about 0.58 s, so it and all of the VM runs no longer fit one block's weight, and
+        // a block over the weight limit does not import (frame-executive stops at its first
+        // over-limit extrinsic). So each block below is the largest an author can build of its
+        // shape, weight-full by construction: a remark, then the longest run of VM runs that
+        // still fits after it (the next run is refused with `ExhaustsResources`), then fillers;
+        // or every VM run, then the largest remark that fits. Remarks just past each allocator
+        // order below census d's 2 MiB plateau as well, since the remark's heap moves in steps
+        // while VM runs trade against its weight (mythos). The last full combination, measured
+        // at `eaf4378` before the bench-bot weights, is recorded in the evidence as not
+        // reachable.
+        let fits = |calls: &[RuntimeCall]| chain.author_fast(calls.to_vec()).1.len() == calls.len();
+        // `head`, then `k` VM runs: the first `k`, or the last `k` if `from_end`.
+        let with_runs = |head: &[RuntimeCall], k: usize, from_end: bool| -> Vec<RuntimeCall> {
+            let mut v = head.to_vec();
+            if from_end {
+                v.extend(vm_calls[vm_calls.len() - k..].iter().cloned());
+            } else {
+                v.extend(vm_calls[..k].iter().cloned());
+            }
+            v
+        };
+        let longest_runs = |head: &[RuntimeCall], from_end: bool| -> usize {
+            assert!(fits(head), "L={} KiB: the head alone fits", l / KIB);
+            if fits(&with_runs(head, vm_calls.len(), from_end)) {
+                return vm_calls.len();
+            }
+            let (mut lo, mut hi) = (0, vm_calls.len());
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if fits(&with_runs(head, mid, from_end)) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // One more run is refused for weight. Added at the end of a prefix, it is the
+            // refused call; added at the front of a suffix, it shifts every later run, so the
+            // first call over the limit can be any of them.
+            let exhausts = TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources);
+            match chain.first_refusal(with_runs(head, lo + 1, from_end)) {
+                Some((index, refusal)) if refusal == exhausts => assert!(
+                    from_end || index == head.len() + lo,
+                    "L={} KiB: the run after the longest fitting prefix is the one refused, not \
+                     call {index}",
+                    l / KIB
+                ),
+                other => panic!(
+                    "L={} KiB: one more VM run must be refused for weight, got {other:?}",
+                    l / KIB
+                ),
+            }
+            lo
+        };
+        // Author `calls`, check that the first `head` of them are included in order (the
+        // builder includes in supplied order and only skips rejects), that oversupplied
+        // fillers reach the block limit, and each included VM run's designed outcome
+        // (`runs` are the indices into `vm_calls` of the VM runs at `calls[first_run..]`);
+        // import and print.
+        let mut measure_block = |name: String,
+                                 calls: Vec<RuntimeCall>,
+                                 head: usize,
+                                 first_run: usize,
+                                 runs: Vec<usize>,
+                                 fillers_supplied: bool| {
             let supplied = calls.len();
             let (block, applied) = chain.author_fast(calls.clone());
-            // Full inclusion of what is measured (kimi's R8 on A6c..A6f, with
-            // claude_reviewer's correction). The fillers are oversupplied on
-            // purpose, so `applied.len() == supplied` is false by design. What
-            // must hold: the big remark and every VM run -- the first
-            // `1 + vm_calls.len()` calls in both orders -- are in the block,
-            // in order (the builder includes in supplied order and only skips
-            // rejects), and the fillers reach the block limit. Otherwise a
-            // weight change could shrink the measured block and still pass.
-            let head = 1 + vm_calls.len();
             let included: Vec<RuntimeCall> = block.extrinsics[1..]
                 .iter()
                 .map(|xt| xt.0.function.clone())
                 .collect();
             assert!(
-                included.len() > head && included[..head] == calls[..head],
-                "[{order}] L={} KiB: the big remark and every VM run are included",
+                included.len() >= head && included[..head] == calls[..head],
+                "[{name}] L={} KiB: the remark and its VM runs are included in order",
                 l / KIB
             );
-            assert!(
-                applied.len() < supplied,
-                "[{order}] L={} KiB: the fillers reach the block limit",
-                l / KIB
-            );
-            // Each VM run's designed outcome in this block, as in the VM-only
-            // block. Extrinsic 0 is the timestamp inherent; `applied[i]` is
-            // extrinsic i + 1.
-            let vm_results = match order {
-                "remark-first" => &applied[1..head],
-                _ => &applied[..head - 1],
-            };
-            for (r, (name, expect)) in vm_results.iter().zip(&expected) {
+            if fillers_supplied {
+                assert!(
+                    applied.len() < supplied,
+                    "[{name}] L={} KiB: the fillers reach the block limit",
+                    l / KIB
+                );
+            }
+            for (pos, run) in runs.iter().enumerate() {
+                let (vm_name, expect) = &expected[*run];
                 assert_designed_outcome(
-                    r,
+                    &applied[first_run + pos],
                     *expect,
-                    &format!("census k [{order}] {name} at L={} KiB", l / KIB),
+                    &format!("census k [{name}] {vm_name} at L={} KiB", l / KIB),
                 );
             }
             let (imported, heap) = chain.import(&block);
             println!(
-                "COMBINED+HOLDERS@L={}KiB [{order}]: supplied {supplied}, included {}, encoded {:.2} MiB; \
-                 importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; import {}",
+                "COMBINED+HOLDERS@L={}KiB [{name}]: supplied {supplied}, included {}, {} of {} VM runs, \
+                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; \
+                 import {}",
                 l / KIB,
                 applied.len(),
+                runs.len(),
+                vm_calls.len(),
                 block.encode().len() as f64 / MIB as f64,
                 mib(heap),
                 mib(heap.saturating_sub(empty_import)),
@@ -3682,20 +3754,108 @@ fn k_combined_block_with_holders_at_cap() {
             );
             assert!(
                 imported.is_ok(),
-                "[{order}] L={} KiB block must import",
+                "[{name}] L={} KiB block must import",
                 l / KIB
             );
             if mib(heap) > 128.0 * 0.75 {
-                low_free.push((l, order, mib(heap)));
+                low_free.push((l, name, mib(heap)));
             }
+        };
+        // A remark just past each allocator order up to census d's plateau (2 MiB + 1 KiB, the
+        // `big` remark), then the longest prefix of VM runs that fits, then fillers.
+        for payload in [
+            256 * KIB as usize + 1024,
+            512 * KIB as usize + 1024,
+            MIB as usize + 1024,
+            2 * MIB as usize + 1024,
+        ] {
+            let r = remark(payload);
+            let k = longest_runs(std::slice::from_ref(&r), false);
+            let mut calls = with_runs(std::slice::from_ref(&r), k, false);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("remark {payload} B first, VM prefix"),
+                calls,
+                1 + k,
+                1,
+                (0..k).collect(),
+                true,
+            );
+        }
+        // The big remark, then the longest suffix of VM runs that fits (the holder and stack
+        // runs first): an attacker chooses which runs follow the remark (claude_reviewer C3).
+        {
+            let k = longest_runs(std::slice::from_ref(&big), true);
+            let mut calls = with_runs(std::slice::from_ref(&big), k, true);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("remark {} B first, VM suffix", 2 * MIB + 1024),
+                calls,
+                1 + k,
+                1,
+                (vm_calls.len() - k..vm_calls.len()).collect(),
+                true,
+            );
+        }
+        // Every VM run, then the largest remark that fits (by bisection; one byte more is
+        // refused), with the allocator order its copies reach.
+        {
+            let after_runs = |p: usize| {
+                let mut v = vm_calls.clone();
+                v.push(remark(p));
+                v
+            };
+            let big_payload = 2 * MIB as usize + 1024;
+            let p = if fits(&after_runs(big_payload)) {
+                big_payload
+            } else {
+                let (mut lo, mut hi) = (0usize, big_payload);
+                assert!(
+                    fits(&after_runs(lo)),
+                    "L={} KiB: an empty remark fits after the runs",
+                    l / KIB
+                );
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2;
+                    if fits(&after_runs(mid)) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                assert!(
+                    !fits(&after_runs(lo + 1)),
+                    "L={} KiB: one byte more is refused",
+                    l / KIB
+                );
+                lo
+            };
+            println!(
+                "COMBINED+HOLDERS@L={}KiB [vm-first]: largest remark after all {} VM runs: payload {p} B \
+                 (copies in the {} KiB allocator order)",
+                l / KIB,
+                vm_calls.len(),
+                (p as u64 + ALLOC_HEADER).next_power_of_two() / KIB
+            );
+            let mut calls = after_runs(p);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("all VM runs, then a {p} B remark"),
+                calls,
+                vm_calls.len() + 1,
+                0,
+                (0..vm_calls.len()).collect(),
+                true,
+            );
         }
         // claude_reviewer's `z_vm_then_setcode` at the new caps (QUI-2548):
         // every VM run, then the largest signed `set_code` that still fits the
-        // Operational limit (included though it fails at dispatch). At the old
+        // Operational limits (included though it fails at dispatch). At the old
         // 5 MiB length a 4,196,352-B `set_code` here (the 8 MiB allocator order)
-        // made the block unimportable. The payload is found from the VM
-        // block's encoded length and checked both ways: it is included and
-        // one byte more is not.
+        // made the block unimportable. The payload is found by bisection
+        // (claude_reviewer C1: since the stable2612 decode weight it can be bound by
+        // weight rather than length) and checked both ways: it is included and one
+        // byte more is not. Which limit binds is printed.
         let vm_len: usize = vm_block.extrinsics[1..]
             .iter()
             .map(|xt| xt.encode().len())
@@ -3712,19 +3872,37 @@ fn k_combined_block_with_holders_at_cap() {
                     Some(RuntimeCall::System(frame_system::Call::set_code { .. }))
                 )
         };
-        let mut p = largest_sc_alone.saturating_sub(vm_len);
-        let (block, applied) = loop {
-            let (block, applied) = with_sc(p);
-            if sc_included(&block) {
-                break (block, applied);
+        let length_bound = largest_sc_alone.saturating_sub(vm_len);
+        let p = if sc_included(&with_sc(length_bound).0) {
+            length_bound
+        } else {
+            let (mut lo, mut hi) = (0usize, length_bound);
+            assert!(
+                sc_included(&with_sc(lo).0),
+                "L={} KiB: an empty set_code fits after the runs",
+                l / KIB
+            );
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if sc_included(&with_sc(mid).0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            p -= 1;
+            lo
         };
         assert!(
             !sc_included(&with_sc(p + 1).0),
             "L={} KiB: a set_code one byte larger is refused",
             l / KIB
         );
+        let binds = if p == length_bound {
+            "length"
+        } else {
+            "weight"
+        };
+        let (block, applied) = with_sc(p);
         for (r, (name, expect)) in applied[..vm_calls.len()].iter().zip(&expected) {
             assert_designed_outcome(
                 r,
@@ -3735,7 +3913,7 @@ fn k_combined_block_with_holders_at_cap() {
         let (imported, heap) = chain.import(&block);
         println!(
             "COMBINED+HOLDERS@L={}KiB [vm-then-set_code]: {} VM runs + a signed set_code of {p} B \
-             (largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
+             ({binds} binds; largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
              encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB \
              free; import {}",
             l / KIB,
@@ -3753,7 +3931,7 @@ fn k_combined_block_with_holders_at_cap() {
             l / KIB
         );
         if mib(heap) > 128.0 * 0.75 {
-            low_free.push((l, "vm-then-set_code", mib(heap)));
+            low_free.push((l, "vm-then-set_code".into(), mib(heap)));
         }
     }
     let ratio_of = |cap: u64| {
