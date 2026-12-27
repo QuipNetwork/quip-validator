@@ -696,7 +696,7 @@ fn delegation_of(address: sp_core::H160) -> Option<sp_core::H160> {
 /// second outsider submitting it, now applies. The account carries the delegation, its own slot 0
 /// is 0x2a, and its nonce has moved 0 -> 1 without the `KeepSignedAccounts` pin. What keeps it
 /// is revive's account-entry deposit, held on it and charged to the relayer (the consumer
-/// reference below), not the pin (architect decision A′, msg_20261227_175013_4018fb3b; see
+/// reference below), not the pin (decision A′, 2026-12-27; see
 /// `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`).
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
@@ -835,7 +835,7 @@ fn authorization_rules_hold_when_the_block_applies_the_transaction() {
     });
 }
 
-/// The invariant that replaces a nonce-0 rule (architect decision A′, msg_20261227_175013_4018fb3b),
+/// The invariant that replaces a nonce-0 rule (decision A′, 2026-12-27),
 /// on the real path: a relayer delegates a never-used account (authorization nonce 0), so its
 /// nonce moves 0 -> 1 without the `KeepSignedAccounts` pin, and the delegation is revoked
 /// (relayed, at nonce 1). The account still cannot be reaped: revive keeps it `DelegatedEOA`
