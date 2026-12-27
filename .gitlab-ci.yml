@@ -711,6 +711,13 @@ benchmark-weights:
   script:
     - ./scripts/run-benchmarks.sh
     - ./scripts/push-weights.sh
+  # The raw frame_system_extensions results (decode_extrinsic's observations) for the bot
+  # commit's R8; push-weights.sh stages only weight files, so they never reach the branch.
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - bench-artifacts/
 
 # Fixed-point quantum-pow calibration on node02. This job measures every point
 # used by the nonlinear submit_proof model and never writes tracked weights.

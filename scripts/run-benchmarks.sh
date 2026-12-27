@@ -256,8 +256,18 @@ for pallet in "${pallets[@]}"; do
     # `frame_system::Config::ExtensionsWeightInfo` uses. Overwriting drops the placeholder.
     output="runtime/src/weights/frame_system_extensions.rs"
     echo "== Benchmarking $pallet -> $output =="
+    # The raw observations go to bench-artifacts/ (untracked; the benchmark-weights job keeps it
+    # as an artifact) for the bot R8's check of the fit against the samples (codex R8 P2). The
+    # CLI writes the JSON in the same run.
+    mkdir -p bench-artifacts
+    raw="bench-artifacts/frame_system_extensions.json"
     "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
-      --steps "$STEPS" --repeat "$REPEAT" --high "$DECODE_EXTRINSIC_HIGH" --output "$output"
+      --steps "$STEPS" --repeat "$REPEAT" --high "$DECODE_EXTRINSIC_HIGH" --output "$output" \
+      --json-file "$raw"
+    if [ ! -s "$raw" ]; then
+      echo "ERROR: $pallet: no raw benchmark results in $raw" >&2
+      exit 1
+    fi
     # The parity gate requires the same measured table, including its header.
     cp "$output" runtime-testnet/src/weights/frame_system_extensions.rs
     continue
