@@ -434,6 +434,12 @@ pub const REVIVE_CALLDATA_BYTES: u32 = 128 * 1024;
 /// most -- plus an EIP-2930/EIP-1559 access list, which is part of the signed
 /// RLP: 64 KiB in all, so about 65,200 bytes for the list, roughly 1,950
 /// storage keys (33 bytes each, plus 21 bytes and a header per address).
+/// An EIP-7702 (type 4) transaction's authorization list shares the same room:
+/// at [`MAX_EIP7702_AUTHORIZATIONS`] = 1 it is at most about 110 bytes (a list
+/// header, a chain id of up to 9 bytes, a 21-byte address, a nonce of up to 9
+/// bytes, `y_parity` and 33-byte `r` and `s`), so the access list keeps about
+/// 65,100 bytes. Census `q_type4_eth_transact_at_cap` measures the type-4
+/// transaction at the cap.
 pub const ETH_TRANSACT_RLP_OVERHEAD: u32 = 64 * 1024;
 /// The largest `eth_transact` payload this runtime accepts (A10b, A10c):
 /// revive's largest instantiate input (a `BLOB_BYTES` blob plus
