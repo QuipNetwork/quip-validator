@@ -52,9 +52,10 @@ SKIP_PALLETS="${SKIP_PALLETS:-}"
 # remarks at 243 B each) the batch no longer fits and the runtime's hook
 # (decode_benchmark_batch) trades nested calls for padding. The curve bends
 # there, and one line fitted across the bend charges too little near it
-# (mythos M3). Below the knee the curve is the dense, straight one, and
-# extrapolating its slope past 50,000 charges more than the cost, never less,
-# as upstream's fit does. A runtime test fails if this value reaches the knee.
+# (mythos M3). Measuring only the dense, straight part keeps the bend from
+# flattening the fitted slope; the bot commit's R8 checks the fit against the
+# raw samples, the 50,001-51,731 band and the upgrade headroom. A runtime test
+# fails if this value reaches the knee.
 # Only this pallet's run may take --high: it caps component 0 of every
 # benchmark in the invocation.
 DECODE_EXTRINSIC_HIGH=50000

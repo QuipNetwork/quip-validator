@@ -9,9 +9,10 @@ mod extrinsic_weights;
 /// `DEFAULT_MAX_CALL_SIZE`; this runtime's 4 MiB `MAX_CALL_SIZE` fits one
 /// nested empty remark per 3 B only up to `l` of about 51,700 (Wasm), past
 /// which `crate::decode_benchmark_batch` must trade nested calls for padding
-/// and the curve bends. Below that knee the curve is dense and straight, and
-/// the fitted slope extrapolated past 50,000 charges more than the decode
-/// costs, never less (mythos M3). No other benchmark in this runtime's list
+/// and the curve bends. Measuring only the dense, straight part below the
+/// knee keeps the bend from flattening the fitted slope (mythos M3); the bot
+/// commit's R8 checks the fit against the raw samples, the 50,001-51,731 band
+/// and the upgrade headroom. No other benchmark in this runtime's list
 /// assumes `DEFAULT_MAX_CALL_SIZE` (caefca1).
 pub mod frame_system_extensions;
 pub mod pallet_key_owner_proof;
