@@ -365,6 +365,47 @@ runtime-parity:
         fi
       done
 
+# The toolchain image a pipeline runs on can lag the Rust pin. `latest` is
+# rebuilt only by a main pipeline (.ci-image-rules), so until a change to
+# .gitlab/ci-toolchain.Dockerfile reaches main, a merge request into another
+# long-lived branch (the audit line) that does not touch a CI Dockerfile runs on
+# main's image and its older rustc. Once main republishes `latest`, a runner
+# with pull_policy=if-not-present still keeps the copy it pulled first, until
+# someone re-pulls it there. .image-tools checks that a tool exists, not its
+# version, so nothing else notices. This compares the image's rustc with the
+# pin in the checked-out ci-toolchain.Dockerfile.
+.toolchain-version-check:
+  script:
+    - |
+      want="$(sed -n 's/^ARG RUST_VERSION=//p' .gitlab/ci-toolchain.Dockerfile)"
+      have="$(rustc --version | cut -d' ' -f2)"
+      echo "image $CI_JOB_IMAGE: rustc $have; ci-toolchain.Dockerfile pins RUST_VERSION=$want"
+      if [ -z "$want" ] || [ "$have" != "$want" ]; then
+        echo "ERROR: this job's image runs rustc $have, but the branch pins $want." >&2
+        echo "Either ci-toolchain:latest predates the pin (it is rebuilt only when the" >&2
+        echo "Dockerfile change reaches main, or by the manual ci-image-toolchain jobs in" >&2
+        echo "a main pipeline), or this runner kept an older copy: on the runner host," >&2
+        echo "docker pull $CI_JOB_IMAGE" >&2
+        exit 1
+      fi
+
+# Every pipeline, as a visible warning (allow_failure), not a red pipeline: an
+# audit-line merge request that does not touch a CI Dockerfile fails it until
+# the audit line reaches main and `latest` is republished and re-pulled, which
+# is the drift above; the hetz gates run on the pin meanwhile.
+# benchmark-weights and benchmark-quantum-pow-sweeps run the same check
+# fail-closed; benchmark-preflight does not (it runs on every MR and writes no
+# tracked weights).
+toolchain-version-check:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 5m
+  allow_failure: true
+  script:
+    - !reference [.toolchain-version-check, script]
+
 # Exercises the Polkadot.js Signer interfaces from js/quip-signer against a dev
 # node: a browser-signed extrinsic with the current spec_version,
 # transaction_version and signed extensions must be accepted. The node and
@@ -702,6 +743,11 @@ benchmark-weights:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
       when: manual
       allow_failure: true
+  # Fail-closed, unlike the toolchain-version-check job: tracked weights must be
+  # measured on the compiler that builds the shipped runtime.
+  before_script:
+    - !reference [.revive-benchmark-tooling, before_script]
+    - !reference [.toolchain-version-check, script]
   variables:
     CARGO_HOME: /ci-cache/cargo-home
     CARGO_TARGET_DIR: /ci-cache/target
@@ -744,6 +790,11 @@ benchmark-quantum-pow-sweeps:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
       when: manual
       allow_failure: true
+  # Fail-closed, as in benchmark-weights: the calibration measures code built by
+  # the image's compiler, so it must be the pinned one.
+  before_script:
+    - !reference [.revive-benchmark-tooling, before_script]
+    - !reference [.toolchain-version-check, script]
   variables:
     CARGO_HOME: /ci-cache/cargo-home
     CARGO_TARGET_DIR: /ci-cache/target
