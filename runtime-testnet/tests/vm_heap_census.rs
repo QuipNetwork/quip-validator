@@ -3151,6 +3151,9 @@ fn signed_authorization(
 /// The bounds: the import net plus 1 MiB of margin is at most `VM_BLOCK_RESIDENCY`, and the block
 /// leaves a quarter of the 128 MiB heap free. The type-4 row adds one decoded
 /// `AuthorizationListEntry` (about 180 B), cloned into `eth_call`, and one key recovery.
+/// What it measures: the decode-and-recovery case. The authorization is skipped on the nonce and
+/// the call goes to an address with no code; `q2_type4_applied_delegation_at_cap` measures the
+/// applied path.
 #[test]
 #[ignore = "EIP-7702 census row: slow, run manually (release)"]
 fn q_type4_eth_transact_at_cap() {
@@ -3287,6 +3290,156 @@ fn q_type4_eth_transact_at_cap() {
         "(q) type-4 minus EIP-1559 at the cap: author {:+} B, import net {:+} B",
         i64::from(nets[1].0) - i64::from(nets[0].0),
         i64::from(nets[1].1) - i64::from(nets[0].1),
+    );
+}
+
+/// EIP-7702, the applied path (reviewers' request, 2026-12-27): a type-4 `eth_transact` at exactly
+/// `MAX_ETH_TRANSACT_PAYLOAD`, the largest 40-address access list that fits, sent by an account to
+/// itself in its first transaction with its own valid authorization (transaction nonce 0,
+/// authorization nonce 1), delegating to a contract (`SSTORE(0, 0x2a); LOG0(0, 0); STOP`, placed
+/// through revive's genesis `accounts`). Revive sets the delegation (the `DelegatedEOA` entry and
+/// its deposit) and the call runs the contract's code against the account's storage. Measured as
+/// in `q_type4_eth_transact_at_cap`: the author's apply heap and the importer's net high-water
+/// for a block of it plus census d's fillers, with the same bounds.
+#[test]
+#[ignore = "EIP-7702 census row: slow, run manually (release)"]
+fn q2_type4_applied_delegation_at_cap() {
+    let mut chain = Chain::new();
+    let target = sp_core::H160::repeat_byte(0x7a);
+    let mut state = chain.state();
+    state.execute_with(|| {
+        use frame_support::traits::BuildGenesisConfig;
+        pallet_revive::GenesisConfig::<Runtime> {
+            accounts: vec![pallet_revive::genesis::Account {
+                address: target,
+                balance: sp_core::U256::zero(),
+                nonce: 0,
+                contract_data: Some(pallet_revive::genesis::ContractData {
+                    code: pallet_revive::evm::Bytes(vec![
+                        0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
+                    ]),
+                    storage: Default::default(),
+                }),
+            }],
+            ..Default::default()
+        }
+        .build();
+        assert!(
+            !pallet_revive::Pallet::<Runtime>::code(&target).is_empty(),
+            "the target contract is placed"
+        );
+    });
+    chain.genesis = snapshot(&mut state);
+    let (empty, _) = chain.author(vec![]);
+    let (_, empty_import) = chain.import(&empty);
+    let secret = [0x72u8; 32];
+    let eth = pallet_revive::evm::Account::from_secret_key(secret);
+    let fund: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
+        dest: Address::Id(eth.substrate_account()),
+        value: 10_000 * UNIT,
+    }
+    .into();
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let chain_id = chain
+        .state()
+        .execute_with(|| <<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get());
+    let auth = signed_authorization(secret, chain_id, target, 1);
+    let to = eth.address();
+    let at_cap = |gas: sp_core::U256| {
+        let build = |input: Vec<u8>, list: pallet_revive::evm::AccessList| {
+            eth_payload_7702(&chain, &eth, to, input, list, vec![auth.clone()], gas)
+        };
+        let list = (1..=255u8)
+            .rev()
+            .map(|keys| eth_access_list(40, keys))
+            .find(|list| build(Vec::new(), list.clone()).len() <= cap)
+            .expect("some access list fits");
+        let mut input = cap - build(Vec::new(), list.clone()).len();
+        for _ in 0..8 {
+            let p = build(vec![0x5a; input], list.clone());
+            if p.len() == cap {
+                return p;
+            }
+            input = input + cap - p.len();
+        }
+        panic!("no input lands on the cap");
+    };
+    let author_heap = |xt: &UncheckedExtrinsic| {
+        let mut state = chain.state();
+        chain.call(
+            &mut state,
+            "Core_initialize_block",
+            &chain.header(1).encode(),
+        );
+        let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let who = account_id_from_public(&chain.attacker.public());
+        let mut sign_state = chain.state();
+        let nonce = state.execute_with(|| frame_system::Pallet::<Runtime>::account_nonce(&who));
+        let funding = chain.sign_in(&mut sign_state, fund.clone(), nonce);
+        let (funded, _) = chain.apply_in_transaction(&mut state, &funding, false);
+        assert_eq!(funded, Ok(Ok(())), "funding");
+        let out = chain.apply_in_transaction(&mut state, xt, true);
+        let delegated = state
+            .execute_with(|| pallet_revive::AccountInfo::<Runtime>::get_delegation_target(&to));
+        (out, delegated)
+    };
+    let gas = [
+        100_000_000u64,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+    ]
+    .into_iter()
+    .map(sp_core::U256::from)
+    .find(|&gas| matches!(author_heap(&eth_bare(at_cap(gas))).0 .0, Ok(Ok(()))))
+    .expect("some gas limit applies the type-4 payload at the cap");
+    let payload = at_cap(gas);
+    assert_eq!(payload.len(), cap, "exactly at the cap");
+    let xt = eth_bare(payload);
+    let ((applied, author), delegated) = author_heap(&xt);
+    assert_eq!(applied, Ok(Ok(())), "the author applies it");
+    assert_eq!(delegated, Some(target), "the delegation is applied");
+    let filler = 2049usize;
+    let mut items = vec![Item::Signed(fund.clone()), Item::Raw(xt.clone())];
+    items.extend((0..(5 * MIB as usize) / filler + 16).map(|_| {
+        Item::Signed(
+            frame_system::Call::<Runtime>::remark {
+                remark: vec![0u8; filler],
+            }
+            .into(),
+        )
+    }));
+    let (block, results) = author_items(&chain, items);
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(()))))
+            && block.extrinsics.get(2).map(Encode::encode) == Some(xt.encode()),
+        "(q2) included and applied"
+    );
+    let (ok, heap) = chain.import(&block);
+    assert!(ok.is_ok(), "(q2) the valid block imports: {ok:?}");
+    let net = heap.saturating_sub(empty_import);
+    println!(
+        "(q2) EIP-7702 applied delegation at the cap (self, nonce 1, to a contract): payload {cap} B, \
+         dispatch {:?} | author apply heap {:.3} MiB | block of {} extrinsics, encoded {:.3} MiB: \
+         importer high-water {:.3} MiB (net {:.3})",
+        results[1],
+        mib(author),
+        block.extrinsics.len() - 1,
+        block.encode().len() as f64 / MIB as f64,
+        mib(heap),
+        mib(net),
+    );
+    let pinned = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY;
+    assert!(
+        u64::from(net) + MIB <= pinned,
+        "(q2) net {:.3} MiB plus 1 MiB of margin exceeds VM_BLOCK_RESIDENCY",
+        mib(net)
+    );
+    assert!(
+        mib(heap) <= 128.0 * 0.75,
+        "(q2) high-water {:.3} MiB leaves under 25 % of 128 MiB free",
+        mib(heap)
     );
 }
 
