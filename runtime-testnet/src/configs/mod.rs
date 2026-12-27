@@ -490,10 +490,10 @@ parameter_types! {
     /// length, its encoded length or what its decode counts, whichever is
     /// larger: calls that expand on decode pay for their decoded size. Since
     /// stable2612 a call nested in another also counts the copy of its
-    /// encoding it keeps. A `utility::batch` of 6,218 transfers (the largest
-    /// the builder includes, census (n)) counts 1,716,168 B against 225,554 B
-    /// encoded, so its length fee rises about 7.6 times; a plain transfer is
-    /// unchanged. Since stable2612 (#14359) every extrinsic's base weight also
+    /// encoding it keeps. A `utility::batch` of 5,176 transfers (the largest
+    /// the builder includes at bench-bot `7be4441`, census (n); weight-bound)
+    /// counts 1,428,576 B against 188,042 B encoded, so its length fee rises
+    /// about 7.6 times; a plain transfer is unchanged. Since stable2612 (#14359) every extrinsic's base weight also
     /// includes the runtime's `decode_extrinsic` of its charged length, whose
     /// fee is part of the base fee: not scaled by the multiplier.
     ///
