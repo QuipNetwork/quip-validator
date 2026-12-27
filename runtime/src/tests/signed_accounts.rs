@@ -1235,6 +1235,22 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
             reframed(exact, &inner.concat(), &[], &[]),
         ));
     }
+    // A typed transaction's `y_parity` (the third field from the end) plus 27, which the signer
+    // recovery reads as the same recovery id.
+    if exact[0] <= 0x7f {
+        let y_parity = fields.len() - 3;
+        let shifted: &[u8] = match fields[y_parity] {
+            [0x80] => &[0x1b],
+            [0x01] => &[0x1c],
+            other => panic!("a y_parity of {other:?}"),
+        };
+        let mut inner = fields.clone();
+        inner[y_parity] = shifted;
+        copies.push((
+            "`y_parity` + 27",
+            reframed(exact, &inner.concat(), &[], &[]),
+        ));
+    }
     // The access list: field 7 of an EIP-2930 transaction, field 8 of the other typed ones.
     let index = match exact[0] {
         pallet_revive::evm::TYPE_EIP2930 => 7,
@@ -1284,6 +1300,8 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 ///   and an entry's items after the storage keys (found in review of this change);
 /// - reads a create's empty `to` as empty whether it is the empty string or the empty list (found
 ///   in review of this change);
+/// - recovers a typed transaction's signer with a `y_parity` of 27 or 28 as with 0 or 1 (found in
+///   review of this change);
 /// - recovers the signer from the decoded fields.
 ///
 /// So each tampered copy is the same signed transaction under another extrinsic hash, and a

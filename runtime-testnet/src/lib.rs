@@ -602,9 +602,9 @@ fn authorization_list_refused(
 ///   11, EIP-1559 12, EIP-7702 13;
 /// - whose fields are all strings, except the list fields: the access list of a typed transaction
 ///   (field 7 for EIP-2930, 8 otherwise) and the authorization list of an EIP-7702 one (field 9);
-/// - and, for a typed transaction, whose access list is a list whose items fill it, each entry a
-///   list of exactly two items that fill it, the second (the storage keys) a list whose items fill
-///   it.
+/// - for a typed transaction, whose access list is a list whose items fill it, each entry a list of
+///   exactly two items that fill it, the second (the storage keys) a list whose items fill it;
+/// - and, for a typed transaction, whose `y_parity` (the third field from the end) is exactly 0 or 1.
 ///
 /// Revive's `TransactionSigned::decode` reads the payload with `rlp::decode`, fields with `val_at`
 /// and lists with `list_at`. It ignores bytes after the list. It ignores anything inside the list
@@ -612,7 +612,9 @@ fn authorization_list_refused(
 /// list header that declares too few bytes, because `val_at` goes through `Rlp`'s offset cache.
 /// And `list_at` collects over `Rlp::iter`, which stops silently at the first unreadable item, so
 /// an unreadable tail inside the access list, an entry or a storage-key list is dropped. It reads
-/// `to` with `Rlp::is_empty`, which is true for the empty list as well as the empty string. The signer
+/// `to` with `Rlp::is_empty`, which is true for the empty list as well as the empty string. It passes
+/// a typed `y_parity` to `secp256k1_ecdsa_recover` as the recovery byte, which reads 27 and 28 as 0
+/// and 1 (revive filters this for EIP-7702 authorizations only). The signer
 /// is recovered from the decoded fields. So anyone holding a pending transaction could change those
 /// bytes and submit the same signed transaction (the same signer, nonce and call) as a different
 /// extrinsic, with another hash and, for a longer copy, a larger length, which the signer pays as
@@ -668,6 +670,14 @@ fn eth_payload_not_exact(
     for (index, field) in rlp.iter().enumerate() {
         let list_field = Some(index) == access_list || Some(index) == authorization_list;
         if !list_field && !field.is_data() {
+            return Err(InvalidTransaction::Call);
+        }
+    }
+    // A typed transaction's `y_parity` must be exactly 0 or 1: the recovery reads 27/28 as 0/1, so
+    // `0x1b`/`0x1c` would recover the same signer under another hash.
+    if access_list.is_some() {
+        let y_parity = rlp.at(fields - 3).map_err(|_| InvalidTransaction::Call)?;
+        if !matches!(y_parity.as_raw(), [0x80] | [0x01]) {
             return Err(InvalidTransaction::Call);
         }
     }
