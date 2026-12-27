@@ -600,23 +600,26 @@ fn authorization_list_refused(
 ///   payload (for legacy, the list alone);
 /// - whose items fill the list and are exactly the signed fields of that type: legacy 9, EIP-2930
 ///   11, EIP-1559 12, EIP-7702 13;
-/// - and, for a typed transaction, whose access list (field 7 for EIP-2930, 8 otherwise) is a list
-///   whose items fill it, each entry a list of exactly two items that fill it, the second (the
-///   storage keys) a list whose items fill it.
+/// - whose fields are all strings, except the list fields: the access list of a typed transaction
+///   (field 7 for EIP-2930, 8 otherwise) and the authorization list of an EIP-7702 one (field 9);
+/// - and, for a typed transaction, whose access list is a list whose items fill it, each entry a
+///   list of exactly two items that fill it, the second (the storage keys) a list whose items fill
+///   it.
 ///
 /// Revive's `TransactionSigned::decode` reads the payload with `rlp::decode`, fields with `val_at`
 /// and lists with `list_at`. It ignores bytes after the list. It ignores anything inside the list
 /// after the last field, whether further items or bytes that are not an item. It reads past a
 /// list header that declares too few bytes, because `val_at` goes through `Rlp`'s offset cache.
 /// And `list_at` collects over `Rlp::iter`, which stops silently at the first unreadable item, so
-/// an unreadable tail inside the access list, an entry or a storage-key list is dropped. The signer
+/// an unreadable tail inside the access list, an entry or a storage-key list is dropped. It reads
+/// `to` with `Rlp::is_empty`, which is true for the empty list as well as the empty string. The signer
 /// is recovered from the decoded fields. So anyone holding a pending transaction could change those
 /// bytes and submit the same signed transaction (the same signer, nonce and call) as a different
 /// extrinsic, with another hash and, for a longer copy, a larger length, which the signer pays as
 /// length fee.
 ///
 /// The authorization list of an EIP-7702 transaction is checked the same way by
-/// [`authorization_list_refused`]. Every other field is a string, and `rlp` refuses a
+/// [`authorization_list_refused`]. Every other field must be a string, and `rlp` refuses a
 /// non-canonical string header. Revive's own split is followed: a first byte up to `0x7f` is a
 /// transaction type and the list starts after it; anything else is a legacy list. An unknown type
 /// is refused here, as revive refuses it. So is EIP-4844 (type 3), which revive refuses too, so its
@@ -646,12 +649,12 @@ fn eth_payload_not_exact(
         }
         used == info.value_len && items.is_none_or(|items| count == items)
     };
-    // (field count, index of the access list).
-    let ((fields, access_list), list) = match payload.split_first() {
-        Some((&TYPE_EIP2930, rest)) => ((11, Some(7)), rest),
-        Some((&TYPE_EIP1559, rest)) => ((12, Some(8)), rest),
-        Some((&TYPE_EIP7702, rest)) => ((13, Some(8)), rest),
-        Some((&kind, _)) if kind > 0x7f => ((9, None), payload),
+    // (field count, index of the access list, index of the authorization list).
+    let ((fields, access_list, authorization_list), list) = match payload.split_first() {
+        Some((&TYPE_EIP2930, rest)) => ((11, Some(7), None), rest),
+        Some((&TYPE_EIP1559, rest)) => ((12, Some(8), None), rest),
+        Some((&TYPE_EIP7702, rest)) => ((13, Some(8), Some(9)), rest),
+        Some((&kind, _)) if kind > 0x7f => ((9, None, None), payload),
         _ => return Err(InvalidTransaction::Call),
     };
     let rlp = Rlp::new(list);
@@ -659,6 +662,14 @@ fn eth_payload_not_exact(
     if info.header_len.checked_add(info.value_len) != Some(list.len()) || !fills(&rlp, Some(fields))
     {
         return Err(InvalidTransaction::Call);
+    }
+    // Every field that is not a list field is a string: revive reads `to` with `is_empty`, so an
+    // empty list there would decode like the empty string.
+    for (index, field) in rlp.iter().enumerate() {
+        let list_field = Some(index) == access_list || Some(index) == authorization_list;
+        if !list_field && !field.is_data() {
+            return Err(InvalidTransaction::Call);
+        }
     }
     if let Some(index) = access_list {
         let access = rlp.at(index).map_err(|_| InvalidTransaction::Call)?;

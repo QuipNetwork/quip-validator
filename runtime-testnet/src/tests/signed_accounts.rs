@@ -1052,7 +1052,8 @@ fn a_relayed_delegation_to_a_non_contract_address_is_held() {
 
 /// The transactions the envelope rule is tested on, each a plain call from `sender` at nonce 0
 /// to an address with no code: legacy; EIP-2930 with an access list; EIP-1559 with an empty one
-/// and with one; EIP-7702 (which also delegates a fresh authority) with one.
+/// and with one; EIP-7702 (which also delegates a fresh authority) with one. Also a legacy and an
+/// EIP-1559 create (`to` empty), for the `to` field's encoding.
 #[cfg(not(feature = "runtime-benchmarks"))]
 fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
     let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
@@ -1105,6 +1106,14 @@ fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
         )],
         ..Default::default()
     };
+    let legacy_create = pallet_revive::evm::TransactionLegacyUnsigned {
+        to: None,
+        ..legacy.clone()
+    };
+    let eip1559_create = Transaction1559Unsigned {
+        to: None,
+        ..eip1559(Vec::new())
+    };
     let sign = |tx| sender.sign_transaction(tx).signed_payload();
     vec![
         (
@@ -1130,6 +1139,16 @@ fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
         (
             "EIP-7702",
             sign(TransactionUnsigned::Transaction7702Unsigned(eip7702)),
+        ),
+        (
+            "legacy create",
+            sign(TransactionUnsigned::TransactionLegacyUnsigned(
+                legacy_create,
+            )),
+        ),
+        (
+            "EIP-1559 create",
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559_create)),
         ),
     ]
 }
@@ -1199,13 +1218,29 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
             reframed(exact, inner, &[0xf8], &[]),
         ),
     ];
+    let fields: Vec<&[u8]> = Rlp::new(list).iter().map(|field| field.as_raw()).collect();
+    // A create's empty `to` (field 3 of legacy, 4 of EIP-2930, 5 of EIP-1559) as an empty list,
+    // which revive's `is_empty` reads the same way.
+    let to = match exact[0] {
+        pallet_revive::evm::TYPE_EIP2930 => Some(4),
+        pallet_revive::evm::TYPE_EIP1559 => Some(5),
+        kind if kind > 0x7f => Some(3),
+        _ => None,
+    };
+    if let Some(to) = to.filter(|to| fields[*to] == [0x80]) {
+        let mut inner = fields.clone();
+        inner[to] = &[0xc0];
+        copies.push((
+            "`to` as an empty list",
+            reframed(exact, &inner.concat(), &[], &[]),
+        ));
+    }
     // The access list: field 7 of an EIP-2930 transaction, field 8 of the other typed ones.
     let index = match exact[0] {
         pallet_revive::evm::TYPE_EIP2930 => 7,
         kind if kind <= 0x7f => 8,
         _ => return copies,
     };
-    let fields: Vec<&[u8]> = Rlp::new(list).iter().map(|field| field.as_raw()).collect();
     let with_access_list = |access_list: Vec<u8>| {
         let mut inner = fields.clone();
         inner[index] = &access_list;
@@ -1247,6 +1282,8 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// - reads past a list header that declares too few bytes;
 /// - drops an unreadable tail inside the access list, an access-list entry or a storage-key list,
 ///   and an entry's items after the storage keys (found in review of this change);
+/// - reads a create's empty `to` as empty whether it is the empty string or the empty list (found
+///   in review of this change);
 /// - recovers the signer from the decoded fields.
 ///
 /// So each tampered copy is the same signed transaction under another extrinsic hash, and a
@@ -1254,9 +1291,9 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// refused in validation and when a block applies it; the exact payload is admitted and applies.
 ///
 /// NC: through revive's own conversion (`apply_without_the_walk`, without this runtime's checks),
-/// each tampered copy applies and moves the nonce. A longer copy costs the signer more than the
-/// exact payload. The re-framed header that leaves out the last field can be as long as the exact
-/// payload, and then costs the same.
+/// each tampered copy applies and moves the nonce, and its length fee follows its length: a longer
+/// copy costs the signer more than the exact payload. The re-framed header that leaves out the
+/// last field is as long as the exact payload or a byte shorter, and costs the same or less.
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
 fn an_eth_payload_must_be_exactly_its_envelope() {
@@ -1306,7 +1343,7 @@ fn an_eth_payload_must_be_exactly_its_envelope() {
                 copy, exact,
                 "{kind}, {how}: other bytes, so another extrinsic hash"
             );
-            let longer = copy.len() > exact.len();
+            let length = copy.len().cmp(&exact.len());
             revive_ext().execute_with(|| {
                 funded(&who);
                 assert_eq!(
@@ -1319,17 +1356,13 @@ fn an_eth_payload_must_be_exactly_its_envelope() {
                 println!(
                     "NC {kind}, {how}: fee {fee} planck against {exact_fee} for the exact payload"
                 );
-                if longer {
-                    assert!(
-                        fee > exact_fee,
-                        "NC {kind}, {how}: the signer pays for the extra bytes"
-                    );
-                } else {
-                    assert_eq!(
-                        fee, exact_fee,
-                        "NC {kind}, {how}: as long as the exact payload"
-                    );
-                }
+                // The length fee follows the copy's length: more for a longer copy, the same for one
+                // as long, less for a shorter one (a short header can drop a length byte).
+                assert_eq!(
+                    fee.cmp(&exact_fee),
+                    length,
+                    "NC {kind}, {how}: the fee follows the length"
+                );
             });
         }
     }
