@@ -9034,3 +9034,918 @@ mod family_census {
         );
     }
 }
+
+/// Revive census (CreateX unit, plan §3.6): hand-assembled EVM runtime code, placed through revive's
+/// genesis `accounts`, so no deploy origin is involved; and the harness the rows share.
+mod revive_census {
+    use super::*;
+
+    /// The heaps each revive row runs at: 2,048 pages (128 MiB, the executor's default today) and
+    /// 4,096 pages (256 MiB, the relaunch heap the owner chose, decision R2 of 2026-12-27).
+    pub(super) const HEAP_PAGES: [u32; 2] = [2048, 4096];
+
+    /// `chain` executing with a heap of `pages` 64 KiB pages, on-chain and off-chain.
+    pub(super) fn with_heap(chain: &mut Chain, pages: u32) {
+        let heap = sc_executor::HeapAllocStrategy::Static { extra_pages: pages };
+        chain.executor = Executor::builder()
+            .with_onchain_heap_alloc_strategy(heap)
+            .with_offchain_heap_alloc_strategy(heap)
+            .build();
+    }
+
+    /// `EVM_MEMORY_BYTES`, revive's per-frame EVM memory cap.
+    pub(super) const FRAME_MEMORY: u64 = 1024 * 1024;
+    /// `CALLDATA_BYTES`, revive's cap on a call's input.
+    pub(super) const CALLDATA: u64 = 128 * 1024;
+
+    /// Rows A and E: called with words `(d, m)`, every frame grows its EVM memory to `m` bytes (one
+    /// `MSTORE` at `m - 32`), records `d` with `SSTORE(d, 1)`, and while `d > 0` calls itself with
+    /// `(d - 1, m)`. With `d = 25` that is revive's 26 frames (the root plus `CALL_STACK_DEPTH` 25).
+    pub(super) fn recursion() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x60, 0x20, 0x35, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(m - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x32, 0x57, // if d == 0, to the end
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // MSTORE(32, m)
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x40, 0x60, 0x00, 0x60,
+            0x00, // ret 0/0, args 0/64, value 0
+            0x30, 0x5a, 0xf1, 0x50, 0x00, // CALL(gas, self, ...), POP, STOP
+            0x5b, 0x00, // end: STOP
+        ]
+    }
+
+    /// Row E's gradual variant: [`recursion`], but each frame grows its memory step by step, doubling
+    /// from 32 B (`MSTORE` at `k - 32` for `k` = 32, 64, ... `m`), so every frame reallocates through
+    /// each allocator order below `m` instead of allocating `m` at once.
+    pub(super) fn recursion_doubling() -> Vec<u8> {
+        let mut code = vec![
+            0x60, 0x20, // k = 32
+            0x5b, // loop:
+            0x60, 0x20, 0x35, 0x81, 0x11, 0x60, 0x19,
+            0x57, // if k > m, to the end of the loop
+            0x60, 0x01, 0x81, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(k - 32, 1)
+            0x60, 0x01, 0x1b, // k <<= 1
+            0x60, 0x02, 0x56, // to the loop
+            0x5b, 0x50, // end of the loop: POP k
+        ];
+        // The rest of `recursion` after its single `MSTORE`, with its end target moved.
+        let mut tail = recursion()[10..].to_vec();
+        let moved = 0x32 - 10 + code.len();
+        let end = tail
+            .iter()
+            .position(|b| *b == 0x32)
+            .expect("the end target");
+        tail[end] = u8::try_from(moved).expect("fits");
+        code.extend(tail);
+        code
+    }
+
+    /// Row B: row A at 1 MiB frames, and each call passes `CALLDATA_BYTES` of input and returns
+    /// `CALLDATA_BYTES`, which the caller copies back into its memory. Called with word `d`.
+    pub(super) fn recursion_with_calldata() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x62, 0x0f, 0xff, 0xe0, 0x52, // MSTORE(1 MiB - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x2c, 0x57, // if d == 0, to the return
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x62, 0x02, 0x00, 0x00, 0x60, 0x00, // ret 0 / 128 KiB
+            0x62, 0x02, 0x00, 0x00, 0x60, 0x00, // args 0 / 128 KiB
+            0x60, 0x00, 0x30, 0x5a, 0xf1, 0x50, // value 0, CALL(gas, self, ...), POP
+            0x5b, 0x62, 0x02, 0x00, 0x00, 0x60, 0x00, 0xf3, // return: RETURN(0, 128 KiB)
+        ]
+    }
+
+    /// Row C's initcode, exactly 49,152 B (EIP-3860's `MAX_INITCODE`): the constructor grows its
+    /// memory to 1 MiB, copies its own code into memory and `CREATE`s that, so each new contract's
+    /// constructor creates the next until revive's depth refuses. Each stores its child's address in
+    /// its slot 0 (revive emits no event for a nested create), and returns empty runtime code.
+    pub(super) fn self_creating_initcode() -> Vec<u8> {
+        let mut code = vec![
+            0x60, 0x01, 0x62, 0x0f, 0xff, 0xe0, 0x52, // MSTORE(1 MiB - 32, 1)
+            0x38, 0x60, 0x00, 0x60, 0x00, 0x39, // CODECOPY(0, 0, codesize)
+            0x38, 0x60, 0x00, 0x60, 0x00, 0xf0, // CREATE(0, 0, codesize)
+            0x60, 0x00, 0x55, // SSTORE(0, the child's address, or 0 if refused)
+            0x00, // STOP: empty runtime code
+        ];
+        code.resize(49_152, 0);
+        code
+    }
+
+    /// Row C's root contract: it copies its calldata (the initcode) into memory and `CREATE`s it,
+    /// which starts the chain. (It can't carry the initcode itself: 49,152 B is over EIP-170's
+    /// 24,576 B code limit, which revive's genesis enforces.)
+    pub(super) fn creating_root() -> Vec<u8> {
+        vec![
+            0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, calldatasize)
+            0x36, 0x60, 0x00, 0x60, 0x00, 0xf0, // CREATE(0, 0, calldatasize)
+            0x60, 0x00, 0x55, 0x00, // SSTORE(0, the child's address), STOP
+        ]
+    }
+
+    /// Row D: emits `count` events of 64 KiB each (`LOG0` of memory `0..65,536`).
+    pub(super) fn logs(count: u8) -> Vec<u8> {
+        vec![
+            0x60, count, // the counter
+            0x5b,  // loop:
+            0x80, 0x15, 0x60, 0x16, 0x57, // if the counter is 0, to the end
+            0x62, 0x01, 0x00, 0x00, 0x60, 0x00, 0xa0, // LOG0(0, 64 KiB)
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x02, 0x56, // counter - 1, to the loop
+            0x5b, 0x00, // end: STOP
+        ]
+    }
+
+    /// `chain` with each `(address, code)` placed in its genesis.
+    pub(super) fn place(chain: &mut Chain, contracts: Vec<(sp_core::H160, Vec<u8>)>) {
+        let mut state = chain.state();
+        state.execute_with(|| {
+            use frame_support::traits::BuildGenesisConfig;
+            pallet_revive::GenesisConfig::<Runtime> {
+                accounts: contracts
+                    .iter()
+                    .map(|(address, code)| pallet_revive::genesis::Account {
+                        address: *address,
+                        balance: sp_core::U256::zero(),
+                        nonce: 0,
+                        contract_data: Some(pallet_revive::genesis::ContractData {
+                            code: pallet_revive::evm::Bytes(code.clone()),
+                            storage: Default::default(),
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+            .build();
+            for (address, _) in &contracts {
+                assert!(
+                    !pallet_revive::Pallet::<Runtime>::code(address).is_empty(),
+                    "the contract is placed"
+                );
+            }
+        });
+        chain.genesis = snapshot(&mut state);
+    }
+
+    /// A 32-byte big-endian word.
+    pub(super) fn word(value: u64) -> Vec<u8> {
+        let mut out = vec![0u8; 24];
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    /// A signed EIP-1559 call (or create, with `to` = `None`) from `eth` at `nonce`.
+    pub(super) fn payload(
+        chain: &Chain,
+        eth: &pallet_revive::evm::Account,
+        to: Option<sp_core::H160>,
+        input: Vec<u8>,
+        access_list: pallet_revive::evm::AccessList,
+        gas: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        use pallet_revive::evm::{Bytes, Transaction1559Unsigned, TransactionUnsigned};
+        let (chain_id, base_fee) = chain.state().execute_with(|| {
+            (
+                <<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get(),
+                pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+            )
+        });
+        let tx = Transaction1559Unsigned {
+            chain_id: sp_core::U256::from(chain_id),
+            gas: gas.into(),
+            gas_price: base_fee,
+            max_fee_per_gas: base_fee,
+            input: Bytes(input),
+            nonce: nonce.into(),
+            to,
+            access_list,
+            ..Default::default()
+        };
+        eth.sign_transaction(TransactionUnsigned::Transaction1559Unsigned(tx))
+            .signed_payload()
+    }
+
+    /// The attacker's transfer funding `eth`.
+    pub(super) fn fund(eth: &pallet_revive::evm::Account) -> RuntimeCall {
+        pallet_balances::Call::<Runtime>::transfer_keep_alive {
+            dest: Address::Id(eth.substrate_account()),
+            value: 10_000 * UNIT,
+        }
+        .into()
+    }
+
+    /// What one extrinsic did when the author applied it alone in block 1 (fresh heap), after the
+    /// funding transfers `funding`: its result, the author's apply heap, and `probe` read in the state
+    /// right after it (then rolled back).
+    pub(super) fn alone<T>(
+        chain: &Chain,
+        funding: &[RuntimeCall],
+        xt: &UncheckedExtrinsic,
+        probe: impl FnOnce() -> T,
+    ) -> (Result<ApplyExtrinsicResult, String>, u32, T) {
+        let mut state = chain.state();
+        chain.call(
+            &mut state,
+            "Core_initialize_block",
+            &chain.header(1).encode(),
+        );
+        let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let who = account_id_from_public(&chain.attacker.public());
+        let mut sign_state = chain.state();
+        for call in funding {
+            let nonce = state.execute_with(|| frame_system::Pallet::<Runtime>::account_nonce(&who));
+            let signed = chain.sign_in(&mut sign_state, call.clone(), nonce);
+            let (funded, _) = chain.apply_in_transaction(&mut state, &signed, false);
+            assert_eq!(funded, Ok(Ok(())), "funding");
+        }
+        state.execute_with(sp_io::storage::start_transaction);
+        let (out, heap) = chain.measured(&mut state, "BlockBuilder_apply_extrinsic", &xt.encode());
+        let result = out.map(|out| ApplyExtrinsicResult::decode(&mut &out[..]).expect("decodes"));
+        let probed = state.execute_with(probe);
+        state.execute_with(sp_io::storage::rollback_transaction);
+        (result, heap, probed)
+    }
+
+    /// The first gas limit in `limits` at which `xt_for(gas)` applies successfully alone.
+    pub(super) fn gas_that_applies(
+        chain: &Chain,
+        funding: &[RuntimeCall],
+        xt_for: impl Fn(u64) -> UncheckedExtrinsic,
+    ) -> u64 {
+        [
+            1_000_000_000u64,
+            10_000_000_000,
+            100_000_000_000,
+            1_000_000_000_000,
+        ]
+        .into_iter()
+        .find(|&gas| matches!(alone(chain, funding, &xt_for(gas), || ()).0, Ok(Ok(Ok(())))))
+        .expect("some gas limit applies it")
+    }
+
+    /// Which of the depth slots `0..=26` `contract` has written.
+    pub(super) fn depth_slots(contract: sp_core::H160) -> Vec<u64> {
+        (0..=26u64)
+            .filter(|slot| {
+                let mut key = [0u8; 32];
+                key[24..].copy_from_slice(&slot.to_be_bytes());
+                matches!(
+                    pallet_revive::Pallet::<Runtime>::get_storage(contract, key),
+                    Ok(Some(_))
+                )
+            })
+            .collect()
+    }
+
+    /// The length of the creation chain from `root`: each contract's slot 0 holds its child's address.
+    pub(super) fn chain_length(root: sp_core::H160) -> usize {
+        let mut length = 0;
+        let mut at = root;
+        while length < 64 {
+            let child = match pallet_revive::Pallet::<Runtime>::get_storage(at, [0u8; 32]) {
+                Ok(Some(value)) if value.iter().any(|b| *b != 0) => {
+                    sp_core::H160::from_slice(&value[value.len() - 20..])
+                }
+                _ => break,
+            };
+            length += 1;
+            at = child;
+        }
+        length
+    }
+
+    /// A block of `items` authored, then imported: (each item's apply result, the importer's
+    /// high-water, net of the empty block's).
+    pub(super) fn in_block(
+        chain: &Chain,
+        items: Vec<Item>,
+    ) -> (Vec<ApplyExtrinsicResult>, u32, u32) {
+        let (empty, _) = chain.author(vec![]);
+        let (_, empty_import) = chain.import(&empty);
+        let (block, results) = author_items(chain, items);
+        let (ok, heap) = chain.import(&block);
+        assert!(ok.is_ok(), "the block imports: {ok:?}");
+        (results, heap, heap.saturating_sub(empty_import))
+    }
+}
+
+/// Revive census row A (CreateX plan §3.6): self-recursion to revive's full depth of 26 frames, each
+/// frame's EVM memory grown to `EVM_MEMORY_BYTES` (1 MiB). One `eth_transact`, as the author
+/// applies it alone and in a block the importer executes. `d = 26` is the control: a 27th frame is
+/// refused. Reports the heaps; the bounds come with the heap decision.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn ra_revive_recursion_full_frames() {
+    for pages in revive_census::HEAP_PAGES {
+        ra_revive_recursion_full_frames_at(pages);
+    }
+}
+
+fn ra_revive_recursion_full_frames_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x0a);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xa1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |d: u64, gas: u64| {
+        let input = [word(d), word(FRAME_MEMORY)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(25, gas));
+    let (result, author, written) = alone(&chain, &funding, &xt(25, gas), || depth_slots(contract));
+    println!(
+        "(rA) [{pages} pages] recursion d = 25, 1 MiB frames: dispatch {result:?}, depth slots {written:?}, author \
+         apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rA) [{pages} pages] all 26 frames ran"
+    );
+    let (over, over_heap, over_written) =
+        alone(&chain, &funding, &xt(26, gas), || depth_slots(contract));
+    println!(
+        "(rA) [{pages} pages] control d = 26: dispatch {over:?}, slots {over_written:?}, author heap {:.3} MiB",
+        mib(over_heap)
+    );
+    assert!(
+        !over_written.contains(&0),
+        "(rA) [{pages} pages] a 27th frame is refused"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(25, gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rA) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rA) [{pages} pages] block import high-water {:.3} MiB (net of the empty block {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+}
+
+/// Revive census row B: row A, and each frame calls the next with `CALLDATA_BYTES` (128 KiB) of input
+/// and returns `CALLDATA_BYTES`, which the caller copies into its memory.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rb_revive_recursion_with_calldata() {
+    for pages in revive_census::HEAP_PAGES {
+        rb_revive_recursion_with_calldata_at(pages);
+    }
+}
+
+fn rb_revive_recursion_with_calldata_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x0b);
+    place(&mut chain, vec![(contract, recursion_with_calldata())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xb1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |d: u64, gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            word(d),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(25, gas));
+    let (result, author, written) = alone(&chain, &funding, &xt(25, gas), || depth_slots(contract));
+    println!(
+        "(rB) [{pages} pages] recursion d = 25 with {CALLDATA} B of input and output per call: dispatch {result:?}, \
+         depth slots {written:?}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rB) [{pages} pages] all 26 frames ran"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(25, gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rB) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rB) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+}
+
+/// Revive census row C: a CREATE chain. A placed root contract `CREATE`s 49,152 B of initcode
+/// (EIP-3860's maximum) whose constructor grows its memory to 1 MiB and `CREATE`s a copy of itself,
+/// until revive's depth refuses.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rc_revive_create_chain() {
+    for pages in revive_census::HEAP_PAGES {
+        rc_revive_create_chain_at(pages);
+    }
+}
+
+fn rc_revive_create_chain_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let root = sp_core::H160::repeat_byte(0x0c);
+    place(&mut chain, vec![(root, creating_root())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xc1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(root),
+            self_creating_initcode(),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    // The gas limit that runs the chain deepest: a nested CREATE that runs out of gas returns 0
+    // and its constructor still succeeds, so the first limit that applies may stop early.
+    let (gas, _) = [
+        1_000_000_000u64,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+    ]
+    .into_iter()
+    .filter_map(
+        |gas| match alone(&chain, &funding, &xt(gas), || chain_length(root)) {
+            (Ok(Ok(Ok(()))), _, length) => {
+                println!("(rC) [{pages} pages] gas {gas}: chain length {length}");
+                Some((gas, length))
+            }
+            _ => None,
+        },
+    )
+    .max_by_key(|(_, length)| *length)
+    .expect("some gas limit applies the chain");
+    let (result, author, created) = alone(&chain, &funding, &xt(gas), || chain_length(root));
+    println!(
+        "(rC) [{pages} pages] CREATE chain of 49,152 B initcode, 1 MiB constructor memory: dispatch {result:?}, \
+         contracts created {created}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert!(
+        created >= 20,
+        "(rC) [{pages} pages] the chain runs deep: {created} contracts"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rC) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rC) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+}
+
+/// Revive census row D: the largest access list the payload cap allows, and a call emitting
+/// `MAX_RECEIPT_LOGS_BYTES` (2 MiB) of events: 64 KiB events, as many as revive admits.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rd_revive_access_list_and_logs() {
+    for pages in revive_census::HEAP_PAGES {
+        rd_revive_access_list_and_logs_at(pages);
+    }
+}
+
+fn rd_revive_access_list_and_logs_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let emitters: Vec<(u8, sp_core::H160)> = (28..=32u8)
+        .map(|count| (count, sp_core::H160::repeat_byte(count)))
+        .collect();
+    place(
+        &mut chain,
+        emitters
+            .iter()
+            .map(|(count, address)| (*address, logs(*count)))
+            .collect(),
+    );
+    let eth = pallet_revive::evm::Account::from_secret_key([0xd1; 32]);
+    let funding = [fund(&eth)];
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let at_cap = |to: sp_core::H160, gas: u64| {
+        let build = |list| payload(&chain, &eth, Some(to), Vec::new(), list, gas, 0);
+        // The most storage keys that fit: 255 per address for as many addresses as fit, then
+        // one more address with as many keys as fit.
+        let addresses = (1..=255u8)
+            .rev()
+            .find(|&n| build(eth_access_list(n, 255)).len() <= cap)
+            .expect("some access list fits");
+        let mut list = eth_access_list(addresses, 255);
+        let extra = (1..=255u8).rev().find_map(|keys| {
+            let mut longer = list.clone();
+            longer.extend(eth_access_list(addresses.saturating_add(1), keys).pop());
+            (build(longer.clone()).len() <= cap).then_some(longer)
+        });
+        if let Some(longer) = extra {
+            list = longer;
+        }
+        eth_bare(build(list))
+    };
+    // The most 64 KiB events revive admits in one transaction.
+    let (count, to, gas) = emitters
+        .iter()
+        .rev()
+        .find_map(|(count, to)| {
+            [
+                1_000_000_000u64,
+                10_000_000_000,
+                100_000_000_000,
+                1_000_000_000_000,
+            ]
+            .into_iter()
+            .find(|&gas| {
+                matches!(
+                    alone(&chain, &funding, &at_cap(*to, gas), || ()).0,
+                    Ok(Ok(Ok(())))
+                )
+            })
+            .map(|gas| (*count, *to, gas))
+        })
+        .expect("some event count applies");
+    let xt = at_cap(to, gas);
+    let len = xt.encode().len();
+    let (result, author, _) = alone(&chain, &funding, &xt, || ());
+    println!(
+        "(rD) [{pages} pages] access list to the cap (extrinsic {len} B) and {count} events of 64 KiB: dispatch \
+         {result:?}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt)],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rD) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rD) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+}
+
+/// Revive census row E, revive-Σ: one block of row-A transactions, each at a different frame-memory
+/// order (1 MiB, 512 KiB, ... 4 KiB), so the freeing-bump allocator's free lists cannot reuse one
+/// transaction's frames for the next. Against row A alone.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn re_revive_sigma_across_frame_orders() {
+    for pages in revive_census::HEAP_PAGES {
+        re_revive_sigma_across_frame_orders_at(pages);
+    }
+}
+
+fn re_revive_sigma_across_frame_orders_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let (at_once, doubling) = (
+        sp_core::H160::repeat_byte(0x0e),
+        sp_core::H160::repeat_byte(0x1e),
+    );
+    place(
+        &mut chain,
+        vec![(at_once, recursion()), (doubling, recursion_doubling())],
+    );
+    let eth = pallet_revive::evm::Account::from_secret_key([0xe1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |contract: sp_core::H160, m: u64, gas: u64, nonce: u64| {
+        let input = [word(25), word(m)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            nonce,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(at_once, FRAME_MEMORY, gas, 0));
+    let (_, single, _) = alone(&chain, &funding, &xt(at_once, FRAME_MEMORY, gas, 0), || ());
+    let (_, single_doubling, written) = alone(
+        &chain,
+        &funding,
+        &xt(doubling, FRAME_MEMORY, gas, 0),
+        || depth_slots(doubling),
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rE) the doubling contract runs 26 frames"
+    );
+    let orders = |bits: std::ops::RangeInclusive<u32>| -> Vec<u64> {
+        bits.rev().map(|b| 1u64 << b).collect()
+    };
+    let pinned = orders(12..=20);
+    let mut ascending = pinned.clone();
+    ascending.reverse();
+    let variants: Vec<(&str, sp_core::H160, Vec<u64>)> = vec![
+        (
+            "the pinned set: 9 orders, 1 MiB down to 4 KiB",
+            at_once,
+            pinned.clone(),
+        ),
+        ("16 orders, 1 MiB down to 32 B", at_once, orders(5..=20)),
+        (
+            "the 9 orders twice",
+            at_once,
+            [pinned.clone(), pinned.clone()].concat(),
+        ),
+        ("the 9 orders ascending", at_once, ascending),
+        (
+            "the 9 orders, each frame growing by doubling",
+            doubling,
+            pinned.clone(),
+        ),
+    ];
+    let mut nets = Vec::new();
+    for (name, contract, ms) in &variants {
+        let mut items = vec![Item::Signed(funding[0].clone())];
+        items.extend(
+            ms.iter()
+                .enumerate()
+                .map(|(nonce, &m)| Item::Raw(xt(*contract, m, gas, nonce as u64))),
+        );
+        let (results, heap, net) = in_block(&chain, items);
+        let applied = results
+            .iter()
+            .skip(1)
+            .filter(|r| matches!(r, Ok(Ok(()))))
+            .count();
+        println!(
+            "(rE) [{pages} pages] revive-Σ, {name}: {applied} of {} applied: block import high-water \
+             {:.3} MiB (net {:.3} MiB)",
+            ms.len(),
+            mib(heap),
+            mib(net)
+        );
+        assert_eq!(applied, ms.len(), "(rE) {name}: every transaction applies");
+        nets.push(net);
+    }
+    println!(
+        "(rE) [{pages} pages] row A alone {:.3} MiB; row A growing by doubling alone {:.3} MiB; revive-Σ \
+         worst of the variants {:.3} MiB",
+        mib(single),
+        mib(single_doubling),
+        mib(nets.iter().copied().max().unwrap_or_default())
+    );
+}
+
+/// Revive census row F: row E's revive-Σ block with census k's VM runs (its Σ sweep, holders and
+/// stack run at the shipped cap) in the same block, as many of each as the block admits.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rf_revive_sigma_with_the_vm_worst() {
+    for pages in revive_census::HEAP_PAGES {
+        rf_revive_sigma_with_the_vm_worst_at(pages);
+    }
+}
+
+fn rf_revive_sigma_with_the_vm_worst_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x0f);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xf1; 32]);
+    let funding = [fund(&eth)];
+    let orders: Vec<u64> = (12..=20u32).rev().map(|bits| 1u64 << bits).collect();
+    let xt = |m: u64, gas: u64, nonce: u64| {
+        let input = [word(25), word(m)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            nonce,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(FRAME_MEMORY, gas, 0));
+    let (vm_calls, _, n_sweep, n_holders) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
+    let mut items = vec![Item::Signed(funding[0].clone())];
+    items.extend(
+        orders
+            .iter()
+            .enumerate()
+            .map(|(nonce, &m)| Item::Raw(xt(m, gas, nonce as u64))),
+    );
+    items.extend(vm_calls.iter().cloned().map(Item::Signed));
+    let (results, heap, net) = in_block(&chain, items);
+    let revive_applied = results
+        .iter()
+        .skip(1)
+        .take(orders.len())
+        .filter(|r| matches!(r, Ok(Ok(()))))
+        .count();
+    let vm_included = results
+        .iter()
+        .skip(1 + orders.len())
+        .filter(|r| r.is_ok())
+        .count();
+    println!(
+        "(rF) [{pages} pages] revive-Σ ({revive_applied} of {} applied) + census k's VM runs ({vm_included} of {} \
+         included; {n_sweep} sweep + {n_holders} holder + stack): block import high-water {:.3} MiB \
+         (net {:.3} MiB)",
+        orders.len(),
+        vm_calls.len(),
+        mib(heap),
+        mib(net)
+    );
+    assert_eq!(
+        revive_applied,
+        orders.len(),
+        "(rF) [{pages} pages] every revive transaction applies"
+    );
+}
+
+/// Revive census row G: census d's residency worst (the 2 MiB + 1 KiB remark on its worst plateau
+/// and 2,049 B remarks to the block limit) with one row-A transaction in the same block.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rg_revive_recursion_in_the_residency_worst_block() {
+    for pages in revive_census::HEAP_PAGES {
+        rg_revive_recursion_in_the_residency_worst_block_at(pages);
+    }
+}
+
+fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x10);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0x91; 32]);
+    let funding = [fund(&eth)];
+    let xt = |gas: u64| {
+        let input = [word(25), word(FRAME_MEMORY)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, xt);
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    let mut items = vec![
+        Item::Signed(funding[0].clone()),
+        Item::Raw(xt(gas)),
+        Item::Signed(remark(2 * MIB as usize + 1024)),
+    ];
+    items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
+    let (results, heap, net) = in_block(&chain, items);
+    let included = results.iter().filter(|r| r.is_ok()).count();
+    println!(
+        "(rG) [{pages} pages] row A + census d's residency worst: revive {:?}, big remark {:?}, {included} included: \
+         block import high-water {:.3} MiB (net {:.3} MiB)",
+        results.get(1),
+        results.get(2),
+        mib(heap),
+        mib(net)
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rG) [{pages} pages] the revive transaction applies"
+    );
+    assert!(
+        matches!(results.get(2), Some(Ok(Ok(())))),
+        "(rG) [{pages} pages] the big remark applies"
+    );
+}
+
+/// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow:
+/// revive-Σ (9 row-A transactions at frame orders 1 MiB ... 4 KiB), census k's VM runs, census d's
+/// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
+/// which says what limited the block.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rh_revive_sigma_vm_worst_and_residency_in_one_block() {
+    for pages in revive_census::HEAP_PAGES {
+        rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages);
+    }
+}
+
+fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x11);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0x81; 32]);
+    let funding = [fund(&eth)];
+    let orders: Vec<u64> = (12..=20u32).rev().map(|bits| 1u64 << bits).collect();
+    let xt = |m: u64, gas: u64, nonce: u64| {
+        let input = [word(25), word(m)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            nonce,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(FRAME_MEMORY, gas, 0));
+    let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    let mut items = vec![Item::Signed(funding[0].clone())];
+    items.extend(
+        orders
+            .iter()
+            .enumerate()
+            .map(|(nonce, &m)| Item::Raw(xt(m, gas, nonce as u64))),
+    );
+    items.push(Item::Signed(remark(2 * MIB as usize + 1024)));
+    items.extend(vm_calls.iter().cloned().map(Item::Signed));
+    items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
+    let (results, heap, net) = in_block(&chain, items);
+    let ok = |r: &ApplyExtrinsicResult| r.is_ok();
+    let revive_applied = results[1..=orders.len()]
+        .iter()
+        .filter(|r| matches!(r, Ok(Ok(()))))
+        .count();
+    let big = results.get(1 + orders.len()).is_some_and(ok);
+    let vm_start = 2 + orders.len();
+    let vm_included = results
+        .iter()
+        .skip(vm_start)
+        .take(vm_calls.len())
+        .filter(|r| ok(r))
+        .count();
+    let fillers = results
+        .iter()
+        .skip(vm_start + vm_calls.len())
+        .filter(|r| ok(r))
+        .count();
+    let refusals: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    println!(
+        "(rH) [{pages} pages] revive-Σ {revive_applied}/{}, big remark {big}, VM runs {vm_included}/{}, \
+         fillers {fillers}; refusals {refusals:?}: block import high-water {:.3} MiB (net {:.3} MiB)",
+        orders.len(),
+        vm_calls.len(),
+        mib(heap),
+        mib(net)
+    );
+}
