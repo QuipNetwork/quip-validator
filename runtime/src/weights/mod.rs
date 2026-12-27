@@ -17,17 +17,18 @@ mod extrinsic_weights;
 ///
 /// Bench-bot `7be4441` fitted `decode_extrinsic(l)` = 4,242,284 ps +
 /// 277,014 ps/B (upstream measured about 224,000 to 237,000 ps/B; the SDK's
-/// 124,515 was a placeholder). The line has no margin: the bot R8 found raw
-/// samples above it by up to 6.4% at l = 40,816 and up to 2% over 26.5 to
-/// 35.7 KB. Accepted without a margin (architect, 2026-12-27; bot R8 N3):
+/// 124,515 was a placeholder). The line has no margin: in the bot's raw
+/// samples the median exceeded the fit by 6.4% at l = 40,816 (the maximum
+/// sample by 22.5%) and by up to about 2% over 26.5 to 35.7 KB. Accepted
+/// without a margin (architect, 2026-12-27; bot R8 N3):
 /// `CheckWeight` books `decode_extrinsic` of the charged length, which is
 /// `max(encoded, counted decoded)` (frame-executive `ChargedLength`; runtime
 /// test `an_expanding_extrinsic_is_charged_and_quoted_at_its_decoded_size`).
 /// The dense nested shapes that reach those costs count about 243 B per
 /// 3-B nested call, so a 40,816-B one is charged about 3.3 MB, roughly 0.9 s
-/// of decode weight against about 12 ms measured; extrinsics without nesting
-/// decode below the dense per-byte cost. Lengths 50,001 to 51,731 are
-/// extrapolated, not measured.
+/// of decode weight against about 12 ms measured. This covers the measured
+/// dense shape; the samples do not establish a bound for every call without
+/// nesting. Lengths 50,001 to 51,731 are extrapolated, not measured.
 pub mod frame_system_extensions;
 pub mod pallet_key_owner_proof;
 pub mod pallet_session;
