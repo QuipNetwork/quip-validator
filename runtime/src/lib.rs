@@ -686,6 +686,52 @@ fn eth_payload_not_exact(
     Ok(())
 }
 
+/// Whether a legacy `eth_transact` `payload` is not EIP-155-protected for this chain: its `v`
+/// (field 6) must be exactly `chain_id * 2 + 35` or `chain_id * 2 + 36`. Refused with
+/// `InvalidTransaction::Call` (owner decision 2026-12-27). Typed transactions are not inspected:
+/// they carry their chain id in a field, and revive refuses a missing or foreign one.
+///
+/// - **Unprotected transactions** (`v` = 27 or 28, or any other `v` below 35, with no chain id)
+///   are refused. Revive admits them on purpose (`into_call`'s `(None, TYPE_LEGACY)` arm), for
+///   keyless "Nick's method" deployments. But then one signed for any EVM chain replays here at a
+///   matching nonce: the reason EIP-7702's chain id 0 is refused too.
+/// - eth-rpc's own refusal of unprotected transactions is an operator default
+///   (`--allow-unprotected-txs` turns it off), so the runtime is the only place this holds as a
+///   protocol rule.
+/// - Keyless deployments can't be made on this chain. CreateX, placed at genesis, is the
+///   deterministic deployer.
+/// - A `v` for another chain id is refused here as well. Revive refuses that too: it derives the
+///   chain id from `v`, and `into_call` compares it with its own. This check pins it before
+///   revive decodes anything, like the EIP-7702 chain-id rule.
+///
+/// `v` is compared as canonical big-endian bytes (`rlp` refuses a leading zero). Nothing is
+/// allocated. The payload is already known to be an exact envelope ([`eth_payload_not_exact`]).
+fn legacy_chain_id_refused(
+    payload: &[u8],
+    chain_id: u64,
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::rlp::Rlp;
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    if payload.first().is_none_or(|kind| *kind <= 0x7f) {
+        return Ok(());
+    }
+    let v = Rlp::new(payload)
+        .at(6)
+        .ok()
+        .filter(|v| v.is_data())
+        .and_then(|v| v.data().ok())
+        .ok_or(InvalidTransaction::Call)?;
+    let protected = [35u128, 36].into_iter().any(|parity| {
+        let expected = u128::from(chain_id) * 2 + parity;
+        let bytes = expected.to_be_bytes();
+        v == &bytes[bytes.iter().take_while(|b| **b == 0).count()..]
+    });
+    if !protected {
+        return Err(InvalidTransaction::Call);
+    }
+    Ok(())
+}
+
 /// `InvalidTransaction::Custom` code for an `eth_transact` payload over
 /// [`MAX_ETH_TRANSACT_PAYLOAD`]. Custom rather than `ExhaustsResources`: the
 /// payload is invalid in every block, not too large for this one, and block
@@ -718,7 +764,8 @@ impl EthExtra for ReviveEthExtra {
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
 /// It refuses a payload that is not exactly its transaction's envelope
-/// ([`eth_payload_not_exact`]), and an
+/// ([`eth_payload_not_exact`]), a legacy transaction that is not EIP-155-protected for this chain
+/// ([`legacy_chain_id_refused`]), and an
 /// EIP-7702 (type 4) transaction that breaks
 /// [`authorization_list_refused`] (more than [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, a
 /// malformed one, or another chain's), before revive decodes the transaction.
@@ -758,6 +805,10 @@ impl EthExtra for EthExtraImpl {
             );
         }
         eth_payload_not_exact(payload)?;
+        legacy_chain_id_refused(
+            payload,
+            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get(),
+        )?;
         authorization_list_refused(
             payload,
             MAX_EIP7702_AUTHORIZATIONS,

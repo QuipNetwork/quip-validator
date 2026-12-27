@@ -1367,3 +1367,135 @@ fn an_eth_payload_must_be_exactly_its_envelope() {
         }
     }
 }
+
+/// A legacy call from `sender` at nonce 0 for `chain_id` (`None`: unprotected), with gas `gas`.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn legacy_for(sender: &Account, chain_id: Option<u64>, gas: u64) -> Vec<u8> {
+    let tx = pallet_revive::evm::TransactionLegacyUnsigned {
+        chain_id: chain_id.map(Into::into),
+        gas: gas.into(),
+        gas_price: Revive::evm_base_fee(),
+        to: Some(sp_core::H160::repeat_byte(0x66)),
+        ..Default::default()
+    };
+    sender
+        .sign_transaction(TransactionUnsigned::TransactionLegacyUnsigned(tx))
+        .signed_payload()
+}
+
+/// A legacy transaction's `v` (field 6), as a number.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn legacy_v(payload: &[u8]) -> u64 {
+    let v = pallet_revive::evm::rlp::Rlp::new(payload)
+        .at(6)
+        .expect("v")
+        .data()
+        .expect("a string")
+        .to_vec();
+    v.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+}
+
+/// A legacy transaction must be EIP-155-protected for this chain (owner decision 2026-12-27).
+/// - Unprotected transactions, `v` = 27 and `v` = 28, are refused in validation and when a block
+///   applies them, and the nonce stays 0.
+/// - A legacy transaction for another chain id is refused the same way.
+/// - One for this chain id is admitted and applies.
+///
+/// NC: through revive's own conversion (`apply_without_the_walk`), an unprotected transaction
+/// applies and moves the nonce, so the refusal is this runtime's. The foreign chain id is refused
+/// by revive too.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_legacy_transaction_must_be_protected_for_this_chain() {
+    let sender = Account::from_secret_key([0xc3; 32]);
+    let who = sender.substrate_account();
+    let chain_id: u64 = revive_ext().execute_with(<Runtime as pallet_revive::Config>::ChainId::get);
+    // Unprotected, signed until both recovery ids have appeared: v = 27 and v = 28.
+    let unprotected: Vec<(u64, Vec<u8>)> = revive_ext().execute_with(|| {
+        let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+        for gas in 10_000_000_000u64.. {
+            let payload = legacy_for(&sender, None, gas);
+            let v = legacy_v(&payload);
+            if !found.iter().any(|(seen, _)| *seen == v) {
+                found.push((v, payload));
+            }
+            if found.len() == 2 {
+                break;
+            }
+        }
+        found.sort();
+        found
+    });
+    assert_eq!(
+        unprotected.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        vec![27, 28]
+    );
+    let (foreign, own) = revive_ext().execute_with(|| {
+        (
+            legacy_for(&sender, Some(chain_id + 1), 10_000_000_000),
+            legacy_for(&sender, Some(chain_id), 10_000_000_000),
+        )
+    });
+    let refused = unprotected
+        .iter()
+        .map(|(v, payload)| (format!("unprotected, v = {v}"), payload.clone()))
+        .chain([(format!("for chain id {}", chain_id + 1), foreign.clone())]);
+    for (what, payload) in refused {
+        revive_ext().execute_with(|| {
+            funded(&who);
+            assert_eq!(
+                Executive::validate_transaction(
+                    TransactionSource::External,
+                    bare_eth(payload.clone()),
+                    System::block_hash(0),
+                ),
+                Err(InvalidTransaction::Call.into()),
+                "{what}: validation"
+            );
+            assert_eq!(
+                Executive::apply_extrinsic(bare_eth(payload)),
+                Err(InvalidTransaction::Call.into()),
+                "{what}: block application"
+            );
+            assert_eq!(System::account_nonce(&who), 0, "{what}");
+        });
+    }
+    revive_ext().execute_with(|| {
+        funded(&who);
+        assert_eq!(
+            (legacy_v(&own) - 35) / 2,
+            chain_id,
+            "v = chain_id * 2 + 35 or 36"
+        );
+        assert!(
+            Executive::validate_transaction(
+                TransactionSource::External,
+                bare_eth(own.clone()),
+                System::block_hash(0),
+            )
+            .is_ok(),
+            "EIP-155 for this chain id is admitted"
+        );
+        assert_eq!(Executive::apply_extrinsic(bare_eth(own)), Ok(Ok(())));
+        assert_eq!(System::account_nonce(&who), 1);
+    });
+    for (v, payload) in unprotected {
+        revive_ext().execute_with(|| {
+            funded(&who);
+            assert_eq!(
+                apply_without_the_walk(payload),
+                Ok(Ok(())),
+                "NC: revive applies the unprotected transaction, v = {v}"
+            );
+            assert_eq!(System::account_nonce(&who), 1, "NC v = {v}");
+        });
+    }
+    revive_ext().execute_with(|| {
+        funded(&who);
+        assert_eq!(
+            apply_without_the_walk(foreign),
+            Err(InvalidTransaction::Call.into()),
+            "revive refuses a foreign EIP-155 chain id itself"
+        );
+    });
+}
