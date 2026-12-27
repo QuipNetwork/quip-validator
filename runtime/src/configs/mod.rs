@@ -267,6 +267,15 @@ parameter_types! {
     pub const StorageDepositPerByte: Balance = 10 * MICRO_UNIT;
 }
 
+// A delegated EIP-7702 account is kept from being reaped (so its nonce, and with it every
+// authorization it signed, can't be replayed) only by revive's deposit for its account entry,
+// held on it for good. A zero deposit setting would remove that hold: see `KeepSignedAccounts`.
+const _: () = assert!(
+    StorageDepositPerItem::get() > 0 && StorageDepositPerByte::get() > 0,
+    "a zero storage deposit lets a delegated EIP-7702 account be reaped and its authorizations \
+     replayed: see KeepSignedAccounts"
+);
+
 // Keep the former Revive names as compatibility aliases for downstream runtime
 // assertions. Revive consumes the shared chain storage price directly below.
 pub type ReviveDepositPerItem = StorageDepositPerItem;
@@ -572,6 +581,30 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   deposit, or keep a deposit reserved, for example its revive mapping), or
 ///   its key must be retired for a fresh one, which is pinned at its first
 ///   signature.
+/// - A third path advances a nonce without the pin: an EIP-7702 authorization.
+///   pallet-revive's `process_authorizations` raises the authority's nonce, and a
+///   relayer can submit a never-used account's nonce-0 authorization. The full
+///   case list (decision A″, 2026-12-27) of how an account's nonce leaves 0:
+///   1. its own first signed transaction: pinned here
+///      (`an_account_delegates_itself_in_its_first_transaction_and_revokes`);
+///   2. a delegation (a non-zero address, to code or not): revive keeps the
+///      account `DelegatedEOA` for good, with the deposit for its account
+///      entry held on it (charged to the payer, about 0.20 QUIP at these
+///      settings: `DepositPerItem` + `DepositPerByte` x the entry's 125
+///      bytes), and the hold is a consumer reference, so the account is never
+///      reaped and its nonce never returns to 0
+///      (`a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`,
+///      `a_relayed_delegation_to_a_non_contract_address_is_held`);
+///   3. the governance `dispatch_as` exception above.
+///   A revocation (address 0) at nonce 0 records nothing in revive (no entry,
+///   no deposit) yet moves the nonce, so the runtime refuses it
+///   (`authorization_list_refused`, `a_relayed_revocation_at_nonce_0_is_refused`);
+///   a revocation at nonce >= 1 meets an account already in case 1 or 2.
+///   Case 2 rests on revive never releasing that deposit and on
+///   `StorageDepositPerItem` / `StorageDepositPerByte` staying non-zero
+///   (asserted at compile time below); the tests above fail if either
+///   changes, and then a nonce-0 rule for every authorization, or an SDK pin
+///   of the authority, comes back (docs/eip7702.md).
 /// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
 ///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
 ///   key `CheckNonce` has already touched, and on the first transaction one
@@ -739,6 +772,30 @@ parameter_types! {
 /// deployment needs its worst-case memory reviewed against the budget, and a
 /// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
 /// deployed.
+///
+/// EIP-7702 (enabled at relaunch, one authorization per transaction,
+/// `crate::MAX_EIP7702_AUTHORIZATIONS`) is a way to run any deployed code at
+/// one's own address without `InstantiateOrigin`: an ECDSA account delegates
+/// its address to the code, and calls to the account then run that code
+/// against the account's own storage, with no constructor run. This origin
+/// still gates which code exists, not who holds an instance of it. The
+/// account's storage is keyed by its address alone and survives revocation and
+/// re-delegation, so code runs against whatever any earlier target, with any
+/// layout, wrote there. Each Foundation deployment is therefore reviewed as if
+/// anyone holds an instance of it in any storage state that deployed code can
+/// write, and in first use with no constructor run. A guard the constructor
+/// writes to storage (an owner slot, an `initialized` flag) protects nothing
+/// in a delegated instance, so a `CREATE` path behind such a guard counts as
+/// open and falls under the rule above, and so does a `CREATE` whose init code
+/// or parameters come from storage: they count as caller-supplied. What still
+/// guards a delegated instance is what storage cannot change: code constants,
+/// and immutables, which are the target's and the same in every instance
+/// (they cannot record that one instance was initialized). A check
+/// `address(this) == <immutable SELF>` refuses every delegated instance (and
+/// `DELEGATECALL`); use it in Foundation code with a `CREATE` path. Code meant
+/// as a smart account must authenticate its initializer (the caller is the
+/// account itself, or a signature by it): the relayer of a delegation chooses
+/// the outer call and could otherwise initialize it first.
 ///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
