@@ -583,18 +583,28 @@ type BalanceFees = FungibleAdapter<Balances, ()>;
 ///   signature.
 /// - A third path advances a nonce without the pin: an EIP-7702 authorization.
 ///   pallet-revive's `process_authorizations` raises the authority's nonce, and a
-///   relayer can delegate a never-used account (authorization nonce 0), whose
-///   nonce then moves 0 -> 1 unpinned. It is covered by the delegation instead:
-///   revive keeps a delegated account `DelegatedEOA` for good, with the deposit
-///   for its account entry held on it (charged to the payer, about 0.20 QUIP at
-///   these deposit settings: `DepositPerItem` + `DepositPerByte` x the entry's
-///   125 bytes), and the hold is a consumer reference, so the account can never
-///   be reaped and its nonce never returns to 0. That rests on revive never
-///   releasing that deposit and on `StorageDepositPerItem` /
-///   `StorageDepositPerByte` staying non-zero (asserted at compile time below).
-///   The test `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`
-///   fails if either changes; then reinstate a nonce-0 rule for authorizations
-///   or pin the authority in the SDK (docs/eip7702.md).
+///   relayer can submit a never-used account's nonce-0 authorization. The full
+///   case list (decision A″, 2026-12-27) of how an account's nonce leaves 0:
+///   1. its own first signed transaction: pinned here
+///      (`an_account_delegates_itself_in_its_first_transaction_and_revokes`);
+///   2. a delegation (a non-zero address, to code or not): revive keeps the
+///      account `DelegatedEOA` for good, with the deposit for its account
+///      entry held on it (charged to the payer, about 0.20 QUIP at these
+///      settings: `DepositPerItem` + `DepositPerByte` x the entry's 125
+///      bytes), and the hold is a consumer reference, so the account is never
+///      reaped and its nonce never returns to 0
+///      (`a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`,
+///      `a_relayed_delegation_to_a_non_contract_address_is_held`);
+///   3. the governance `dispatch_as` exception above.
+///   A revocation (address 0) at nonce 0 records nothing in revive (no entry,
+///   no deposit) yet moves the nonce, so the runtime refuses it
+///   (`authorization_list_refused`, `a_relayed_revocation_at_nonce_0_is_refused`);
+///   a revocation at nonce >= 1 meets an account already in case 1 or 2.
+///   Case 2 rests on revive never releasing that deposit and on
+///   `StorageDepositPerItem` / `StorageDepositPerByte` staying non-zero
+///   (asserted at compile time below); the tests above fail if either
+///   changes, and then a nonce-0 rule for every authorization, or an SDK pin
+///   of the authority, comes back (docs/eip7702.md).
 /// - Weight: the `charge_transaction_payment` benchmark's caller has nonce 0,
 ///   so it never reaches the pin. The unmeasured cost is one nonce read, on a
 ///   key `CheckNonce` has already touched, and on the first transaction one

@@ -922,3 +922,130 @@ fn a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed()
         );
     });
 }
+
+/// Decision A″ (2026-12-27): a relayed revocation (address 0) at nonce 0 is refused with
+/// `Invalid(Call)`. On a never-used account it revokes nothing, and revive records nothing for it
+/// (no `DelegatedEOA` entry, no deposit) while it still moves the nonce 0 -> 1 without the
+/// `KeepSignedAccounts` pin. The NC, through revive's own conversion, plays the replay that opens:
+/// the clear applies (nonce 1, no consumer); the account's own transfer at nonce 1 runs 1 -> 2 and
+/// is not pinned; a sweep reaps the account (nonce 0); once it is funded again, a third party
+/// replays the clear (0 -> 1) and then the account's old nonce-1 transfer, which pays out again.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_relayed_revocation_at_nonce_0_is_refused() {
+    revive_ext().execute_with(|| {
+        let secret = [0xa0u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        let relayer = Account::from_secret_key([0xa1; 32]);
+        let third = Account::from_secret_key([0xa2; 32]);
+        funded(&relayer.substrate_account());
+        funded(&third.substrate_account());
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let clear = signed_authorization(secret, chain_id, sp_core::H160::zero(), 0);
+
+        let relayed = type4_payload(&relayer, 0, elsewhere_address(), vec![clear.clone()]);
+        assert_eq!(
+            Executive::apply_extrinsic(bare_eth(relayed.clone())),
+            Err(InvalidTransaction::Call.into()),
+            "the relayed nonce-0 revocation is refused before dispatch"
+        );
+        assert_eq!(System::account_nonce(&id), 0, "nothing moved");
+
+        // NC: without the walk, revive applies it and records nothing but the nonce.
+        assert_eq!(apply_without_the_walk(relayed), Ok(Ok(())));
+        let account = frame_system::Account::<Runtime>::get(&id);
+        assert_eq!(
+            (account.nonce, account.providers, account.consumers),
+            (1, 1, 0),
+            "nonce 1, no pin, no hold"
+        );
+        assert_eq!(delegation_of(authority.address()), None);
+
+        // The account's own transfer at nonce 1 (1 -> 2) is not pinned.
+        deposit(&id, 1_000 * UNIT);
+        let payee = Account::from_secret_key([0xa3; 32]).substrate_account();
+        let payee_address = Account::from_secret_key([0xa3; 32]).address();
+        let old_transfer = eth_value(&authority, 1, payee_address, 10 * UNIT);
+        let paid_before = Balances::free_balance(&payee);
+        frame_system::BlockWeight::<Runtime>::kill();
+        assert_eq!(Executive::apply_extrinsic(old_transfer.clone()), Ok(Ok(())));
+        // The first payment also tops the new payee up to the existential deposit.
+        assert!(Balances::free_balance(&payee) - paid_before >= 10 * UNIT);
+        let account = frame_system::Account::<Runtime>::get(&id);
+        assert_eq!(
+            (account.nonce, account.providers),
+            (2, 1),
+            "still unpinned at nonce 2"
+        );
+
+        // A sweep reaps it: the nonce is back to 0.
+        let sink = Account::from_secret_key([0xa4; 32]).substrate_account();
+        assert_ok!(sp_runtime::traits::Dispatchable::dispatch(
+            sweep(&sink),
+            RuntimeOrigin::signed(id.clone())
+        ));
+        assert!(!System::account_exists(&id), "reaped");
+        assert_eq!(System::account_nonce(&id), 0);
+
+        // Funded again, the replay: the clear (0 -> 1), then the old nonce-1 transfer.
+        deposit(&id, 1_000 * UNIT);
+        let replayed = type4_payload(&third, 0, elsewhere_address(), vec![clear]);
+        assert_eq!(apply_without_the_walk(replayed), Ok(Ok(())));
+        assert_eq!(System::account_nonce(&id), 1);
+        let paid_before = Balances::free_balance(&payee);
+        frame_system::BlockWeight::<Runtime>::kill();
+        assert_eq!(Executive::apply_extrinsic(old_transfer), Ok(Ok(())));
+        assert_eq!(
+            Balances::free_balance(&payee) - paid_before,
+            10 * UNIT,
+            "without the rule, the account's old transfer pays out a second time"
+        );
+    });
+}
+
+/// A′ rests on this arm (architect, 2026-12-27): a relayed nonce-0 delegation to an address with
+/// no code still creates the `DelegatedEOA` entry and holds its account-entry deposit, so the
+/// account is never reaped. revive keeps the entry deposit charged whatever the target is; only
+/// the code lockup depends on the target having code.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_relayed_delegation_to_a_non_contract_address_is_held() {
+    revive_ext().execute_with(|| {
+        let secret = [0xb0u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        let relayer = Account::from_secret_key([0xb1; 32]);
+        funded(&relayer.substrate_account());
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let no_code = sp_core::H160::repeat_byte(0x55);
+        assert!(Revive::code(&no_code).is_empty(), "the target has no code");
+        let auth = signed_authorization(secret, chain_id, no_code, 0);
+        let payload = type4_payload(&relayer, 0, elsewhere_address(), vec![auth]);
+
+        assert_eq!(Executive::apply_extrinsic(bare_eth(payload)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), Some(no_code));
+        let held: Balance = pallet_balances::Holds::<Runtime>::get(&id)
+            .iter()
+            .filter(|h| {
+                h.id == RuntimeHoldReason::Revive(pallet_revive::HoldReason::StorageDepositReserve)
+            })
+            .map(|h| h.amount)
+            .sum();
+        let account = frame_system::Account::<Runtime>::get(&id);
+        println!("delegated to a non-contract address: {account:?}; deposit held {held} planck");
+        assert!(held > 0, "the account-entry deposit is held");
+        assert_eq!((account.nonce, account.consumers), (1, 1));
+
+        let sink = Account::from_secret_key([0xb2; 32]).substrate_account();
+        assert_ok!(sp_runtime::traits::Dispatchable::dispatch(
+            sweep(&sink),
+            RuntimeOrigin::signed(id.clone())
+        ));
+        assert!(
+            System::account_exists(&id),
+            "the hold keeps the account: not reaped"
+        );
+        assert_eq!(System::account_nonce(&id), 1);
+    });
+}

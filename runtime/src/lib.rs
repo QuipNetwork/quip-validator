@@ -494,25 +494,32 @@ pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 1;
 /// authorization is the RLP list `[chain_id, address, nonce, y_parity, r, s]`; the transaction is
 /// refused with `InvalidTransaction::Call` when
 /// - it carries more than `max` authorizations;
-/// - an authorization is not a list of six items, or its `chain_id` is not a string;
+/// - an authorization is malformed: not a list of six items, or a `chain_id`, `address` or
+///   `nonce` that is not a string;
 /// - an authorization's `chain_id` is not `chain_id` in canonical big-endian (no leading zero
 ///   byte). That refuses `chain_id` 0, which revive's `process_authorizations` accepts as "any
 ///   chain", so an authorization signed for another chain can't be replayed here, and a foreign
-///   chain id, which revive would skip silently.
+///   chain id, which revive would skip silently;
+/// - an authorization is a revocation (address 0) at nonce 0 (empty or zero bytes). On a
+///   never-used account it revokes nothing, and revive records nothing for it (no
+///   `DelegatedEOA` entry, no deposit) while it still moves the nonce 0 -> 1 without the signer
+///   pin of `KeepSignedAccounts`, so the account could be reaped and its later transactions
+///   replayed.
 ///
-/// The address and the nonce are not inspected: any target is allowed, and address 0
-/// (revocation) too. A relayed delegation of a never-used account (nonce 0) is allowed: it
-/// moves the account's nonce without the signer pin of `KeepSignedAccounts`, but revive keeps a
-/// delegated account `DelegatedEOA` for good, with its account-entry deposit held on it, so it
-/// can never be reaped and its nonce never returns to 0 (see `KeepSignedAccounts` and the
-/// test `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`).
+/// Otherwise the address and the nonce are not inspected: any target is allowed, a revocation at
+/// a nonce >= 1, and a relayer's delegation (address non-zero) of a never-used account at nonce
+/// 0. That delegation moves the account's nonce without the pin too, but revive then keeps the
+/// account `DelegatedEOA` for good, with its account-entry deposit held on it, so it can never be
+/// reaped and its nonce never returns to 0 (see `KeepSignedAccounts` and the test
+/// `a_delegated_account_keeps_its_nonce_so_its_authorization_cannot_be_replayed`). A revocation at
+/// nonce >= 1 meets an account whose nonce is already >= 1: pinned by its first own signature, or
+/// held by an earlier delegation.
 ///
-/// The walk uses only `Rlp` views of the payload: `at` skips the eight fields before the
-/// access list by their headers, and the access list as one item; `iter` walks the
-/// authorization list's item headers. Nothing is allocated, and the work is linear in the
-/// number of entries, which the payload cap bounds. A type-4 payload that is not an RLP list
-/// with a list in field 9 is refused as malformed (revive would refuse it with the same `Call`
-/// when decoding it). Other transaction types are not inspected.
+/// The walk uses only `Rlp` views of the payload: `at` skips the eight fields before the access
+/// list by their headers, and the access list as one item; `iter` walks the authorization list's
+/// item headers. Nothing is allocated, and the work is linear in the number of entries, which the
+/// payload cap bounds. A type-4 payload that is not an RLP list with a list in field 9 is refused
+/// as malformed. Other transaction types are not inspected.
 fn authorization_list_refused(
     payload: &[u8],
     max: u32,
@@ -552,6 +559,14 @@ fn authorization_list_refused(
                 .ok_or(InvalidTransaction::Call)
         };
         if string(0)? != chain_bytes {
+            return Err(InvalidTransaction::Call);
+        }
+        // A revocation (address 0) at nonce 0: on a never-used account there is nothing to
+        // revoke, and revive records no delegation (no `DelegatedEOA` entry, no deposit held) yet
+        // still moves the nonce 0 -> 1, without the `KeepSignedAccounts` pin. Such an account
+        // could be reaped and its later transactions replayed, so the tuple is refused.
+        let zero = |bytes: &[u8]| bytes.iter().all(|b| *b == 0);
+        if zero(string(1)?) && zero(string(2)?) {
             return Err(InvalidTransaction::Call);
         }
     }
@@ -1956,6 +1971,14 @@ mod tests {
             }
         }
 
+        /// A dummy revocation (address 0) for `chain_id` at `nonce`.
+        fn revocation(chain_id: u64, nonce: u64) -> pallet_revive::evm::AuthorizationListEntry {
+            pallet_revive::evm::AuthorizationListEntry {
+                address: H160::zero(),
+                ..authorization(chain_id, nonce)
+            }
+        }
+
         /// A signed EIP-7702 (type 4) call from `eth` to `to` carrying `authorization_list`, at a
         /// gas limit at which a one-authorization transaction is admitted (below 10^10 its fee
         /// checks refuse it with `Payment`).
@@ -2019,11 +2042,16 @@ mod tests {
         }
 
         /// An authorization entry's six raw items with `chain_id` and `nonce` given as their
-        /// big-endian bytes, unmodified.
+        /// big-endian bytes, unmodified, delegating to `0x22..22`.
         fn raw_entry(chain_id: &[u8], nonce: &[u8]) -> Vec<Vec<u8>> {
+            raw_entry_to(chain_id, &[0x22; 20], nonce)
+        }
+
+        /// Like `raw_entry`, with the address bytes given too.
+        fn raw_entry_to(chain_id: &[u8], address: &[u8], nonce: &[u8]) -> Vec<Vec<u8>> {
             vec![
                 string(chain_id),
-                string(&[0x22; 20]),
+                string(address),
                 string(nonce),
                 string(&[]),
                 string(&[1]),
@@ -2031,11 +2059,11 @@ mod tests {
             ]
         }
 
-        /// Owner decision 2026-12-27 (EIP-7702 at relaunch, one authorization, chain id pinned):
-        /// in validation, a type-4 transaction with one authorization for this chain is admitted,
-        /// at any nonce, like the same call as EIP-1559; two authorizations, chain id 0 and a
-        /// foreign chain id are refused with `Invalid(Call)`; an empty list is refused by revive
-        /// itself.
+        /// Owner decision 2026-12-27 (EIP-7702 at relaunch, one authorization, chain id pinned;
+        /// decision A″): in validation, a type-4 transaction with one authorization for this chain
+        /// is admitted at any nonce, like the same call as EIP-1559, and a revocation at nonce 1;
+        /// a revocation at nonce 0, two authorizations, chain id 0 and a foreign chain id are
+        /// refused with `Invalid(Call)`; an empty list is refused by revive itself.
         #[test]
         fn eip7702_authorization_rules() {
             let eth = EthAccount::default();
@@ -2066,7 +2094,14 @@ mod tests {
                         validate(bare(admitted))
                     );
                 }
+                let revoke = payload_7702(&eth, to, vec![revocation(own, 1)]);
+                assert!(
+                    validate(bare(revoke.clone())).is_ok(),
+                    "a revocation at nonce 1: {:?}",
+                    validate(bare(revoke))
+                );
                 for (what, list) in [
+                    ("a revocation at nonce 0", vec![revocation(own, 0)]),
                     ("two", vec![authorization(own, 1), authorization(own, 2)]),
                     ("chain id 0", vec![authorization(0, 1)]),
                     ("a foreign chain id", vec![authorization(own + 1, 1)]),
@@ -2082,10 +2117,11 @@ mod tests {
         }
 
         /// The walk itself, on the RLP: the count against caps 0, 1 and 2; the chain id compared
-        /// as canonical big-endian bytes (a zero-padded form of this chain's id is refused); the
-        /// nonce not inspected (0 and a zero-padded nonce pass the walk; revive matches it against
-        /// the account's); malformed entries refused; other transaction types not inspected; a
-        /// type-4 payload without a list in field 9 refused.
+        /// as canonical big-endian bytes (a zero-padded form of this chain's id is refused); a
+        /// delegation's nonce not inspected (revive matches it against the account's); a
+        /// revocation at nonce 0 refused at any zero encoding (A″) and admitted at nonce >= 1;
+        /// malformed entries refused; other transaction types not inspected; a type-4 payload
+        /// without a list in field 9 refused.
         #[test]
         fn the_authorization_walk() {
             let eth = EthAccount::default();
@@ -2150,7 +2186,41 @@ mod tests {
                 }
                 for nonce in [&[][..], &[0][..], &[0, 1][..]] {
                     let p = with_authorization_list(&one, &raw_list(&[raw_entry(own_be, nonce)]));
-                    assert_eq!(walk(&p, 1), Ok(()), "nonce {nonce:?} is not inspected");
+                    assert_eq!(
+                        walk(&p, 1),
+                        Ok(()),
+                        "a delegation's nonce {nonce:?} is not inspected"
+                    );
+                }
+                // Decision A″: a revocation (address all zero, at any length) at nonce 0 (all zero,
+                // at any length) is refused; at nonce >= 1 it is admitted.
+                for (address, nonce) in [
+                    (&[0u8; 20][..], &[][..]),
+                    (&[0u8; 20][..], &[0][..]),
+                    (&[0u8; 20][..], &[0, 0][..]),
+                    (&[][..], &[][..]),
+                    (&[0u8; 32][..], &[][..]),
+                ] {
+                    let p = with_authorization_list(
+                        &one,
+                        &raw_list(&[raw_entry_to(own_be, address, nonce)]),
+                    );
+                    assert_eq!(
+                        walk(&p, 1),
+                        refused,
+                        "revocation {address:?} at nonce {nonce:?}"
+                    );
+                }
+                for nonce in [&[1][..], &[0, 1][..]] {
+                    let p = with_authorization_list(
+                        &one,
+                        &raw_list(&[raw_entry_to(own_be, &[0; 20], nonce)]),
+                    );
+                    assert_eq!(
+                        walk(&p, 1),
+                        Ok(()),
+                        "a revocation at nonce {nonce:?} is admitted"
+                    );
                 }
                 let not_a_list = with_authorization_list(&one, &string(&[1]));
                 assert_eq!(walk(&not_a_list, 1), refused, "field 9 is a string");
