@@ -1216,9 +1216,10 @@ manifest-evm-sidecar:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
 # Build base: the one job that compiles. Runs on TOOLCHAIN_IMAGE and installs
-# the maturin/twine/zig toolchain. That image is a derivative of the same
-# rust:1.95.0-bookworm this job used directly before, so the compiler building
-# the wheel is unchanged; it is used here because it carries python3-venv, which
+# the maturin/twine/zig toolchain. That image is a derivative of the
+# rust:<RUST_VERSION>-bookworm image (.gitlab/ci-toolchain.Dockerfile) this job
+# used directly before, so the compiler building the wheel is the pinned one;
+# it is used here because it carries python3-venv, which
 # the stock image omits. Fetching that one package at job time was what timed
 # this job out on a loaded runner. The image is also already resident on the
 # runners, so the extra Substrate deps it carries cost no pull. The binding is
