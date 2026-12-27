@@ -1060,13 +1060,21 @@ fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
     let to = sp_core::H160::repeat_byte(0x66);
     let fee = Revive::evm_base_fee();
     let gas = sp_core::U256::from(10_000_000_000u64);
-    let access_list = vec![pallet_revive::evm::AccessListEntry {
-        address: sp_core::H160::repeat_byte(0x68),
-        storage_keys: vec![
-            sp_core::H256::repeat_byte(0x01),
-            sp_core::H256::repeat_byte(0x02),
-        ],
-    }];
+    // Two entries: one with storage keys, one without (an empty key list, for the
+    // string-in-a-list-position copy).
+    let access_list = vec![
+        pallet_revive::evm::AccessListEntry {
+            address: sp_core::H160::repeat_byte(0x68),
+            storage_keys: vec![
+                sp_core::H256::repeat_byte(0x01),
+                sp_core::H256::repeat_byte(0x02),
+            ],
+        },
+        pallet_revive::evm::AccessListEntry {
+            address: sp_core::H160::repeat_byte(0x69),
+            storage_keys: Vec::new(),
+        },
+    ];
     let legacy = pallet_revive::evm::TransactionLegacyUnsigned {
         chain_id: Some(chain_id.into()),
         gas,
@@ -1268,6 +1276,26 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         "an unreadable tail in the access list",
         with_access_list(list_of(&entries, &[0xf8])),
     ));
+    // A string where a list belongs: revive's `list_at` reads the empty string as an empty list.
+    if fields[index] == [0xc0] {
+        copies.push((
+            "the empty access list as a string",
+            with_access_list(vec![0x80]),
+        ));
+    }
+    if let Some(position) = access
+        .iter()
+        .position(|entry| entry.at(1).is_ok_and(|keys| keys.as_raw() == [0xc0]))
+    {
+        let entry = access.at(position).expect("entry");
+        let replaced = list_of(&[entry.at(0).expect("address").as_raw(), &[0x80]], &[]);
+        let mut items: Vec<&[u8]> = entries.clone();
+        items[position] = &replaced;
+        copies.push((
+            "an empty storage-key list as a string",
+            with_access_list(list_of(&items, &[])),
+        ));
+    }
     if let Some(entry) = access.iter().next() {
         let address = entry.at(0).expect("address").as_raw();
         let keys = entry.at(1).expect("keys");
@@ -1431,7 +1459,8 @@ fn a_legacy_transaction_must_be_protected_for_this_chain() {
     // Unprotected, signed until both recovery ids have appeared: v = 27 and v = 28.
     let unprotected: Vec<(u64, Vec<u8>)> = revive_ext().execute_with(|| {
         let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
-        for gas in 10_000_000_000u64.. {
+        // Each signature's recovery id is 0 or 1 at random; 64 tries find both.
+        for gas in 10_000_000_000u64..10_000_000_064 {
             let payload = legacy_for(&sender, None, gas);
             let v = legacy_v(&payload);
             if !found.iter().any(|(seen, _)| *seen == v) {
