@@ -778,12 +778,17 @@ parameter_types! {
 /// one's own address without `InstantiateOrigin`: an ECDSA account delegates
 /// its address to the code, and calls to the account then run that code
 /// against the account's own storage, with no constructor run. This origin
-/// still gates which code exists, not who holds an instance of it. So each
-/// Foundation deployment is reviewed as if anyone holds an instance of it in
-/// any storage state its own code can reach from empty, with the constructor
-/// not run. A guard the constructor sets (an owner slot, an `initialized`
-/// flag) starts empty in a delegated instance, so a `CREATE` path behind such a
-/// guard counts as open, and falls under the rule above.
+/// still gates which code exists, not who holds an instance of it. The
+/// account's storage is keyed by its address alone and survives revocation and
+/// re-delegation, so code runs against whatever any earlier target, with any
+/// layout, wrote there. Each Foundation deployment is therefore reviewed as if
+/// anyone holds an instance of it in any storage state that deployed code can
+/// write, and in first use with no constructor run. A guard the constructor
+/// writes to storage (an owner slot, an `initialized` flag) protects nothing
+/// in a delegated instance, so a `CREATE` path behind such a guard counts as
+/// open and falls under the rule above. Immutables are the target's, the same
+/// in every delegated instance: they can constrain the code, but they cannot
+/// record that one instance was initialized.
 ///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
