@@ -594,6 +594,57 @@ fn authorization_list_refused(
     Ok(())
 }
 
+/// Whether an `eth_transact` `payload` is not exactly its transaction's envelope: the type byte
+/// of a typed (EIP-2718) transaction, then one RLP list that spans the rest of the payload, whose
+/// items fill the list and are exactly the signed fields of that type (legacy 9, EIP-2930 11,
+/// EIP-1559 12, EIP-7702 13, EIP-4844 14). Refused with `InvalidTransaction::Call`, for every
+/// transaction type, before revive decodes it.
+///
+/// Revive's `TransactionSigned::decode` reads the fields with `rlp::decode` and `val_at`. Bytes
+/// after the list are ignored, and so is anything inside the list after the last field, whether
+/// further items or bytes that are not an item. A top-level header that declares too few bytes is
+/// not caught either: `val_at` goes through `Rlp`'s offset cache, which reads on past the declared
+/// length. The signer is recovered from the decoded fields. So anyone holding a pending
+/// transaction could change those bytes and submit the same signed transaction (the same signer,
+/// nonce and call) as a different extrinsic, with another hash and a larger length, which the
+/// signer pays as length fee.
+///
+/// Revive's own split is followed: a first byte up to `0x7f` is a transaction type and the list
+/// starts after it; anything else is a legacy list. An unknown type is refused here, as revive
+/// refuses it too. Only item headers are read, and at most one more than the field count: nothing
+/// is allocated.
+fn eth_payload_not_exact(
+    payload: &[u8],
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::{rlp::Rlp, TYPE_EIP1559, TYPE_EIP2930, TYPE_EIP4844, TYPE_EIP7702};
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    let (fields, list) = match payload.split_first() {
+        Some((&TYPE_EIP2930, rest)) => (11, rest),
+        Some((&TYPE_EIP1559, rest)) => (12, rest),
+        Some((&TYPE_EIP7702, rest)) => (13, rest),
+        Some((&TYPE_EIP4844, rest)) => (14, rest),
+        Some((&kind, _)) if kind > 0x7f => (9, payload),
+        _ => return Err(InvalidTransaction::Call),
+    };
+    let rlp = Rlp::new(list);
+    let info = rlp.payload_info().map_err(|_| InvalidTransaction::Call)?;
+    if !rlp.is_list() || info.header_len.checked_add(info.value_len) != Some(list.len()) {
+        return Err(InvalidTransaction::Call);
+    }
+    let (mut count, mut used) = (0usize, 0usize);
+    for field in rlp.iter() {
+        count = count.saturating_add(1);
+        if count > fields {
+            return Err(InvalidTransaction::Call);
+        }
+        used = used.saturating_add(field.as_raw().len());
+    }
+    if count != fields || used != info.value_len {
+        return Err(InvalidTransaction::Call);
+    }
+    Ok(())
+}
+
 /// `InvalidTransaction::Custom` code for an `eth_transact` payload over
 /// [`MAX_ETH_TRANSACT_PAYLOAD`]. Custom rather than `ExhaustsResources`: the
 /// payload is invalid in every block, not too large for this one, and block
@@ -625,7 +676,9 @@ impl EthExtra for ReviveEthExtra {
 /// Builds the normal transaction extensions used by an Ethereum transaction
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
-/// It also refuses an EIP-7702 (type 4) transaction that breaks
+/// It refuses a payload that is not exactly its transaction's envelope
+/// ([`eth_payload_not_exact`]), and an
+/// EIP-7702 (type 4) transaction that breaks
 /// [`authorization_list_refused`] (more than [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, a
 /// malformed one, or another chain's), before revive decodes the transaction.
 /// `Checkable::check` calls this for every unsigned `eth_transact`, so the cap
@@ -663,6 +716,7 @@ impl EthExtra for EthExtraImpl {
                 ),
             );
         }
+        eth_payload_not_exact(payload)?;
         authorization_list_refused(
             payload,
             MAX_EIP7702_AUTHORIZATIONS,

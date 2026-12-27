@@ -1049,3 +1049,194 @@ fn a_relayed_delegation_to_a_non_contract_address_is_held() {
         assert_eq!(System::account_nonce(&id), 1);
     });
 }
+
+/// The three transaction types the trailing-bytes rule is tested on, each a plain call from
+/// `sender` at nonce 0 to an address with no code (type 4 also delegates a fresh authority).
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn payload_of_each_type(sender: &Account) -> [(&'static str, Vec<u8>); 3] {
+    let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+    let to = sp_core::H160::repeat_byte(0x66);
+    let fee = Revive::evm_base_fee();
+    let gas = sp_core::U256::from(10_000_000_000u64);
+    let legacy = pallet_revive::evm::TransactionLegacyUnsigned {
+        chain_id: Some(chain_id.into()),
+        gas,
+        gas_price: fee,
+        to: Some(to),
+        ..Default::default()
+    };
+    let eip1559 = Transaction1559Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        gas_price: fee,
+        max_fee_per_gas: fee,
+        to: Some(to),
+        ..Default::default()
+    };
+    let authority = [0xc0u8; 32];
+    let auth = signed_authorization(authority, chain_id, sp_core::H160::repeat_byte(0x67), 0);
+    [
+        (
+            "legacy",
+            sender
+                .sign_transaction(TransactionUnsigned::TransactionLegacyUnsigned(legacy))
+                .signed_payload(),
+        ),
+        (
+            "EIP-1559",
+            sender
+                .sign_transaction(TransactionUnsigned::Transaction1559Unsigned(eip1559))
+                .signed_payload(),
+        ),
+        ("EIP-7702", type4_payload(sender, 0, to, vec![auth])),
+    ]
+}
+
+/// The fee `who` paid in this block's events.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn fee_paid_by(who: &AccountId) -> Balance {
+    System::events()
+        .into_iter()
+        .find_map(|record| match record.event {
+            RuntimeEvent::TransactionPayment(
+                pallet_transaction_payment::Event::TransactionFeePaid {
+                    who: payer,
+                    actual_fee,
+                    ..
+                },
+            ) if payer == *who => Some(actual_fee),
+            _ => None,
+        })
+        .expect("the payer's fee event")
+}
+
+/// `payload` (a type byte, if any, then one RLP list) with its list's items `inner` re-framed:
+/// `extra` added inside the list after the last field, then `after` after the list.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn reframed(payload: &[u8], inner: &[u8], extra: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut list = pallet_revive::evm::rlp::RlpStream::new_list(1);
+    list.append_raw(&[inner, extra].concat(), 1);
+    let kind = if payload[0] <= 0x7f {
+        &payload[..1]
+    } else {
+        &payload[..0]
+    };
+    [kind, &list.out()[..], after].concat()
+}
+
+/// Every way of changing an exact payload's bytes without changing what revive decodes from it.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    use pallet_revive::evm::rlp::Rlp;
+    let list = if exact[0] <= 0x7f { &exact[1..] } else { exact };
+    let info = Rlp::new(list).payload_info().expect("an RLP list");
+    let inner = &list[info.header_len..];
+    let last = Rlp::new(list).iter().last().expect("fields").as_raw().len();
+    let (head, tail) = inner.split_at(inner.len() - last);
+    vec![
+        ("one byte after the list", [exact, &[0x00][..]].concat()),
+        ("4 KiB after the list", [exact, &[0x5a; 4096][..]].concat()),
+        (
+            "a list header that leaves out the last field",
+            reframed(exact, head, &[], tail),
+        ),
+        (
+            "an extra item in the list",
+            reframed(exact, inner, &[0x80], &[]),
+        ),
+        (
+            "a byte in the list that is not an item",
+            reframed(exact, inner, &[0xf8], &[]),
+        ),
+    ]
+}
+
+/// An `eth_transact` payload must be exactly its transaction's envelope, for every transaction
+/// type (found in review of !204, pre-existing). Revive's decode ignores bytes after the list,
+/// items or junk inside the list after the last field, and reads past a list header that declares
+/// too few bytes; it recovers the signer from the decoded fields. So each tampered copy is the
+/// same signed transaction under another extrinsic hash, and a longer copy is a larger length,
+/// which the signer pays as length fee. Every tampered copy is refused in validation and when a block applies it;
+/// the exact payload is admitted and applies.
+///
+/// NC: through revive's own conversion (`apply_without_the_walk`, without this runtime's checks)
+/// each tampered copy applies and moves the nonce. A longer copy costs the signer more than the
+/// exact payload; the re-framed header that leaves out the last field can be as long as the exact
+/// payload, and then costs the same.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn an_eth_payload_must_be_exactly_its_envelope() {
+    let sender = Account::from_secret_key([0xc1; 32]);
+    let who = sender.substrate_account();
+    // Signed outside any block: the fee and the chain id come from the runtime's genesis.
+    let payloads = revive_ext().execute_with(|| payload_of_each_type(&sender));
+    for (kind, exact) in payloads {
+        let exact_fee = revive_ext().execute_with(|| {
+            funded(&who);
+            for (how, copy) in tampered(&exact) {
+                assert_eq!(
+                    Executive::validate_transaction(
+                        TransactionSource::External,
+                        bare_eth(copy.clone()),
+                        System::block_hash(0),
+                    ),
+                    Err(InvalidTransaction::Call.into()),
+                    "{kind}, {how}: validation"
+                );
+                assert_eq!(
+                    Executive::apply_extrinsic(bare_eth(copy)),
+                    Err(InvalidTransaction::Call.into()),
+                    "{kind}, {how}: block application"
+                );
+            }
+            assert_eq!(System::account_nonce(&who), 0, "{kind}: nothing applied");
+            assert!(
+                Executive::validate_transaction(
+                    TransactionSource::External,
+                    bare_eth(exact.clone()),
+                    System::block_hash(0),
+                )
+                .is_ok(),
+                "{kind}: the exact payload is admitted"
+            );
+            assert_eq!(
+                Executive::apply_extrinsic(bare_eth(exact.clone())),
+                Ok(Ok(())),
+                "{kind}"
+            );
+            assert_eq!(System::account_nonce(&who), 1, "{kind}");
+            fee_paid_by(&who)
+        });
+        for (how, copy) in tampered(&exact) {
+            assert_ne!(
+                copy, exact,
+                "{kind}, {how}: other bytes, so another extrinsic hash"
+            );
+            let longer = copy.len() > exact.len();
+            revive_ext().execute_with(|| {
+                funded(&who);
+                assert_eq!(
+                    apply_without_the_walk(copy),
+                    Ok(Ok(())),
+                    "NC {kind}, {how}: revive applies the copy"
+                );
+                assert_eq!(System::account_nonce(&who), 1, "NC {kind}, {how}");
+                let fee = fee_paid_by(&who);
+                println!(
+                    "NC {kind}, {how}: fee {fee} planck against {exact_fee} for the exact payload"
+                );
+                if longer {
+                    assert!(
+                        fee > exact_fee,
+                        "NC {kind}, {how}: the signer pays for the extra bytes"
+                    );
+                } else {
+                    assert_eq!(
+                        fee, exact_fee,
+                        "NC {kind}, {how}: as long as the exact payload"
+                    );
+                }
+            });
+        }
+    }
+}
