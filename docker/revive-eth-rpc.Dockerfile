@@ -9,7 +9,7 @@ FROM rust:${RUST_VERSION}-${DEBIAN_VERSION} AS builder
 # script depends on revive-dev-runtime through the SDK workspace, so building
 # from a complete pinned checkout is required until the package is embeddable.
 ARG POLKADOT_SDK_REPOSITORY=https://github.com/QuipNetwork/polkadot-sdk.git
-ARG POLKADOT_SDK_REV=caefca14a5e7c32db353b9732719299d2f06fca2
+ARG POLKADOT_SDK_REV=2783cb5b65d90c1206587dba3a09bd24502f97b6
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
