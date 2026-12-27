@@ -3040,10 +3040,13 @@ mod tests {
 
     /// The block weight of one signed `commit_answer`, as `CheckWeight`
     /// counts it (B4a): the call's weight, plus the declared weights of the
-    /// runtime's transaction extensions (0.488 ms at bot `0cc95c2`, none of
-    /// it refunded by `WeightReclaim`: applying the extrinsic consumes exactly
-    /// this), plus the Normal class's `base_extrinsic`, read from a real
-    /// signed extrinsic. Ref time only.
+    /// runtime's transaction extensions (none of it refunded by
+    /// `WeightReclaim`: applying the extrinsic consumes exactly this), plus
+    /// the Normal class's base weight for the extrinsic's charged length,
+    /// which since stable2612 (#14359) is `base_extrinsic` plus
+    /// `decode_extrinsic(charged length)` (`base_extrinsic_weight`, the
+    /// function `CheckWeight` uses), read from a real signed extrinsic. Ref
+    /// time only.
     fn commit_block_weight() -> u64 {
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
         sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
@@ -3055,26 +3058,27 @@ mod tests {
                     commitment: Default::default(),
                 }
                 .into();
-                let info = signed_test_extrinsic(&sender, who.into(), commit, 0)
-                    .0
-                    .get_dispatch_info();
-                let base = <Runtime as frame_system::Config>::BlockWeights::get()
-                    .get(DispatchClass::Normal)
-                    .base_extrinsic;
+                let xt = signed_test_extrinsic(&sender, who.into(), commit, 0);
+                let info = xt.0.get_dispatch_info();
+                let base = frame_system::Pallet::<Runtime>::base_extrinsic_weight(
+                    DispatchClass::Normal,
+                    Executive::charged_len(&xt),
+                );
                 info.total_weight().saturating_add(base).ref_time()
             })
     }
 
-    /// B4a: a full Normal class admits about 1,006 commits sent as single
-    /// signed extrinsics (bot `0cc95c2`: Normal maximum 1.5 s over
-    /// `commit_block_weight`'s 1.490 ms -- call 0.679, extensions 0.488, base
-    /// 0.324). Earlier figures (1,522 at `9e9633d`) left out the extension
-    /// weight, which `CheckWeight` counts. This is not the cleanup's inflow:
-    /// other forms admit more (`commit_inflow_forms`), and the liveness text
-    /// uses `commit_inflow_bound`, about 2,209. The band (950 to 1,060) is
-    /// about 5% either side.
+    /// B4a: how many commits a full Normal class admits when each is sent as
+    /// a single signed extrinsic: the Normal maximum over
+    /// `commit_block_weight` (call, extensions, base and the decode weight of
+    /// its charged length). Single signed commits are the least efficient
+    /// form, so the count stays at or under every measured form's ceiling
+    /// (`commit_inflow_forms`) and under `commit_inflow_bound`. A formula,
+    /// not a band, so a weights regeneration needs no edit here (earlier
+    /// figures: 1,522 at `9e9633d` without the extension weight, about 1,006
+    /// at bot `0cc95c2` without the decode weight).
     #[test]
-    fn a_full_normal_class_admits_about_1006_commits() {
+    fn a_full_normal_class_admits_fewer_single_commits_than_any_other_form() {
         use frame_support::dispatch::DispatchClass;
         let normal = <Runtime as frame_system::Config>::BlockWeights::get()
             .get(DispatchClass::Normal)
@@ -3082,10 +3086,14 @@ mod tests {
             .expect("Normal has a maximum")
             .ref_time();
         let commits = normal / commit_block_weight();
-        assert!(
-            (950..=1_060).contains(&commits),
-            "a full Normal class admits {commits} commits"
-        );
+        assert!(commits > 0);
+        assert!(commits <= commit_inflow_bound(), "{commits} single commits");
+        for (form, ceiling) in commit_inflow_forms() {
+            assert!(
+                commits <= ceiling,
+                "{commits} single signed commits a block, more than {form}'s {ceiling}"
+            );
+        }
     }
 
     /// The block weight a commit costs in each way a signer can make many
