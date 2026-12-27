@@ -1,0 +1,43 @@
+# EIP-7702 (type 4) transactions enabled, one authorization, chain id pinned (relaunch, unreleased)
+
+Owner decision, 2026-12-27. Details and reasons are in `docs/eip7702.md`.
+
+## What changes for users and wallets
+
+- **Type-4 (EIP-7702) `eth_transact` is accepted with exactly one authorization.** An ECDSA account can
+  delegate its address to any contract and revoke the delegation (address 0).
+- **Refused at submission, with `Invalid(Call)`:**
+  - two or more authorizations;
+  - an authorization with chain id 0 (Ethereum's "any chain");
+  - an authorization with another chain's id, or a zero-padded form of ours.
+
+  Sign authorizations for this chain's id (`eth_chainId`: 20033 testnet, 20049 mainnet), never 0.
+- **Gas estimates don't apply these rules.** `eth_estimateGas`/`eth_call` can return a result for a
+  transaction the node then refuses, and an estimate with a foreign-chain authorization silently runs
+  without the delegation. The error on submission is a bare `{"code":1010,"message":"Invalid
+  Transaction"}`, with no reason given (the same as for an unpayable fee). Resubmitting the same bytes gets
+  `1013 Transaction Already Imported`.
+- **Each delegated account keeps a permanent deposit of 0.20125 QUIP** at today's storage prices
+  (`StorageDepositPerItem` 0.2 QUIP + `StorageDepositPerByte` 10 µQUIP × the 125-byte account entry).
+  - It's charged to whoever submits the delegation (the account itself, or a relayer) and held on the
+    delegated account.
+  - **Revocation does not refund it.**
+  - While a delegation is active, the hold also includes a share of the target's code deposit, which
+    is refunded on revocation.
+- **A relayer can delegate a never-used account.** An account's own first transaction can also carry
+  its own authorization, at nonce 1.
+- **A delegated account's nonce can be raised by anyone** who calls it while its code runs `CREATE`.
+  That makes its pending signed transactions stale. Ethereum behaves the same way.
+
+## What changes for operators and governance
+
+- Nothing to configure. The rules are in the runtime and apply in pool validation, block building and
+  import.
+- **Governance:** every Foundation-deployed contract is reviewed as if anyone holds an instance of it
+  through EIP-7702, in any storage state its code can reach, with the constructor not run. Guards set
+  by a constructor (an owner, an `initialized` flag) don't protect a delegated instance.
+- **Keep the storage deposit prices non-zero.** A delegated account is kept, and its old
+  authorizations can't be replayed, only because its deposit stays held (`KeepSignedAccounts` doc).
+  The runtime doesn't compile with either price at zero.
+- Authorization weights are the SDK's (Parity's machine), like the rest of revive. The pre-genesis
+  bench run measures them.

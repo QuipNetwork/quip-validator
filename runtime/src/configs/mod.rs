@@ -763,6 +763,18 @@ parameter_types! {
 /// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
 /// deployed.
 ///
+/// EIP-7702 (enabled at relaunch, one authorization per transaction,
+/// `crate::MAX_EIP7702_AUTHORIZATIONS`) is a way to run any deployed code at
+/// one's own address without `InstantiateOrigin`: an ECDSA account delegates
+/// its address to the code, and calls to the account then run that code
+/// against the account's own storage, with no constructor run. This origin
+/// still gates which code exists, not who holds an instance of it. So each
+/// Foundation deployment is reviewed as if anyone holds an instance of it in
+/// any storage state its own code can reach from empty, with the constructor
+/// not run. A guard the constructor sets (an owner slot, an `initialized`
+/// flag) starts empty in a delegated instance, so a `CREATE` path behind such a
+/// guard counts as open, and falls under the rule above.
+///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
 /// only by benchmark-stage (non-shipping) jobs: `benchmark-weights`, the

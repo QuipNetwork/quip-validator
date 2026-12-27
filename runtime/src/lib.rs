@@ -2300,7 +2300,10 @@ mod tests {
     /// `upload_code`, `instantiate_with_code` (claude_reviewer's recursion
     /// contract among them), `instantiate` of an existing hash, the Ethereum
     /// create path (`eth_instantiate_with_code`, what `eth_transact` with no
-    /// `to` becomes) and `eth_substrate_call` wrapping a deploy.
+    /// `to` becomes) and `eth_substrate_call` wrapping a deploy. EIP-7702 is
+    /// not a deploy path but runs deployed code at the delegating account's
+    /// own address without `InstantiateOrigin`; `ReviveDeployOrigin`'s docs
+    /// state the review rule that follows from it.
     // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
     #[cfg(not(feature = "runtime-benchmarks"))]
     // stable2609 deprecates `ReviveApi::upload_code` in favour of
