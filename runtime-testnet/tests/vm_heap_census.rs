@@ -7062,6 +7062,10 @@ fn n_legitimate_maxima_decode_limit() {
         .into()
     };
     let n = chain.largest_included_alone(&transfers, calls_limit as u32);
+    // How many fit moves with the weights (the batch is weight-bound), so its
+    // pin below is a formula over this count.
+    let transfers_included = u64::from(n);
+    let transfer_encoded = transfer.encoded_size() as u64;
     cases.push((
         format!(
             "utility::batch of transfers, the largest the builder includes ({n} of {calls_limit})"
@@ -7202,8 +7206,15 @@ fn n_legitimate_maxima_decode_limit() {
         1_048_576, // upload_code at REVIVE_BLOB_BYTES (F29)
         1_179_648, // instantiate_with_code at blob + calldata (F29)
         3_320,     // set_keys: a 1,462 B proof + the boxed SessionKeys (F29)
-        1_716_168, // batch of 6,218 transfers (276 B each: a 240-B slot and its 36-B copy)
+        // The largest batch of transfers the builder includes, each counting a 240-B slot
+        // and its 36-B kept copy: weight-bound, so the count comes from the measurement
+        // (6,218 at the SDK's placeholder decode weight, 5,176 at bench-bot 7be4441).
+        transfers_included * (CACHED_CALL_WASM_BYTES + transfer_encoded),
     ];
+    assert_eq!(
+        transfer_encoded, 36,
+        "a transfer_keep_alive call's encoding"
+    );
     let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
     assert_eq!(
         measured, pinned,
