@@ -9069,7 +9069,8 @@ dependencies = [
 [[package]]
 name = "pqhybridsign"
 version = "0.2.0"
-source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=26f36921810b7d7d5c78f5071835e4a4a0e6d50b#26f36921810b7d7d5c78f5071835e4a4a0e6d50b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36d4ebee94622e37d93d18edb0d8eb3c2cc6b1d63e761d41dceed039efdf1769"
 dependencies = [
  "bip39",
  "blake2 0.10.6",
