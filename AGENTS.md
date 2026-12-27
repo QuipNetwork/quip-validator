@@ -5,9 +5,11 @@ This file provides guidance to coding assistants (Claude Code, Codex, Cursor, et
 ## Overview
 
 Quip Network solochain node built on Substrate. The workspace pins the
-Quip fork of the Polkadot SDK at `caefca1` on `audit-october-2026-reconciled`
-(reconciliation step B: upstream `polkadot-stable2612` merged into the audit
-remediations, `v0.4.1`'s Quip hybrid-crypto changes and the log sanitization). This is a standalone blockchain with hybrid H4 BABE
+Quip fork of the Polkadot SDK at tag `v0.6.0` (`2783cb5`, branch `v0.6`)
+(reconciliation step B, `caefca1`: upstream `polkadot-stable2612` merged into the audit
+remediations, `v0.4.1`'s Quip hybrid-crypto changes and the log sanitization; step C,
+`2783cb5`: pallet-revive charges the termination beneficiary's `AccountInfoOf` read, and
+pqhybridsign comes from crates.io `=0.2.0`). This is a standalone blockchain with hybrid H4 BABE
 block authoring and H2 GRANDPA finality.
 
 ## Chain specs
