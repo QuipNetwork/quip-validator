@@ -3856,6 +3856,17 @@ fn k_combined_block_with_holders_at_cap() {
         // (claude_reviewer C1: since the stable2612 decode weight it can be bound by
         // weight rather than length) and checked both ways: it is included and one
         // byte more is not. Which limit binds is printed.
+        //
+        // This row stands in for the governance route's bare `apply_authorized_upgrade`
+        // (which validation refuses unless its hash was authorized first) for the heap:
+        // both are Operational and decode one `Vec<u8>` of code. Not for weight:
+        // `CheckWeight` leaves an `apply_authorized_upgrade`'s code out of the decode length
+        // (caefca1 frame-system check_weight.rs `decode_weight`), so the real 2.41 MB blob
+        // books about 167.4 ms (its call weight, base and the decode of its 11 other bytes)
+        // and the bare upgrade after these VM runs is bound by length, as this `set_code`
+        // was before the bench-bot weights (3,718,826 B at `eaf4378`, in the same 4 MiB
+        // allocator order as today's weight-bound payload). The real-blob two-step test
+        // covers its inclusion and import.
         let vm_len: usize = vm_block.extrinsics[1..]
             .iter()
             .map(|xt| xt.encode().len())
