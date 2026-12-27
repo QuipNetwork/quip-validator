@@ -10,7 +10,7 @@ FROM rust:${RUST_VERSION}-${DEBIAN_VERSION} AS builder
 # from a complete pinned checkout is required until the package is embeddable.
 ARG POLKADOT_SDK_REPOSITORY=https://github.com/QuipNetwork/polkadot-sdk.git
 # The full commit of tag v0.6.0, the tag the Rust dependencies pin. A SHA, not the
-# tag name, so the `rev-parse HEAD` check below still catches a moved tag.
+# tag name, so the image builds this verified commit even if the tag later moves.
 ARG POLKADOT_SDK_REV=2783cb5b65d90c1206587dba3a09bd24502f97b6
 
 # hadolint ignore=DL3008
