@@ -1889,9 +1889,54 @@ mod tests {
                 high < knee,
                 "{name}: DECODE_EXTRINSIC_HIGH {high} is not below the knee {knee}"
             );
+            // `--high` caps component 0 of every benchmark in an invocation, so it must appear in
+            // exactly one command, and that command must be the frame_system_extensions run.
+            let code: Vec<&str> = script
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with('#'))
+                .collect();
+            let with_high: Vec<usize> = code
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.contains("--high"))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                with_high.len(),
+                1,
+                "{name}: --high in {} commands",
+                with_high.len()
+            );
+            let at = with_high[0];
             assert!(
-                script.contains("--high \"$DECODE_EXTRINSIC_HIGH\""),
-                "{name}: the frame_system_extensions run does not pass --high"
+                code[at].contains("--high \"$DECODE_EXTRINSIC_HIGH\""),
+                "{name}: --high does not pass DECODE_EXTRINSIC_HIGH: {}",
+                code[at]
+            );
+            let in_its_run = if name == "run-benchmarks.sh" {
+                // Inside the `if [ "$pallet" = "frame_system_extensions" ]` branch, before its
+                // `continue`.
+                let branch = code
+                    .iter()
+                    .position(|line| {
+                        *line == "if [ \"$pallet\" = \"frame_system_extensions\" ]; then"
+                    })
+                    .unwrap_or_else(|| panic!("{name}: no frame_system_extensions branch"));
+                let end = branch
+                    + code[branch..]
+                        .iter()
+                        .position(|line| *line == "continue")
+                        .unwrap_or_else(|| panic!("{name}: the branch has no continue"));
+                (branch..end).contains(&at)
+            } else {
+                code[at]
+                    == "run_benchmarks frame_system_extensions --high \"$DECODE_EXTRINSIC_HIGH\""
+            };
+            assert!(
+                in_its_run,
+                "{name}: --high is not on the frame_system_extensions run: {}",
+                code[at]
             );
         }
     }
