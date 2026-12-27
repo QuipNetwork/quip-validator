@@ -12,20 +12,20 @@
     },
     "quip-testnet.scale": {
       "bytes": 317855,
-      "sha256": "a0f7560799292095b94c5417bd14f58bf6c0e40c0e3957637cb42b2af7ade82d"
+      "sha256": "c47928be9305a2367972ebe4782b5a17c695241c2cb6085e550443c7fd4a5701"
     },
     "quip.scale": {
       "bytes": 317860,
-      "sha256": "fa05dba70e19360e30cc66162a61e546432b301a537c4ed3ab1fd1731a5f9541"
+      "sha256": "6a9337142790cd0ce26a2701916bbc97702a8ddb96b77856db7a3fd8aab1cb88"
     }
   },
   "metadata_version": 16,
   "native_wasm_metadata_equal": true,
   "provenance": {
-    "base_commit": "f771627 (reconcile/port-pin-b: audit-october-2026-reconciled a390439 repinned to polkadot-sdk caefca14a5e7, SDK step B: polkadot-stable2612; WASM_BUILD_TYPE=release)",
+    "base_commit": "06ffcd5 (reconcile/port-pin-b: the stable2612 port with bench-bot weights 7be4441 (reference machine, job 19331612475); polkadot-sdk caefca14a5e7; WASM_BUILD_TYPE=release)",
     "capture_command": "env -u SKIP_WASM_BUILD WASM_BUILD_TYPE=release RUSTUP_TOOLCHAIN=1.95.0 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture",
     "cargo_lock_sha256": "a444e154b2ff94f30328ee62e888da04d83a7f31b88d555ebca49091853eea90",
-    "change": "Re-anchor for the stable2612 port (spec 122 / transaction 8 unchanged), replacing the reconciled relaunch capture (bd88ac8). The review diff is `cargo run -p metadata-surface -- [--types] OLD.scale NEW.scale` with OLD from `git show a390439:tests/fixtures/metadata-anchor/<runtime>.scale`: System.BlockWeights (max_extrinsic includes base_extrinsic, #14359); Balances drops MaxFreezes and FreezeIdentifier, gains RuntimeFreezeReason (#12900) and call 11 force_unreserve_named; Revive: eth_call's signature, errors 68-70, MaxOutsideFrameLogs = 0, AccountInfoOf and NativeDepositOf hashed Blake2_128Concat (were Identity), new SyntheticReceiptInfo, ReceiptLogsCommitted, OutsideFrameLogs, OutsideFrameLogsBytes. Default genesis: two pallet storage versions (keys 3c118a67...a429: 4 -> 5; 735f040a...a429: 0 -> 6).",
+    "change": "Re-anchor after the bench-bot weights (7be4441), replacing the stable2612 port capture (f771627). Constants only: System.BlockWeights (base_extrinsic 321,085 -> 328,655 ns ref time, and the class limits that include it), Xqvm.WeightPerStep and QuantumComputeMempool.VmWeightPerStep (29,502 -> 29,132 ps), Xqvm.MaxStepLimit (25,399,484 -> 25,722,297). Types, calls, storage and default genesis unchanged. The review diff is `cargo run -p metadata-surface -- OLD.scale NEW.scale` with OLD from `git show 7be4441:tests/fixtures/metadata-anchor/<runtime>.scale`. The f771627 capture's own change: Re-anchor for the stable2612 port (spec 122 / transaction 8 unchanged), replacing the reconciled relaunch capture (bd88ac8). The review diff is `cargo run -p metadata-surface -- [--types] OLD.scale NEW.scale` with OLD from `git show a390439:tests/fixtures/metadata-anchor/<runtime>.scale`: System.BlockWeights (max_extrinsic includes base_extrinsic, #14359); Balances drops MaxFreezes and FreezeIdentifier, gains RuntimeFreezeReason (#12900) and call 11 force_unreserve_named; Revive: eth_call's signature, errors 68-70, MaxOutsideFrameLogs = 0, AccountInfoOf and NativeDepositOf hashed Blake2_128Concat (were Identity), new SyntheticReceiptInfo, ReceiptLogsCommitted, OutsideFrameLogs, OutsideFrameLogsBytes. Default genesis: two pallet storage versions (keys 3c118a67...a429: 4 -> 5; 735f040a...a429: 0 -> 6).",
     "enforced": false,
     "features": [
       "default",
