@@ -3395,7 +3395,8 @@ mod tests {
     /// `commit_answer_call_weight`, the commit's declared charged weight, with
     /// no extension, base or container weight -- each of those only lowers
     /// the count, so no form can beat it, and no form needs listing. About
-    /// 2,209 at bot `0cc95c2`. The cleanup's liveness figures use it.
+    /// 2,209 at bot `0cc95c2`, 2,216 at bot `7be4441`. The cleanup's liveness
+    /// figures use it (the historical ones below at `0cc95c2`).
     fn commit_inflow_bound() -> u64 {
         use frame_support::dispatch::DispatchClass;
         <Runtime as frame_system::Config>::BlockWeights::get()
@@ -3408,11 +3409,12 @@ mod tests {
     }
 
     /// The commit inflow bound holds every measured form (mythos finding A):
-    /// at bot `0cc95c2` a full Normal class admits about 1,006 single signed
-    /// commits, 1,732 through `as_derivative`, 1,704 through multisig, 1,646
-    /// through proxy, 2,168 nested and 2,191 plain, all under the bound of
-    /// about 2,209, which this pins within about 5%. Lists every form over
-    /// it. `commit_inflow_forms` also pins the plain and `as_derivative`
+    /// at bot `7be4441` a full Normal class admits 827 single signed commits,
+    /// 1,355 through `as_derivative`, 1,317 through multisig, 1,292 through
+    /// proxy, 1,821 nested and 1,853 plain, all under the bound of 2,216,
+    /// which this pins within about 5% (at bot `0cc95c2`, before the
+    /// stable2612 decode weight: 1,006, 1,732, 1,704, 1,646, 2,168, 2,191 and
+    /// 2,209). Lists every form over it. `commit_inflow_forms` also pins the plain and `as_derivative`
     /// fits to the runtime's weights (D10), so a fit that drifts low can't
     /// pass here unseen.
     #[test]
