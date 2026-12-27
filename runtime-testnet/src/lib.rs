@@ -815,15 +815,11 @@ impl EthExtra for EthExtraImpl {
             );
         }
         eth_payload_not_exact(payload)?;
-        legacy_chain_id_refused(
-            payload,
-            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get(),
-        )?;
-        authorization_list_refused(
-            payload,
-            MAX_EIP7702_AUTHORIZATIONS,
-            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get(),
-        )?;
+        // Read once: revive's `ChainId` is a storage value.
+        let chain_id =
+            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get();
+        legacy_chain_id_refused(payload, chain_id)?;
+        authorization_list_refused(payload, MAX_EIP7702_AUTHORIZATIONS, chain_id)?;
         <ReviveEthExtra as EthExtra>::try_into_checked_extrinsic(payload, encoded_len)
     }
 }
