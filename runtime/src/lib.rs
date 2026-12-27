@@ -594,53 +594,83 @@ fn authorization_list_refused(
     Ok(())
 }
 
-/// Whether an `eth_transact` `payload` is not exactly its transaction's envelope: the type byte
-/// of a typed (EIP-2718) transaction, then one RLP list that spans the rest of the payload, whose
-/// items fill the list and are exactly the signed fields of that type (legacy 9, EIP-2930 11,
-/// EIP-1559 12, EIP-7702 13, EIP-4844 14). Refused with `InvalidTransaction::Call`, for every
-/// transaction type, before revive decodes it.
+/// Whether an `eth_transact` `payload` is not exactly its transaction's envelope. Refused with
+/// `InvalidTransaction::Call`, for every transaction type, before revive decodes it. The envelope is:
+/// - the type byte of a typed (EIP-2718) transaction, then one RLP list that spans the rest of the
+///   payload (for legacy, the list alone);
+/// - whose items fill the list and are exactly the signed fields of that type: legacy 9, EIP-2930
+///   11, EIP-1559 12, EIP-7702 13;
+/// - and, for a typed transaction, whose access list (field 7 for EIP-2930, 8 otherwise) is a list
+///   whose items fill it, each entry a list of exactly two items that fill it, the second (the
+///   storage keys) a list whose items fill it.
 ///
-/// Revive's `TransactionSigned::decode` reads the fields with `rlp::decode` and `val_at`. Bytes
-/// after the list are ignored, and so is anything inside the list after the last field, whether
-/// further items or bytes that are not an item. A top-level header that declares too few bytes is
-/// not caught either: `val_at` goes through `Rlp`'s offset cache, which reads on past the declared
-/// length. The signer is recovered from the decoded fields. So anyone holding a pending
-/// transaction could change those bytes and submit the same signed transaction (the same signer,
-/// nonce and call) as a different extrinsic, with another hash and a larger length, which the
-/// signer pays as length fee.
+/// Revive's `TransactionSigned::decode` reads the payload with `rlp::decode`, fields with `val_at`
+/// and lists with `list_at`. It ignores bytes after the list. It ignores anything inside the list
+/// after the last field, whether further items or bytes that are not an item. It reads past a
+/// list header that declares too few bytes, because `val_at` goes through `Rlp`'s offset cache.
+/// And `list_at` collects over `Rlp::iter`, which stops silently at the first unreadable item, so
+/// an unreadable tail inside the access list, an entry or a storage-key list is dropped. The signer
+/// is recovered from the decoded fields. So anyone holding a pending transaction could change those
+/// bytes and submit the same signed transaction (the same signer, nonce and call) as a different
+/// extrinsic, with another hash and, for a longer copy, a larger length, which the signer pays as
+/// length fee.
 ///
-/// Revive's own split is followed: a first byte up to `0x7f` is a transaction type and the list
-/// starts after it; anything else is a legacy list. An unknown type is refused here, as revive
-/// refuses it too. Only item headers are read, and at most one more than the field count: nothing
-/// is allocated.
+/// The authorization list of an EIP-7702 transaction is checked the same way by
+/// [`authorization_list_refused`]. Every other field is a string, and `rlp` refuses a
+/// non-canonical string header. Revive's own split is followed: a first byte up to `0x7f` is a
+/// transaction type and the list starts after it; anything else is a legacy list. An unknown type
+/// is refused here, as revive refuses it. So is EIP-4844 (type 3), which revive refuses too, so its
+/// blob fields need no check. Only item headers are read, and nothing is allocated. The work is
+/// linear in the access list's entries and keys, which the payload cap bounds.
 fn eth_payload_not_exact(
     payload: &[u8],
 ) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
-    use pallet_revive::evm::{rlp::Rlp, TYPE_EIP1559, TYPE_EIP2930, TYPE_EIP4844, TYPE_EIP7702};
+    use pallet_revive::evm::{rlp::Rlp, TYPE_EIP1559, TYPE_EIP2930, TYPE_EIP7702};
     use sp_runtime::transaction_validity::InvalidTransaction;
-    let (fields, list) = match payload.split_first() {
-        Some((&TYPE_EIP2930, rest)) => (11, rest),
-        Some((&TYPE_EIP1559, rest)) => (12, rest),
-        Some((&TYPE_EIP7702, rest)) => (13, rest),
-        Some((&TYPE_EIP4844, rest)) => (14, rest),
-        Some((&kind, _)) if kind > 0x7f => (9, payload),
+    // A list whose items fill its declared payload, with exactly `items` items if given.
+    // `Rlp::iter` stops at the first unreadable item, so a short sum means a malformed tail.
+    let fills = |rlp: &Rlp, items: Option<usize>| -> bool {
+        let Ok(info) = rlp.payload_info() else {
+            return false;
+        };
+        if !rlp.is_list() {
+            return false;
+        }
+        let (mut count, mut used) = (0usize, 0usize);
+        for item in rlp.iter() {
+            count = count.saturating_add(1);
+            if items.is_some_and(|items| count > items) {
+                return false;
+            }
+            used = used.saturating_add(item.as_raw().len());
+        }
+        used == info.value_len && items.is_none_or(|items| count == items)
+    };
+    // (field count, index of the access list).
+    let ((fields, access_list), list) = match payload.split_first() {
+        Some((&TYPE_EIP2930, rest)) => ((11, Some(7)), rest),
+        Some((&TYPE_EIP1559, rest)) => ((12, Some(8)), rest),
+        Some((&TYPE_EIP7702, rest)) => ((13, Some(8)), rest),
+        Some((&kind, _)) if kind > 0x7f => ((9, None), payload),
         _ => return Err(InvalidTransaction::Call),
     };
     let rlp = Rlp::new(list);
     let info = rlp.payload_info().map_err(|_| InvalidTransaction::Call)?;
-    if !rlp.is_list() || info.header_len.checked_add(info.value_len) != Some(list.len()) {
+    if info.header_len.checked_add(info.value_len) != Some(list.len()) || !fills(&rlp, Some(fields))
+    {
         return Err(InvalidTransaction::Call);
     }
-    let (mut count, mut used) = (0usize, 0usize);
-    for field in rlp.iter() {
-        count = count.saturating_add(1);
-        if count > fields {
+    if let Some(index) = access_list {
+        let access = rlp.at(index).map_err(|_| InvalidTransaction::Call)?;
+        if !fills(&access, None) {
             return Err(InvalidTransaction::Call);
         }
-        used = used.saturating_add(field.as_raw().len());
-    }
-    if count != fields || used != info.value_len {
-        return Err(InvalidTransaction::Call);
+        for entry in access.iter() {
+            let keys_fill = || entry.at(1).is_ok_and(|keys| fills(&keys, None));
+            if !fills(&entry, Some(2)) || !keys_fill() {
+                return Err(InvalidTransaction::Call);
+            }
+        }
     }
     Ok(())
 }

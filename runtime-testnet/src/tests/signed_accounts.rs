@@ -1050,14 +1050,22 @@ fn a_relayed_delegation_to_a_non_contract_address_is_held() {
     });
 }
 
-/// The three transaction types the trailing-bytes rule is tested on, each a plain call from
-/// `sender` at nonce 0 to an address with no code (type 4 also delegates a fresh authority).
+/// The transactions the envelope rule is tested on, each a plain call from `sender` at nonce 0
+/// to an address with no code: legacy; EIP-2930 with an access list; EIP-1559 with an empty one
+/// and with one; EIP-7702 (which also delegates a fresh authority) with one.
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn payload_of_each_type(sender: &Account) -> [(&'static str, Vec<u8>); 3] {
+fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
     let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
     let to = sp_core::H160::repeat_byte(0x66);
     let fee = Revive::evm_base_fee();
     let gas = sp_core::U256::from(10_000_000_000u64);
+    let access_list = vec![pallet_revive::evm::AccessListEntry {
+        address: sp_core::H160::repeat_byte(0x68),
+        storage_keys: vec![
+            sp_core::H256::repeat_byte(0x01),
+            sp_core::H256::repeat_byte(0x02),
+        ],
+    }];
     let legacy = pallet_revive::evm::TransactionLegacyUnsigned {
         chain_id: Some(chain_id.into()),
         gas,
@@ -1065,30 +1073,64 @@ fn payload_of_each_type(sender: &Account) -> [(&'static str, Vec<u8>); 3] {
         to: Some(to),
         ..Default::default()
     };
-    let eip1559 = Transaction1559Unsigned {
+    let eip2930 = pallet_revive::evm::Transaction2930Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        gas_price: fee,
+        to: Some(to),
+        access_list: access_list.clone(),
+        ..Default::default()
+    };
+    let eip1559 = |access_list| Transaction1559Unsigned {
         chain_id: chain_id.into(),
         gas,
         gas_price: fee,
         max_fee_per_gas: fee,
         to: Some(to),
+        access_list,
         ..Default::default()
     };
     let authority = [0xc0u8; 32];
-    let auth = signed_authorization(authority, chain_id, sp_core::H160::repeat_byte(0x67), 0);
-    [
+    let eip7702 = pallet_revive::evm::Transaction7702Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        max_fee_per_gas: fee,
+        to,
+        access_list: access_list.clone(),
+        authorization_list: vec![signed_authorization(
+            authority,
+            chain_id,
+            sp_core::H160::repeat_byte(0x67),
+            0,
+        )],
+        ..Default::default()
+    };
+    let sign = |tx| sender.sign_transaction(tx).signed_payload();
+    vec![
         (
             "legacy",
-            sender
-                .sign_transaction(TransactionUnsigned::TransactionLegacyUnsigned(legacy))
-                .signed_payload(),
+            sign(TransactionUnsigned::TransactionLegacyUnsigned(legacy)),
+        ),
+        (
+            "EIP-2930",
+            sign(TransactionUnsigned::Transaction2930Unsigned(eip2930)),
+        ),
+        (
+            "EIP-1559, empty access list",
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559(
+                Vec::new(),
+            ))),
         ),
         (
             "EIP-1559",
-            sender
-                .sign_transaction(TransactionUnsigned::Transaction1559Unsigned(eip1559))
-                .signed_payload(),
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559(
+                access_list,
+            ))),
         ),
-        ("EIP-7702", type4_payload(sender, 0, to, vec![auth])),
+        (
+            "EIP-7702",
+            sign(TransactionUnsigned::Transaction7702Unsigned(eip7702)),
+        ),
     ]
 }
 
@@ -1124,6 +1166,14 @@ fn reframed(payload: &[u8], inner: &[u8], extra: &[u8], after: &[u8]) -> Vec<u8>
     [kind, &list.out()[..], after].concat()
 }
 
+/// An RLP list over `items`, then `extra` inside it after the last item.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn list_of(items: &[&[u8]], extra: &[u8]) -> Vec<u8> {
+    let mut list = pallet_revive::evm::rlp::RlpStream::new_list(1);
+    list.append_raw(&[&items.concat()[..], extra].concat(), 1);
+    list.out().to_vec()
+}
+
 /// Every way of changing an exact payload's bytes without changing what revive decodes from it.
 #[cfg(not(feature = "runtime-benchmarks"))]
 fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
@@ -1133,7 +1183,7 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     let inner = &list[info.header_len..];
     let last = Rlp::new(list).iter().last().expect("fields").as_raw().len();
     let (head, tail) = inner.split_at(inner.len() - last);
-    vec![
+    let mut copies = vec![
         ("one byte after the list", [exact, &[0x00][..]].concat()),
         ("4 KiB after the list", [exact, &[0x5a; 4096][..]].concat()),
         (
@@ -1148,20 +1198,64 @@ fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
             "a byte in the list that is not an item",
             reframed(exact, inner, &[0xf8], &[]),
         ),
-    ]
+    ];
+    // The access list: field 7 of an EIP-2930 transaction, field 8 of the other typed ones.
+    let index = match exact[0] {
+        pallet_revive::evm::TYPE_EIP2930 => 7,
+        kind if kind <= 0x7f => 8,
+        _ => return copies,
+    };
+    let fields: Vec<&[u8]> = Rlp::new(list).iter().map(|field| field.as_raw()).collect();
+    let with_access_list = |access_list: Vec<u8>| {
+        let mut inner = fields.clone();
+        inner[index] = &access_list;
+        reframed(exact, &inner.concat(), &[], &[])
+    };
+    let access = Rlp::new(fields[index]);
+    let entries: Vec<&[u8]> = access.iter().map(|entry| entry.as_raw()).collect();
+    copies.push((
+        "an unreadable tail in the access list",
+        with_access_list(list_of(&entries, &[0xf8])),
+    ));
+    if let Some(entry) = access.iter().next() {
+        let address = entry.at(0).expect("address").as_raw();
+        let keys = entry.at(1).expect("keys");
+        let key_items: Vec<&[u8]> = keys.iter().map(|key| key.as_raw()).collect();
+        // The first entry replaced by `first`, the others kept.
+        let first_replaced = |first: Vec<u8>| {
+            let mut items: Vec<&[u8]> = entries.clone();
+            items[0] = &first;
+            with_access_list(list_of(&items, &[]))
+        };
+        copies.push((
+            "an extra item in an access-list entry",
+            first_replaced(list_of(&[address, keys.as_raw()], &[0x80])),
+        ));
+        copies.push((
+            "an unreadable tail in a storage-key list",
+            first_replaced(list_of(&[address, &list_of(&key_items, &[0xf8])], &[])),
+        ));
+    }
+    copies
 }
 
 /// An `eth_transact` payload must be exactly its transaction's envelope, for every transaction
-/// type (found in review of !204, pre-existing). Revive's decode ignores bytes after the list,
-/// items or junk inside the list after the last field, and reads past a list header that declares
-/// too few bytes; it recovers the signer from the decoded fields. So each tampered copy is the
-/// same signed transaction under another extrinsic hash, and a longer copy is a larger length,
-/// which the signer pays as length fee. Every tampered copy is refused in validation and when a block applies it;
-/// the exact payload is admitted and applies.
+/// type (found in review of !204, pre-existing).
 ///
-/// NC: through revive's own conversion (`apply_without_the_walk`, without this runtime's checks)
+/// Revive's decode:
+/// - ignores bytes after the list, and items or junk inside the list after the last field;
+/// - reads past a list header that declares too few bytes;
+/// - drops an unreadable tail inside the access list, an access-list entry or a storage-key list,
+///   and an entry's items after the storage keys (found in review of this change);
+/// - recovers the signer from the decoded fields.
+///
+/// So each tampered copy is the same signed transaction under another extrinsic hash, and a
+/// longer copy is a larger length, which the signer pays as length fee. Every tampered copy is
+/// refused in validation and when a block applies it; the exact payload is admitted and applies.
+///
+/// NC: through revive's own conversion (`apply_without_the_walk`, without this runtime's checks),
 /// each tampered copy applies and moves the nonce. A longer copy costs the signer more than the
-/// exact payload; the re-framed header that leaves out the last field can be as long as the exact
+/// exact payload. The re-framed header that leaves out the last field can be as long as the exact
 /// payload, and then costs the same.
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
