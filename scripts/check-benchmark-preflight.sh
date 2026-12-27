@@ -318,9 +318,10 @@ echo "== Discovered $benchmark_count benchmarks across ${#pallets[@]} pallets ==
 # Every `benchmark pallet` invocation builds genesis from the chain spec and
 # compiles the runtime blob, about 70 seconds on the CI runners, while the
 # benchmarks themselves take seconds at this resolution. Run the pallets in
-# three invocations instead of one each: the template pallets together, the
-# mempool with its extra benchmarks, and vesting and session without the
-# template (their runtime-style weight modules). With a
+# four invocations instead of one each: the template pallets together, the
+# mempool with its extra benchmarks, vesting and session without the template
+# (their runtime-style weight modules), and frame_system_extensions alone with
+# --high (DECODE_EXTRINSIC_HIGH). With a
 # directory as --output the CLI writes one <pallet>.rs per pallet, `::`
 # becoming `_`.
 run_benchmarks() {
