@@ -587,6 +587,44 @@ where
     }
 }
 
+impl<LocalCall> frame_system::offchain::CreateTransaction<LocalCall> for Runtime
+where
+    RuntimeCall: From<LocalCall>,
+{
+    type Extension = crate::TxExtension;
+
+    fn create_transaction(call: Self::RuntimeCall, extension: Self::Extension) -> Self::Extrinsic {
+        sp_runtime::generic::UncheckedExtrinsic::new_transaction(call, extension).into()
+    }
+}
+
+/// The extension of an authorized general transaction, such as the multi-block election miner's
+/// `submit_unsigned` (stable2612 #13032 moved it from `ValidateUnsigned` to
+/// `#[pallet::authorize]`). `AuthorizeCall` runs the call's `authorize` and gives it the
+/// `Authorized` origin, so the signed-only extensions (non-zero sender, nonce, payment) skip it;
+/// the era is immortal, as for a bare transaction, and the metadata-hash check is off.
+impl<LocalCall> frame_system::offchain::CreateAuthorizedTransaction<LocalCall> for Runtime
+where
+    RuntimeCall: From<LocalCall>,
+{
+    fn create_extension() -> Self::Extension {
+        crate::native_tx_extension(sp_runtime::generic::Era::Immortal, 0, 0)
+    }
+}
+
+/// What step A's `ValidateUnsigned::pre_dispatch` checked for a miner submission, on the
+/// `#[pallet::authorize]` path: the block-inclusion source (`InBlock`), then the pallet's
+/// `validate_unsigned_checks` (phase, round, claimed score, page count).
+#[cfg(test)]
+pub(crate) fn authorize_in_block(
+    call: &multi_block::unsigned::Call<Runtime>,
+) -> Result<(), sp_runtime::transaction_validity::TransactionValidityError> {
+    use frame_support::traits::Authorize;
+    call.authorize(sp_runtime::transaction_validity::TransactionSource::InBlock)
+        .expect("submit_unsigned is an authorized call")
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,7 +721,7 @@ mod tests {
             let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
                 .expect("snapshot can be mined");
             assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                RuntimeOrigin::none(),
+                frame_system::RawOrigin::Authorized.into(),
                 alloc::boxed::Box::new(solution)
             ));
             let queued = MultiBlockElectionVerifier::get_queued_solution_page(0)
@@ -695,17 +733,12 @@ mod tests {
         });
     }
 
-    // `ValidateUnsigned::pre_dispatch` is deprecated upstream in favour of
-    // `#[pallet::authorize]` (polkadot-sdk#2415). Migrating the unsigned path is
-    // a separate change; this test deliberately exercises the current one.
-    #[allow(deprecated)]
     #[test]
-    fn offchain_worker_submits_a_valid_bare_runtime_extrinsic() {
+    fn offchain_worker_submits_an_authorized_general_runtime_extrinsic() {
         use sp_core::offchain::{
             testing::{TestOffchainExt, TestTransactionPoolExt},
             OffchainDbExt, OffchainWorkerExt, TransactionPoolExt,
         };
-        use sp_runtime::traits::ExtrinsicLike;
         let mut ext = validator_onboarding::tests::ext();
         let (offchain, _) = TestOffchainExt::new();
         let (pool, state) = TestTransactionPoolExt::new();
@@ -721,14 +754,123 @@ mod tests {
             assert_eq!(transactions.len(), 1);
             let extrinsic = crate::UncheckedExtrinsic::decode(&mut &transactions[0][..])
                 .expect("miner uses the runtime extrinsic encoding");
-            assert!(extrinsic.is_bare());
+            // stable2612 #13032: the miner's `submit_unsigned` is an authorized general
+            // transaction carrying `create_extension()`, no longer a bare one.
+            let sp_runtime::generic::Preamble::General(sp_runtime::traits::ExtensionVariant::V0(
+                ref extension,
+            )) = extrinsic.0.preamble
+            else {
+                panic!("expected a general transaction, got {:?}", extrinsic.0.preamble);
+            };
+            assert_eq!(
+                extension.encode(),
+                <Runtime as frame_system::offchain::CreateAuthorizedTransaction<RuntimeCall>>::create_extension()
+                    .encode()
+            );
             let RuntimeCall::MultiBlockElectionUnsigned(call) = extrinsic.0.function else {
                 panic!("expected an unsigned election submission");
             };
-            assert_ok!(<MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call));
+            assert_ok!(authorize_in_block(&call));
             let multi_block::unsigned::Call::submit_unsigned { paged_solution } = call;
-            assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(RuntimeOrigin::none(), paged_solution));
+            assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(frame_system::RawOrigin::Authorized.into(), paged_solution));
             assert!(MultiBlockElectionVerifier::get_queued_solution_page(0).is_some());
+        });
+    }
+
+    /// stable2612 #13032, owner-accepted 2026-12-26: the miner's `submit_unsigned` goes through the
+    /// whole pipeline as an authorized general transaction, built as the offchain worker builds it
+    /// (`create_authorized_transaction`). The pool sees step A's `ValidateUnsigned` values
+    /// (a4b5166 `unsigned/mod.rs` 206-218: tag `("OffchainElection", round)`, priority
+    /// `MinerTxPriority + minimal_stake`, longevity `UnsignedPhase`, not propagated), and block
+    /// inclusion dispatches it with no fee and no nonce. `TxExtension` holds no Quip-specific
+    /// extension; Quip's `SessionKeyCallFilter` (the `BaseCallFilter`) admits the call under the
+    /// `Authorized` origin, which the dispatch shows.
+    #[test]
+    fn the_miner_transaction_validates_and_applies_as_an_authorized_general_transaction() {
+        use frame_support::storage::{with_transaction, TransactionOutcome};
+        use sp_runtime::{
+            traits::SaturatedConversion,
+            transaction_validity::{
+                InvalidTransaction, TransactionSource, TransactionValidityError,
+            },
+        };
+        validator_onboarding::tests::ext().execute_with(|| {
+            start_and_snapshot();
+            let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
+                .expect("snapshot can be mined");
+            let (round, minimal_stake) = (solution.round, solution.score.minimal_stake);
+            let call: RuntimeCall = multi_block::unsigned::Call::<Runtime>::submit_unsigned {
+                paged_solution: alloc::boxed::Box::new(solution),
+            }
+            .into();
+            let xt = <Runtime as frame_system::offchain::CreateAuthorizedTransaction<
+                RuntimeCall,
+            >>::create_authorized_transaction(call);
+            let validate = |source| {
+                with_transaction(|| {
+                    TransactionOutcome::Rollback(Ok::<_, sp_runtime::DispatchError>(
+                        crate::Executive::validate_transaction(
+                            source,
+                            xt.clone(),
+                            System::parent_hash(),
+                        ),
+                    ))
+                })
+                .unwrap()
+            };
+
+            let valid = validate(TransactionSource::Local).expect("the miner's own submission");
+            assert_eq!(
+                valid.priority,
+                MinerTxPriority::get().saturating_add(minimal_stake.saturated_into())
+            );
+            assert_eq!(valid.provides, vec![("OffchainElection", round).encode()]);
+            assert!(valid.requires.is_empty());
+            assert_eq!(valid.longevity, u64::from(UnsignedPhase::get()));
+            assert!(!valid.propagate);
+            assert!(validate(TransactionSource::InBlock).is_ok());
+            assert_eq!(
+                validate(TransactionSource::External),
+                Err(TransactionValidityError::Invalid(InvalidTransaction::Call))
+            );
+
+            let zero = AccountId::new([0; 32]);
+            let issuance = Balances::total_issuance();
+            System::reset_events();
+            assert_eq!(crate::Executive::apply_extrinsic(xt), Ok(Ok(())));
+            assert!(MultiBlockElectionVerifier::get_queued_solution_page(0).is_some());
+            assert_eq!(Balances::total_issuance(), issuance);
+            assert!(!System::events()
+                .iter()
+                .any(|record| matches!(record.event, RuntimeEvent::TransactionPayment(_))));
+            assert_eq!(System::account_nonce(&zero), 0);
+            assert!(!frame_system::Account::<Runtime>::contains_key(&zero));
+        });
+    }
+
+    /// The pool path refuses a submission from the network: `authorize` takes `Local` and
+    /// `InBlock` only.
+    #[test]
+    fn an_external_miner_submission_is_refused_by_authorize() {
+        use frame_support::traits::Authorize;
+        use sp_runtime::transaction_validity::{
+            InvalidTransaction, TransactionSource, TransactionValidityError,
+        };
+        validator_onboarding::tests::ext().execute_with(|| {
+            start_and_snapshot();
+            let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
+                .expect("snapshot can be mined");
+            let call = multi_block::unsigned::Call::<Runtime>::submit_unsigned {
+                paged_solution: alloc::boxed::Box::new(solution),
+            };
+            assert!(call.authorize(TransactionSource::Local).unwrap().is_ok());
+            assert!(call.authorize(TransactionSource::InBlock).unwrap().is_ok());
+            assert_eq!(
+                call.authorize(TransactionSource::External)
+                    .unwrap()
+                    .map(|_| ()),
+                Err(TransactionValidityError::Invalid(InvalidTransaction::Call))
+            );
         });
     }
 
@@ -796,7 +938,7 @@ mod tests {
             );
             let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true).unwrap();
             assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                RuntimeOrigin::none(),
+                frame_system::RawOrigin::Authorized.into(),
                 alloc::boxed::Box::new(solution)
             ));
             assert!(MultiBlockElectionVerifier::get_queued_solution_page(0).is_some());
@@ -1023,10 +1165,11 @@ mod tests {
                         crate::Utility::batch_all(
                             RuntimeOrigin::signed(validator.clone()),
                             vec![
-                                exit,
+                                exit.into(),
                                 RuntimeCall::Staking(pallet_staking::Call::validate {
                                     prefs: high_prefs
                                 })
+                                .into()
                             ],
                         )
                         .map_err(|error| error.error),
@@ -1246,7 +1389,7 @@ mod tests {
                         let solution =
                             miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true).unwrap();
                         assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                            RuntimeOrigin::none(),
+                            frame_system::RawOrigin::Authorized.into(),
                             alloc::boxed::Box::new(solution)
                         ));
                     }
@@ -1316,7 +1459,9 @@ mod tests {
                     },
                 ));
             }
-            let call = RuntimeCall::Utility(pallet_utility::Call::batch_all { calls });
+            let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                calls: calls.into_iter().map(Into::into).collect(),
+            });
             let member = pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get()
                 [0]
             .clone();
@@ -1324,7 +1469,7 @@ mod tests {
             assert_ok!(crate::Foundation::propose(
                 RuntimeOrigin::signed(member),
                 1,
-                alloc::boxed::Box::new(call),
+                alloc::boxed::Box::new(call.into()),
                 len,
             ));
             System::assert_has_event(pallet_utility::Event::BatchCompleted.into());
@@ -1333,7 +1478,7 @@ mod tests {
         fn queue_solution() {
             let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true).unwrap();
             assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                RuntimeOrigin::none(),
+                frame_system::RawOrigin::Authorized.into(),
                 alloc::boxed::Box::new(solution),
             ));
             assert!(MultiBlockElectionVerifier::get_queued_solution_page(0).is_some());
@@ -1341,10 +1486,6 @@ mod tests {
 
         // before_queue exercises a snapshot invalidated before its mined solution
         // can be submitted; queued and fallback exercise removal just before export.
-        // `ValidateUnsigned::pre_dispatch` is deprecated upstream in favour of
-        // `#[pallet::authorize]` (polkadot-sdk#2415). Migrating the unsigned path is
-        // a separate change; this test deliberately exercises the current one.
-        #[allow(deprecated)]
         fn admission_revocation_case(before_queue: bool, queued: bool, force_new: bool) {
             validator_onboarding::tests::ext().execute_with(|| {
                 let removed = Validators::<Runtime>::get()[0].clone();
@@ -1368,38 +1509,54 @@ mod tests {
                 if !before_queue {
                     next_session(); // completed round, one session before the deadline
                 }
-                assert!(multi_block::PagedTargetSnapshot::<Runtime>::get(old_round, 0)
-                    .unwrap()
-                    .contains(&removed));
+                assert!(
+                    multi_block::PagedTargetSnapshot::<Runtime>::get(old_round, 0)
+                        .unwrap()
+                        .contains(&removed)
+                );
                 foundation_ejection(removed.clone(), force_new);
                 assert!(!pallet_validator_admission::Approved::<Runtime>::get().contains(&removed));
                 assert_eq!(multi_block::Round::<Runtime>::get(), old_round + 1);
                 assert!(multi_block::PagedTargetSnapshot::<Runtime>::get(old_round, 0).is_none());
                 assert!(multi_block::PagedVoterSnapshot::<Runtime>::get(old_round, 0).is_none());
                 assert!(MultiBlockElectionVerifier::get_queued_solution_page(0).is_none());
-                assert_eq!(multi_block::CurrentPhase::<Runtime>::get(), multi_block::Phase::Snapshot(1));
+                assert_eq!(
+                    multi_block::CurrentPhase::<Runtime>::get(),
+                    multi_block::Phase::Snapshot(1)
+                );
                 assert_eq!(CurrentEra::<Runtime>::get(), Some(0));
-                assert_eq!(ForceEra::<Runtime>::get(), if force_new { Forcing::ForceNew } else { Forcing::NotForcing });
+                assert_eq!(
+                    ForceEra::<Runtime>::get(),
+                    if force_new {
+                        Forcing::ForceNew
+                    } else {
+                        Forcing::NotForcing
+                    }
+                );
                 poll();
                 poll();
                 // Even after unsigned reopens, an old-round submission is invalid.
                 let stale_call = multi_block::unsigned::Call::<Runtime>::submit_unsigned {
                     paged_solution: alloc::boxed::Box::new(stale_solution),
                 };
-                assert!(<MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&stale_call).is_err());
+                assert!(authorize_in_block(&stale_call).is_err());
                 if queued || before_queue {
                     queue_solution();
                 }
                 finish_round();
-                assert!(!multi_block::PagedTargetSnapshot::<Runtime>::get(old_round + 1, 0)
-                    .unwrap()
-                    .contains(&removed));
+                assert!(
+                    !multi_block::PagedTargetSnapshot::<Runtime>::get(old_round + 1, 0)
+                        .unwrap()
+                        .contains(&removed)
+                );
                 // The restarted 302-block round fits before the next normal
                 // session, even on testnet's shorter planning window.
                 let next_rotation = (pallet_session::CurrentIndex::<Runtime>::get() + 1)
                     * EpochDuration::get() as u32;
                 assert!(System::current_block_number() < next_rotation);
-                while CurrentEra::<Runtime>::get() == Some(0) && pallet_session::CurrentIndex::<Runtime>::get() < 5 {
+                while CurrentEra::<Runtime>::get() == Some(0)
+                    && pallet_session::CurrentIndex::<Runtime>::get() < 5
+                {
                     next_session();
                 }
                 assert_eq!(CurrentEra::<Runtime>::get(), Some(1));
@@ -1686,7 +1843,7 @@ mod tests {
                 .all(|(who, weight, _)| who != &victim && *weight > 0));
             let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true).unwrap();
             assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                RuntimeOrigin::none(),
+                frame_system::RawOrigin::Authorized.into(),
                 alloc::boxed::Box::new(solution)
             ));
             poll();
@@ -1780,10 +1937,11 @@ mod tests {
                 .active;
             let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
                 calls: vec![
-                    RuntimeCall::Staking(pallet_staking::Call::chill {}),
+                    RuntimeCall::Staking(pallet_staking::Call::chill {}).into(),
                     RuntimeCall::Staking(pallet_staking::Call::unbond {
                         value: active - crate::EXISTENTIAL_DEPOSIT,
-                    }),
+                    })
+                    .into(),
                 ],
             });
             let result = call.dispatch(RuntimeOrigin::signed(victim.clone()));
@@ -1833,7 +1991,7 @@ mod tests {
                 let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
                     .expect("the miner keeps the self-vote, so the verifier accepts it");
                 assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                    RuntimeOrigin::none(),
+                    frame_system::RawOrigin::Authorized.into(),
                     alloc::boxed::Box::new(solution),
                 ));
                 poll();
@@ -2098,7 +2256,7 @@ mod tests {
             let solution = miner::OffchainWorkerMiner::<Runtime>::mine_solution(1, true)
                 .expect("approved validators are in the snapshot");
             assert_ok!(MultiBlockElectionUnsigned::submit_unsigned(
-                RuntimeOrigin::none(),
+                frame_system::RawOrigin::Authorized.into(),
                 alloc::boxed::Box::new(solution),
             ));
             poll();

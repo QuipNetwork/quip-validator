@@ -20,6 +20,21 @@ set -euo pipefail
 STEPS="${STEPS:-3}"
 REPEAT="${REPEAT:-1}"
 
+# decode_extrinsic (frame_system_extensions' only component benchmark, `l`) is
+# measured on l in 0..=DECODE_EXTRINSIC_HIGH, not the SDK's 0..=100,000. The
+# SDK sizes its batch for the 16 MiB DEFAULT_MAX_CALL_SIZE; this runtime decodes
+# calls against 4 MiB, so above l of about 51,700 (Wasm: 17,244 nested empty
+# remarks at 243 B each) the batch no longer fits and the runtime's hook
+# (decode_benchmark_batch) trades nested calls for padding. The curve bends
+# there, and one line fitted across the bend charges too little near it
+# (mythos M3). Measuring only the dense, straight part keeps the bend from
+# flattening the fitted slope; the bot commit's R8 checks the fit against the
+# raw samples, the 50,001-51,731 band and the upgrade headroom. A runtime test
+# fails if this value reaches the knee.
+# Only this pallet's run may take --high: it caps component 0 of every
+# benchmark in the invocation.
+DECODE_EXTRINSIC_HIGH=50000
+
 normalize_signature() {
   tr -d '[:space:]' | sed 's/,)/)/g'
 }
@@ -303,9 +318,10 @@ echo "== Discovered $benchmark_count benchmarks across ${#pallets[@]} pallets ==
 # Every `benchmark pallet` invocation builds genesis from the chain spec and
 # compiles the runtime blob, about 70 seconds on the CI runners, while the
 # benchmarks themselves take seconds at this resolution. Run the pallets in
-# three invocations instead of one each: the template pallets together, the
-# mempool with its extra benchmarks, and vesting and session without the
-# template (their runtime-style weight modules). With a
+# four invocations instead of one each: the template pallets together, the
+# mempool with its extra benchmarks, vesting and session without the template
+# (their runtime-style weight modules), and frame_system_extensions alone with
+# --high (DECODE_EXTRINSIC_HIGH). With a
 # directory as --output the CLI writes one <pallet>.rs per pallet, `::`
 # becoming `_`.
 run_benchmarks() {
@@ -326,7 +342,7 @@ template_pallets=()
 untemplated_pallets=()
 for pallet in "${pallets[@]}"; do
   case "$pallet" in
-    pallet_quantum_compute_mempool) ;;
+    pallet_quantum_compute_mempool | frame_system_extensions) ;;
     pallet_vesting | pallet_session) untemplated_pallets+=("$pallet") ;;
     *) template_pallets+=("$pallet") ;;
   esac
@@ -337,6 +353,9 @@ run_benchmarks "$template_list" --template .maintain/frame-weight-template.hbs
 run_benchmarks pallet_quantum_compute_mempool --extra \
   --template .maintain/frame-weight-template.hbs
 run_benchmarks "$untemplated_list"
+# Its own invocation, without the template (as run-benchmarks.sh generates it),
+# and the only one with --high (see DECODE_EXTRINSIC_HIGH).
+run_benchmarks frame_system_extensions --high "$DECODE_EXTRINSIC_HIGH"
 
 for pallet in "${pallets[@]}"; do
   output="$OUTPUT_DIR/${pallet//::/_}.rs"

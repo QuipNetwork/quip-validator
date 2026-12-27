@@ -258,8 +258,8 @@ today: stock `polkadot` and `polkadot-omni-node`, chopsticks and smoldot, and
 `sp_io::SubstrateHostFunctions`.
 
 CI checks that every host function the release runtime Wasm imports is either
-an upstream `polkadot-stable2609-1` host function
-([list](./scripts/host-functions/upstream-polkadot-stable2609-1.txt)) or in the
+an upstream `polkadot-stable2612` host function
+([list](./scripts/host-functions/upstream-polkadot-stable2612.txt)) or in the
 documented [Quip allowlist](./scripts/host-functions/quip-allowlist.txt):
 
 ```sh
@@ -327,15 +327,24 @@ Attach `cargo run -p metadata-surface -- OLD.scale NEW.scale` output to the
 re-anchor MR; add `--types` before the paths to expose named type layouts
 (see [tool usage and limitations](crates/metadata-surface/README.md)).
 
-Deploy a stable2609-compatible eth-rpc proxy in lockstep with this runtime;
-`ReviveApi` v2 uses the SDK's versioned payload/result types.
+Deploy a stable2612-compatible eth-rpc proxy in lockstep with this runtime:
+`docker/revive-eth-rpc.Dockerfile` builds it from the same polkadot-sdk
+revision this tree pins. `ReviveApi` v2 uses the SDK's versioned
+payload/result types, and stable2612 changed revive's storage hashers
+(`AccountInfoOf`, `NativeDepositOf`) and `eth_call`'s signature, so an older
+proxy does not work against this runtime. The hasher change holds for the
+relaunch's fresh genesis only: on a chain with revive state it would orphan
+every existing entry without a storage migration. EIP-7702 (type 4)
+transactions, which stable2612 added to revive, are refused on the relaunch
+line by design (`MAX_EIP7702_AUTHORIZATIONS = 0`, `Invalid(Call)` in
+validation); the owner wants them enabled soon, and
+[docs/eip7702.md](docs/eip7702.md) lists what that change needs.
 
-Revive's native `Deposit = ()` backend now mints a contract's existential
-deposit (ED) and marks that issuance inactive. The deployer no longer pays
-this ED as a metered storage deposit, so deployment charges and dry-run
-storage-deposit estimates drop by one ED. On termination, the SDK attempts
-to burn/reactivate it only when the account holds exactly the ED and no dust;
-otherwise it remains. It is never refunded to the terminating caller.
+Since stable2612 a contract gets a provider reference when it is created,
+not an existential deposit (ED): one instantiated without value holds no
+balance, and the first value sent to it makes the transaction's origin pay
+its ED, which stays on the contract (upstream #14151). A signed account
+emptied to zero is still topped up by the sender (QUI-2810).
 
 We deliberately keep the SDK's permissionless `Revive.batch_map_accounts`
 call. Explicit mapping remains the default with `AutoMap = false`, but this
@@ -853,7 +862,12 @@ obtain Root on their own. The council's two-thirds `dispatch_as_root` path
 also checks the window recursively, including utility calls that change
 the dispatch origin, and rejects a blocked motion with `RootCallDenied`.
 Governance can still replace runtime code through its existing upgrade
-powers. The cutoff changes no storage layout, signed extensions, or call
+powers. Runtime upgrades take two steps: a two-thirds Foundation motion
+`dispatch_as_root(authorize_upgrade(code_hash))`, then the code itself as an
+unsigned `system.applyAuthorizedUpgrade(code)`. The one-step
+`dispatch_as_root(set_code(code))` motion carries at most 1,965,762 B of code
+on this SDK line (stable2612 counts a wrapped call's encoding twice), less
+than a real runtime. The cutoff changes no storage layout, signed extensions, or call
 indices. This line's runtime is spec 122 / transaction version 8.
 
 Session call weights add a conservative allowance for the filter's five

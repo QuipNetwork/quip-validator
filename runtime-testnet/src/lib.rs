@@ -473,6 +473,54 @@ pub const ETH_TRANSACT_RLP_OVERHEAD: u32 = 64 * 1024;
 ///   a list is about 3.7M gas, well inside an Ethereum block.
 pub const MAX_ETH_TRANSACT_PAYLOAD: u32 =
     REVIVE_BLOB_BYTES + REVIVE_CALLDATA_BYTES + ETH_TRANSACT_RLP_OVERHEAD;
+/// The most EIP-7702 authorizations an `eth_transact` may carry: 0, so every
+/// type-4 transaction is refused (owner decision 2026-12-27, mythos M1;
+/// revive refuses a type-4 transaction with an empty list itself).
+///
+/// stable2612 added EIP-7702 to revive: a type-4 transaction lets an ECDSA
+/// account delegate its code to an existing contract. The delegations persist
+/// when the call fails, a delegated account runs Foundation-deployed code at
+/// its own address with its own storage without `InstantiateOrigin`
+/// (QUI-2549; claude_reviewer's probe), revive weighs authorizations with the
+/// SDK's `SubstrateWeight`, and revive decodes and clones the unbounded
+/// `authorization_list` in the extrinsic check, outside the SCALE decode
+/// limit. The count is taken from the RLP (`authorization_list_too_long`)
+/// before that decode, without allocating.
+///
+/// Enabling EIP-7702 is raising this to a measured `N`, which also bounds
+/// the list; `docs/eip7702.md` lists what that change needs.
+pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 0;
+
+/// Whether `payload` is an EIP-7702 (type 4) transaction with more than `max`
+/// authorizations. The count comes from the RLP headers: `Rlp::at` skips the
+/// eight fields before the access list by their headers and the access list
+/// as one item, and `item_count` walks the authorization list's item headers,
+/// so the cost is linear in the number of entries, within the payload cap, and
+/// nothing is allocated. A type-4 payload that is not an RLP list with a list
+/// in field 9 is refused as malformed (revive would refuse it with the same
+/// `Call` when decoding it). Other payloads are not inspected.
+fn authorization_list_too_long(
+    payload: &[u8],
+    max: u32,
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::rlp::Rlp;
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    let Some((&pallet_revive::evm::TYPE_EIP7702, body)) = payload.split_first() else {
+        return Ok(());
+    };
+    // Fields of a signed type-4 transaction: chain_id, nonce,
+    // max_priority_fee_per_gas, max_fee_per_gas, gas, to, value, input,
+    // access_list, authorization_list, y_parity, r, s (revive rlp_codec).
+    let authorizations = Rlp::new(body)
+        .at(9)
+        .and_then(|list| list.item_count())
+        .map_err(|_| InvalidTransaction::Call)?;
+    if authorizations > max as usize {
+        return Err(InvalidTransaction::Call);
+    }
+    Ok(())
+}
+
 /// `InvalidTransaction::Custom` code for an `eth_transact` payload over
 /// [`MAX_ETH_TRANSACT_PAYLOAD`]. Custom rather than `ExhaustsResources`: the
 /// payload is invalid in every block, not too large for this one, and block
@@ -504,6 +552,9 @@ impl EthExtra for ReviveEthExtra {
 /// Builds the normal transaction extensions used by an Ethereum transaction
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
+/// It also refuses an EIP-7702 (type 4) transaction carrying more than
+/// [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, counting them before revive
+/// decodes the transaction.
 /// `Checkable::check` calls this for every unsigned `eth_transact`, so the cap
 /// holds in pool validation, block building and block import alike.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -539,6 +590,7 @@ impl EthExtra for EthExtraImpl {
                 ),
             );
         }
+        authorization_list_too_long(payload, MAX_EIP7702_AUTHORIZATIONS)?;
         <ReviveEthExtra as EthExtra>::try_into_checked_extrinsic(payload, encoded_len)
     }
 }
@@ -549,10 +601,18 @@ impl EthExtra for EthExtraImpl {
 /// default is 16 MiB; types that expand on decode (header digests, batches of
 /// calls, vectors of vectors) reach several times their count in importer
 /// heap, so the runtime sets 4 MiB, a quarter of the default and above every
-/// legitimate maximum the census measures. The largest is the runtime upgrade:
-/// the bare `apply_authorized_upgrade` the builder admits counts 3,931,985 B,
-/// 262,319 B under the limit (the Foundation's proposal 3,930,727 B, 263,577
-/// B under). That size was measured in a block whose header carries a BABE
+/// legitimate maximum the census measures. The largest is a runtime upgrade:
+/// the one-step Foundation proposal at its code ceiling counts 3,931,996 B,
+/// 262,308 B under the limit, and the bare `apply_authorized_upgrade` the
+/// builder admits, which carries the most code, 3,931,985 B (census (n),
+/// mythos L1). The bare call is the upgrade route (owner decision
+/// 2026-12-26): a Foundation motion authorizes the code's hash, then the code
+/// goes in bare. Since stable2612 a call nested in another (a proposal, a
+/// batch, a proxy) keeps a copy of its encoding that the decode and the
+/// charged length count, so a wrapped payload is charged about twice its
+/// bytes: the one-step `propose(dispatch_as_root(set_code))` carries at most
+/// 1,965,762 B of code, less than a real runtime, and a batched remark at
+/// most 1,834,803 B (census (o)). That size was measured in a block whose header carries a BABE
 /// secondary-plain pre-digest; frame_system counts the header into the block
 /// length, so it is not a usable maximum (F40, F43, F49): a primary slot's
 /// pre-digest is 840 B against the census's 13 B, and an epoch-change block
@@ -589,6 +649,99 @@ const _: () = assert!(
         >= configs::OPERATIONAL_BLOCK_LENGTH as usize
             + frame_support::MAX_EXTRINSIC_DEPTH as usize * core::mem::size_of::<RuntimeCall>()
 );
+
+/// What the decode of `decode_extrinsic`'s benchmark batch may count, below
+/// [`MAX_CALL_SIZE`]: a 4 KiB margin for the counting this formula leaves out.
+/// The bench scripts keep the benchmark's range below the knee this sets
+/// (`DECODE_EXTRINSIC_HIGH`; `decode_extrinsic_is_benchmarked_below_the_knee`).
+pub const DECODE_BENCHMARK_BUDGET: usize = MAX_CALL_SIZE - 4 * 1024;
+
+/// The batch for `frame_system_benchmarking::Config::batch_call`, kept within
+/// this runtime's decode limit.
+///
+/// stable2612's `decode_extrinsic` benchmark builds `l / 3` empty remarks, the
+/// first padded up to `l` bytes, as many as fit the SDK's
+/// `DEFAULT_MAX_CALL_SIZE` (16 MiB). This runtime decodes calls against
+/// [`MAX_CALL_SIZE`] (4 MiB). Each nested empty remark counts a
+/// `CachedCall` slot plus the 3-B copy of its encoding it keeps (243 B in
+/// Wasm, census `NESTED_EMPTY_REMARK_COUNTED`), and the first remark's `m`
+/// bytes count twice (its data and its copy, census `remark_excess`). At
+/// `l = 100_000` the SDK's 33,333 remarks count about 8.1 MB and the decode is
+/// refused. So, if the batch would count more than
+/// [`DECODE_BENCHMARK_BUDGET`], drop empty remarks until it fits and move
+/// their bytes into the first remark's padding, keeping the encoded length of
+/// the batch equal to the SDK's (up to a few bytes where a compact prefix
+/// cannot be matched). The unit comes from `size_of`, so it holds natively and
+/// in Wasm.
+///
+/// Above that knee (about `l = 51,700` in Wasm) the benchmark would decode
+/// fewer nested calls per byte and its curve would bend; upstream's does not
+/// within `0..=100_000` (its 16 MiB knee is near `l = 204,600`). So the bench
+/// scripts measure `l` only up to `DECODE_EXTRINSIC_HIGH` (50,000), on the
+/// dense, straight part, and this cap is the safety net that keeps the decode
+/// within the limit if the benchmark is run over its full range.
+///
+/// Any other shape of `calls` is batched unchanged.
+#[cfg(feature = "runtime-benchmarks")]
+pub fn decode_benchmark_batch(calls: Vec<RuntimeCall>) -> RuntimeCall {
+    use codec::{Compact, Encode};
+    let batch = |calls: Vec<RuntimeCall>| -> RuntimeCall {
+        pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into()
+    };
+    let remark = |m: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec![0; m],
+        }
+        .into()
+    };
+    let empty = remark(0);
+    let Some(RuntimeCall::System(frame_system::Call::remark { remark: first })) = calls.first()
+    else {
+        return batch(calls);
+    };
+    if calls[1..].iter().any(|call| *call != empty) {
+        return batch(calls);
+    }
+    let unit = core::mem::size_of::<frame_support::dispatch::CachedCall<RuntimeCall>>()
+        + empty.encoded_size();
+    // `n` remarks, the first of `m` bytes: n slots and copies, plus the first's
+    // bytes beyond an empty remark's (its data and the longer copy).
+    let counted = |n: usize, m: usize| {
+        n * unit + 2 * m + Compact(u32::try_from(m).unwrap_or(u32::MAX)).encoded_size() - 1
+    };
+    let (n0, m0) = (calls.len(), first.len());
+    if counted(n0, m0) <= DECODE_BENCHMARK_BUDGET {
+        return batch(calls);
+    }
+    let target = batch(calls).encoded_size();
+    let e = empty.encoded_size();
+    let moved = |n: usize| m0 + (n0 - n) * e;
+    // Each dropped remark saves `unit` and moves its `e` bytes, counted twice,
+    // into the padding: counted(n, moved(n)) = n (unit - 2e) + 2 (m0 + e n0)
+    // + compact - 1, with the compact at most 5 B.
+    let fixed = 2 * (m0 + e * n0) + 4;
+    let mut n = (DECODE_BENCHMARK_BUDGET.saturating_sub(fixed) / (unit - 2 * e)).clamp(1, n0);
+    while n > 1 && counted(n, moved(n)) > DECODE_BENCHMARK_BUDGET {
+        n -= 1;
+    }
+    let build = |n: usize, m: usize| {
+        let mut calls = alloc::vec![empty.clone(); n];
+        calls[0] = remark(m);
+        batch(calls)
+    };
+    let mut m = moved(n);
+    for _ in 0..4 {
+        let len = build(n, m).encoded_size();
+        if len == target {
+            break;
+        }
+        m = (m + target).saturating_sub(len);
+    }
+    build(n, m)
+}
 
 /// Unchecked extrinsic type as expected by this runtime.
 pub type UncheckedExtrinsic = pallet_revive::evm::runtime::UncheckedExtrinsic<
@@ -844,8 +997,6 @@ mod tests {
     mod block_length {
         use super::*;
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
-        #[cfg(not(feature = "runtime-benchmarks"))]
-        use sp_runtime::traits::Hash as _;
         use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity};
 
         fn ext_with_funded(who: &AccountId) -> sp_io::TestExternalities {
@@ -867,15 +1018,23 @@ mod tests {
             Executive::validate_transaction(TransactionSource::External, xt, System::block_hash(0))
         }
 
-        /// The payload that makes `make(payload)`'s encoding exactly `len`
-        /// bytes: from 2^14 up every compact prefix is four bytes, so the
-        /// encoding grows byte for byte with the payload.
-        fn payload_for_len(make: &dyn Fn(usize) -> UncheckedExtrinsic, len: usize) -> usize {
-            let probe = 64 * 1024;
-            let overhead = make(probe).encode().len() - probe;
-            let payload = len - overhead;
-            assert_eq!(make(payload).encode().len(), len);
-            payload
+        /// The largest payload whose extrinsic the executive charges (`DecodedLength`)
+        /// at most `len`. For a payload nested in another call that is about half
+        /// what its encoding would allow: since stable2612 the nested call keeps a
+        /// copy of its encoding, which the decode counts too.
+        fn payload_for_charged(make: &dyn Fn(usize) -> UncheckedExtrinsic, len: usize) -> usize {
+            let charged = |p: usize| Executive::charged_len(&make(p));
+            let (mut lo, mut hi) = (0usize, len);
+            assert!(charged(lo) <= len && charged(hi) > len);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if charged(mid) <= len {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
         }
 
         #[test]
@@ -886,13 +1045,17 @@ mod tests {
             assert_eq!(*lengths.max.get(DispatchClass::Mandatory), 5_242_880);
         }
 
-        /// Each class admits an extrinsic that fills its limit exactly and
-        /// refuses one byte more with `ExhaustsResources`: a signed `set_code`
-        /// and a `Foundation::propose` wrapping a remark (both Operational, and
-        /// both included even when they fail at dispatch), and a plain remark
-        /// (Normal). `CheckWeight` counts the whole block against the limit:
-        /// the empty header and digest that `frame_system::initialize` books
-        /// (`BlockSize`), plus every extrinsic.
+        /// Each class admits an extrinsic whose charged length fills its limit and
+        /// refuses one payload byte more with `ExhaustsResources`: a signed
+        /// `set_code` and a `Foundation::propose` wrapping a remark (both
+        /// Operational, and both included even when they fail at dispatch), and a
+        /// plain remark (Normal). `CheckWeight` counts the whole block against the
+        /// limit: the empty header and digest that `frame_system::initialize`
+        /// books (`BlockSize`), plus every extrinsic at its charged length
+        /// (`DecodedLength`). A plain call is charged its encoding, exactly; the
+        /// wrapped remark about twice its payload (stable2612: the nested call's
+        /// kept copy counts), so a payload byte adds two charged bytes and the
+        /// largest admitted may leave one byte of the limit unused.
         #[test]
         fn extrinsics_over_their_class_block_length_are_refused_at_validation() {
             let sender = HybridPair::from_string("//Alice", None).unwrap();
@@ -910,7 +1073,7 @@ mod tests {
                 sign(
                     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                         threshold: 2,
-                        proposal: Box::new(remark(p)),
+                        proposal: Box::new(remark(p).into()),
                         // What a submitter would pass; `u32::MAX` would inflate
                         // `propose`'s weight past the Operational limit.
                         length_bound: remark(p).encoded_size() as u32,
@@ -957,7 +1120,11 @@ mod tests {
                     );
                     let overhead =
                         header.encoded_size() + sp_runtime::Digest::default().encoded_size();
-                    let fits = payload_for_len(make, cap as usize - overhead);
+                    let fits = payload_for_charged(make, cap as usize - overhead);
+                    assert!(
+                        Executive::charged_len(&make(fits)) + 1 >= cap as usize - overhead,
+                        "{label}: the largest admitted fills the limit to within a byte"
+                    );
                     assert_eq!(
                         make(fits).0.function.get_dispatch_info().class,
                         class,
@@ -1009,7 +1176,7 @@ mod tests {
                     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                         threshold: 4,
                         length_bound: proposal.encoded_size() as u32,
-                        proposal: Box::new(proposal.clone()),
+                        proposal: Box::new(proposal.clone().into()),
                     }
                     .into(),
                     0,
@@ -1037,7 +1204,9 @@ mod tests {
                 // former is `BadOrigin`).
                 System::reset_events();
                 frame_support::assert_ok!(Executive::apply_extrinsic(xt).unwrap());
-                let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                 assert!(
                     pallet_collective::Proposals::<Runtime, pallet_collective::Instance1>::get()
                         .contains(&hash)
@@ -1112,8 +1281,10 @@ mod tests {
         /// N, and length fees that differ by exactly N x the rate; each length
         /// fee is its whole length (signature included) x the rate. The same
         /// call charged at two lengths differs in total fee by exactly N x the
-        /// rate (a remark's weight also grows with its payload, so two
-        /// different remarks' totals do not).
+        /// rate plus the fee of N more bytes of decode weight: since
+        /// stable2612 (#14359) the base weight books the runtime's
+        /// `decode_extrinsic(len)` (a remark's weight also grows with its
+        /// payload, so two different remarks' totals do not).
         #[test]
         fn the_length_fee_is_a_tenth_of_a_micro_unit_per_byte() {
             assert_eq!(configs::TransactionByteFee::get(), MICRO_UNIT / 10);
@@ -1141,7 +1312,36 @@ mod tests {
                 assert_eq!(len_fee(&long) - len_fee(&short), N as Balance * rate);
                 let info = short.0.get_dispatch_info();
                 let at = |len: usize| TransactionPayment::compute_fee(len as u32, &info, 0);
-                assert_eq!(at(short_len + N) - at(short_len), N as Balance * rate);
+                // The decode weight is part of the base weight, so its fee is in the base fee,
+                // which the multiplier does not scale (pallet-transaction-payment
+                // `compute_fee_raw`): the same delta at 1x and 2x.
+                let decode_fee = {
+                    use frame_support::weights::WeightToFee as _;
+                    use frame_system::ExtensionsWeightInfo as _;
+                    let fee = |len: usize| {
+                        <Runtime as pallet_transaction_payment::Config>::WeightToFee::weight_to_fee(
+                            &<Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                                len as u32,
+                            ),
+                        )
+                    };
+                    fee(short_len + N) - fee(short_len)
+                };
+                assert!(decode_fee > 0, "the decode weight grows with length");
+                use sp_runtime::FixedPointNumber as _;
+                for multiplier in [1u128, 2] {
+                    pallet_transaction_payment::NextFeeMultiplier::<Runtime>::put(
+                        sp_runtime::FixedU128::saturating_from_integer(multiplier),
+                    );
+                    assert!(
+                        (at(short_len + N) - at(short_len)).abs_diff(N as Balance * rate + decode_fee)
+                            <= 1,
+                        "at {multiplier}x: {} for {N} more bytes: {} of length fee and {decode_fee} of \
+                         decode weight",
+                        at(short_len + N) - at(short_len),
+                        N as Balance * rate
+                    );
+                }
             });
         }
 
@@ -1172,7 +1372,7 @@ mod tests {
             let propose =
                 pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
                     threshold: 4,
-                    proposal: Box::new(proposal.clone()),
+                    proposal: Box::new(proposal.clone().into()),
                     length_bound: proposal.encoded_size() as u32,
                 }
                 .into();
@@ -1182,8 +1382,10 @@ mod tests {
         /// The Foundation's runtime upgrade is a 2/3 motion (`FoundationOrigin`
         /// is a collective origin: a member's own signed `dispatch_as_root` is
         /// `BadOrigin`). The member proposing `dispatch_as_root(set_code)` with
-        /// this runtime's real Wasm carries the code and pays for its length
-        /// (about 0.16 QUIP at a tenth of a micro-QUIP per byte). The fee is withdrawn
+        /// this runtime's real Wasm carries the code and pays for its charged
+        /// length, about twice the code since stable2612 (the nested proposal
+        /// keeps a copy of its encoding), so about twice the fee it paid before;
+        /// upgrades take the two-step route instead (owner decision 2026-12-26). The fee is withdrawn
         /// keeping the account alive (`Preservation::Preserve`), so the
         /// proposer needs fee + ED: with one planck less validation refuses
         /// it (`Payment`); with fee + ED it validates and applies, and the
@@ -1207,9 +1409,14 @@ mod tests {
                     );
                     let xt = signed_test_extrinsic(&sender, who.clone().into(), propose, 0);
                     let len = xt.encode().len() as Balance;
-                    let fee = TransactionPayment::query_info(xt.clone(), len as u32).partial_fee;
+                    // Charged at what its decode counts (`DecodedLength`): since
+                    // stable2612 the nested proposal's kept copy counts the code
+                    // a second time.
+                    let charged = Executive::charged_len(&xt) as Balance;
+                    assert!(charged > 2 * wasm.len() as Balance, "charged {charged}");
+                    let fee = TransactionPayment::query_info(xt.clone(), charged as u32).partial_fee;
                     assert_eq!(len_fee(&xt), len * rate);
-                    assert!(fee > len * rate, "fee {fee}");
+                    assert!(fee > charged * rate, "fee {fee}");
                     let funds = fee + EXISTENTIAL_DEPOSIT - Balance::from(short);
                     Balances::make_free_balance_be(&who, funds);
                     if short {
@@ -1219,7 +1426,9 @@ mod tests {
                     assert!(validate(xt.clone()).is_ok(), "{:?}", validate(xt));
                     System::reset_events();
                     assert_ok!(Executive::apply_extrinsic(xt).unwrap());
-                    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                     assert!(
                         pallet_collective::Proposals::<Runtime, pallet_collective::Instance1>::get(
                         )
@@ -1259,7 +1468,9 @@ mod tests {
                 let (proposal, propose) =
                     upgrade_motion(SystemCall::authorize_upgrade { code_hash }.into());
                 assert_ok!(propose.dispatch(RuntimeOrigin::signed(who.clone())));
-                let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal);
+                let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+                    &proposal, 4,
+                );
                 // Four ayes of six (the proposer's own aye is not implied).
                 for voter in [who.clone()]
                     .into_iter()
@@ -1409,6 +1620,35 @@ mod tests {
                 );
                 // A transfer does not expand: it is charged its encoded length.
                 assert_eq!(Executive::charged_len(&transfer), transfer.encode().len());
+            });
+        }
+
+        /// stable2612 (#14309) counts the bytes a nested `CachedCall` keeps; the extrinsic's own
+        /// call is a plain `RuntimeCall` here (the `UncheckedExtrinsic<CachedCall<_>>` opt-in is
+        /// off), so a call without nested calls is counted once, not with a kept copy. Set-storage
+        /// items expand on decode (2 B encoded, a `(Vec<u8>, Vec<u8>)` decoded) without nesting
+        /// a call.
+        #[test]
+        fn a_call_without_nested_calls_is_counted_once() {
+            let sender = HybridPair::from_string("//Alice", None).unwrap();
+            let who = account_id_from_public(&sender.public());
+            let items = 4_000;
+            let call: RuntimeCall = frame_system::Call::<Runtime>::set_storage {
+                items: vec![(vec![], vec![]); items],
+            }
+            .into();
+            let item = core::mem::size_of::<(Vec<u8>, Vec<u8>)>();
+            let mut ext = sp_io::TestExternalities::new(
+                RuntimeGenesisConfig::default().build_storage().unwrap(),
+            );
+            ext.execute_with(|| {
+                let xt = signed_test_extrinsic(&sender, who.into(), call.clone(), 0);
+                let encoded = xt.encode().len();
+                let decoded = call_decoded_len(&call);
+                assert!(decoded >= items * item, "{decoded} for {items} items");
+                assert!(decoded < 2 * items * item, "counted twice: {decoded}");
+                assert!(decoded > encoded);
+                assert_eq!(Executive::charged_len(&xt), decoded);
             });
         }
     }
@@ -1654,6 +1894,109 @@ mod tests {
                     validate(bare(of_len(CAP + 1))),
                     Err(InvalidTransaction::Custom(ETH_TRANSACT_PAYLOAD_TOO_LARGE).into())
                 );
+            });
+        }
+
+        /// A signed EIP-7702 (type 4) call from `eth` to `to` carrying `authorizations` copies of
+        /// a dummy authorization, at a gas limit at which the one-authorization transaction is
+        /// admitted with the cap removed (the NC; below 10^10 its fee checks refuse it with
+        /// `Payment`).
+        fn payload_7702(eth: &EthAccount, to: H160, authorizations: usize) -> Vec<u8> {
+            use frame_support::traits::Get as _;
+            let chain_id = U256::from(<Runtime as pallet_revive::Config>::ChainId::get());
+            let entry = pallet_revive::evm::AuthorizationListEntry {
+                chain_id,
+                address: H160::repeat_byte(0x22),
+                nonce: U256::zero(),
+                y_parity: U256::zero(),
+                r: U256::one(),
+                s: U256::one(),
+            };
+            let tx = pallet_revive::evm::Transaction7702Unsigned {
+                authorization_list: vec![entry; authorizations],
+                chain_id,
+                gas: U256::from(100_000_000_000u64),
+                max_fee_per_gas: pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+                max_priority_fee_per_gas: U256::zero(),
+                nonce: U256::zero(),
+                to,
+                ..Default::default()
+            };
+            eth.sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
+                .signed_payload()
+        }
+
+        /// mythos M1 (owner decision 2026-12-27): with `MAX_EIP7702_AUTHORIZATIONS = 0` a type-4
+        /// transaction is refused with `Invalid(Call)` in validation, with one authorization (the
+        /// cap) and with none (revive itself), while the same call as EIP-1559 is admitted.
+        #[test]
+        fn eip7702_transactions_are_refused() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                assert_eq!(MAX_EIP7702_AUTHORIZATIONS, 0);
+                let to = H160::repeat_byte(0x11);
+                assert!(
+                    [1_000_000u64, 100_000_000, 10_000_000_000, 1_000_000_000_000]
+                        .into_iter()
+                        .map(U256::from)
+                        .any(|gas| validate(bare(payload_1559(
+                            &eth,
+                            Some(to),
+                            vec![],
+                            Vec::new(),
+                            gas
+                        )))
+                        .is_ok()),
+                    "some gas limit admits the EIP-1559 call"
+                );
+                for authorizations in [1, 0] {
+                    let p = payload_7702(&eth, to, authorizations);
+                    assert_eq!(p.first(), Some(&pallet_revive::evm::TYPE_EIP7702));
+                    assert_eq!(
+                        validate(bare(p)),
+                        Err(InvalidTransaction::Call.into()),
+                        "{authorizations} authorizations"
+                    );
+                }
+            });
+        }
+
+        /// The cap counts a type-4 transaction's authorizations from its RLP: at a cap of 1 one
+        /// authorization passes and two are refused, at 0 one is refused; other transaction
+        /// types are not inspected; a type-4 payload without a list in field 9 is refused.
+        #[test]
+        fn the_authorization_cap_counts_the_rlp_list() {
+            let eth = EthAccount::default();
+            eth_ext(&eth).execute_with(|| {
+                let to = H160::repeat_byte(0x11);
+                let refused = Err(InvalidTransaction::Call);
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 1), 1),
+                    Ok(())
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 2), 1),
+                    refused
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 1), 0),
+                    refused
+                );
+                assert_eq!(
+                    authorization_list_too_long(&payload_7702(&eth, to, 0), 0),
+                    Ok(())
+                );
+                let typed = payload_1559(&eth, Some(to), vec![], Vec::new(), U256::from(1u64));
+                assert_eq!(authorization_list_too_long(&typed, 0), Ok(()));
+                let legacy = payload(&eth, Some(to), vec![], U256::from(1u64));
+                assert_eq!(authorization_list_too_long(&legacy, 0), Ok(()));
+                for malformed in [vec![0x04], vec![0x04, 0xc0], vec![0x04, 0xff, 0x00]] {
+                    assert_eq!(
+                        authorization_list_too_long(&malformed, 1),
+                        refused,
+                        "{malformed:?}"
+                    );
+                }
             });
         }
 
@@ -2697,10 +3040,13 @@ mod tests {
 
     /// The block weight of one signed `commit_answer`, as `CheckWeight`
     /// counts it (B4a): the call's weight, plus the declared weights of the
-    /// runtime's transaction extensions (0.488 ms at bot `0cc95c2`, none of
-    /// it refunded by `WeightReclaim`: applying the extrinsic consumes exactly
-    /// this), plus the Normal class's `base_extrinsic`, read from a real
-    /// signed extrinsic. Ref time only.
+    /// runtime's transaction extensions (none of it refunded by
+    /// `WeightReclaim`: applying the extrinsic consumes exactly this), plus
+    /// the Normal class's base weight for the extrinsic's charged length,
+    /// which since stable2612 (#14359) is `base_extrinsic` plus
+    /// `decode_extrinsic(charged length)` (`base_extrinsic_weight`, the
+    /// function `CheckWeight` uses), read from a real signed extrinsic. Ref
+    /// time only.
     fn commit_block_weight() -> u64 {
         use frame_support::dispatch::{DispatchClass, GetDispatchInfo};
         sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
@@ -2712,26 +3058,27 @@ mod tests {
                     commitment: Default::default(),
                 }
                 .into();
-                let info = signed_test_extrinsic(&sender, who.into(), commit, 0)
-                    .0
-                    .get_dispatch_info();
-                let base = <Runtime as frame_system::Config>::BlockWeights::get()
-                    .get(DispatchClass::Normal)
-                    .base_extrinsic;
+                let xt = signed_test_extrinsic(&sender, who.into(), commit, 0);
+                let info = xt.0.get_dispatch_info();
+                let base = frame_system::Pallet::<Runtime>::base_extrinsic_weight(
+                    DispatchClass::Normal,
+                    Executive::charged_len(&xt),
+                );
                 info.total_weight().saturating_add(base).ref_time()
             })
     }
 
-    /// B4a: a full Normal class admits about 1,006 commits sent as single
-    /// signed extrinsics (bot `0cc95c2`: Normal maximum 1.5 s over
-    /// `commit_block_weight`'s 1.490 ms -- call 0.679, extensions 0.488, base
-    /// 0.324). Earlier figures (1,522 at `9e9633d`) left out the extension
-    /// weight, which `CheckWeight` counts. This is not the cleanup's inflow:
-    /// other forms admit more (`commit_inflow_forms`), and the liveness text
-    /// uses `commit_inflow_bound`, about 2,209. The band (950 to 1,060) is
-    /// about 5% either side.
+    /// B4a: how many commits a full Normal class admits when each is sent as
+    /// a single signed extrinsic: the Normal maximum over
+    /// `commit_block_weight` (call, extensions, base and the decode weight of
+    /// its charged length). Single signed commits are the least efficient
+    /// form, so the count stays at or under every measured form's ceiling
+    /// (`commit_inflow_forms`) and under `commit_inflow_bound`. A formula,
+    /// not a band, so a weights regeneration needs no edit here (earlier
+    /// figures: 1,522 at `9e9633d` without the extension weight, about 1,006
+    /// at bot `0cc95c2` without the decode weight).
     #[test]
-    fn a_full_normal_class_admits_about_1006_commits() {
+    fn a_full_normal_class_admits_fewer_single_commits_than_any_other_form() {
         use frame_support::dispatch::DispatchClass;
         let normal = <Runtime as frame_system::Config>::BlockWeights::get()
             .get(DispatchClass::Normal)
@@ -2739,10 +3086,14 @@ mod tests {
             .expect("Normal has a maximum")
             .ref_time();
         let commits = normal / commit_block_weight();
-        assert!(
-            (950..=1_060).contains(&commits),
-            "a full Normal class admits {commits} commits"
-        );
+        assert!(commits > 0);
+        assert!(commits <= commit_inflow_bound(), "{commits} single commits");
+        for (form, ceiling) in commit_inflow_forms() {
+            assert!(
+                commits <= ceiling,
+                "{commits} single signed commits a block, more than {form}'s {ceiling}"
+            );
+        }
     }
 
     /// The block weight a commit costs in each way a signer can make many
@@ -2886,11 +3237,37 @@ mod tests {
                     consumed() - before
                 };
                 let batch_all = |calls: Vec<RuntimeCall>| -> RuntimeCall {
-                    pallet_utility::Call::<Runtime>::batch_all { calls }.into()
+                    pallet_utility::Call::<Runtime>::batch_all {
+                        calls: calls.into_iter().map(Into::into).collect(),
+                    }
+                    .into()
                 };
                 // Ceiling from two batches of `small` and `large` commits; the
                 // marginal it fits is kept in `fitted` for the pins below.
                 let fitted = core::cell::Cell::new(0u64);
+                // The decode weight each commit of a batch adds: the
+                // runtime's `decode_extrinsic` over the charged length the
+                // batch grows by per commit.
+                let decode_slope = |small: RuntimeCall, large: RuntimeCall, n: u64| -> u64 {
+                    use frame_system::ExtensionsWeightInfo as _;
+                    let charged = |call: RuntimeCall| {
+                        Executive::charged_len(&signed_test_extrinsic(
+                            &sender,
+                            alice.clone().into(),
+                            call,
+                            0,
+                        ))
+                    };
+                    let decode = |len: usize| {
+                        <Runtime as frame_system::Config>::ExtensionsWeightInfo::decode_extrinsic(
+                            u32::try_from(len).expect("fits"),
+                        )
+                        .ref_time()
+                    };
+                    // A generated table has a fixed term, so take the difference of the two
+                    // decode weights, not the decode weight of the difference.
+                    (decode(charged(large)) - decode(charged(small))) / n
+                };
                 let ceiling = |small: u64, large: u64, w_small: u64, w_large: u64| {
                     let marginal = (w_large - w_small) / (large - small);
                     fitted.set(marginal);
@@ -2901,7 +3278,11 @@ mod tests {
                 // fit that drifts low errs toward passing the bound test.
                 // Plain: a commit's call weight plus `batch_all`'s per-call
                 // slope. `as_derivative`: that plus `as_derivative`'s own
-                // weight and the read-write it adds.
+                // weight and the read-write it adds. Both also pay, per
+                // commit, the decode weight of the length the commit adds
+                // to the extrinsic's charged length (stable2612 #14359:
+                // `CheckWeight` books `decode_extrinsic(charged length)`),
+                // `decode_slope` below.
                 let pin = |form: &str, expected: u64| {
                     let marginal = fitted.get();
                     assert!(
@@ -2928,7 +3309,7 @@ mod tests {
                 frame_system::BlockWeight::<Runtime>::kill();
                 forms.push(("single", normal / apply(true, commit(0, 0))));
                 let wrapped = |form: usize, i: u16| -> RuntimeCall {
-                    let call = Box::new(commit(0, i));
+                    let call = Box::new(commit(0, i).into());
                     match form {
                         0 => {
                             pallet_utility::Call::<Runtime>::as_derivative { index: i, call }.into()
@@ -2961,7 +3342,12 @@ mod tests {
                     );
                     let fit = ceiling(64, u64::from(N) - 64, small, large);
                     if form == 0 {
-                        pin(name, derivative_marginal);
+                        let decode = decode_slope(
+                            batch_all((0..64).map(|i| wrapped(form, i)).collect()),
+                            batch_all((64..N).map(|i| wrapped(form, i)).collect()),
+                            u64::from(N) - 128,
+                        );
+                        pin(name, derivative_marginal + decode);
                     }
                     forms.push((name, fit));
                 }
@@ -2974,7 +3360,7 @@ mod tests {
                                     index: i,
                                     call: Box::new(
                                         pallet_utility::Call::<Runtime>::batch {
-                                            calls: (0..K).map(|o| commit(o, i)).collect(),
+                                            calls: (0..K).map(|o| commit(o, i).into()).collect(),
                                         }
                                         .into(),
                                     ),
@@ -2993,7 +3379,12 @@ mod tests {
                 let small = apply(true, batch_all((1..33).map(|o| commit(o, 1)).collect()));
                 let large = apply(true, batch_all((33..576).map(|o| commit(o, 1)).collect()));
                 let plain = ceiling(32, 543, small, large);
-                pin("plain", plain_marginal);
+                let decode = decode_slope(
+                    batch_all((1..33).map(|o| commit(o, 1)).collect()),
+                    batch_all((33..576).map(|o| commit(o, 1)).collect()),
+                    543 - 32,
+                );
+                pin("plain", plain_marginal + decode);
                 forms.push(("plain", plain));
                 forms
             })
@@ -3004,7 +3395,8 @@ mod tests {
     /// `commit_answer_call_weight`, the commit's declared charged weight, with
     /// no extension, base or container weight -- each of those only lowers
     /// the count, so no form can beat it, and no form needs listing. About
-    /// 2,209 at bot `0cc95c2`. The cleanup's liveness figures use it.
+    /// 2,209 at bot `0cc95c2`, 2,216 at bot `7be4441`. The cleanup's liveness
+    /// figures use it (the historical ones below at `0cc95c2`).
     fn commit_inflow_bound() -> u64 {
         use frame_support::dispatch::DispatchClass;
         <Runtime as frame_system::Config>::BlockWeights::get()
@@ -3017,11 +3409,12 @@ mod tests {
     }
 
     /// The commit inflow bound holds every measured form (mythos finding A):
-    /// at bot `0cc95c2` a full Normal class admits about 1,006 single signed
-    /// commits, 1,732 through `as_derivative`, 1,704 through multisig, 1,646
-    /// through proxy, 2,168 nested and 2,191 plain, all under the bound of
-    /// about 2,209, which this pins within about 5%. Lists every form over
-    /// it. `commit_inflow_forms` also pins the plain and `as_derivative`
+    /// at bot `7be4441` a full Normal class admits 827 single signed commits,
+    /// 1,355 through `as_derivative`, 1,317 through multisig, 1,292 through
+    /// proxy, 1,821 nested and 1,853 plain, all under the bound of 2,216,
+    /// which this pins within about 5% (at bot `0cc95c2`, before the
+    /// stable2612 decode weight: 1,006, 1,732, 1,704, 1,646, 2,168, 2,191 and
+    /// 2,209). Lists every form over it. `commit_inflow_forms` also pins the plain and `as_derivative`
     /// fits to the runtime's weights (D10), so a fit that drifts low can't
     /// pass here unseen.
     #[test]
@@ -3285,7 +3678,9 @@ mod tests {
                         },
                     ),
                 ];
-                let call = RuntimeCall::Utility(pallet_utility::Call::batch_all { calls });
+                let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+                    calls: calls.into_iter().map(Into::into).collect(),
+                });
                 let xt = signed_test_extrinsic(&signer, Address::Id(caller.clone()), call, nonce);
                 let result = Executive::apply_extrinsic(xt).unwrap();
                 if nonce == 0 {
@@ -3472,7 +3867,7 @@ mod tests {
                 other_signatories: final_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: inner.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(inner),
+                call: alloc::boxed::Box::new(inner.into()),
             }
             .into();
             let final_xt =
@@ -3510,10 +3905,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, recipient)| {
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(recipient.clone()),
                         value: (index as Balance + 1) * UNIT,
-                    }
+                    })
                     .into()
                 })
                 .collect();
@@ -3532,10 +3927,10 @@ mod tests {
             let derivative_call: RuntimeCall = pallet_utility::Call::as_derivative {
                 index: 7,
                 call: alloc::boxed::Box::new(
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(derivative_target.clone()),
                         value: 2 * UNIT,
-                    }
+                    })
                     .into(),
                 ),
             }
@@ -3589,10 +3984,10 @@ mod tests {
                 calls: recipients
                     .iter()
                     .map(|recipient| {
-                        BalancesCall::transfer_allow_death {
+                        RuntimeCall::from(BalancesCall::transfer_allow_death {
                             dest: Address::Id(recipient.clone()),
                             value: 2 * UNIT,
-                        }
+                        })
                         .into()
                     })
                     .collect(),
@@ -3634,7 +4029,7 @@ mod tests {
                 other_signatories: bob_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: inner.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(inner),
+                call: alloc::boxed::Box::new(inner.into()),
             }
             .into();
             let execution_xt = signed_test_extrinsic(&bob, Address::Id(bob_account), execution, 0);
@@ -3688,7 +4083,7 @@ mod tests {
             let proxied_transfer: RuntimeCall = pallet_proxy::Call::proxy {
                 real: Address::Id(alice_account.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
-                call: alloc::boxed::Box::new(transfer),
+                call: alloc::boxed::Box::new(transfer.into()),
             }
             .into();
             let transfer_xt =
@@ -3699,7 +4094,9 @@ mod tests {
             let rejected: RuntimeCall = pallet_proxy::Call::proxy {
                 real: Address::Id(alice_account.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
-                call: alloc::boxed::Box::new(SystemCall::remark { remark: vec![1] }.into()),
+                call: alloc::boxed::Box::new(
+                    RuntimeCall::from(SystemCall::remark { remark: vec![1] }).into(),
+                ),
             }
             .into();
             let rejected_xt =
@@ -3848,7 +4245,7 @@ mod tests {
                 other_signatories: bob_others,
                 maybe_timepoint: Some(timepoint),
                 max_weight: add_proxy.get_dispatch_info().call_weight,
-                call: alloc::boxed::Box::new(add_proxy),
+                call: alloc::boxed::Box::new(add_proxy.into()),
             }
             .into();
             let execute_add_xt =
@@ -3862,10 +4259,10 @@ mod tests {
                 real: Address::Id(multisig.clone()),
                 force_proxy_type: Some(configs::ProxyType::TransferOnly),
                 call: alloc::boxed::Box::new(
-                    BalancesCall::transfer_allow_death {
+                    RuntimeCall::from(BalancesCall::transfer_allow_death {
                         dest: Address::Id(recipient.clone()),
                         value: 3 * UNIT,
-                    }
+                    })
                     .into(),
                 ),
             }

@@ -24,7 +24,10 @@ set -euo pipefail
 #      itself (runtime/src/session_benchmarking.rs, precomputed hybrid keys).
 #      pallet_key_owner_proof (GregoAI 006) is a runtime-local benchmark with
 #      no crate, generated with the repo template into runtime/src/weights/
-#      and mirrored the same way.
+#      and mirrored the same way. frame_system_extensions (stable2612 #14359:
+#      CheckWeight's decode_extrinsic and the other system extensions) has no
+#      crate either; its runtime-owned table is generated into
+#      runtime/src/weights/ and mirrored too.
 #   4. Measures the runtime-specific empty-block and System::remark overhead
 #      into runtime/src/weights/ using compiled Wasm, then mirrors those
 #      measurements into runtime-testnet/src/weights/ for runtime parity.
@@ -41,6 +44,21 @@ REPEAT="${REPEAT:-20}"
 OVERHEAD_WARMUP="${OVERHEAD_WARMUP:-10}"
 OVERHEAD_REPEAT="${OVERHEAD_REPEAT:-100}"
 SKIP_PALLETS="${SKIP_PALLETS:-}"
+
+# decode_extrinsic (frame_system_extensions' only component benchmark, `l`) is
+# measured on l in 0..=DECODE_EXTRINSIC_HIGH, not the SDK's 0..=100,000. The
+# SDK sizes its batch for the 16 MiB DEFAULT_MAX_CALL_SIZE; this runtime decodes
+# calls against 4 MiB, so above l of about 51,700 (Wasm: 17,244 nested empty
+# remarks at 243 B each) the batch no longer fits and the runtime's hook
+# (decode_benchmark_batch) trades nested calls for padding. The curve bends
+# there, and one line fitted across the bend charges too little near it
+# (mythos M3). Measuring only the dense, straight part keeps the bend from
+# flattening the fitted slope; the bot commit's R8 checks the fit against the
+# raw samples, the 50,001-51,731 band and the upgrade headroom. A runtime test
+# fails if this value reaches the knee.
+# Only this pallet's run may take --high: it caps component 0 of every
+# benchmark in the invocation.
+DECODE_EXTRINSIC_HIGH=50000
 
 resolve_weight_output() {
   local pallet_dir="$1"
@@ -230,6 +248,29 @@ for pallet in "${pallets[@]}"; do
       --steps "$STEPS" --repeat "$REPEAT" --output "$output"
     python3 scripts/check-session-weights.py "$output"
     cp "$output" runtime-testnet/src/weights/pallet_session.rs
+    continue
+  fi
+
+  if [ "$pallet" = "frame_system_extensions" ]; then
+    # SDK extensions and `decode_extrinsic` (stable2612 #14359), runtime-owned table: the CLI's
+    # runtime template emits `impl frame_system::ExtensionsWeightInfo for WeightInfo<T>`, which
+    # `frame_system::Config::ExtensionsWeightInfo` uses. Overwriting drops the placeholder.
+    output="runtime/src/weights/frame_system_extensions.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    # The raw observations go to bench-artifacts/ (untracked; the benchmark-weights job keeps it
+    # as an artifact) for the bot R8's check of the fit against the samples (codex R8 P2). The
+    # CLI writes the JSON in the same run.
+    mkdir -p bench-artifacts
+    raw="bench-artifacts/frame_system_extensions.json"
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" --high "$DECODE_EXTRINSIC_HIGH" --output "$output" \
+      --json-file "$raw"
+    if [ ! -s "$raw" ]; then
+      echo "ERROR: $pallet: no raw benchmark results in $raw" >&2
+      exit 1
+    fi
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/frame_system_extensions.rs
     continue
   fi
 

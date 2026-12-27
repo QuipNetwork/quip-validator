@@ -229,25 +229,25 @@ fn utility_wrappers_dispatch_through_the_filter() {
         at_offset(EpochDuration::get()-64);
         for inner in [set(keys(&who)), purge()] {
             assert_noop!(dispatch(&who, RuntimeCall::Utility(pallet_utility::Call::batch_all {
-                calls: vec![inner.clone()]
+                calls: vec![inner.clone().into()]
             })), filtered());
             assert_noop!(dispatch(&who, RuntimeCall::Utility(pallet_utility::Call::as_derivative {
-                index: 0, call: Box::new(inner.clone())
+                index: 0, call: Box::new(inner.clone().into())
             })), filtered());
             assert_ok!(dispatch(&who, RuntimeCall::Utility(pallet_utility::Call::batch {
-                calls: vec![inner.clone()]
+                calls: vec![inner.clone().into()]
             })));
             assert!(System::events().iter().any(|e| matches!(&e.event,
                 RuntimeEvent::Utility(pallet_utility::Event::BatchInterrupted { error, .. }) if *error == filtered())));
             System::reset_events();
             assert_ok!(dispatch(&who, RuntimeCall::Utility(pallet_utility::Call::force_batch {
-                calls: vec![inner.clone()]
+                calls: vec![inner.clone().into()]
             })));
             assert!(System::events().iter().any(|e| matches!(&e.event,
                 RuntimeEvent::Utility(pallet_utility::Event::ItemFailed { error }) if *error == filtered())));
             System::reset_events();
             assert_noop!(dispatch(&who, RuntimeCall::Utility(pallet_utility::Call::if_else {
-                main: Box::new(inner.clone()), fallback: Box::new(inner)
+                main: Box::new(inner.clone().into()), fallback: Box::new(inner.into())
             })), filtered());
         }
     });
@@ -269,12 +269,12 @@ fn proxy_and_announced_proxy_dispatch_through_the_filter() {
                         Address::Id(who.clone()), sp_io::hashing::blake2_256(&inner.encode()).into()));
                     RuntimeCall::Proxy(pallet_proxy::Call::proxy_announced {
                         delegate: Address::Id(delegate.clone()), real: Address::Id(who.clone()),
-                        force_proxy_type: None, call: Box::new(inner.clone())
+                        force_proxy_type: None, call: Box::new(inner.clone().into())
                     })
                 } else {
                     RuntimeCall::Proxy(pallet_proxy::Call::proxy {
                         real: Address::Id(who.clone()), force_proxy_type: None,
-                        call: Box::new(inner.clone())
+                        call: Box::new(inner.clone().into())
                     })
                 };
                 assert_ok!(dispatch(&delegate, call));
@@ -294,14 +294,14 @@ fn multisig_threshold_one_and_completed_threshold_two_are_filtered() {
         at_offset(EpochDuration::get()-64);
         for inner in [set(keys(&who)), purge()] {
             assert_noop!(dispatch(&who, RuntimeCall::Multisig(pallet_multisig::Call::as_multi_threshold_1 {
-                other_signatories: vec![other.clone()], call: Box::new(inner.clone())
+                other_signatories: vec![other.clone()], call: Box::new(inner.clone().into())
             })), filtered());
             let timepoint = crate::Multisig::timepoint();
             assert_ok!(crate::Multisig::as_multi(RuntimeOrigin::signed(who.clone()), 2,
-                vec![other.clone()], None, Box::new(inner.clone()), Weight::MAX));
+                vec![other.clone()], None, Box::new(inner.clone().into()), Weight::MAX));
             System::reset_events();
             assert_ok!(crate::Multisig::as_multi(RuntimeOrigin::signed(other.clone()), 2,
-                vec![who.clone()], Some(timepoint), Box::new(inner), Weight::MAX));
+                vec![who.clone()], Some(timepoint), Box::new(inner.into()), Weight::MAX));
             assert!(System::events().iter().any(|e| matches!(&e.event,
                 RuntimeEvent::Multisig(pallet_multisig::Event::MultisigExecuted { result, .. }) if *result == Err(filtered()))));
         }
@@ -320,7 +320,7 @@ fn revive_eth_runtime_dispatch_and_fallback_dispatch_are_filtered() {
         // RUNTIME_PALLETS_ADDR, after the EVM layer validates its signer.
         assert_ok!(crate::Revive::eth_substrate_call(
             pallet_revive::Origin::<Runtime>::EthTransaction(who.clone()).into(),
-            Box::new(set(original.clone())),
+            Box::new(set(original.clone()).into()),
             vec![]
         ));
         assert!(!System::events().iter().any(|e| matches!(
@@ -334,7 +334,7 @@ fn revive_eth_runtime_dispatch_and_fallback_dispatch_are_filtered() {
             // the outer extrinsic returns Ok; checking only Ok is unsound.
             assert_ok!(crate::Revive::eth_substrate_call(
                 pallet_revive::Origin::<Runtime>::EthTransaction(who.clone()).into(),
-                Box::new(inner.clone()),
+                Box::new(inner.clone().into()),
                 vec![]
             ));
             assert!(System::events().iter().any(|e| matches!(&e.event,
@@ -343,7 +343,7 @@ fn revive_eth_runtime_dispatch_and_fallback_dispatch_are_filtered() {
             assert_eq!(
                 crate::Revive::dispatch_as_fallback_account(
                     RuntimeOrigin::signed(who.clone()),
-                    Box::new(inner)
+                    Box::new(inner.into())
                 )
                 .unwrap_err()
                 .error,
@@ -357,7 +357,7 @@ fn revive_eth_runtime_dispatch_and_fallback_dispatch_are_filtered() {
 fn reoriginated(who: &AccountId, inner: RuntimeCall) -> RuntimeCall {
     RuntimeCall::Utility(pallet_utility::Call::dispatch_as {
         as_origin: Box::new(frame_system::RawOrigin::Signed(who.clone()).into()),
-        call: Box::new(inner),
+        call: Box::new(inner.into()),
     })
 }
 
@@ -374,7 +374,7 @@ fn council_cannot_reoriginate_key_changes_during_the_cutoff() {
         at_offset(EpochDuration::get() - 64);
         for inner in [set(original.clone()), purge()] {
             let nested = RuntimeCall::Utility(pallet_utility::Call::batch_all {
-                calls: vec![reoriginated(&who, inner.clone())],
+                calls: vec![reoriginated(&who, inner.clone()).into()],
             });
             for call in [inner, nested] {
                 assert_eq!(
@@ -427,13 +427,13 @@ fn foundation_execute_and_immediate_propose_cannot_bypass_the_filter() {
                     assert_ok!(crate::Foundation::propose(
                         RuntimeOrigin::signed(member.clone()),
                         1,
-                        Box::new(inner.clone()),
+                        Box::new(inner.clone().into()),
                         inner.encoded_size() as u32
                     ));
                 } else {
                     assert_ok!(crate::Foundation::execute(
                         RuntimeOrigin::signed(member.clone()),
-                        Box::new(inner.clone()),
+                        Box::new(inner.clone().into()),
                         inner.encoded_size() as u32
                     ));
                 }
@@ -459,33 +459,33 @@ fn council_policy_covers_all_root_utility_wrappers() {
             let signed = || Box::new(frame_system::RawOrigin::Signed(who.clone()).into());
             let calls = vec![
                 pallet_utility::Call::batch {
-                    calls: vec![inner.clone()],
+                    calls: vec![inner.clone().into()],
                 },
                 pallet_utility::Call::batch_all {
-                    calls: vec![inner.clone()],
+                    calls: vec![inner.clone().into()],
                 },
                 pallet_utility::Call::force_batch {
-                    calls: vec![inner.clone()],
+                    calls: vec![inner.clone().into()],
                 },
                 pallet_utility::Call::as_derivative {
                     index: 0,
-                    call: Box::new(inner.clone()),
+                    call: Box::new(inner.clone().into()),
                 },
                 pallet_utility::Call::dispatch_as {
                     as_origin: signed(),
-                    call: Box::new(inner.clone()),
+                    call: Box::new(inner.clone().into()),
                 },
                 pallet_utility::Call::dispatch_as_fallible {
                     as_origin: signed(),
-                    call: Box::new(inner.clone()),
+                    call: Box::new(inner.clone().into()),
                 },
                 pallet_utility::Call::with_weight {
                     weight: Weight::MAX,
-                    call: Box::new(inner.clone()),
+                    call: Box::new(inner.clone().into()),
                 },
                 pallet_utility::Call::if_else {
-                    main: Box::new(inner.clone()),
-                    fallback: Box::new(inner),
+                    main: Box::new(inner.clone().into()),
+                    fallback: Box::new(inner.into()),
                 },
             ];
             for call in calls {

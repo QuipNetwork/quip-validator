@@ -1634,6 +1634,35 @@ impl Chain {
         (block, applied.into_iter().map(|(r, _)| r).collect())
     }
 
+    /// The first call `author_with` would drop, and why: authoring `calls` in order, the index
+    /// and refusal of the first whose apply returns `Err` (the builder keeps only the count).
+    fn first_refusal(
+        &self,
+        calls: Vec<RuntimeCall>,
+    ) -> Option<(
+        usize,
+        sp_runtime::transaction_validity::TransactionValidityError,
+    )> {
+        let mut sign_state = self.state();
+        let mut state = self.state();
+        self.call(
+            &mut state,
+            "Core_initialize_block",
+            &self.header(1).encode(),
+        );
+        let (ts, _) = self.apply_in_transaction(&mut state, &Self::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let mut included = 0usize;
+        for (index, call) in calls.into_iter().enumerate() {
+            let xt = self.sign_in(&mut sign_state, call, included as Nonce);
+            match self.apply_in_transaction(&mut state, &xt, false) {
+                (Err(refusal), _) => return Some((index, refusal)),
+                _ => included += 1,
+            }
+        }
+        None
+    }
+
     fn import(&self, block: &Block) -> (Result<Vec<u8>, String>, u32) {
         self.measured(&mut self.state(), "Core_execute_block", &block.encode())
     }
@@ -1768,9 +1797,18 @@ fn a_poc_direct_faulting_and_batch_wrappers() {
     let wrap = |kind: &str, call: RuntimeCall| -> RuntimeCall {
         let calls = vec![call];
         match kind {
-            "batch" => pallet_utility::Call::<Runtime>::batch { calls }.into(),
-            "batch_all" => pallet_utility::Call::<Runtime>::batch_all { calls }.into(),
-            _ => pallet_utility::Call::<Runtime>::force_batch { calls }.into(),
+            "batch" => pallet_utility::Call::<Runtime>::batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
+            "batch_all" => pallet_utility::Call::<Runtime>::batch_all {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
+            _ => pallet_utility::Call::<Runtime>::force_batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into(),
         }
     };
     let mut wrapped = Vec::new();
@@ -2397,19 +2435,20 @@ fn runtime_pallets_call_is_capped_at_64_kib_in_wasm() {
 
 /// QUI-2790 E3, in Wasm: the executive charges an extrinsic what its decode
 /// allocates when that is more than its encoding (`DecodedLength`), in the
-/// pool and in the builder alike. A batch of 17,000 empty remarks is about
-/// 51 KB encoded but counts a 224-B `RuntimeCall` per remark, 3.8 MB, more
-/// than the Normal length: both refuse it (`ExhaustsResources`), though it
-/// decodes (under the 4 MiB limit). A batch of 1,000 is accepted by both.
+/// pool and in the builder alike. A batch of 16,000 empty remarks is about
+/// 48 KB encoded but counts 243 B per remark (a 240-B `CachedCall` slot and its
+/// 3-B kept copy), 3.9 MB, more than the Normal length: both refuse it
+/// (`ExhaustsResources`), though it decodes (under the 4 MiB limit). A batch of
+/// 1,000 is accepted by both.
 #[test]
 fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
     use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
     let chain = Chain::new();
     let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as u64;
     let batch = |n: u32| remark_batch(BatchKind::Batch, n);
-    let over = 17_000;
-    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES > normal);
-    assert!(u64::from(over) * RUNTIME_CALL_WASM_BYTES < u64::from(DECODE_LIMIT));
+    let over = 16_000;
+    assert!(u64::from(over) * NESTED_EMPTY_REMARK_COUNTED > normal);
+    assert!(u64::from(over) * NESTED_EMPTY_REMARK_COUNTED < u64::from(DECODE_LIMIT));
     let big = chain.sign(batch(over), 0);
     assert!((big.encode().len() as u64) < normal / 32, "small encoded");
     let exhausts = TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources);
@@ -2419,14 +2458,14 @@ fn an_extrinsic_is_charged_its_decoded_size_in_wasm() {
     assert!(chain.pool_validity(&mut chain.state(), &small).is_ok());
     assert_eq!(chain.apply_alone(batch(1_000)), Ok(Ok(Ok(()))));
     // At the boundary (mythos, E3 nit): a batch of n empty remarks counts
-    // exactly n x 224 B (the preamble counts nothing), so the largest the
+    // exactly n x 243 B (the preamble counts nothing), so the largest the
     // builder includes beside block 1's header and timestamp is the room over
-    // 224, and one more is refused. This pins RUNTIME_CALL_WASM_BYTES.
+    // 243, and one more is refused. This pins NESTED_EMPTY_REMARK_COUNTED.
     let room = normal - block_one_used(&chain) as u64;
-    let n_max = u32::try_from(room / RUNTIME_CALL_WASM_BYTES).expect("fits");
+    let n_max = u32::try_from(room / NESTED_EMPTY_REMARK_COUNTED).expect("fits");
     assert_eq!(
         chain.charged_len(&chain.sign(batch(n_max), 0)),
-        n_max * RUNTIME_CALL_WASM_BYTES as u32,
+        n_max * NESTED_EMPTY_REMARK_COUNTED as u32,
         "the charged length is the call's count"
     );
     // Included (its dispatch fails, TooManyCalls, past utility's call limit,
@@ -2466,7 +2505,7 @@ fn set_code_call(p: usize) -> RuntimeCall {
 /// (`BadOrigin`).
 fn op_filler_call(p: usize) -> RuntimeCall {
     pallet_utility::Call::<Runtime>::with_weight {
-        call: Box::new(set_code_call(p)),
+        call: Box::new(set_code_call(p).into()),
         weight: frame_support::weights::Weight::zero(),
     }
     .into()
@@ -3543,6 +3582,7 @@ fn census_k_vm_runs(
 #[test]
 #[ignore = "V-A step-0 evidence/measurement harness: slow, run manually"]
 fn k_combined_block_with_holders_at_cap() {
+    use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
     let chain = Chain::new();
     let ms = max_steps();
     assert_eq!(max_vm_memory(), SHIPPED_CAP, "pins the shipped 1 MiB cap");
@@ -3605,65 +3645,107 @@ fn k_combined_block_with_holders_at_cap() {
             l / KIB
         );
         sigma.push((l, ratio));
-        for (order, calls) in [
-            ("remark-first", {
-                let mut v = vec![big.clone()];
-                v.extend(vm_calls.clone());
-                v.extend(fillers.clone());
-                v
-            }),
-            ("vm-first", {
-                let mut v = vm_calls.clone();
-                v.push(big.clone());
-                v.extend(fillers.clone());
-                v
-            }),
-        ] {
+        // The combined blocks (option (a): architect, mythos and claude_reviewer, 2026-12-27,
+        // at bench-bot `7be4441`). Since the stable2612 decode weight, the 2 MiB + 1 KiB remark
+        // books about 0.58 s, so it and all of the VM runs no longer fit one block's weight, and
+        // a block over the weight limit does not import (frame-executive stops at its first
+        // over-limit extrinsic). So each block below is the largest an author can build of its
+        // shape, weight-full by construction: a remark, then the longest run of VM runs that
+        // still fits after it (the next run is refused with `ExhaustsResources`), then fillers;
+        // or every VM run, then the largest remark that fits. Remarks just past each allocator
+        // order below census d's 2 MiB plateau as well, since the remark's heap moves in steps
+        // while VM runs trade against its weight (mythos). The last full combination, measured
+        // at `eaf4378` before the bench-bot weights, is recorded in the evidence as not
+        // reachable.
+        let fits = |calls: &[RuntimeCall]| chain.author_fast(calls.to_vec()).1.len() == calls.len();
+        // `head`, then `k` VM runs: the first `k`, or the last `k` if `from_end`.
+        let with_runs = |head: &[RuntimeCall], k: usize, from_end: bool| -> Vec<RuntimeCall> {
+            let mut v = head.to_vec();
+            if from_end {
+                v.extend(vm_calls[vm_calls.len() - k..].iter().cloned());
+            } else {
+                v.extend(vm_calls[..k].iter().cloned());
+            }
+            v
+        };
+        let longest_runs = |head: &[RuntimeCall], from_end: bool| -> usize {
+            assert!(fits(head), "L={} KiB: the head alone fits", l / KIB);
+            if fits(&with_runs(head, vm_calls.len(), from_end)) {
+                return vm_calls.len();
+            }
+            let (mut lo, mut hi) = (0, vm_calls.len());
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if fits(&with_runs(head, mid, from_end)) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // One more run is refused for weight. Added at the end of a prefix, it is the
+            // refused call; added at the front of a suffix, it shifts every later run, so the
+            // first call over the limit can be any of them.
+            let exhausts = TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources);
+            match chain.first_refusal(with_runs(head, lo + 1, from_end)) {
+                Some((index, refusal)) if refusal == exhausts => assert!(
+                    from_end || index == head.len() + lo,
+                    "L={} KiB: the run after the longest fitting prefix is the one refused, not \
+                     call {index}",
+                    l / KIB
+                ),
+                other => panic!(
+                    "L={} KiB: one more VM run must be refused for weight, got {other:?}",
+                    l / KIB
+                ),
+            }
+            lo
+        };
+        // Author `calls`, check that the first `head` of them are included in order (the
+        // builder includes in supplied order and only skips rejects), that oversupplied
+        // fillers reach the block limit, and each included VM run's designed outcome
+        // (`runs` are the indices into `vm_calls` of the VM runs at `calls[first_run..]`);
+        // import and print.
+        let mut measure_block = |name: String,
+                                 calls: Vec<RuntimeCall>,
+                                 head: usize,
+                                 first_run: usize,
+                                 runs: Vec<usize>,
+                                 fillers_supplied: bool| {
             let supplied = calls.len();
             let (block, applied) = chain.author_fast(calls.clone());
-            // Full inclusion of what is measured (kimi's R8 on A6c..A6f, with
-            // claude_reviewer's correction). The fillers are oversupplied on
-            // purpose, so `applied.len() == supplied` is false by design. What
-            // must hold: the big remark and every VM run -- the first
-            // `1 + vm_calls.len()` calls in both orders -- are in the block,
-            // in order (the builder includes in supplied order and only skips
-            // rejects), and the fillers reach the block limit. Otherwise a
-            // weight change could shrink the measured block and still pass.
-            let head = 1 + vm_calls.len();
             let included: Vec<RuntimeCall> = block.extrinsics[1..]
                 .iter()
                 .map(|xt| xt.0.function.clone())
                 .collect();
             assert!(
-                included.len() > head && included[..head] == calls[..head],
-                "[{order}] L={} KiB: the big remark and every VM run are included",
+                included.len() >= head && included[..head] == calls[..head],
+                "[{name}] L={} KiB: the remark and its VM runs are included in order",
                 l / KIB
             );
-            assert!(
-                applied.len() < supplied,
-                "[{order}] L={} KiB: the fillers reach the block limit",
-                l / KIB
-            );
-            // Each VM run's designed outcome in this block, as in the VM-only
-            // block. Extrinsic 0 is the timestamp inherent; `applied[i]` is
-            // extrinsic i + 1.
-            let vm_results = match order {
-                "remark-first" => &applied[1..head],
-                _ => &applied[..head - 1],
-            };
-            for (r, (name, expect)) in vm_results.iter().zip(&expected) {
+            if fillers_supplied {
+                assert!(
+                    applied.len() < supplied,
+                    "[{name}] L={} KiB: the fillers reach the block limit",
+                    l / KIB
+                );
+            }
+            for (pos, run) in runs.iter().enumerate() {
+                let (vm_name, expect) = &expected[*run];
                 assert_designed_outcome(
-                    r,
+                    &applied[first_run + pos],
                     *expect,
-                    &format!("census k [{order}] {name} at L={} KiB", l / KIB),
+                    &format!("census k [{name}] {vm_name} at L={} KiB", l / KIB),
                 );
             }
             let (imported, heap) = chain.import(&block);
             println!(
-                "COMBINED+HOLDERS@L={}KiB [{order}]: supplied {supplied}, included {}, encoded {:.2} MiB; \
-                 importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; import {}",
+                "COMBINED+HOLDERS@L={}KiB [{name}]: supplied {supplied}, included {}, {} of {} VM runs, \
+                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; \
+                 import {}",
                 l / KIB,
                 applied.len(),
+                runs.len(),
+                vm_calls.len(),
                 block.encode().len() as f64 / MIB as f64,
                 mib(heap),
                 mib(heap.saturating_sub(empty_import)),
@@ -3672,20 +3754,119 @@ fn k_combined_block_with_holders_at_cap() {
             );
             assert!(
                 imported.is_ok(),
-                "[{order}] L={} KiB block must import",
+                "[{name}] L={} KiB block must import",
                 l / KIB
             );
             if mib(heap) > 128.0 * 0.75 {
-                low_free.push((l, order, mib(heap)));
+                low_free.push((l, name, mib(heap)));
             }
+        };
+        // A remark just past each allocator order up to census d's plateau (2 MiB + 1 KiB, the
+        // `big` remark), then the longest prefix of VM runs that fits, then fillers.
+        for payload in [
+            256 * KIB as usize + 1024,
+            512 * KIB as usize + 1024,
+            MIB as usize + 1024,
+            2 * MIB as usize + 1024,
+        ] {
+            let r = remark(payload);
+            let k = longest_runs(std::slice::from_ref(&r), false);
+            let mut calls = with_runs(std::slice::from_ref(&r), k, false);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("remark {payload} B first, VM prefix"),
+                calls,
+                1 + k,
+                1,
+                (0..k).collect(),
+                true,
+            );
+        }
+        // The big remark, then the longest suffix of VM runs that fits (the holder and stack
+        // runs first): an attacker chooses which runs follow the remark (claude_reviewer C3).
+        {
+            let k = longest_runs(std::slice::from_ref(&big), true);
+            let mut calls = with_runs(std::slice::from_ref(&big), k, true);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("remark {} B first, VM suffix", 2 * MIB + 1024),
+                calls,
+                1 + k,
+                1,
+                (vm_calls.len() - k..vm_calls.len()).collect(),
+                true,
+            );
+        }
+        // Every VM run, then the largest remark that fits (by bisection; one byte more is
+        // refused), with the allocator order its copies reach.
+        {
+            let after_runs = |p: usize| {
+                let mut v = vm_calls.clone();
+                v.push(remark(p));
+                v
+            };
+            let big_payload = 2 * MIB as usize + 1024;
+            let p = if fits(&after_runs(big_payload)) {
+                big_payload
+            } else {
+                let (mut lo, mut hi) = (0usize, big_payload);
+                assert!(
+                    fits(&after_runs(lo)),
+                    "L={} KiB: an empty remark fits after the runs",
+                    l / KIB
+                );
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2;
+                    if fits(&after_runs(mid)) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                assert!(
+                    !fits(&after_runs(lo + 1)),
+                    "L={} KiB: one byte more is refused",
+                    l / KIB
+                );
+                lo
+            };
+            println!(
+                "COMBINED+HOLDERS@L={}KiB [vm-first]: largest remark after all {} VM runs: payload {p} B \
+                 (copies in the {} KiB allocator order)",
+                l / KIB,
+                vm_calls.len(),
+                (p as u64 + ALLOC_HEADER).next_power_of_two() / KIB
+            );
+            let mut calls = after_runs(p);
+            calls.extend(fillers.clone());
+            measure_block(
+                format!("all VM runs, then a {p} B remark"),
+                calls,
+                vm_calls.len() + 1,
+                0,
+                (0..vm_calls.len()).collect(),
+                true,
+            );
         }
         // claude_reviewer's `z_vm_then_setcode` at the new caps (QUI-2548):
         // every VM run, then the largest signed `set_code` that still fits the
-        // Operational limit (included though it fails at dispatch). At the old
+        // Operational limits (included though it fails at dispatch). At the old
         // 5 MiB length a 4,196,352-B `set_code` here (the 8 MiB allocator order)
-        // made the block unimportable. The payload is found from the VM
-        // block's encoded length and checked both ways: it is included and
-        // one byte more is not.
+        // made the block unimportable. The payload is found by bisection
+        // (claude_reviewer C1: since the stable2612 decode weight it can be bound by
+        // weight rather than length) and checked both ways: it is included and one
+        // byte more is not. Which limit binds is printed.
+        //
+        // This row stands in for the governance route's bare `apply_authorized_upgrade`
+        // (which validation refuses unless its hash was authorized first) for the heap:
+        // both are Operational and decode one `Vec<u8>` of code. Not for weight:
+        // `CheckWeight` leaves an `apply_authorized_upgrade`'s code out of the decode length
+        // (caefca1 frame-system check_weight.rs `decode_weight`), so the real 2.41 MB blob
+        // books about 167.4 ms (its call weight, base and the decode of its 11 other bytes)
+        // and the bare upgrade after these VM runs is bound by length, as this `set_code`
+        // was before the bench-bot weights (3,718,826 B at `eaf4378`, in the same 4 MiB
+        // allocator order as today's weight-bound payload). The real-blob two-step test
+        // covers its inclusion and import.
         let vm_len: usize = vm_block.extrinsics[1..]
             .iter()
             .map(|xt| xt.encode().len())
@@ -3702,19 +3883,37 @@ fn k_combined_block_with_holders_at_cap() {
                     Some(RuntimeCall::System(frame_system::Call::set_code { .. }))
                 )
         };
-        let mut p = largest_sc_alone.saturating_sub(vm_len);
-        let (block, applied) = loop {
-            let (block, applied) = with_sc(p);
-            if sc_included(&block) {
-                break (block, applied);
+        let length_bound = largest_sc_alone.saturating_sub(vm_len);
+        let p = if sc_included(&with_sc(length_bound).0) {
+            length_bound
+        } else {
+            let (mut lo, mut hi) = (0usize, length_bound);
+            assert!(
+                sc_included(&with_sc(lo).0),
+                "L={} KiB: an empty set_code fits after the runs",
+                l / KIB
+            );
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if sc_included(&with_sc(mid).0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            p -= 1;
+            lo
         };
         assert!(
             !sc_included(&with_sc(p + 1).0),
             "L={} KiB: a set_code one byte larger is refused",
             l / KIB
         );
+        let binds = if p == length_bound {
+            "length"
+        } else {
+            "weight"
+        };
+        let (block, applied) = with_sc(p);
         for (r, (name, expect)) in applied[..vm_calls.len()].iter().zip(&expected) {
             assert_designed_outcome(
                 r,
@@ -3725,7 +3924,7 @@ fn k_combined_block_with_holders_at_cap() {
         let (imported, heap) = chain.import(&block);
         println!(
             "COMBINED+HOLDERS@L={}KiB [vm-then-set_code]: {} VM runs + a signed set_code of {p} B \
-             (largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
+             ({binds} binds; largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
              encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB \
              free; import {}",
             l / KIB,
@@ -3743,7 +3942,7 @@ fn k_combined_block_with_holders_at_cap() {
             l / KIB
         );
         if mib(heap) > 128.0 * 0.75 {
-            low_free.push((l, "vm-then-set_code", mib(heap)));
+            low_free.push((l, "vm-then-set_code".into(), mib(heap)));
         }
     }
     let ratio_of = |cap: u64| {
@@ -4512,9 +4711,18 @@ fn remark_batch(kind: BatchKind, n: u32) -> RuntimeCall {
     let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
     let calls = vec![remark; n as usize];
     match kind {
-        BatchKind::Batch => pallet_utility::Call::<Runtime>::batch { calls }.into(),
-        BatchKind::BatchAll => pallet_utility::Call::<Runtime>::batch_all { calls }.into(),
-        BatchKind::ForceBatch => pallet_utility::Call::<Runtime>::force_batch { calls }.into(),
+        BatchKind::Batch => pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
+        BatchKind::BatchAll => pallet_utility::Call::<Runtime>::batch_all {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
+        BatchKind::ForceBatch => pallet_utility::Call::<Runtime>::force_batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into(),
     }
 }
 
@@ -4587,11 +4795,22 @@ fn mask_parenthesized_numbers_masks_only_inside_parentheses() {
 /// rounded up to a power of two.
 const ALLOC_HEADER: u64 = 8;
 
-/// `size_of::<RuntimeCall>()` in the Wasm runtime (wasm32), measured as the
-/// searched batch limit gave it at the SDK's 16 MiB default: 16 MiB / 74,898
-/// empty remarks = 224 B. At the runtime's 4 MiB, census n's pad calibration
-/// asserts the same 224 B.
-const RUNTIME_CALL_WASM_BYTES: u64 = 224;
+/// `size_of::<CachedCall<RuntimeCall>>()` in the Wasm runtime (wasm32): the slot a call nested in
+/// a batch, proxy, multisig or proposal takes in its `Vec` or `Box` since stable2612 (#14309).
+/// (A plain `RuntimeCall` was 224 B: 16 MiB / 74,898 empty remarks at the SDK's default limit.)
+/// The runtime test `decode_extrinsic_is_benchmarked_below_the_knee` hard-codes the same 240 B
+/// (it cannot read this file): if this changes, update it and the bench scripts'
+/// `DECODE_EXTRINSIC_HIGH` with it.
+const CACHED_CALL_WASM_BYTES: u64 = 240;
+
+/// An empty remark's encoding: pallet index, call index, compact length 0.
+const EMPTY_REMARK_ENCODED_BYTES: u64 = 3;
+
+/// What the decode counts for one empty remark nested in a batch: its `CachedCall` slot and the
+/// copy of its encoding that its outermost `CachedCall` keeps (stable2612 #14309: the
+/// `RecordingInput` counts each byte it copies). Measured: the batch limit at the runtime's
+/// 4 MiB is 17,260 empty remarks, 4 MiB / 17,260 = 243.007 B (it was 18,724 at 224 B each).
+const NESTED_EMPTY_REMARK_COUNTED: u64 = CACHED_CALL_WASM_BYTES + EMPTY_REMARK_ENCODED_BYTES;
 
 /// The fewest `item`-byte elements whose buffer, with the allocator header,
 /// is over `top >> j` bytes, where `top` is the allocator order that `n`
@@ -4641,7 +4860,7 @@ fn as_multi_wrapping(call: RuntimeCall) -> RuntimeCall {
         threshold: 2,
         other_signatories: vec![quip_testnet_runtime::AccountId::new([1; 32])],
         maybe_timepoint: None,
-        call: Box::new(call),
+        call: Box::new(call.into()),
         max_weight: frame_support::weights::Weight::zero(),
     }
     .into()
@@ -4678,7 +4897,10 @@ fn kill_storage_in_batch(n: u32) -> RuntimeCall {
         keys: vec![vec![]; n as usize],
     }
     .into();
-    pallet_utility::Call::<Runtime>::batch { calls: vec![kill] }.into()
+    pallet_utility::Call::<Runtime>::batch {
+        calls: vec![kill.into()],
+    }
+    .into()
 }
 
 impl Chain {
@@ -4981,7 +5203,7 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
     pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
         threshold: 4,
         length_bound: proposal.encoded_size() as u32,
-        proposal: Box::new(proposal),
+        proposal: Box::new(proposal.into()),
     }
     .into()
 }
@@ -5086,7 +5308,7 @@ fn m_decode_expansion_family() {
                 pallet_proxy::Call::<Runtime>::proxy {
                     real: proxy_real.clone(),
                     force_proxy_type: None,
-                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                    call: Box::new(remark_batch(BatchKind::Batch, n).into()),
                 }
                 .into()
             }),
@@ -5096,7 +5318,7 @@ fn m_decode_expansion_family() {
             Box::new(|n| {
                 pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
                     other_signatories: vec![quip_testnet_runtime::AccountId::new([1; 32])],
-                    call: Box::new(remark_batch(BatchKind::Batch, n)),
+                    call: Box::new(remark_batch(BatchKind::Batch, n).into()),
                 }
                 .into()
             }),
@@ -5107,7 +5329,7 @@ fn m_decode_expansion_family() {
             "batch of inner batches (37 remarks each)",
             Box::new(|n| {
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, 37); n as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, 37).into(); n as usize],
                 }
                 .into()
             }),
@@ -5279,20 +5501,22 @@ fn m_decode_expansion_family() {
         }
     }
 
-    // RUNTIME_CALL_WASM_BYTES sizes the batch compositions, and RuntimeCall
+    // NESTED_EMPTY_REMARK_COUNTED sizes the batch compositions, and the call
     // grows when a pallet adds a bigger call (mythos, D1o). Both searched
     // limits measure the same decode limit, so the BABE one (20 B per digest,
-    // guarded by the split assertion below) implies the RuntimeCall size:
-    // 838,801 x 20 / 74,898 = 223.98 at 01b1cfa. The BABE report's other
+    // guarded by the split assertion below) implies what one nested empty
+    // remark counts: 209,656 x 20 / 17,260 = 242.94 at stable2612 (a 240-B
+    // `CachedCall` slot and its 3-B kept copy; 838,801 x 20 / 74,898 = 223.98,
+    // a plain 224-B `RuntimeCall`, at 01b1cfa). The BABE report's other
     // allocations (about 1.2 KB counted) keep it a little under, so compare
     // rounded rather than to one item.
     {
         let babe_bytes = u64::from(limits[idx("BABE report, one header")]) * DIGEST_ITEM_WASM_BYTES;
         let implied = babe_bytes as f64 / f64::from(limits[idx("utility::batch")]);
         assert!(
-            (implied - RUNTIME_CALL_WASM_BYTES as f64).abs() < 0.5,
-            "(m) the searched limits imply size_of::<RuntimeCall>() = {implied:.2} B in Wasm, \
-             not RUNTIME_CALL_WASM_BYTES = {RUNTIME_CALL_WASM_BYTES}: update the constant"
+            (implied - NESTED_EMPTY_REMARK_COUNTED as f64).abs() < 0.5,
+            "(m) the searched limits imply {implied:.2} B per nested empty remark in Wasm, \
+             not NESTED_EMPTY_REMARK_COUNTED = {NESTED_EMPTY_REMARK_COUNTED}: update the constants"
         );
     }
 
@@ -5397,7 +5621,7 @@ fn m_decode_expansion_family() {
         let mut n = limits[idx("utility::batch")];
         let rounding = |n: u32| -> Vec<u32> {
             (1..=3)
-                .map(|j| items_over_order(n, RUNTIME_CALL_WASM_BYTES, j))
+                .map(|j| items_over_order(n, CACHED_CALL_WASM_BYTES, j))
                 .collect()
         };
         let fits = |m: &[u32]| {
@@ -5406,13 +5630,18 @@ fn m_decode_expansion_family() {
                 .map(|&mj| remark_batch(BatchKind::Batch, mj))
                 .collect();
             calls.push(remark_batch(BatchKind::Batch, 37));
-            chain.included_alone(pallet_utility::Call::<Runtime>::batch { calls }.into())
+            chain.included_alone(
+                pallet_utility::Call::<Runtime>::batch {
+                    calls: calls.into_iter().map(Into::into).collect(),
+                }
+                .into(),
+            )
         };
         while !fits(&rounding(n)) {
             n = u32::try_from(
-                (u64::from(n) * RUNTIME_CALL_WASM_BYTES).next_power_of_two()
+                (u64::from(n) * CACHED_CALL_WASM_BYTES).next_power_of_two()
                     / 2
-                    / RUNTIME_CALL_WASM_BYTES,
+                    / CACHED_CALL_WASM_BYTES,
             )
             .expect("fits");
         }
@@ -5423,7 +5652,10 @@ fn m_decode_expansion_family() {
                 .map(|&mj| remark_batch(BatchKind::Batch, mj))
                 .collect();
             calls.extend(vec![remark_batch(BatchKind::Batch, 37); k as usize]);
-            pallet_utility::Call::<Runtime>::batch { calls }.into()
+            pallet_utility::Call::<Runtime>::batch {
+                calls: calls.into_iter().map(Into::into).collect(),
+            }
+            .into()
         };
         let (_, k, _) = chain.largest_decodable_and_included(&build);
         compositions.push((
@@ -5517,7 +5749,7 @@ fn m_decode_expansion_family() {
         let build = |k: u32| {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![kill(n1), kill(k)],
+                    calls: vec![kill(n1).into(), kill(k).into()],
                 }
                 .into(),
             )
@@ -5625,7 +5857,7 @@ fn m_decode_expansion_family() {
         };
         as_multi_wrapping(
             pallet_utility::Call::<Runtime>::batch {
-                calls: vec![kill(n1), kill(t - n1)],
+                calls: vec![kill(n1).into(), kill(t - n1).into()],
             }
             .into(),
         )
@@ -5831,7 +6063,7 @@ fn m_decode_expansion_family() {
     //     builds the block from what fits, and the block imports.
     {
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("an inner batch length fits u32")
         };
         let per_order = |e: u32| {
@@ -5839,7 +6071,7 @@ fn m_decode_expansion_family() {
             move |c: u32| -> RuntimeCall {
                 as_multi_wrapping(
                     pallet_utility::Call::<Runtime>::batch {
-                        calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                        calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
                     }
                     .into(),
                 )
@@ -5855,11 +6087,18 @@ fn m_decode_expansion_family() {
                     inner(e),
                     chain.sign(build(c), 0).encode().len()
                 );
-                // What the decode counts for it (as_multi's box and
-                // signatories, then c x (one call slot + s calls)): over the
-                // Normal length, so the refusal below is the charged length's.
-                let counted =
-                    256 + RUNTIME_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(inner(e)));
+                // What the decode counts for it (as_multi's call slot and
+                // signatories, the copy of the batch's encoding its outermost
+                // `CachedCall` keeps, then c x (one call slot + s calls)): over
+                // the Normal length, so the refusal below is the charged length's.
+                let batch_encoding = RuntimeCall::from(pallet_utility::Call::<Runtime>::batch {
+                    calls: vec![remark_batch(BatchKind::Batch, inner(e)).into(); c as usize],
+                })
+                .encoded_size() as u64;
+                let counted = CACHED_CALL_WASM_BYTES
+                    + 32
+                    + batch_encoding
+                    + CACHED_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(inner(e)));
                 assert!(
                     counted > u64::from(quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH),
                     "(m) F48 order 2^{e}: counts {counted} B, over the Normal length"
@@ -5928,13 +6167,13 @@ fn m_decode_expansion_family() {
     {
         let orders = [19u32, 18, 17, 16, 15, 14, 13];
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("an inner batch length fits u32")
         };
         let per_order = |e: u32, c: u32| -> RuntimeCall {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, inner(e)); c as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, inner(e)).into(); c as usize],
                 }
                 .into(),
             )
@@ -5942,15 +6181,15 @@ fn m_decode_expansion_family() {
         let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH;
         let room = normal - u32::try_from(block_one_used(&chain)).expect("fits");
         let share = u64::from(room) / orders.len() as u64;
-        // A share of inner batches per order (each counts (s + 1) x 224 B),
-        // scaled down together until the builder includes all seven.
+        // A share of inner batches per order (each counts (s + 1) x 240 B of
+        // slots and about 3s B of kept copy), scaled down together until the
+        // builder includes all seven.
         let full: Vec<u32> = orders
             .iter()
             .map(|&e| {
-                u32::try_from(
-                    (share / ((u64::from(inner(e)) + 1) * RUNTIME_CALL_WASM_BYTES)).max(1),
-                )
-                .expect("fits")
+                let per_batch = (u64::from(inner(e)) + 1) * CACHED_CALL_WASM_BYTES
+                    + u64::from(inner(e)) * EMPTY_REMARK_ENCODED_BYTES;
+                u32::try_from((share / per_batch).max(1)).expect("fits")
             })
             .collect();
         let head = |s: u32| -> Vec<RuntimeCall> {
@@ -6004,15 +6243,25 @@ fn m_decode_expansion_family() {
         let batches = |s: u32, c: u32| -> RuntimeCall {
             as_multi_wrapping(
                 pallet_utility::Call::<Runtime>::batch {
-                    calls: vec![remark_batch(BatchKind::Batch, s); c as usize],
+                    calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
                 }
                 .into(),
             )
         };
-        // as_multi's box (224) + other_signatories (32) + c x (224 + s x 224).
-        let batches_count = |s: u32, c: u32| 256 + 224 * u64::from(c) * (1 + u64::from(s));
+        // as_multi's call slot (240) + other_signatories (32) + the copy of the
+        // batch's encoding its outermost `CachedCall` keeps + c x (240 + s x 240).
+        let batches_count = |s: u32, c: u32| {
+            let encoding = RuntimeCall::from(pallet_utility::Call::<Runtime>::batch {
+                calls: vec![remark_batch(BatchKind::Batch, s).into(); c as usize],
+            })
+            .encoded_size() as u64;
+            CACHED_CALL_WASM_BYTES
+                + 32
+                + encoding
+                + CACHED_CALL_WASM_BYTES * u64::from(c) * (1 + u64::from(s))
+        };
         let inner = |e: u32| -> u32 {
-            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / RUNTIME_CALL_WASM_BYTES + 1)
+            u32::try_from(((1u64 << (e - 1)) - ALLOC_HEADER) / CACHED_CALL_WASM_BYTES + 1)
                 .expect("fits")
         };
         let key_vecs = |b: usize, k: usize| -> RuntimeCall {
@@ -6023,11 +6272,23 @@ fn m_decode_expansion_family() {
                 .into(),
             )
         };
-        let keys_count = |b: usize, k: usize| 256 + (12 + b as u64) * k as u64;
+        // as_multi's call slot (240) + other_signatories (32) + the copy of the
+        // kill_storage encoding its outermost `CachedCall` keeps + k x (12 + b).
+        let keys_count = |b: usize, k: usize| {
+            let encoding = RuntimeCall::from(frame_system::Call::<Runtime>::kill_storage {
+                keys: vec![vec![0u8; b]; k],
+            })
+            .encoded_size() as u64;
+            CACHED_CALL_WASM_BYTES + 32 + encoding + (12 + b as u64) * k as u64
+        };
         let mut capped: Vec<(String, RuntimeCall)> = Vec::new();
         for e in 8u32..=16 {
             let s = inner(e);
-            let c = u32::try_from((CAP - 256) / (224 * (1 + u64::from(s)))).expect("fits");
+            let mut c = u32::try_from((CAP - 272) / (CACHED_CALL_WASM_BYTES * (1 + u64::from(s))))
+                .expect("fits");
+            while c > 0 && batches_count(s, c) > CAP {
+                c -= 1;
+            }
             if c == 0 {
                 continue;
             }
@@ -6035,7 +6296,10 @@ fn m_decode_expansion_family() {
             capped.push((format!("2^{e}: {c} batches of {s}"), batches(s, c)));
         }
         for (e, b) in [(3u32, 1usize), (4, 9), (5, 17), (6, 33), (7, 65)] {
-            let k = usize::try_from((CAP - 256) / (12 + b as u64)).expect("fits");
+            let mut k = usize::try_from((CAP - 272) / (12 + b as u64)).expect("fits");
+            while k > 0 && keys_count(b, k) > CAP {
+                k -= 1;
+            }
             assert!(keys_count(b, k) <= CAP);
             capped.push((format!("2^{e}: {k} keys of {b} B"), key_vecs(b, k)));
         }
@@ -6124,7 +6388,7 @@ fn m_decode_expansion_family() {
         .into();
         let dense = as_multi_wrapping(
             pallet_utility::Call::<Runtime>::batch {
-                calls: vec![remark_batch(BatchKind::Batch, 585); 600],
+                calls: vec![remark_batch(BatchKind::Batch, 585).into(); 600],
             }
             .into(),
         );
@@ -6299,7 +6563,10 @@ fn m_decode_expansion_family() {
             "(m) the Foundation chain's empty block imports: {empty_ok:?}"
         );
         let op = quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH;
-        // The largest proposal the charged length leaves beside `head`.
+        // The largest proposal the charged length leaves beside `head`,
+        // searched up to census (o)'s ceiling for the proposal alone: since
+        // stable2612 its kept copy counts the code twice, so a larger one is
+        // refused at decode (and a search past it would hit that refusal).
         let largest_beside = |head: &[RuntimeCall]| -> u32 {
             council.largest_fitting(
                 &|p| {
@@ -6307,7 +6574,7 @@ fn m_decode_expansion_family() {
                     calls.push(upgrade_proposal(p as usize));
                     calls
                 },
-                op,
+                (FOUNDATION_ONE_STEP_CODE_CEILING as u32).min(op),
             )
         };
         let r9_vm =
@@ -6486,27 +6753,63 @@ impl Chain {
     }
 }
 
-/// A batch of `head` and then a pad of exactly `t` counted bytes: `t / 224`
-/// empty remarks (one `RuntimeCall` slot each, nothing else) and one remark
-/// of `t % 224` bytes. Codec counts a `Vec<RuntimeCall>` as `len x 224` and a
-/// remark's `Vec<u8>` as its length, so each step of `t` adds exactly one
-/// counted byte, while the encoding stays small (3 B per empty remark).
+/// A batch of `head` and then a pad that counts exactly `t` bytes beyond one
+/// nested empty remark (`NESTED_EMPTY_REMARK_COUNTED`): `k` empty remarks
+/// (243 B each: a 240-B `CachedCall` slot and the 3-B copy of its encoding the
+/// outermost `CachedCall` keeps) and one remark of `m` bytes, which counts
+/// its slot, its `m` bytes and its kept copy (`2 + compact(m) + m`). A remark
+/// byte counts twice, so `k` and `m` are chosen together (`pad_split`) to hit
+/// every `t` exactly, while the encoding stays small (3 B per empty remark).
 /// Large raw byte vectors cannot probe the limit through the pool: a
 /// top-level remark over about 8 MiB runs the Wasm allocator out in
 /// `validate_transaction` (input copy plus decode copies) before the decode
 /// limit counts it.
 fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
-    let per = RUNTIME_CALL_WASM_BYTES as u32;
     let remark = |m: u32| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: vec![0u8; m as usize],
         }
         .into()
     };
+    let (k, m) = pad_split(t);
     let mut calls = head.to_vec();
-    calls.extend(vec![remark(0); (t / per) as usize]);
-    calls.push(remark(t % per));
-    pallet_utility::Call::<Runtime>::batch { calls }.into()
+    calls.extend(vec![remark(0); k as usize]);
+    calls.push(remark(m));
+    pallet_utility::Call::<Runtime>::batch {
+        calls: calls.into_iter().map(Into::into).collect(),
+    }
+    .into()
+}
+
+/// What a nested remark of `m` bytes counts beyond a nested empty remark: its
+/// `m` bytes and the `m + compact(m) - 1` more bytes of its kept copy.
+fn remark_excess(m: u32) -> u64 {
+    let compact = codec::Compact(m).encoded_size() as u64;
+    2 * u64::from(m) + compact - 1
+}
+
+/// `(k, m)` for `padded_batch`: `k` empty remarks and a tail remark of `m`
+/// bytes counting `k x NESTED_EMPTY_REMARK_COUNTED + remark_excess(m) = t`.
+/// The tail's excess is even below 64 B and odd from 64 B, so one of the
+/// four largest `k` leaves a reachable remainder for every `t` above 370
+/// (checked for every `t` up to 4,300,000, above the 4 MiB limit); 186 `t`
+/// from 1 to 370 have no split (odd below 128, even from 128). The searches
+/// bisect from `t = 0` toward the decode limit, so every `t` they probe
+/// besides 0 is far above 370, and a missing split panics rather than padding
+/// wrongly (codex R8).
+fn pad_split(t: u32) -> (u32, u32) {
+    let per = NESTED_EMPTY_REMARK_COUNTED;
+    let top = u64::from(t) / per;
+    for k in (top.saturating_sub(3)..=top).rev() {
+        let rest = u64::from(t) - k * per;
+        for m in [rest / 2, rest.saturating_sub(1) / 2] {
+            let m = u32::try_from(m).expect("fits");
+            if remark_excess(m) == rest {
+                return (u32::try_from(k).expect("fits"), m);
+            }
+        }
+    }
+    panic!("no pad split for t = {t}")
 }
 
 /// What the decode limit counts for `call` as an extrinsic's call: the
@@ -6515,12 +6818,103 @@ fn padded_batch(head: &[RuntimeCall], t: u32) -> RuntimeCall {
 /// (sp-runtime unchecked_extrinsic.rs:416), which counts the allocations
 /// inside the call and not the call itself, so this is measured in Wasm, by
 /// difference: `t0` is the largest pad that decodes alone, `t1` the largest
-/// beside `call`. `call` adds one `RuntimeCall` slot and its own
-/// allocations, so `inner = t0 - t1 - RUNTIME_CALL_WASM_BYTES`.
+/// beside `call`. Nested in the pad's batch, `call` adds one `CachedCall` slot,
+/// the kept copy of its whole encoding and its own allocations, its own nested
+/// calls sharing that copy. As an extrinsic's call it has neither the slot nor
+/// that copy, but each call nested directly in it keeps its own
+/// (`top_level_kept_copies`), so
+/// `inner = t0 - t1 - CACHED_CALL_WASM_BYTES - encoded_size(call) + kept copies`.
 fn counted_decode_bytes(chain: &Chain, t0: u32, call: &RuntimeCall) -> u64 {
     let head = [call.clone()];
     let t1 = chain.largest_decodable_in(&|t| padded_batch(&head, t), 0, t0 + 1);
-    u64::from(t0 - t1) - RUNTIME_CALL_WASM_BYTES
+    u64::from(t0 - t1) - CACHED_CALL_WASM_BYTES - call.encoded_size() as u64
+        + top_level_kept_copies(call)
+}
+
+/// The bytes the calls nested directly in `call` keep as copies of their
+/// encodings when `call` is an extrinsic's call (each is an outermost
+/// `CachedCall`; calls nested deeper share their copy). Every call of the
+/// pallets that hold nested calls as `CachedCall` (collective, proxy,
+/// multisig, utility, revive) is listed (mythos L2); an unlisted utility call
+/// panics rather than count low, and the other calls of collective, proxy and
+/// multisig hold no nested call. `ValidatorAdmission::dispatch_as_root` holds
+/// a plain `RuntimeCall`, which keeps no copy itself, so the first
+/// `CachedCall`s below it are outermost: the helper recurses into it (codex
+/// and mythos delta R8). Calls of other pallets hold no nested call.
+fn top_level_kept_copies(call: &RuntimeCall) -> u64 {
+    fn size<C: Encode>(call: &C) -> u64 {
+        call.encoded_size() as u64
+    }
+    match call {
+        RuntimeCall::Foundation(pallet_collective::Call::propose { proposal, .. })
+        | RuntimeCall::Foundation(pallet_collective::Call::execute { proposal, .. }) => {
+            size(proposal)
+        }
+        RuntimeCall::Foundation(_) => 0,
+        RuntimeCall::Proxy(
+            pallet_proxy::Call::proxy { call, .. }
+            | pallet_proxy::Call::proxy_announced { call, .. },
+        ) => size(call),
+        RuntimeCall::Proxy(_) => 0,
+        RuntimeCall::Multisig(
+            pallet_multisig::Call::as_multi { call, .. }
+            | pallet_multisig::Call::as_multi_threshold_1 { call, .. },
+        ) => size(call),
+        RuntimeCall::Multisig(_) => 0,
+        RuntimeCall::Utility(
+            pallet_utility::Call::batch { calls }
+            | pallet_utility::Call::batch_all { calls }
+            | pallet_utility::Call::force_batch { calls },
+        ) => calls.iter().map(|call| size(call)).sum(),
+        RuntimeCall::Utility(
+            pallet_utility::Call::as_derivative { call, .. }
+            | pallet_utility::Call::dispatch_as { call, .. }
+            | pallet_utility::Call::dispatch_as_fallible { call, .. }
+            | pallet_utility::Call::with_weight { call, .. },
+        ) => size(call),
+        RuntimeCall::Utility(pallet_utility::Call::if_else { main, fallback }) => {
+            size(main) + size(fallback)
+        }
+        RuntimeCall::Utility(other) => {
+            panic!("top_level_kept_copies: an unlisted utility call: {other:?}")
+        }
+        RuntimeCall::Revive(
+            pallet_revive::Call::eth_substrate_call { call, .. }
+            | pallet_revive::Call::dispatch_as_fallback_account { call },
+        ) => size(call),
+        RuntimeCall::ValidatorAdmission(pallet_validator_admission::Call::dispatch_as_root {
+            call,
+        }) => top_level_kept_copies(call),
+        _ => 0,
+    }
+}
+
+/// `top_level_kept_copies` stops at the first `CachedCall` on each path and
+/// recurses through the plain `dispatch_as_root`: a batch of one empty remark
+/// directly in `dispatch_as_root` keeps the remark's 3-B copy, and the same
+/// root call as a Foundation proposal keeps only the proposal's copy.
+#[test]
+fn kept_copies_stop_at_the_first_cached_call() {
+    let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
+    assert_eq!(remark.encoded_size(), 3);
+    let batch: RuntimeCall = pallet_utility::Call::<Runtime>::batch {
+        calls: vec![remark.clone().into()],
+    }
+    .into();
+    let root: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+        call: Box::new(batch.clone()),
+    }
+    .into();
+    assert_eq!(top_level_kept_copies(&batch), 3);
+    assert_eq!(top_level_kept_copies(&root), 3);
+    let propose: RuntimeCall =
+        pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+            threshold: 4,
+            length_bound: root.encoded_size() as u32,
+            proposal: Box::new(root.clone().into()),
+        }
+        .into();
+    assert_eq!(top_level_kept_copies(&propose), root.encoded_size() as u64);
 }
 
 /// The decode limit the runtime applies: its `MAX_CALL_SIZE`, passed to
@@ -6544,14 +6938,14 @@ fn n_legitimate_maxima_decode_limit() {
         }
         .into()
     };
-    // Calibration: the pad alone counts its remark's slot plus t, so the
-    // largest that decodes is the limit less one slot -- the runtime's limit,
-    // to the byte.
+    // Calibration: the pad alone counts one nested empty remark plus t, so
+    // the largest that decodes is the limit less one nested empty remark --
+    // the runtime's limit, to the byte.
     let t0 = chain.largest_decodable_in(&|t| padded_batch(&[], t), 0, limit);
     assert_eq!(
         u64::from(limit - t0),
-        RUNTIME_CALL_WASM_BYTES,
-        "(n) the pad alone decodes up to the limit less one RuntimeCall slot"
+        NESTED_EMPTY_REMARK_COUNTED,
+        "(n) the pad alone decodes up to the limit less one nested empty remark"
     );
     // A call with no allocations needs nothing: the method's zero.
     let empty: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
@@ -6581,22 +6975,23 @@ fn n_legitimate_maxima_decode_limit() {
         pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
             threshold: 4,
             length_bound: proposal.encoded_size() as u32,
-            proposal: Box::new(proposal),
+            proposal: Box::new(proposal.into()),
         }
         .into()
     };
-    let op = quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
-    let p0 = 3_800_000;
-    let p = p0 + op - chain.sign(upgrade(p0), 0).encode().len();
+    // Since stable2612 the proposal's kept copy counts its code a second time,
+    // in the decode and in the charged length, so the charged length binds at
+    // census (o)'s ceiling, below the decode limit (an encoding-sized proposal
+    // filling the Operational length no longer decodes): what must decode is
+    // the largest the builder includes, searched below the decode limit.
+    let p = chain.largest_included_alone(
+        &|p| upgrade(p as usize),
+        FOUNDATION_ONE_STEP_CODE_CEILING as u32 + 1,
+    ) as usize;
     assert_eq!(
-        chain.sign(upgrade(p), 0).encode().len(),
-        op,
-        "(n) the upgrade extrinsic fills the Operational length"
+        p, FOUNDATION_ONE_STEP_CODE_CEILING,
+        "(n) the upgrade proposal's largest is census (o)'s"
     );
-    // Filling the whole Operational length leaves no room for the timestamp,
-    // so the builder refuses it (ExhaustsResources): what must decode is the
-    // largest it includes.
-    let p = chain.largest_included_alone(&|p| upgrade(p as usize), p as u32) as usize;
     cases.push((
         format!("Foundation upgrade proposal, the largest the builder includes (code {p} B)"),
         upgrade(p),
@@ -6608,11 +7003,11 @@ fn n_legitimate_maxima_decode_limit() {
         pallet_proxy::Call::<Runtime>::proxy {
             real: Address::Id(quip_testnet_runtime::AccountId::new([2; 32])),
             force_proxy_type: None,
-            call: Box::new(upgrade(p)),
+            call: Box::new(upgrade(p).into()),
         }
         .into()
     };
-    let pp = chain.largest_included_alone(&|q| proxied(q as usize), p as u32) as usize;
+    let pp = chain.largest_included_alone(&|q| proxied(q as usize), p as u32 + 1) as usize;
     cases.push((
         format!(
             "the upgrade proposal through a proxy, the largest the builder includes (code {pp} B)"
@@ -6630,6 +7025,7 @@ fn n_legitimate_maxima_decode_limit() {
             Err(e) => panic!("(n) the bare upgrade of {q} B traps in the builder: {e}"),
         }
     };
+    let op = quip_testnet_runtime::configs::OPERATIONAL_BLOCK_LENGTH as usize;
     let (mut lo, mut hi) = (op - 8192, op);
     assert!(
         bare_included(lo),
@@ -6831,14 +7227,14 @@ fn n_legitimate_maxima_decode_limit() {
     }
 
     // 6. The largest batch utility dispatches: batched_calls_limit() calls,
-    //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<RuntimeCall>() rounded up to
+    //    MAX_POSSIBLE_ALLOCATION / 3 / size_of::<CachedCall<RuntimeCall>>() rounded up to
     //    CALL_ALIGN (1024), evaluated with the Wasm size (frame/utility
     //    lib.rs:143). Two rows: transfers, and the same count of calls with
     //    one remark filling Normal's length (the most a legitimate batch can
     //    carry).
     let calls_limit = (sp_core::MAX_POSSIBLE_ALLOCATION as u64
         / 3
-        / RUNTIME_CALL_WASM_BYTES.div_ceil(1024)
+        / CACHED_CALL_WASM_BYTES.div_ceil(1024)
         / 1024) as usize;
     let transfer: RuntimeCall = pallet_balances::Call::<Runtime>::transfer_keep_alive {
         dest: Address::Id(quip_testnet_runtime::AccountId::new([1; 32])),
@@ -6850,11 +7246,15 @@ fn n_legitimate_maxima_decode_limit() {
     // includes. Transfers first.
     let transfers = |n: u32| -> RuntimeCall {
         pallet_utility::Call::<Runtime>::batch {
-            calls: vec![transfer.clone(); n as usize],
+            calls: vec![transfer.clone().into(); n as usize],
         }
         .into()
     };
     let n = chain.largest_included_alone(&transfers, calls_limit as u32);
+    // How many fit moves with the weights (the batch is weight-bound), so its
+    // pin below is a formula over this count.
+    let transfers_included = u64::from(n);
+    let transfer_encoded = transfer.encoded_size() as u64;
     cases.push((
         format!(
             "utility::batch of transfers, the largest the builder includes ({n} of {calls_limit})"
@@ -6862,23 +7262,29 @@ fn n_legitimate_maxima_decode_limit() {
         transfers(n),
     ));
     // Then k empty remarks and one remark that fills the rest of Normal's
-    // length: each empty remark counts a whole RuntimeCall slot, the remark
-    // its bytes, so this is the most a batch can count per encoded byte.
-    // The longest signed Normal extrinsic the builder includes beside the
-    // timestamp, from a plain remark: Normal's length less the timestamp's.
+    // charged length: each empty remark counts its slot and kept copy (243 B),
+    // the remark its bytes twice (stable2612: in its `Vec<u8>` and in the copy
+    // its outermost `CachedCall` keeps), so this is the most a batch can count
+    // per encoded byte. The tail is the largest remark the builder includes
+    // alone in a batch (its charged length fills Normal's), searched below
+    // about half the decode limit so that every probe decodes; the empty
+    // remarks then push the count past the Normal length up to the limit.
     let normal = quip_testnet_runtime::configs::NORMAL_BLOCK_LENGTH as usize;
-    let r_max = chain.largest_included_alone(&remark, normal as u32);
-    let normal = chain.sign(remark(r_max), 0).encode().len();
-    let filled = |k: u32| -> RuntimeCall {
-        let with = |r: usize| -> RuntimeCall {
-            let mut calls = vec![remark(0); k as usize];
-            calls.push(remark(r as u32));
-            pallet_utility::Call::<Runtime>::batch { calls }.into()
-        };
-        let r0 = 1_000_000;
-        let r = r0 + normal - chain.sign(with(r0), 0).encode().len();
-        with(r)
+    let with = |k: u32, r: usize| -> RuntimeCall {
+        let mut calls = vec![remark(0); k as usize];
+        calls.push(remark(r as u32));
+        pallet_utility::Call::<Runtime>::batch {
+            calls: calls.into_iter().map(Into::into).collect(),
+        }
+        .into()
     };
+    let r = chain.largest_included_alone(&|r| with(0, r as usize), (normal / 2 + 16_384) as u32)
+        as usize;
+    assert!(
+        !chain.included_alone(with(0, r + 1)),
+        "(n) the filled batch's tail is the largest remark the builder includes in a batch"
+    );
+    let filled = |k: u32| -> RuntimeCall { with(k, r) };
     // At the SDK's 16 MiB limit the builder included such a batch of 10,920
     // empty remarks (D2 at 01b1cfa), counting 6,081,684 B. It is valid and
     // dispatches, but no real sender builds it -- two independent payloads
@@ -6892,21 +7298,21 @@ fn n_legitimate_maxima_decode_limit() {
     let k = chain.largest_decodable_in(&filled, 0, 10_920);
     let filled_r = |k: u32| -> u64 {
         match filled(k) {
-            RuntimeCall::Utility(pallet_utility::Call::batch { calls }) => match calls.last() {
-                Some(RuntimeCall::System(frame_system::Call::remark { remark })) => {
-                    remark.len() as u64
+            RuntimeCall::Utility(pallet_utility::Call::batch { calls }) => {
+                match calls.last().map(|call| &**call) {
+                    Some(RuntimeCall::System(frame_system::Call::remark { remark })) => {
+                        remark.len() as u64
+                    }
+                    _ => unreachable!("the filled batch ends with its remark"),
                 }
-                _ => unreachable!("the filled batch ends with its remark"),
-            },
+            }
             _ => unreachable!("the filled batch is a batch"),
         }
     };
-    let counted = (u64::from(k) + 1) * RUNTIME_CALL_WASM_BYTES + filled_r(k);
-    assert_eq!(
-        chain.sign(filled(k), 0).encode().len(),
-        normal,
-        "(n) the filled batch is as long as the longest included remark"
-    );
+    // k nested empty remarks and the tail remark: its slot, bytes and copy.
+    let counted = u64::from(k) * NESTED_EMPTY_REMARK_COUNTED
+        + NESTED_EMPTY_REMARK_COUNTED
+        + remark_excess(u32::try_from(filled_r(k)).expect("fits"));
     assert_eq!(
         chain.apply_alone(filled(k)),
         Ok(Err(
@@ -6921,8 +7327,8 @@ fn n_legitimate_maxima_decode_limit() {
     let builder_trap = refused.expect_err("(n) the builder refuses k + 1 at decode");
     assert_decode_refusal(&builder_trap, "(n) at k + 1, the builder");
     assert!(
-        counted <= u64::from(limit) && u64::from(limit) - counted < RUNTIME_CALL_WASM_BYTES,
-        "(n) the filled batch at k = {k} counts {counted} B, within one call slot of the limit"
+        counted <= u64::from(limit) && u64::from(limit) - counted < NESTED_EMPTY_REMARK_COUNTED,
+        "(n) the filled batch at k = {k} counts {counted} B, within one nested empty remark of the limit"
     );
     println!(
         "(n) filled batch: {k} empty remarks + a {} B remark decode (counting {counted} B, \
@@ -6935,7 +7341,16 @@ fn n_legitimate_maxima_decode_limit() {
 
     let mut needs: Vec<(String, u64)> = Vec::new();
     for (label, call) in cases {
-        let need = counted_decode_bytes(&chain, t0, &call);
+        // The bare upgrade's code is one `Vec<u8>` and nothing else allocates,
+        // so it counts its length. Nested in the pad's batch it would also
+        // count its kept copy, twice the limit's worth, and not decode at all
+        // (stable2612), so its need is read off the call.
+        let need = match &call {
+            RuntimeCall::System(frame_system::Call::apply_authorized_upgrade { code }) => {
+                code.len() as u64
+            }
+            _ => counted_decode_bytes(&chain, t0, &call),
+        };
         let len = chain.sign(call.clone(), 0).encode().len();
         let applied = chain.apply_alone(call.clone());
         // D4: for every row the builder includes, the executive charges what
@@ -6961,15 +7376,17 @@ fn n_legitimate_maxima_decode_limit() {
         needs.push((label, need));
     }
     // Pinned in case order (D2 at 01b1cfa; the upgrade routes and F29 rows at
-    // D3c). Each is what the decode limit counts for the call; the
+    // D3c; the nested rows re-measured at stable2612, where a call nested
+    // directly in the extrinsic's call keeps a copy of its encoding that the
+    // decode counts). Each is what the decode limit counts for the call; the
     // extrinsic's own bytes are not counted. The bare upgrade's "builder
     // alone" verdict above is for its signed form, which is longer; the bare
     // form's inclusion is what `apply_bare_authorized` checks.
     // None depends on the limit, and each is under it.
     let pinned: [u64; 12] = [
-        3_930_727, // Foundation upgrade proposal (code 3,930,279 B)
-        3_930_915, // the proposal through a proxy (F28)
-        3_931_985, // bare apply_authorized_upgrade (F28): the largest upgrade call
+        3_931_996, // Foundation upgrade proposal (code 1,965,762 B: the code and its kept copy)
+        3_931_995, // the proposal through a proxy (F28; code 1,965,638 B)
+        3_931_985, // bare apply_authorized_upgrade (F28): the most code an upgrade carries
         1_245_184, // eth_transact at its cap
         160_384,   // submit_proof, 32 x 5000
         65_536,    // store_program at MaxProgramSize
@@ -6978,8 +7395,15 @@ fn n_legitimate_maxima_decode_limit() {
         1_048_576, // upload_code at REVIVE_BLOB_BYTES (F29)
         1_179_648, // instantiate_with_code at blob + calldata (F29)
         3_320,     // set_keys: a 1,462 B proof + the boxed SessionKeys (F29)
-        1_722_112, // batch of 7,688 transfers
+        // The largest batch of transfers the builder includes, each counting a 240-B slot
+        // and its 36-B kept copy: weight-bound, so the count comes from the measurement
+        // (6,218 at the SDK's placeholder decode weight, 5,176 at bench-bot 7be4441).
+        transfers_included * (CACHED_CALL_WASM_BYTES + transfer_encoded),
     ];
+    assert_eq!(
+        transfer_encoded, 36,
+        "a transfer_keep_alive call's encoding"
+    );
     let measured: Vec<u64> = needs.iter().map(|(_, n)| *n).collect();
     assert_eq!(
         measured, pinned,
@@ -7167,24 +7591,29 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// - Bare: `apply_authorized_upgrade(code)` with the code's hash authorized
 ///   (the motion that authorizes it is small and is not repeated here; the
 ///   authorization is written into genesis). One block.
-/// - Foundation: a member's `Foundation::propose(4, dispatch_as_root(
-///   set_code(code)))` with six members (mainnet's shape), included and
-///   imported in block 1; four ayes and `close` in block 2 execute it. A
-///   one-member council with threshold 1 would execute inside `propose`, in
-///   one block, but that is not how this network upgrades, and `close` is
-///   where the stored 3.9 MB proposal is decoded and dispatched.
+/// - Foundation, one step: a member's `Foundation::propose(4,
+///   dispatch_as_root(set_code(code)))` with six members (mainnet's shape),
+///   included and imported in block 1; four ayes and `close` in block 2
+///   decode the stored proposal and dispatch it. Since stable2612 the nested
+///   proposal is charged about twice its code, so this route carries at most
+///   `FOUNDATION_ONE_STEP_CODE_CEILING` (1,965,762 B), less than a real
+///   runtime: the code is plain bytes, which `set_code` refuses, and real
+///   upgrades take the two-step route
+///   (`the_two_step_upgrade_carries_the_real_spec_bumped_blob`). The largest
+///   `utility::batch([remark])` is pinned beside it (`BATCH_REMARK_CEILING`).
 ///
 /// `apply_authorized_upgrade`, `dispatch_as_root` and `close` all return `Ok`
-/// when the code is rejected, so each route asserts the events: `CodeUpdated`,
-/// no `RejectedInvalidAuthorizedUpgrade`, and `RootDispatched`/`Executed` with
-/// `Ok`. Each import is held to the owner's rule (QUI-2790 D4, mythos F58):
+/// when the code is rejected, so each route asserts the events: for the bare
+/// route `CodeUpdated` and no `RejectedInvalidAuthorizedUpgrade`; for the
+/// Foundation route `Executed` with `Ok`, `RootDispatched` with the
+/// refusal, and no `CodeUpdated`. Each import is held to the owner's rule (QUI-2790 D4, mythos F58):
 /// the bare `apply_authorized_upgrade` block and the `close` block carry no
 /// Foundation upgrade proposal, so they stay within 64 MiB
 /// (`VM_BLOCK_RESIDENCY`); only the `propose` block, which carries the
 /// Operational Foundation upgrade proposal, is judged on the floor (at most 96
 /// MiB, a quarter of the 128 MiB heap free; the F42 exception).
 ///
-/// The stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
+/// The bare route's stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
 /// the executor decompresses it through the padding, compiles and
 /// instantiates it, and `Core_version` returns the compiled `VERSION` -- the
 /// current `spec_version`, because the bump is only in the embedded section --
@@ -7358,28 +7787,35 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
             threshold: 4,
             length_bound: proposal.encoded_size() as u32,
-            proposal: Box::new(proposal),
+            proposal: Box::new(proposal.into()),
         }
         .into()
     };
-    let p0 = 3_800_000;
-    let p = p0 + op - used - chain.sign(propose(vec![0; p0]), 0).encode().len();
+    // stable2612 (#14309): the proposal is a nested `CachedCall`, which keeps
+    // a copy of its encoding that the decode and the charged length count, so
+    // the one-step route is charged about twice its code and carries half of
+    // what it did (3,930,279 B at a390439). The real spec-bumped blob no
+    // longer fits it; real upgrades take the two-step route, which
+    // `the_two_step_upgrade_carries_the_real_spec_bumped_blob` pins (owner
+    // decision 2026-12-26). The code here is the largest the builder includes,
+    // as plain bytes: no real runtime blob is that small.
+    let p = FOUNDATION_ONE_STEP_CODE_CEILING;
     assert_eq!(
-        chain.apply_alone(propose(padded(&compressed, p))),
+        chain.apply_alone(propose(vec![0; p])),
         Ok(Ok(Ok(()))),
         "(o) Foundation: the largest is included"
     );
     assert_eq!(
-        chain.apply_alone(propose(padded(&compressed, p + 1))),
+        chain.apply_alone(propose(vec![0; p + 1])),
         Ok(exhausts),
         "(o) Foundation: one byte over the largest is refused"
     );
-    let code = padded(&compressed, p);
+    let code = vec![0u8; p];
     let xt = chain.sign(propose(code.clone()), 0);
     assert_eq!(
-        xt.encode().len() + used,
+        chain.charged_len(&xt) as usize + used,
         op,
-        "(o) Foundation: fills the Operational length"
+        "(o) Foundation: its charged length fills the Operational length"
     );
     let validity = chain.pool_validity(&mut chain.state(), &xt);
     assert!(
@@ -7401,13 +7837,19 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         "(o) Foundation block 1: {:.3} MiB leaves less than 25 % free",
         mib(heap)
     );
-    let hash = <Runtime as frame_system::Config>::Hashing::hash_of(&proposal(code.clone()));
+    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+        &proposal(code.clone()),
+        4,
+    );
     assert!(events_in(&mut peer).iter().any(|e| matches!(
         e,
         RuntimeEvent::Foundation(pallet_collective::Event::Proposed { proposal_hash, .. })
             if proposal_hash == &hash
     )));
-    // Block 2: four ayes (the proposer's is not implied), then close.
+    // Block 2: four ayes (the proposer's is not implied), then close, which
+    // decodes the stored proposal and dispatches it. The bytes are not a
+    // runtime, so `set_code` refuses them: `dispatch_as_root` returns `Ok`
+    // and reports the refusal in `RootDispatched`.
     let mut sign_state = chain.state();
     let mut vote = |approve_by: &HybridPair, nonce: Nonce| -> UncheckedExtrinsic {
         let call = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
@@ -7438,7 +7880,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     let (imported, heap) = chain.measured(&mut peer, "Core_execute_block", &block2.encode());
     imported.unwrap_or_else(|e| panic!("(o) Foundation: the peer imports block 2: {e}"));
     println!(
-        "(o) Foundation close (executes set_code, code {p} B): imports, high-water {:.3} MiB",
+        "(o) Foundation close (dispatches set_code, code {p} B): imports, high-water {:.3} MiB",
         mib(heap)
     );
     assert!(
@@ -7458,24 +7900,234 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
         events.iter().any(|e| matches!(
             e,
             RuntimeEvent::ValidatorAdmission(pallet_validator_admission::Event::RootDispatched {
-                result: Ok(())
+                result: Err(_)
             })
         )),
-        "(o) Foundation: set_code dispatches as Root"
+        "(o) Foundation: set_code is dispatched as Root and refuses the bytes"
     );
     assert!(
-        events.iter().any(|event| matches!(
+        !events.iter().any(|event| matches!(
             event,
             RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
         )),
-        "(o) Foundation: CodeUpdated"
+        "(o) Foundation: no code update"
+    );
+
+    // utility::batch([remark]) carries half of what it did too: the largest
+    // remark the builder includes (3,668,141 B at a390439), and one more byte
+    // is refused for its charged length.
+    let batch = |n: usize| -> RuntimeCall {
+        pallet_utility::Call::<Runtime>::batch {
+            calls: vec![RuntimeCall::from(frame_system::Call::<Runtime>::remark {
+                remark: vec![0u8; n],
+            })
+            .into()],
+        }
+        .into()
+    };
+    let n = BATCH_REMARK_CEILING;
+    assert!(
+        matches!(chain.apply_alone(batch(n)), Ok(Ok(_))),
+        "(o) batch([remark]): the largest is included"
     );
     assert_eq!(
-        code_in(&mut peer),
-        Some(code.clone()),
-        "(o) Foundation: :code is the new code"
+        chain.apply_alone(batch(n + 1)),
+        Ok(exhausts),
+        "(o) batch([remark]): one byte over the largest is refused"
     );
-    assert_runs_as_upgrade(&chain, &code, "(o) Foundation");
+    println!("(o) batch([remark]): the largest remark included is {n} B");
+}
+
+/// The largest code the one-step Foundation route carries,
+/// `propose(4, dispatch_as_root(set_code(code)))`, alone in block 1 (census
+/// (o), stable2612): its charged length, about twice the code, fills the
+/// Operational length. It was 3,930,279 B before stable2612 (a390439).
+const FOUNDATION_ONE_STEP_CODE_CEILING: usize = 1_965_762;
+
+/// The largest remark a signed `utility::batch([remark])` carries alone in
+/// block 1 (census (o), stable2612): its charged length fills the Normal
+/// length. It was 3,668,141 B before stable2612 (a390439).
+const BATCH_REMARK_CEILING: usize = 1_834_803;
+
+/// The supported upgrade route, end to end with the real spec-bumped blob
+/// (owner decision 2026-12-26): a Foundation motion
+/// `dispatch_as_root(authorize_upgrade(hash))` (four ayes of six, then
+/// `close`), then the code itself as a bare `apply_authorized_upgrade`, which
+/// the pool accepts and the builder applies; `:code` is the blob afterwards.
+/// The same blob through the one-step route is refused at decode: under
+/// stable2612 the nested proposal counts its kept copy, so its code counts
+/// twice. A later SDK that lifts that shows up here.
+#[test]
+fn the_two_step_upgrade_carries_the_real_spec_bumped_blob() {
+    use frame_support::dispatch::GetDispatchInfo as _;
+    use quip_testnet_runtime::{AccountId, RuntimeEvent, RuntimeOrigin};
+    let mut chain = Chain::new();
+    let code = bumped_compressed_runtime();
+    let code_hash = <Runtime as frame_system::Config>::Hashing::hash(&code);
+    let voters: Vec<HybridPair> = (1u8..=3)
+        .map(|i| HybridPair::from_seed_slice(&[0xC0 + i; 32]).expect("valid seed"))
+        .collect();
+    let proposer = account_id_from_public(&chain.attacker.public());
+    let mut members: Vec<AccountId> = voters
+        .iter()
+        .map(|pair| account_id_from_public(&pair.public()))
+        .chain((4u8..=5).map(|i| AccountId::new([i; 32])))
+        .chain([proposer])
+        .collect();
+    members.sort();
+    let mut genesis = chain.state();
+    genesis.execute_with(|| {
+        for pair in &voters {
+            pallet_balances::Pallet::<Runtime>::force_set_balance(
+                RuntimeOrigin::root(),
+                Address::Id(account_id_from_public(&pair.public())),
+                1_000 * UNIT,
+            )
+            .expect("funds");
+        }
+        quip_testnet_runtime::FoundationMembership::reset_members(RuntimeOrigin::root(), members)
+            .expect("seats");
+    });
+    chain.genesis = snapshot(&mut genesis);
+    let motion = |call: RuntimeCall| -> (RuntimeCall, RuntimeCall) {
+        let proposal: RuntimeCall = pallet_validator_admission::Call::<Runtime>::dispatch_as_root {
+            call: Box::new(call),
+        }
+        .into();
+        let propose = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::propose {
+            threshold: 4,
+            length_bound: proposal.encoded_size() as u32,
+            proposal: Box::new(proposal.clone().into()),
+        }
+        .into();
+        (proposal, propose)
+    };
+
+    // The one-step route refuses the blob at decode, in the pool and the builder.
+    let (_, one_step) =
+        motion(frame_system::Call::<Runtime>::set_code { code: code.clone() }.into());
+    let one_step = chain.sign(one_step, 0);
+    let trap = chain
+        .pool_trap(&one_step)
+        .expect("the pool refuses the one-step blob at decode");
+    assert_decode_refusal(&trap, "the one-step route, the pool");
+    let mut state = chain.state();
+    chain.call(
+        &mut state,
+        "Core_initialize_block",
+        &chain.header(1).encode(),
+    );
+    let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+    assert_eq!(ts, Ok(Ok(())), "timestamp");
+    let trap = chain
+        .try_call(
+            &mut state,
+            "BlockBuilder_apply_extrinsic",
+            &one_step.encode(),
+        )
+        .expect_err("the builder refuses the one-step blob at decode");
+    assert_decode_refusal(&trap, "the one-step route, the builder");
+
+    // Block 1: the motion to authorize the code's hash.
+    let (proposal, propose) =
+        motion(frame_system::Call::<Runtime>::authorize_upgrade { code_hash }.into());
+    let hash = pallet_collective::Pallet::<Runtime, pallet_collective::Instance1>::proposal_hash(
+        &proposal, 4,
+    );
+    let mut author = chain.state();
+    let mut sign_state = chain.state();
+    let propose = chain.sign_by(&mut sign_state, &chain.attacker, propose, 0);
+    let (block1, dispatched) =
+        chain.author_ready(&mut author, 1, chain.genesis_hash, vec![propose]);
+    assert_eq!(dispatched, vec![Ok(())], "propose included");
+    // Block 2: four ayes and close, which authorizes the hash.
+    let mut vote = |approve_by: &HybridPair, nonce: Nonce| -> UncheckedExtrinsic {
+        let call = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
+            proposal: hash,
+            index: 0,
+            approve: true,
+        }
+        .into();
+        chain.sign_by(&mut sign_state, approve_by, call, nonce)
+    };
+    let mut xts = vec![vote(&chain.attacker, 1)];
+    xts.extend(voters.iter().map(|pair| vote(pair, 0)));
+    let close: RuntimeCall =
+        pallet_collective::Call::<Runtime, pallet_collective::Instance1>::close {
+            proposal_hash: hash,
+            index: 0,
+            proposal_weight_bound: proposal.get_dispatch_info().call_weight,
+            length_bound: proposal.encoded_size() as u32,
+        }
+        .into();
+    xts.push(chain.sign_by(&mut sign_state, &chain.attacker, close, 2));
+    let (block2, dispatched) = chain.author_ready(&mut author, 2, block1.header.hash(), xts);
+    assert_eq!(dispatched, vec![Ok(()); 5], "four ayes and close included");
+    let events = events_in(&mut author);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::UpgradeAuthorized { code_hash: h, .. })
+                if *h == code_hash
+        )),
+        "the motion authorizes the code's hash: {events:?}"
+    );
+    // Block 3: the code as a bare apply_authorized_upgrade, which the pool
+    // accepts on the post-close state and the builder applies.
+    let apply: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+        frame_system::Call::<Runtime>::apply_authorized_upgrade { code: code.clone() }.into(),
+    )
+    .into();
+    let data = (
+        sp_runtime::transaction_validity::TransactionSource::External,
+        &apply,
+        block2.header.hash(),
+    )
+        .encode();
+    author.execute_with(sp_io::storage::start_transaction);
+    let out = chain
+        .try_call(
+            &mut author,
+            "TaggedTransactionQueue_validate_transaction",
+            &data,
+        )
+        .expect("the pool decodes the bare upgrade");
+    author.execute_with(sp_io::storage::rollback_transaction);
+    let validity = sp_runtime::transaction_validity::TransactionValidity::decode(&mut &out[..])
+        .expect("decodes");
+    assert!(
+        validity.is_ok(),
+        "the pool accepts the bare upgrade: {validity:?}"
+    );
+    let (block3, dispatched) =
+        chain.author_ready(&mut author, 3, block2.header.hash(), vec![apply]);
+    assert_eq!(
+        dispatched,
+        vec![Ok(())],
+        "apply_authorized_upgrade included"
+    );
+    let mut peer = chain.state();
+    for block in [&block1, &block2, &block3] {
+        let (imported, _) = chain.measured(&mut peer, "Core_execute_block", &block.encode());
+        imported.unwrap_or_else(|e| panic!("the peer imports block {}: {e}", block.header.number));
+    }
+    let events = events_in(&mut peer);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::RejectedInvalidAuthorizedUpgrade { .. })
+        )),
+        "the upgrade is not rejected: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::System(frame_system::Event::CodeUpdated { .. })
+        )),
+        "CodeUpdated"
+    );
+    assert_eq!(code_in(&mut peer), Some(code.clone()), ":code is the blob");
+    assert_runs_as_upgrade(&chain, &code, "the two-step upgrade");
 }
 
 // ---------------------------------------------------------------------------
@@ -7488,8 +8140,8 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
 // with the most edges), routing (two-commodity routing), square (polariton
 // with the largest side and the most charge pairs). Each class submits an
 // accepted proof of `MaxSolutions` distinct witnesses; for the square class
-// that is the uncharged descriptor on the same graph, because no salt gives
-// the charged one an instance, plus a skipped-nonce row for its costliest
+// that is the uncharged descriptor on the same graph, because no salt of the
+// 256 tried gives the charged one an instance, plus a skipped-nonce row for its costliest
 // refusal. Each row measures the author's heap for the extrinsic and the
 // importer's net heap for the block.
 // ---------------------------------------------------------------------------

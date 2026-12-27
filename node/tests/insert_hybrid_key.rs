@@ -394,18 +394,12 @@ fn a_non_genesis_key_gets_an_informational_line() {
     let dir = scratch_dir();
     let spec = dir.join("dev-raw.json");
     let built = Command::new(env!("CARGO_BIN_EXE_quip-network-node"))
-        .args([
-            "build-spec",
-            "--chain",
-            "dev",
-            "--raw",
-            "--disable-default-bootnode",
-        ])
+        .args(["export-chain-spec", "--chain", "dev", "--raw"])
         .output()
-        .expect("run build-spec");
+        .expect("run export-chain-spec");
     assert!(
         built.status.success(),
-        "build-spec: {}",
+        "export-chain-spec: {}",
         String::from_utf8_lossy(&built.stderr)
     );
     std::fs::write(&spec, &built.stdout).expect("write raw spec");

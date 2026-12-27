@@ -305,8 +305,15 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
                 ),
                 RuntimeCall::ValidatorAdmission(
                     pallet_validator_admission::Call::dispatch_as_root { call },
-                )
-                | RuntimeCall::Revive(
+                ) => allowed(
+                    call,
+                    depth.saturating_add(1),
+                    remaining,
+                    key_changes_allowed,
+                ),
+                // stable2612 holds revive's nested calls as `CachedCall`, so they bind at a
+                // different type from `dispatch_as_root`'s and need their own arm.
+                RuntimeCall::Revive(
                     pallet_revive::Call::eth_substrate_call { call, .. }
                     | pallet_revive::Call::dispatch_as_fallback_account { call },
                 ) => allowed(

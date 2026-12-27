@@ -7,6 +7,8 @@ mod benchmarking;
 mod chain_spec;
 mod cli;
 mod command;
+#[cfg(test)]
+mod host_functions_tests;
 mod insert_hybrid_key;
 #[cfg(test)]
 mod revert_tests;

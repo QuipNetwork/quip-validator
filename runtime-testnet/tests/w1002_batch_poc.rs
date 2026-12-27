@@ -80,13 +80,16 @@ fn mib(bytes: u32) -> f64 {
 fn nested_batch_of(n: usize, calls: usize) -> RuntimeCall {
     let remark: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![] }.into();
     let inner: RuntimeCall = pallet_utility::Call::<Runtime>::batch {
-        calls: vec![remark; n],
+        calls: vec![remark.into(); n],
     }
     .into();
     let mut outer: Vec<RuntimeCall> =
         vec![frame_system::Call::<Runtime>::set_heap_pages { pages: 0 }.into()];
     outer.extend(vec![inner; (calls - 1) / (n + 1)]);
-    pallet_utility::Call::<Runtime>::batch { calls: outer }.into()
+    pallet_utility::Call::<Runtime>::batch {
+        calls: outer.into_iter().map(Into::into).collect(),
+    }
+    .into()
 }
 
 fn nested_batch(n: usize) -> RuntimeCall {

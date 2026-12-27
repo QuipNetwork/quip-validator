@@ -490,10 +490,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{FoundationMembership, RuntimeGenesisConfig, ValidatorAdmission};
     use frame_support::{assert_noop, assert_ok, dispatch::GetDispatchInfo};
-    use sp_runtime::{
-        traits::{Dispatchable, Hash as _},
-        BuildStorage,
-    };
+    use sp_runtime::{traits::Dispatchable, BuildStorage};
 
     pub(crate) fn ext() -> sp_io::TestExternalities {
         ext_from(crate::genesis_config_presets::local_config_genesis())
@@ -567,11 +564,11 @@ pub(crate) mod tests {
         threshold: u32,
         ayes: usize,
     ) -> Hash {
-        let hash = <Runtime as frame_system::Config>::Hashing::hash_of(call);
+        let hash = Foundation::proposal_hash(call, threshold);
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(members[0].clone()),
             threshold,
-            alloc::boxed::Box::new(call.clone()),
+            alloc::boxed::Box::new(call.clone().into()),
             call.encoded_size() as u32,
         ));
         for member in members.iter().take(ayes) {
@@ -866,7 +863,8 @@ pub(crate) mod tests {
             let call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
                 calls: vec![RuntimeCall::Staking(pallet_staking::Call::nominate {
                     targets: vec![crate::Address::Id(target)],
-                })],
+                })
+                .into()],
             });
             assert_ok!(call.dispatch(RuntimeOrigin::signed(batched.clone())));
             assert!(pallet_staking::Nominators::<Runtime>::contains_key(&direct));
@@ -1175,7 +1173,7 @@ pub(crate) mod tests {
             assert_ok!(Foundation::propose(
                 RuntimeOrigin::signed(member),
                 1,
-                alloc::boxed::Box::new(call),
+                alloc::boxed::Box::new(call.into()),
                 len
             ));
             assert_eq!(pallet_staking::ValidatorCount::<Runtime>::get(), 1);
@@ -1377,14 +1375,17 @@ pub(crate) mod tests {
                         RuntimeCall::Staking(pallet_staking::Call::bond {
                             value: 2_000 * UNIT,
                             payee: pallet_staking::RewardDestination::Staked,
-                        }),
+                        })
+                        .into(),
                         RuntimeCall::Session(pallet_session::Call::set_keys {
                             keys: keys.clone(),
                             proof,
-                        }),
+                        })
+                        .into(),
                         RuntimeCall::Staking(pallet_staking::Call::validate {
                             prefs: Default::default(),
-                        }),
+                        })
+                        .into(),
                     ],
                 })
             };
@@ -1479,9 +1480,6 @@ pub(crate) mod tests {
             assert_eq!(pallet_grandpa::Authorities::<Runtime>::get().len(), 2);
         });
     }
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_poc_status_change_between_snapshots_breaks_desired_count() {
         use frame_support::traits::Hooks;
@@ -1519,7 +1517,7 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            let checked = <crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call);
+            let checked = crate::configs::election::authorize_in_block(&call);
             let fallback_count = crate::MultiBlockElection::elect(0).unwrap().len();
             if !victim_in_voters && checked.is_err() {
                 println!(
@@ -1533,9 +1531,6 @@ pub(crate) mod tests {
         });
     }
 
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_control_chill_before_snapshots_reduces_desired_count() {
         use frame_support::traits::Hooks;
@@ -1559,13 +1554,10 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            assert!(<crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call).is_ok());
+            assert!(crate::configs::election::authorize_in_block(&call).is_ok());
         });
     }
 
-    // `ValidateUnsigned::pre_dispatch` is deprecated on stable2609
-    // (polkadot-sdk#2415); these tests exercise the current unsigned path.
-    #[allow(deprecated)]
     #[test]
     fn vv_disprover_chill_after_voter_snapshot_keeps_round_valid() {
         use frame_support::traits::Hooks;
@@ -1584,7 +1576,12 @@ pub(crate) mod tests {
             }
             let round = mbe::Round::<Runtime>::get();
             assert_eq!(mbe::DesiredTargets::<Runtime>::get(round), Some(2));
-            assert_eq!(mbe::PagedVoterSnapshot::<Runtime>::get(round, 0).unwrap().len(), 2);
+            assert_eq!(
+                mbe::PagedVoterSnapshot::<Runtime>::get(round, 0)
+                    .unwrap()
+                    .len(),
+                2
+            );
             assert_ok!(Staking::chill(RuntimeOrigin::signed(victim.clone())));
             assert_ok!(Staking::validate(
                 RuntimeOrigin::signed(victim),
@@ -1594,7 +1591,7 @@ pub(crate) mod tests {
             let call = mbe::unsigned::Call::<Runtime>::submit_unsigned {
                 paged_solution: alloc::boxed::Box::new(solution),
             };
-            assert!(<crate::MultiBlockElectionUnsigned as frame_support::unsigned::ValidateUnsigned>::pre_dispatch(&call).is_ok());
+            assert!(crate::configs::election::authorize_in_block(&call).is_ok());
             assert_eq!(crate::MultiBlockElection::elect(0).unwrap().len(), 2);
         });
     }

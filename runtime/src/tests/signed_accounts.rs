@@ -241,7 +241,7 @@ fn an_old_threshold_1_multisig_call_cannot_be_replayed() {
         let multi = pallet_multisig::Pallet::<Runtime>::multi_account_id(&signatories, 1);
         let call = pallet_multisig::Call::<Runtime>::as_multi_threshold_1 {
             other_signatories: vec![other],
-            call: Box::new(pay(&carol)),
+            call: Box::new(pay(&carol).into()),
         };
         let xt = signed_test_extrinsic(&sender, who.clone().into(), call.into(), 0);
         deposit(&who, 10 * UNIT);
@@ -284,7 +284,7 @@ fn an_old_multisig_opening_cannot_be_replayed() {
             threshold: 2,
             other_signatories: others.clone(),
             maybe_timepoint: None,
-            call: Box::new(inner),
+            call: Box::new(inner.into()),
             max_weight,
         };
         let open_xt = signed_test_extrinsic(&sender, who.clone().into(), open.into(), 0);
@@ -326,7 +326,6 @@ fn an_old_multisig_opening_cannot_be_replayed() {
 // is refunded as Pays::No after dispatch: no net fee, but the nonce is used.
 #[test]
 fn a_first_signature_refunded_as_pays_no_still_pins() {
-    use sp_runtime::traits::Hash as _;
     revive_ext().execute_with(|| {
         let proposer = AccountId::new([6; 32]);
         let pair = HybridPair::from_string("//Bob", None).unwrap();
@@ -337,11 +336,11 @@ fn a_first_signature_refunded_as_pays_no_still_pins() {
         ]);
         let motion: RuntimeCall = frame_system::Call::<Runtime>::remark { remark: vec![1] }.into();
         let len = motion.encoded_size() as u32;
-        let hash = BlakeTwo256::hash_of(&motion);
+        let hash = Foundation::proposal_hash(&motion, 2);
         assert_ok!(Foundation::propose(
             RuntimeOrigin::signed(proposer),
             2,
-            Box::new(motion),
+            Box::new(motion.into()),
             len
         ));
         let vote = pallet_collective::Call::<Runtime, pallet_collective::Instance1>::vote {
@@ -419,14 +418,16 @@ fn swept_eth_payee() -> (Account, AccountId, Account, AccountId) {
 }
 
 /// The payment landed (no revert); the payee holds `top_up + value` and stays pinned; the payer
-/// paid the fee, the value and the top-up, plus the gas-to-plank rounding revive burns
-/// (under 1,000 planks in these runs; bounded here by a millionth of a QUIP).
+/// paid the fee, the value, the top-up and `also_paid` (another account's ED the transaction
+/// charged it), plus the gas-to-plank rounding revive burns (under 1,000 planks in these runs;
+/// bounded here by a millionth of a QUIP).
 fn assert_paid(
     payer: &AccountId,
     payer_before: Balance,
     payee: &AccountId,
     value: Balance,
     top_up: Balance,
+    also_paid: Balance,
     nonce: Nonce,
 ) {
     let mut fee = None;
@@ -446,9 +447,12 @@ fn assert_paid(
     let fee = fee.expect("payer's fee event");
     let spent = payer_before - Balances::free_balance(payer);
     let rounding = spent
-        .checked_sub(fee + value + top_up)
+        .checked_sub(fee + value + top_up + also_paid)
         .expect("payer paid less than due");
-    println!("value={value} top_up={top_up} fee={fee} spent={spent} rounding={rounding}");
+    println!(
+        "value={value} top_up={top_up} also_paid={also_paid} fee={fee} spent={spent} \
+         rounding={rounding}"
+    );
     assert!(rounding < MICRO_UNIT, "rounding {rounding}");
     assert_eq!(Balances::free_balance(payee), top_up + value);
     assert_eq!(System::account_nonce(payee), nonce);
@@ -467,7 +471,7 @@ fn an_evm_payment_to_a_swept_signed_account_is_topped_up_below_the_ed() {
             let before = Balances::free_balance(&payer_id);
             let pay = eth_value(&payer, 0, payee.address(), value);
             assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-            assert_paid(&payer_id, before, &payee_id, value, top_up, 1);
+            assert_paid(&payer_id, before, &payee_id, value, top_up, 0, 1);
         });
     }
 }
@@ -505,7 +509,15 @@ fn an_evm_payment_to_a_swept_payee_holding_a_deposit_is_topped_up() {
         let before = Balances::free_balance(&payer_id);
         let pay = eth_value(&payer, 0, payee.address(), value);
         assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 2);
+        assert_paid(
+            &payer_id,
+            before,
+            &payee_id,
+            value,
+            EXISTENTIAL_DEPOSIT,
+            0,
+            2,
+        );
         assert_eq!(Balances::reserved_balance(&payee_id), held);
     });
 }
@@ -549,6 +561,118 @@ fn a_contract_payment_to_a_swept_signed_account_is_topped_up() {
         let before = Balances::free_balance(&payer_id);
         let pay = eth_value(&payer, 0, contract, value);
         assert_eq!(Executive::apply_extrinsic(pay), Ok(Ok(())));
-        assert_paid(&payer_id, before, &payee_id, value, EXISTENTIAL_DEPOSIT, 1);
+        // stable2612 (#14151): the forwarder was instantiated without value, so it holds a
+        // provider but no ED; the value it receives first makes the origin pay its ED, which
+        // stays on the contract. The payee's top-up is the second ED.
+        let contract_id =
+            <<Runtime as pallet_revive::Config>::AddressMapper as pallet_revive::AddressMapper<
+                Runtime,
+            >>::to_account_id(&contract);
+        assert_eq!(Balances::free_balance(&contract_id), EXISTENTIAL_DEPOSIT);
+        assert_paid(
+            &payer_id,
+            before,
+            &payee_id,
+            value,
+            EXISTENTIAL_DEPOSIT,
+            EXISTENTIAL_DEPOSIT,
+            1,
+        );
+    });
+}
+
+/// mythos M1 / claude_reviewer M1 (port-pin-b R8): stable2612 revive would let an eth key
+/// outside the Foundation delegate its own account to Foundation-deployed code through an
+/// EIP-7702 (type 4) transaction, getting an instance of that code with its own storage without
+/// `InstantiateOrigin` (QUI-2549). claude_reviewer's probe, adopted: Root deploys
+/// `SSTORE(0, 0x2a); LOG0(0, 0); STOP`, an outsider signs a valid authorization for it, and a
+/// second outsider submits the type-4 transaction. `MAX_EIP7702_AUTHORIZATIONS = 0` refuses it
+/// with `Invalid(Call)` when the block applies it, so nothing is delegated or stored. With the
+/// cap removed (the NC, and the probe at ebd08f1) the same transaction applies `Ok(Ok(()))` at
+/// this gas limit and the outsider's account carries the delegation indicator and its own slot 0.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn an_outsiders_eip7702_delegation_to_foundation_code_is_refused() {
+    use pallet_revive::evm::{AuthorizationListEntry, Transaction7702Unsigned};
+    use sp_core::{Pair as _, U256};
+    revive_ext().execute_with(|| {
+        let council: RuntimeOrigin =
+            pallet_collective::RawOrigin::<AccountId, pallet_collective::Instance1>::Members(4, 6)
+                .into();
+        funded(&configs::ReviveRootDeployer::get());
+        let runtime = vec![
+            0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
+        ];
+        assert_ok!(ValidatorAdmission::dispatch_as_root(
+            council,
+            Box::new(instantiate_call(evm_initcode(&runtime), 9).into())
+        ));
+        let target = System::events()
+            .into_iter()
+            .find_map(|record| match record.event {
+                RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+                    Some(contract)
+                }
+                _ => None,
+            })
+            .expect("target deployed");
+
+        let secret = [0x77u8; 32];
+        let authority = Account::from_secret_key(secret);
+        let payer = Account::from_secret_key([9; 32]);
+        deposit(&authority.substrate_account(), 10 * UNIT);
+        funded(&payer.substrate_account());
+        let foundation = pallet_collective::Members::<Runtime, pallet_collective::Instance1>::get();
+        assert!(!foundation.contains(&authority.substrate_account()));
+        assert!(!foundation.contains(&payer.substrate_account()));
+
+        let chain_id: U256 = <Runtime as pallet_revive::Config>::ChainId::get().into();
+        let mut auth = AuthorizationListEntry {
+            chain_id,
+            address: target,
+            nonce: U256::zero(),
+            ..Default::default()
+        };
+        let mut message = vec![0x05];
+        message.extend_from_slice(&auth.rlp_encode_unsigned());
+        let pair = sp_core::ecdsa::Pair::from_seed(&secret);
+        let signature = pair.sign_prehashed(&sp_io::hashing::keccak_256(&message));
+        let sig: &[u8] = signature.as_ref();
+        auth.r = U256::from_big_endian(&sig[..32]);
+        auth.s = U256::from_big_endian(&sig[32..64]);
+        auth.y_parity = U256::from(sig[64]);
+
+        let tx = Transaction7702Unsigned {
+            chain_id,
+            nonce: 0u64.into(),
+            gas: 10_000_000_000u64.into(),
+            max_fee_per_gas: Revive::evm_base_fee(),
+            to: authority.address(),
+            authorization_list: vec![auth],
+            ..Default::default()
+        };
+        let payload = payer
+            .sign_transaction(TransactionUnsigned::Transaction7702Unsigned(tx))
+            .signed_payload();
+        let xt: UncheckedExtrinsic = generic::UncheckedExtrinsic::new_bare(
+            pallet_revive::Call::<Runtime>::eth_transact { payload }.into(),
+        )
+        .into();
+        assert_eq!(
+            Executive::apply_extrinsic(xt),
+            Err(InvalidTransaction::Call.into()),
+            "the type-4 transaction is refused before dispatch"
+        );
+        assert!(
+            Revive::code(&authority.address()).is_empty(),
+            "no delegation"
+        );
+        assert!(
+            matches!(
+                Revive::get_storage(authority.address(), [0; 32]),
+                Ok(None) | Err(_)
+            ),
+            "nothing stored at the outsider's address"
+        );
     });
 }
