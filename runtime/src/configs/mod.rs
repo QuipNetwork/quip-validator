@@ -1115,13 +1115,18 @@ parameter_types! {
     /// of 24 it does not (table above). The owner kept 1 MiB in favour of margin
     /// (decision of 2026-11-22, dec_20261122_225113_7840c1d4). The summed
     /// upper bound is the gate; a real block is only a second check. At 1 MiB
-    /// that check reads: census `k`, the mixed sweep plus the holder runs plus
-    /// the ~2 MiB remark and fillers, 75.012 MiB high-water (41.4 % free) with
-    /// the worst remark on census d's plateau (61.012 MiB, 52.3 % free, with
-    /// the old remark just below the 2 MiB payload cliff); the same VM runs
-    /// plus the largest signed `set_code` that still fits the Operational
-    /// limit (3,718,826 B), 73.746 MiB (42.4 % free); census `g`, without the
-    /// holders and with that old remark, 60.97 MiB.
+    /// that check reads (census `k` at bench-bot `7be4441`, each block the
+    /// largest an author can build of its shape): the mixed sweep plus the
+    /// holder runs alone, 19.98 MiB net; the 2 MiB + 1 KiB remark on census d's
+    /// plateau followed by the 97 VM runs that still fit after it (taken from
+    /// the end of the list), 54.603 MiB high-water (57.3 % free), or by the 36
+    /// that fit from the start, 53.252 MiB; all 119 runs then the largest
+    /// remark that fits (1,138,671 B), 31.734 MiB; all 119 runs then the
+    /// largest signed `set_code` that fits (2,382,066 B, now bound by weight),
+    /// 45.734 MiB (64.3 % free). Since the stable2612 decode weight the remark
+    /// plus all 119 runs no longer fits one block (it measured 53.932 MiB at
+    /// `eaf4378`, before the bench-bot weights). Census `g` measures the
+    /// sweep without the holders separately.
     ///
     /// Headroom for legitimate work, as measured rather than assumed. No
     /// legitimate on-chain `execute` workload exists today: the live testnet's
@@ -1658,7 +1663,9 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// signed `set_code` swept across the 2 MiB cliffs holds exactly what a remark
 /// of the same body holds, and the largest admitted (body 3,931,989 B) holds
 /// 55.957 MiB. Census k's block of 119 VM runs plus the largest `set_code`
-/// that still fits (3,718,826 B) imports at 73.746 MiB (42.4 % free). Under
+/// that still fits (2,382,066 B at bench-bot `7be4441`, bound by weight;
+/// 3,718,826 B, bound by length, before it) imports at 45.734 MiB (64.3 %
+/// free). Under
 /// the previous 5 MiB length that shape, with a 4,196,352-B `set_code` (the
 /// 8 MiB order), was admitted by the builder and its import failed with
 /// "Allocator ran out of space".
