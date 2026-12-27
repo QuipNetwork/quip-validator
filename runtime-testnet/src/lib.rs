@@ -494,8 +494,10 @@ pub const MAX_EIP7702_AUTHORIZATIONS: u32 = 1;
 /// authorization is the RLP list `[chain_id, address, nonce, y_parity, r, s]`; the transaction is
 /// refused with `InvalidTransaction::Call` when
 /// - it carries more than `max` authorizations;
-/// - an authorization is malformed: not a list of six items, or a `chain_id`, `address` or
-///   `nonce` that is not a string;
+/// - the authorization list, or an authorization, is malformed: not a list, an authorization that
+///   is not exactly six items, a `chain_id`, `address` or `nonce` that is not a string, or a
+///   list whose items do not take up its whole payload (`Rlp::iter`, and revive's decode with
+///   it, would stop silently at an unreadable tail);
 /// - an authorization's `chain_id` is not `chain_id` in canonical big-endian (no leading zero
 ///   byte). That refuses `chain_id` 0, which revive's `process_authorizations` accepts as "any
 ///   chain", so an authorization signed for another chain can't be replayed here, and a foreign
@@ -534,19 +536,38 @@ fn authorization_list_refused(
     // max_priority_fee_per_gas, max_fee_per_gas, gas, to, value, input,
     // access_list, authorization_list, y_parity, r, s (revive rlp_codec).
     let list = Rlp::new(body).at(9).map_err(|_| InvalidTransaction::Call)?;
-    if !list.is_list() {
+    // A list's items must take up its whole payload. `Rlp::iter` (and revive's decode of the
+    // list, which collects over the same iterator) stops silently at the first unreadable item,
+    // so a malformed tail would otherwise pass unseen.
+    let fully_consumed = |rlp: &Rlp| -> bool {
+        let Ok(info) = rlp.payload_info() else {
+            return false;
+        };
+        let mut used: usize = 0;
+        for item in rlp.iter() {
+            used = used.saturating_add(item.as_raw().len());
+        }
+        used == info.value_len
+    };
+    if !list.is_list() || !fully_consumed(&list) {
         return Err(InvalidTransaction::Call);
     }
-    // `chain_id` as canonical big-endian bytes: the u64 without its leading zero bytes.
+    // `chain_id` as canonical big-endian bytes: the u64 without its leading zero bytes. A
+    // chain id of 0 would make these bytes empty and match revive's "any chain"; refuse every
+    // authorization then rather than admit those.
     let chain_be = chain_id.to_be_bytes();
     let chain_bytes = &chain_be[chain_be.iter().take_while(|b| **b == 0).count()..];
+    if chain_bytes.is_empty() {
+        return Err(InvalidTransaction::Call);
+    }
     let mut count: u32 = 0;
     for entry in list.iter() {
         count = count.saturating_add(1);
         if count > max {
             return Err(InvalidTransaction::Call);
         }
-        let well_formed = entry.is_list() && matches!(entry.item_count(), Ok(6));
+        let well_formed =
+            entry.is_list() && matches!(entry.item_count(), Ok(6)) && fully_consumed(&entry);
         if !well_formed {
             return Err(InvalidTransaction::Call);
         }
@@ -2033,6 +2054,21 @@ mod tests {
             list.out().to_vec()
         }
 
+        /// An RLP list header for `payload` (any bytes, not necessarily items), then the payload:
+        /// a list whose items need not take up the whole payload.
+        fn list_with_payload(payload: &[u8]) -> Vec<u8> {
+            let len = payload.len();
+            let mut out = if len < 56 {
+                vec![0xc0 + len as u8]
+            } else {
+                let be = (len as u64).to_be_bytes();
+                let be = &be[be.iter().take_while(|b| **b == 0).count()..];
+                [&[0xf7 + be.len() as u8][..], be].concat()
+            };
+            out.extend_from_slice(payload);
+            out
+        }
+
         /// The RLP string holding `bytes` as they are (no canonicalisation).
         fn string(bytes: &[u8]) -> Vec<u8> {
             use pallet_revive::evm::rlp::RlpStream;
@@ -2092,6 +2128,30 @@ mod tests {
                         validate(bare(admitted.clone())).is_ok(),
                         "one authorization for this chain at nonce {nonce}: {:?}",
                         validate(bare(admitted))
+                    );
+                }
+                // A valid entry followed by a malformed tail inside the list, through the real
+                // checked-extrinsic path (re-signed, so only the tail is wrong).
+                {
+                    use pallet_revive::evm::rlp::{Rlp, RlpStream};
+                    let signed = payload_7702(&eth, to, vec![authorization(own, 1)]);
+                    let body = Rlp::new(&signed[1..]);
+                    let list = body.at(9).expect("field 9");
+                    let first = list.at(0).expect("entry").as_raw().to_vec();
+                    let tail = list_with_payload(&[&first[..], &[0xf8][..]].concat());
+                    let mut out = RlpStream::new_list(body.item_count().expect("a list"));
+                    for index in 0..body.item_count().expect("a list") {
+                        if index == 9 {
+                            out.append_raw(&tail, 1);
+                        } else {
+                            out.append_raw(body.at(index).expect("field").as_raw(), 1);
+                        }
+                    }
+                    let tampered = [&[pallet_revive::evm::TYPE_EIP7702][..], &out.out()].concat();
+                    assert_eq!(
+                        validate(bare(tampered)),
+                        Err(InvalidTransaction::Call.into()),
+                        "a valid entry, then a malformed tail"
                     );
                 }
                 let revoke = payload_7702(&eth, to, vec![revocation(own, 1)]);
@@ -2222,6 +2282,26 @@ mod tests {
                         "a revocation at nonce {nonce:?} is admitted"
                     );
                 }
+                // Full consumption: a valid entry followed by an unreadable tail, inside the list's
+                // payload, and an entry whose six items leave bytes over. `Rlp::iter` (and revive's
+                // decode with it) would stop at the valid prefix.
+                let entry = raw_list(&[raw_entry(own_be, &[1])]);
+                let entry_raw = &entry[1..]; // the single entry, without the outer list header
+                let tail = list_with_payload(&[entry_raw, &[0xf8][..]].concat());
+                let p = with_authorization_list(&one, &tail);
+                assert_eq!(walk(&p, 1), refused, "a valid entry, then a malformed tail");
+                let mut items = Vec::new();
+                for item in raw_entry(own_be, &[1]) {
+                    items.extend_from_slice(&item);
+                }
+                items.push(0xf8);
+                let long_entry = list_with_payload(&items);
+                let p = with_authorization_list(&one, &list_with_payload(&long_entry));
+                assert_eq!(
+                    walk(&p, 1),
+                    refused,
+                    "an entry whose items leave a byte over"
+                );
                 let not_a_list = with_authorization_list(&one, &string(&[1]));
                 assert_eq!(walk(&not_a_list, 1), refused, "field 9 is a string");
                 let typed = payload_1559(&eth, Some(to), vec![], Vec::new(), U256::from(1u64));
