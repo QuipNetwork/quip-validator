@@ -45,6 +45,20 @@ OVERHEAD_WARMUP="${OVERHEAD_WARMUP:-10}"
 OVERHEAD_REPEAT="${OVERHEAD_REPEAT:-100}"
 SKIP_PALLETS="${SKIP_PALLETS:-}"
 
+# decode_extrinsic (frame_system_extensions' only component benchmark, `l`) is
+# measured on l in 0..=DECODE_EXTRINSIC_HIGH, not the SDK's 0..=100,000. The
+# SDK sizes its batch for the 16 MiB DEFAULT_MAX_CALL_SIZE; this runtime decodes
+# calls against 4 MiB, so above l of about 51,700 (Wasm: 17,244 nested empty
+# remarks at 243 B each) the batch no longer fits and the runtime's hook
+# (decode_benchmark_batch) trades nested calls for padding. The curve bends
+# there, and one line fitted across the bend charges too little near it
+# (mythos M3). Below the knee the curve is the dense, straight one, and
+# extrapolating its slope past 50,000 charges more than the cost, never less,
+# as upstream's fit does. A runtime test fails if this value reaches the knee.
+# Only this pallet's run may take --high: it caps component 0 of every
+# benchmark in the invocation.
+DECODE_EXTRINSIC_HIGH=50000
+
 resolve_weight_output() {
   local pallet_dir="$1"
 
@@ -243,7 +257,7 @@ for pallet in "${pallets[@]}"; do
     output="runtime/src/weights/frame_system_extensions.rs"
     echo "== Benchmarking $pallet -> $output =="
     "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
-      --steps "$STEPS" --repeat "$REPEAT" --output "$output"
+      --steps "$STEPS" --repeat "$REPEAT" --high "$DECODE_EXTRINSIC_HIGH" --output "$output"
     # The parity gate requires the same measured table, including its header.
     cp "$output" runtime-testnet/src/weights/frame_system_extensions.rs
     continue

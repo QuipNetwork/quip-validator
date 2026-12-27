@@ -652,8 +652,9 @@ const _: () = assert!(
 
 /// What the decode of `decode_extrinsic`'s benchmark batch may count, below
 /// [`MAX_CALL_SIZE`]: a 4 KiB margin for the counting this formula leaves out.
-#[cfg(feature = "runtime-benchmarks")]
-const DECODE_BENCHMARK_BUDGET: usize = MAX_CALL_SIZE - 4 * 1024;
+/// The bench scripts keep the benchmark's range below the knee this sets
+/// (`DECODE_EXTRINSIC_HIGH`; `decode_extrinsic_is_benchmarked_below_the_knee`).
+pub const DECODE_BENCHMARK_BUDGET: usize = MAX_CALL_SIZE - 4 * 1024;
 
 /// The batch for `frame_system_benchmarking::Config::batch_call`, kept within
 /// this runtime's decode limit.
@@ -670,9 +671,15 @@ const DECODE_BENCHMARK_BUDGET: usize = MAX_CALL_SIZE - 4 * 1024;
 /// [`DECODE_BENCHMARK_BUDGET`], drop empty remarks until it fits and move
 /// their bytes into the first remark's padding, keeping the encoded length of
 /// the batch equal to the SDK's (up to a few bytes where a compact prefix
-/// cannot be matched). At large `l` the benchmark then decodes fewer nested
-/// calls per byte, as upstream does at its own limit. The unit comes from
-/// `size_of`, so it holds natively and in Wasm.
+/// cannot be matched). The unit comes from `size_of`, so it holds natively and
+/// in Wasm.
+///
+/// Above that knee (about `l = 51,700` in Wasm) the benchmark would decode
+/// fewer nested calls per byte and its curve would bend; upstream's does not
+/// within `0..=100_000` (its 16 MiB knee is near `l = 204,600`). So the bench
+/// scripts measure `l` only up to `DECODE_EXTRINSIC_HIGH` (50,000), on the
+/// dense, straight part, and this cap is the safety net that keeps the decode
+/// within the limit if the benchmark is run over its full range.
 ///
 /// Any other shape of `calls` is batched unchanged.
 #[cfg(feature = "runtime-benchmarks")]

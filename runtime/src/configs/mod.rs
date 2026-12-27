@@ -1850,6 +1850,50 @@ mod tests {
         }
     }
 
+    /// mythos M3: the bench scripts measure `decode_extrinsic` only below the knee where this
+    /// runtime's decode limit stops fitting one nested empty remark per 3 B (Wasm: a 240-B
+    /// `CachedCall` slot plus the 3-B kept copy, census `NESTED_EMPTY_REMARK_COUNTED`), so the
+    /// fit sees the dense, straight curve. Fails if `DECODE_EXTRINSIC_HIGH` in either script
+    /// reaches the knee (a smaller `MAX_CALL_SIZE` or a larger slot moves it down), or if a
+    /// script stops passing it to the `frame_system_extensions` run.
+    #[test]
+    fn decode_extrinsic_is_benchmarked_below_the_knee() {
+        const NESTED_EMPTY_REMARK_COUNTED_WASM: usize = 240 + 3;
+        // The SDK construction: l / 3 empty remarks, the first padded by l % 3 bytes, counting
+        // n slots and copies plus the padding twice (`decode_benchmark_batch`'s formula).
+        let counted = |l: usize| (l / 3) * NESTED_EMPTY_REMARK_COUNTED_WASM + 2 * (l % 3);
+        let knee = (0..)
+            .find(|&l| counted(l) > crate::DECODE_BENCHMARK_BUDGET)
+            .expect("the decode limit is finite");
+        assert_eq!(knee, 51_732, "the Wasm knee the scripts' comment cites");
+        for (name, script) in [
+            (
+                "run-benchmarks.sh",
+                include_str!("../../../scripts/run-benchmarks.sh"),
+            ),
+            (
+                "check-benchmark-preflight.sh",
+                include_str!("../../../scripts/check-benchmark-preflight.sh"),
+            ),
+        ] {
+            let high: usize = script
+                .lines()
+                .find_map(|line| line.strip_prefix("DECODE_EXTRINSIC_HIGH="))
+                .unwrap_or_else(|| panic!("{name}: no DECODE_EXTRINSIC_HIGH"))
+                .trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("{name}: DECODE_EXTRINSIC_HIGH: {e}"));
+            assert!(
+                high < knee,
+                "{name}: DECODE_EXTRINSIC_HIGH {high} is not below the knee {knee}"
+            );
+            assert!(
+                script.contains("--high \"$DECODE_EXTRINSIC_HIGH\""),
+                "{name}: the frame_system_extensions run does not pass --high"
+            );
+        }
+    }
+
     /// The `decode_extrinsic` benchmark's own construction (stable2612
     /// `frame-system-benchmarking/src/extensions.rs:310-341`: `l / 3` empty remarks, as many as
     /// fit `DEFAULT_MAX_CALL_SIZE`, the first padded up to `l`), through this runtime's hook,
