@@ -493,9 +493,18 @@ parameter_types! {
     /// encoding it keeps. A `utility::batch` of 5,176 transfers (the largest
     /// the builder includes at bench-bot `7be4441`, census (n); weight-bound)
     /// counts 1,428,576 B against 188,042 B encoded, so its length fee rises
-    /// about 7.6 times; a plain transfer is unchanged. Since stable2612 (#14359) every extrinsic's base weight also
-    /// includes the runtime's `decode_extrinsic` of its charged length, whose
-    /// fee is part of the base fee: not scaled by the multiplier.
+    /// about 7.6 times; a plain transfer is unchanged.
+    ///
+    /// Since stable2612 (#14359) every extrinsic's base weight also includes
+    /// the runtime's `decode_extrinsic` of its charged length, whose fee is
+    /// part of the base fee: not scaled by the multiplier. At bench-bot
+    /// `7be4441` (277,014 ps/B) that is about 0.277 µQUIP a byte, so a byte
+    /// costs about 0.377 µQUIP in all at every multiplier (0.1 before the
+    /// port); lowering this rate cannot bring it back to 0.1. Owner decision
+    /// 2026-12-27: keep this rate at 0.1 µQUIP/B. Measured totals: a signed
+    /// transfer 0.00148 QUIP at 1x and 0.0254 at 50x, a 100 KiB remark 0.041
+    /// and a `batch([remark 100 KiB])` 0.079 at 1x (port-pin-b owner fee
+    /// checkpoint, from the runtime's own `compute_fee_details`).
     ///
     /// Hacken WP2 F-2026-20527 asked for the same rate.
     pub const TransactionByteFee: Balance = MICRO_UNIT / 10;
