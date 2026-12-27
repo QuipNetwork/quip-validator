@@ -708,7 +708,8 @@ fn eth_payload_not_exact(
 /// - eth-rpc's own refusal of unprotected transactions is an operator default
 ///   (`--allow-unprotected-txs` turns it off), so the runtime is the only place this holds as a
 ///   protocol rule.
-/// - Keyless deployments can't be made on this chain. CreateX, placed at genesis, is the
+/// - Deployments that rely on an unprotected transaction (keyless "Nick's method" ones) can't be
+///   made on this chain. CreateX, to be placed at genesis by its own unit, is to be the
 ///   deterministic deployer.
 /// - A `v` for another chain id is refused here as well. Revive refuses that too: it derives the
 ///   chain id from `v`, and `into_call` compares it with its own. This check pins it before

@@ -21,11 +21,17 @@ cap uses `Custom(1)`):
   - Revive itself admits them, for keyless "Nick's method" deployments.
   - But an unprotected transaction signed for any EVM chain would replay here at a matching nonce. That's
     the same reason an EIP-7702 authorization with chain id 0 is refused.
-- **Keyless deployments can't be made on this chain.** That includes the Arachnid CREATE2 deployer at
-  `0x4e59b448…`, the ERC-1820 registry and the older Safe singleton factory. CreateX, placed at genesis, is the
-  deterministic deployer.
-- **eth-rpc's `--allow-unprotected-txs` flag has no effect here.** The flag only turns off eth-rpc's own check;
-  the runtime refuses the transaction anyway.
+- **Deployments that rely on an unprotected transaction can't be made on this chain.** These are the keyless
+  "Nick's method" deployments, such as the Arachnid CREATE2 deployer at `0x4e59b448…`, the ERC-1820 registry and
+  EIP-2470's SingletonFactory.
+  - The rule is about the signed transaction's format, not about who holds a key: the same deployment signed
+    as an EIP-155 transaction for this chain is admitted.
+  - CreateX, to be placed at genesis by its own unit, is to be the deterministic deployer.
+- **eth-rpc's `--allow-unprotected-txs` flag doesn't make these transactions valid here.**
+  - With eth-rpc's default settings, eth-rpc refuses an unprotected transaction itself, before the runtime
+    sees it, with its own RPC error.
+  - With the flag set, eth-rpc forwards it, and the runtime refuses it with `Invalid(Call)`.
+  - Through `author_submitExtrinsic` the runtime refuses it the same way.
 - **Foreign chain ids:** a legacy transaction signed for another chain id is refused at the same point.
   Revive would refuse it as well, since it derives the chain id from `v` and compares it with its own.
 - **Typed transactions** (EIP-2930, EIP-1559, EIP-7702) carry the chain id in a field, and revive refuses a
