@@ -164,6 +164,13 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 all = { level = "allow", priority = 0 }
 bind_instead_of_map = { level = "allow", priority = 2 }              # stylistic
 borrowed_box = { level = "allow", priority = 2 }                     # Reasonable to fix this one
+# FRAME: #[pallet::event] and #[pallet::call] derive frame_support::CloneNoBound, which
+# emits `::core::clone::Clone::clone(field)` spanned at our field declarations, so
+# clippy after 1.95 (seen on 1.100.1 and 1.101.0) reports clone_on_copy on every Copy
+# field (BalanceOf<T>, the PhantomData marker). Our own code has no hit. Remove this once
+# frame-support-procedural allows the lint on the generated impl and the pinned SDK
+# carries that fix.
+clone_on_copy = { level = "allow", priority = 2 }
 complexity = { level = "warn", priority = 1 }
 correctness = { level = "warn", priority = 1 }
 default_constructed_unit_structs = { level = "allow", priority = 2 } # stylistic
