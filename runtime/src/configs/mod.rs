@@ -762,16 +762,23 @@ parameter_types! {
 /// anything that can dispatch as a member: a member's `Any`-type proxy, or a
 /// multisig account made a member.
 ///
-/// Every contract the Foundation deploys is callable by anyone, and the
-/// budget has no revive term. A contract that forwards caller-supplied data or
-/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
-/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
-/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
-/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
-/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
-/// deployment needs its worst-case memory reviewed against the budget, and a
-/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
-/// deployed.
+/// **EVM code is open to anyone through CreateX** (owner decision 2026-12-27:
+/// CreateX at relaunch; `crate::createx`). CreateX sits at its canonical
+/// address from genesis and `CREATE`s or `CREATE2`s whatever init code its
+/// caller passes. A nested EVM `CREATE` takes no origin check, so anyone
+/// deploys any EVM code through CreateX, or through anything deployed with
+/// it (`createx_deploys_for_anyone_where_it_predicts`). This origin still
+/// gates PVM code (`upload_code`) and top-level instantiation. PVM code can't
+/// be instantiated from EVM: an EVM `CREATE` always builds EVM code, and an
+/// existing PVM hash is reachable only from PVM code's own `instantiate`.
+///
+/// The memory budget prices any EVM contract through `REVIVE_SIGMA`, pinned
+/// from adversarial EVM shapes (census rows `ra`–`rh`: recursion to
+/// `CALL_STACK_DEPTH`, calldata, memory growth to `EVM_MEMORY_BYTES` per
+/// frame, `CREATE` chains). So an EVM deployment, the Foundation's included,
+/// no longer needs its own memory review. The earlier rule that a contract
+/// which `CREATE`s caller-supplied code must never be deployed is retired
+/// with CreateX.
 ///
 /// EIP-7702 (enabled at relaunch, one authorization per transaction,
 /// `crate::MAX_EIP7702_AUTHORIZATIONS`) is a way to run any deployed code at
@@ -785,14 +792,16 @@ parameter_types! {
 /// anyone holds an instance of it in any storage state that deployed code can
 /// write, and in first use with no constructor run. A guard the constructor
 /// writes to storage (an owner slot, an `initialized` flag) protects nothing
-/// in a delegated instance, so a `CREATE` path behind such a guard counts as
-/// open and falls under the rule above, and so does a `CREATE` whose init code
-/// or parameters come from storage: they count as caller-supplied. What still
-/// guards a delegated instance is what storage cannot change: code constants,
-/// and immutables, which are the target's and the same in every instance
-/// (they cannot record that one instance was initialized). A check
-/// `address(this) == <immutable SELF>` refuses every delegated instance (and
-/// `DELEGATECALL`); use it in Foundation code with a `CREATE` path. Code meant
+/// in a delegated instance, and a value read from storage can be anything
+/// deployed code wrote there. What still guards a delegated instance is what
+/// storage cannot change: code constants, and immutables, which are the
+/// target's and the same in every instance (they cannot record that one
+/// instance was initialized). A check `address(this) == <immutable SELF>`
+/// refuses every delegated instance (and `DELEGATECALL`); use it in Foundation
+/// code that must not run delegated. CreateX has no such check, and its
+/// `_SELF` is always the canonical address: an account delegated to CreateX
+/// predicts CreateX's addresses rather than its own, and refunds CreateX's
+/// balance out of its own. Code meant
 /// as a smart account must authenticate its initializer (the caller is the
 /// account itself, or a signature by it): the relayer of a delegation chooses
 /// the outer call and could otherwise initialize it first.
@@ -1776,16 +1785,9 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// unmeasured). **Opening deployment requires
 /// a measured revive term plus limits.**
 ///
-/// Every contract the Foundation deploys is callable by anyone, and the
-/// budget has no revive term. A contract that forwards caller-supplied data or
-/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
-/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
-/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
-/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
-/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
-/// deployment needs its worst-case memory reviewed against the budget, and a
-/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
-/// deployed.
+/// **Now deployment is open:** with CreateX at genesis, anyone deploys EVM code
+/// ([`ReviveDeployOrigin`] gives the model), and the measured revive term is
+/// [`REVIVE_SIGMA`], whose census rows bound any EVM contract's memory.
 #[doc(hidden)]
 pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 

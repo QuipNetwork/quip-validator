@@ -11,5 +11,5 @@ Owner decision, 2026-12-27. Details are in `docs/eth-transact.md`.
   (`eth_chainId`: 20033 testnet, 20049 mainnet).
 - **No deployments through unprotected transactions:** keyless "Nick's method" deployments (the Arachnid
   CREATE2 deployer, ERC-1820, EIP-2470's SingletonFactory) can't be made on this chain.
-  - CreateX is to be placed at genesis as the deterministic deployer (a separate change).
+  - CreateX is placed at genesis as the deterministic deployer (`createx-at-genesis.md`).
 - **Typed transactions** (EIP-2930, EIP-1559, EIP-7702) are unaffected.

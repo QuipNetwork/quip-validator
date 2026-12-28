@@ -710,8 +710,8 @@ fn eth_payload_not_exact(
 ///   (`--allow-unprotected-txs` turns it off), so the runtime is the only place this holds as a
 ///   protocol rule.
 /// - Deployments that rely on an unprotected transaction (keyless "Nick's method" ones) can't be
-///   made on this chain. CreateX, to be placed at genesis by its own unit, is to be the
-///   deterministic deployer.
+///   made on this chain. CreateX, placed at genesis (`crate::createx`), is the deterministic
+///   deployer.
 /// - A `v` for another chain id is refused here as well. Revive refuses that too: it derives the
 ///   chain id from `v`, and `into_call` compares it with its own. This check pins it before
 ///   revive decodes anything, like the EIP-7702 chain-id rule.
@@ -2633,7 +2633,9 @@ mod tests {
     /// `to` becomes) and `eth_substrate_call` wrapping a deploy. EIP-7702 is
     /// not a deploy path but runs deployed code at the delegating account's
     /// own address without `InstantiateOrigin`; `ReviveDeployOrigin`'s docs
-    /// state the review rule that follows from it.
+    /// state the review rule that follows from it. A nested EVM `CREATE` from a
+    /// deployed contract is open by design: anyone deploys EVM code through
+    /// CreateX (`createx_deploys_for_anyone_where_it_predicts`).
     // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
     #[cfg(not(feature = "runtime-benchmarks"))]
     // stable2609 deprecates `ReviveApi::upload_code` in favour of

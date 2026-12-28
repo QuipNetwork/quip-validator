@@ -26,7 +26,8 @@ cap uses `Custom(1)`):
   EIP-2470's SingletonFactory.
   - The rule is about the signed transaction's format, not about who holds a key: the same deployment signed
     as an EIP-155 transaction for this chain is admitted.
-  - CreateX, to be placed at genesis by its own unit, is to be the deterministic deployer.
+  - CreateX, placed at genesis at its canonical address, is the deterministic deployer
+    (`docs/release-notes/createx-at-genesis.md`).
 - **eth-rpc's `--allow-unprotected-txs` flag doesn't make these transactions valid here.**
   - With eth-rpc's default settings, eth-rpc refuses an unprotected transaction itself, before the runtime
     sees it, with its own RPC error.
