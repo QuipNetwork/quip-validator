@@ -521,7 +521,9 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
     config.build();
     // The runtime heap (owner decision R2, 2026-12-27): `:heappages`, which block authoring and import
     // read, from the one constant. Written here rather than through a config field, so no preset or
-    // hand-edited spec can set it differently.
+    // JSON patch can set it differently. (A hand-written raw spec bypasses `build_state`; the relaunch
+    // spec is generated through it, and the relaunch-spec check that asserts `:heappages` comes with
+    // the CreateX placement change.)
     sp_io::storage::set(
         sp_core::storage::well_known_keys::HEAP_PAGES,
         &codec::Encode::encode(&crate::RUNTIME_HEAP_PAGES),

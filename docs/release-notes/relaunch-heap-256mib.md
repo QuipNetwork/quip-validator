@@ -11,7 +11,7 @@ Owner decision R2, 2026-12-27.
   import, and import runs on twice the heap. Validators need nothing.
 
 **For governance and upgrades**
-- **This runtime assumes `:heappages` = 4096.** Its importer budget (167 MiB of terms plus the 25 % floor) fits
+- **This runtime assumes `:heappages` = 4096.** Its importer budget (179 MiB of terms plus the 25 % floor) fits
   only the 256 MiB heap.
   - It reaches a chain through a genesis built by this runtime, which writes the key.
   - It must not be applied as an upgrade to a chain without the key, such as the current live testnet, unless

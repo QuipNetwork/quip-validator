@@ -1133,13 +1133,15 @@ parameter_types! {
     /// (BABE report headers' digests, nested calls such as `utility::batch`'s,
     /// signed election pages, whose compact solution decodes a
     /// `Vec<(Compact<u32>, Compact<u16>)>` with no voter bound): for those it
-    /// is not an upper bound until QUI-2790. It has no revive term:
-    /// pallet-revive contract execution is closed by origin instead
-    /// (QUI-2549, see [`VM_BLOCK_RESIDENCY`]).
+    /// is not an upper bound until QUI-2790. Revive's contract execution has
+    /// its own term, [`REVIVE_SIGMA`] (CreateX unit; before it, execution was
+    /// closed by origin, QUI-2549, see [`VM_BLOCK_RESIDENCY`]).
     ///
     /// 16 MiB (the
     /// original value) put the budget past 128 MiB: five `execute` calls built
     /// a block only its author could import.
+    ///
+    /// Before the R2 heap and revive's term (128 MiB heap, a 93 MiB budget at 1 MiB):
     ///
     /// | cap   | Σ measured | Σ pin | pinned sum | free   | 25 % floor | worst real block    |
     /// |-------|------------|-------|------------|--------|------------|---------------------|
@@ -2316,9 +2318,10 @@ mod xqvm_weights {
         // - block residency 64 MiB (measured, census d);
         // - the non-VM baseline 4 MiB (measured, census f and l);
         // - revive-Σ 86 MiB (measured, census re).
-        // They sum to 179 MiB; with MIN_FREE, 243 MiB of the 256 MiB heap, a margin of 13 MiB. The worst
-        // block measured with every term in it (census rh: revive-Σ, the VM runs and the residency
-        // block, revive-Σ first) holds 77.5 MiB, so the additive model is about 2.3x conservative.
+        // They sum to 179 MiB; with MIN_FREE, 243 MiB of the 256 MiB heap, a margin of 13 MiB. The
+        // heaviest combined block measured (census rh, revive-Σ first: the worst revive-Σ and the VM
+        // runs; census d's 2 MiB remark no longer fits beside them) holds 77.5 MiB, so the additive
+        // model is about 2.3x conservative.
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
             budget,
