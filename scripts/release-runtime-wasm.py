@@ -164,6 +164,19 @@ class Api:
     def url(self, path):
         return f"{self.base}/projects/{self.project}/{path}"
 
+    def get_all(self, path, what, max_pages=100):
+        """Every item of a paginated GET list: pages 1, 2, … until an empty page, whatever page
+        size the server caps at. More than `max_pages` pages fails rather than compare against a
+        truncated list."""
+        items = []
+        separator = "&" if "?" in path else "?"
+        for page in range(1, max_pages + 1):
+            _, batch = self.call("GET", f"{path}{separator}per_page=100&page={page}", what)
+            if not batch:
+                return items
+            items.extend(batch)
+        raise ReleaseError(f"{what}: more than {max_pages} pages; refusing a truncated list")
+
     def call(self, method, path, what, body=None, data=None, allow_404=False):
         """Returns (status, parsed JSON or None). A 404 is returned only when `allow_404`; any
         other status but 200/201 raises, naming what was being done and the permission it
@@ -201,17 +214,17 @@ def published_sha256(api, tag):
     query = urllib.parse.urlencode(
         {"package_type": "generic", "package_name": PACKAGE, "package_version": tag}
     )
-    _, packages = api.call("GET", f"packages?{query}", "listing the published package")
+    # Both lists are read to the end: the name filter is fuzzy, and an exact match or a conflicting
+    # duplicate can sit on any page.
+    packages = api.get_all(f"packages?{query}", "listing the published package")
     digests = {}
-    for package in packages or []:
+    for package in packages:
         if package.get("name") != PACKAGE or package.get("version") != tag:
             continue
-        _, files = api.call(
-            "GET",
-            f"packages/{package['id']}/package_files?per_page=100",
-            "listing the published package's files",
+        files = api.get_all(
+            f"packages/{package['id']}/package_files", "listing the published package's files"
         )
-        for entry in files or []:
+        for entry in files:
             digests.setdefault(entry.get("file_name"), set()).add(entry.get("file_sha256"))
     return digests
 
@@ -265,18 +278,29 @@ def publish(tag, dist, api):
             },
         )
         print(f"release-runtime-wasm: created release {tag}")
-    _, links = api.call("GET", f"releases/{tag_path}/assets/links", "reading release links")
+    links = api.get_all(f"releases/{tag_path}/assets/links", "reading release links")
     linked = {}
-    for link in links or []:
+    url_owners = {}
+    for link in links:
         linked.setdefault(link.get("name"), set()).add(link.get("url"))
+        url_owners.setdefault(link.get("url"), set()).add(link.get("name"))
     urls = {name: api.url(f"{package}/{urllib.parse.quote(name, safe='')}") for name in names}
     # Every existing link is checked before any is added. A link of one of these names that points
     # anywhere else is a conflict, never left to stand in for the file, and never edited.
+    # GitLab requires link names and URLs to be unique, so a URL already owned by a link of another
+    # name is a conflict too.
     for name in names:
         if name in linked and linked[name] != {urls[name]}:
             raise ReleaseError(
                 f"the release already links {name} to another URL; refusing to treat it as "
                 "this file's link (existing links and notes are left as they are)"
+            )
+        others = url_owners.get(urls[name], set()) - {name}
+        if others:
+            raise ReleaseError(
+                f"the release already links {name}'s URL under another name "
+                f"({', '.join(sorted(map(str, others)))}); existing links and notes are left as "
+                "they are"
             )
     for name in names:
         url = urls[name]

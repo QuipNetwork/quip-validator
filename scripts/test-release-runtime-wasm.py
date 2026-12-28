@@ -68,6 +68,9 @@ class StubGitLab:
         self.refuse = refuse  # (method, path fragment) answered with 403
         self.redirect = redirect  # (method, path fragment) answered with 302 to /elsewhere
         self.links = list(links)  # [{"name", "url"}]
+        self.other_packages = 0  # fuzzy name matches listed before ours
+        self.extra_files = []  # package file entries listed after the uploaded ones
+        self.page_cap = 100  # the server's largest page, whatever per_page asks
         self.uploads = {}
         self.calls = []
         stub = self
@@ -91,6 +94,14 @@ class StubGitLab:
                     return self.reply(200, {})
                 path = self.path.split("/projects/", 1)[1].split("/", 1)[1]
                 stub.calls.append((method, path, self.headers.get("JOB-TOKEN")))
+                base, _, raw_query = path.partition("?")
+                query = dict(p.split("=", 1) for p in raw_query.split("&") if p)
+
+                def paged(items):
+                    size = min(int(query.get("per_page", 20)), stub.page_cap)
+                    page = int(query.get("page", 1))
+                    return self.reply(200, items[(page - 1) * size : page * size])
+
                 if stub.redirect and method == stub.redirect[0] and stub.redirect[1] in path:
                     self.send_response(302)
                     self.send_header("Location", "/elsewhere")
@@ -106,29 +117,33 @@ class StubGitLab:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return None
-                if method == "GET" and path.startswith("packages?"):
-                    query = dict(p.split("=", 1) for p in path.split("?", 1)[1].split("&"))
-                    if not stub.uploads or query.get("package_name") != "runtime-wasm":
-                        return self.reply(200, [])
-                    version = urllib.parse.unquote(query["package_version"])
-                    return self.reply(200, [{"id": 7, "name": "runtime-wasm", "version": version}])
-                if method == "GET" and path.startswith("packages/7/package_files"):
-                    return self.reply(200, [
+                if method == "GET" and base == "packages":
+                    version = urllib.parse.unquote(query.get("package_version", ""))
+                    others = [
+                        {"id": 1000 + i, "name": f"runtime-wasm-{i}", "version": version}
+                        for i in range(stub.other_packages)
+                    ]
+                    ours = [{"id": 7, "name": "runtime-wasm", "version": version}]
+                    return paged(others + (ours if stub.uploads else []))
+                if method == "GET" and base.startswith("packages/1") and base.endswith("/package_files"):
+                    return paged([{"file_name": "SHA256SUMS", "file_sha256": "0" * 64}])
+                if method == "GET" and base == "packages/7/package_files":
+                    return paged([
                         {"file_name": n, "file_sha256": hashlib.sha256(d).hexdigest()}
                         for n, d in stub.uploads.items()
-                    ])
+                    ] + stub.extra_files)
                 if method == "PUT" and path.startswith("packages/generic/"):
                     stub.uploads[path.rsplit("/", 1)[1]] = data
                     return self.reply(201, {"message": "201 Created"})
-                if path.endswith("/assets/links"):
+                if base.endswith("/assets/links"):
                     if stub.release is None:
                         return self.reply(404)
                     if method == "GET":
-                        return self.reply(200, stub.links)
+                        return paged(stub.links)
                     link = json.loads(data)
                     stub.links.append({"name": link["name"], "url": link["url"]})
                     return self.reply(201, {})
-                if method == "GET" and path.startswith("releases/"):
+                if method == "GET" and base.startswith("releases/"):
                     return self.reply(200, stub.release) if stub.release else self.reply(404)
                 if method == "POST" and path == "releases":
                     stub.release = json.loads(data)
@@ -266,6 +281,44 @@ def main():
         stub.uploads[names[-1]] = b"another build"
         fails("a published-file conflict on the last name", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
         expect("nothing was uploaded before it", not any(c[0] == "PUT" for c in stub.calls))
+        stub.close()
+
+        # The registry lists are read to the end. Our package behind 100 fuzzy name matches on a
+        # 20-item page server, with a conflicting SHA256SUMS: zero uploads.
+        stub = StubGitLab()
+        stub.page_cap = 20
+        stub.other_packages = 100
+        stub.uploads["SHA256SUMS"] = b"another build"
+        fails("a conflict behind other packages' pages", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
+        expect("nothing was uploaded past the first page", not any(c[0] == "PUT" for c in stub.calls))
+        stub.close()
+        # A conflicting duplicate as file 101, after 100 matching entries: zero uploads, no links.
+        stub = StubGitLab()
+        for n in names:
+            stub.uploads[n] = (dist / n).read_bytes()
+        good = {"file_name": names[0], "file_sha256": hashlib.sha256((dist / names[0]).read_bytes()).hexdigest()}
+        stub.extra_files = [good] * (100 - len(names)) + [{"file_name": names[0], "file_sha256": "f" * 64}]
+        fails("a conflicting duplicate as file 101", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
+        expect("no link was added", stub.links == [])
+        stub.close()
+        # A link of another name that already owns one of our URLs: zero link POSTs.
+        stub = StubGitLab(release_exists=True)
+        stub.links = [{"name": "Checksums", "url": link(stub.api(), "SHA256SUMS")["url"]}]
+        before_links = list(stub.links)
+        fails("our URL linked under another name", lambda: release.publish(TAG, dist, stub.api()), "under another name")
+        expect("no link was posted", stub.links == before_links and not any(c[0] == "POST" and "assets/links" in c[1] for c in stub.calls))
+        expect("the notes are left alone", stub.release == {"description": "hand-written notes"})
+        stub.close()
+        # A server that never returns an empty page: refused, not compared against a truncated list.
+        class Endless(release.Api):
+            def call(self, method, path, what, **kwargs):
+                if method == "GET" and "page=" in path:
+                    return 200, [{"name": "x", "version": "y"}]
+                return super().call(method, path, what, **kwargs)
+        stub = StubGitLab()
+        endless = Endless(stub.api().base, 42, "JOB-TOKEN", "job-token")
+        fails("an endless list", lambda: release.publish(TAG, dist, endless), "refusing a truncated list")
+        expect("nothing was uploaded", not any(c[0] == "PUT" for c in stub.calls))
         stub.close()
 
         # Redirects are refused: the 3xx fails the call and nothing follows it.
