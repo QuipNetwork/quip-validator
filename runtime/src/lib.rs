@@ -2926,8 +2926,8 @@ mod tests {
     const LOOPING_EVM: [u8; 3] = [0x5b, 0x5f, 0x56];
 
     /// W4 (QUI-2541): the `ReviveApi` dry runs every RPC node serves clamp a
-    /// caller's weight limit to one block. A Foundation member may deploy, so
-    /// the dry run uploads the looping constructor itself: with twice the
+    /// caller's weight limit to one block. Any signed account may deploy EVM code,
+    /// so the dry run uploads the looping constructor itself: with twice the
     /// block, then `Weight::MAX`, it runs out of gas within the block.
     // stable2609 deprecates `ReviveApi::instantiate` in favour of
     // `instantiate_versioned`; it delegates there, where the clamp lives.

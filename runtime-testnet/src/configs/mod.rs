@@ -771,7 +771,7 @@ parameter_types! {
 /// Foundation PVM deployment needs its worst-case memory reviewed against the budget.
 ///
 /// **The memory budget assumes this origin.** `REVIVE_SIGMA` is pinned from EVM contract shapes (census
-/// rows `ra`–`rh`): the measured worst of attacker-sized EVM workloads plus a 25 % margin, whoever
+/// rows `ra`–`rj`): the measured worst of attacker-sized EVM workloads plus a 25 % margin, whoever
 /// deploys them. It is not a proof of a bound for every possible EVM program. PVM code reaches the chain only
 /// behind this origin. Widening it beyond Root and the Foundation needs PVM census rows and a re-pin
 /// of `REVIVE_SIGMA` first.
@@ -1811,7 +1811,9 @@ pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 ///   calldata, padded code and a log in every frame (a review probe). The declared figure is a
 ///   margin per transaction, not a figure to budget on; the block-level term is the measured one.
 /// - **Stops:** census `re` must stay ≤ this / 1.25, each of `ra`–`rd` ≤ this, and `rg` ≤
-///   [`VM_BLOCK_RESIDENCY`] + this.
+///   [`VM_BLOCK_RESIDENCY`] + this. Open EVM deployment adds two: `ri`, a top-level create by a
+///   non-member (eth and signed), ≤ this, and `rj`, that create in census d's residency-worst
+///   block, ≤ [`VM_BLOCK_RESIDENCY`] + this.
 #[doc(hidden)]
 pub const REVIVE_SIGMA: u64 = 86 * 1024 * 1024;
 
