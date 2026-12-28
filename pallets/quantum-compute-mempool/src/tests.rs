@@ -8484,4 +8484,17 @@ fn open_order_ids_reads_are_bounded_by_limit_not_orders() {
         size < 64 * 1024,
         "page proof is {size} bytes; the read is not O(limit)"
     );
+    // Exactly the page's reads, not just O(limit): the proof equals that of reading the first 10
+    // keys, their 10 orders and the block number by hand. One key read too many adds to it.
+    let (_, reference) = ext.execute_and_prove(|| {
+        frame_system::Pallet::<Test>::block_number();
+        for order_id in OpenOrders::<Test>::iter_keys().take(10) {
+            JobOrders::<Test>::get(order_id);
+        }
+    });
+    assert_eq!(
+        size,
+        reference.encoded_size(),
+        "the page reads more than its 10 keys and their orders"
+    );
 }
