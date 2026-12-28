@@ -9648,18 +9648,21 @@ dependencies = [
 name = "quip-network-node"
 version = "0.5.2"
 dependencies = [
+ "bip39",
  "clap",
  "frame-benchmarking",
  "frame-benchmarking-cli",
  "frame-metadata-hash-extension",
  "frame-system",
  "futures",
+ "getrandom 0.2.17",
  "jsonrpsee",
  "pallet-transaction-payment",
  "pallet-transaction-payment-rpc",
  "quip-crypto-primitives",
  "quip-protocol-runtime",
  "quip-transaction-crypto",
+ "quip-transaction-crypto-core",
  "rpassword",
  "sc-basic-authorship",
  "sc-cli",

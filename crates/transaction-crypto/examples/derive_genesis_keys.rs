@@ -2,6 +2,11 @@
 //! single seed URI. Use this to produce the per-operator public bytes that get
 //! committed into a regenerated `quip_testnet` genesis preset.
 //!
+//! For a relaunch, prefer the node's `quip-network-node key derive-genesis`: it
+//! generates the mnemonic into a mode-600 file, takes the keystore password from
+//! a file, and prints TOML for `runtime/src/relaunch-inputs.toml`. Both derive
+//! the same keys.
+//!
 //! Generate a fresh BIP39 mnemonic with:
 //!     ./target/release/quip-network-node key generate
 //! Save the phrase in a private file, then read it through stdin:

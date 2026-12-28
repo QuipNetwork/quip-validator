@@ -594,6 +594,25 @@ faucet authority and the Ising spec builder right after launch, since both sign
 calls (Hacken WP2 F-2026-20487, decision 1). The relaunch release runbook (outside
 this repo) must copy this step (QUI-2563).
 
+Each holder derives their values with `quip-network-node key derive-genesis`, which prints TOML
+that pastes into the file and never prints the mnemonic:
+
+```sh
+# An operator: fresh mnemonic in ./operator-2/mnemonic (mode 600), the [[operator]] lines on stdout
+# and in ./operator-2/public.toml.
+quip-network-node key derive-genesis --generate --out ./operator-2 --operator 2
+# A council member, the faucet authority or the spec builder: the account lines only.
+quip-network-node key derive-genesis --generate --out ./council-1 --account-only
+# From an existing mnemonic file (or leave out --suri to be prompted).
+quip-network-node key derive-genesis --suri ./operator-2/mnemonic --operator 2
+```
+
+The keys are the ones `insert-hybrid-key` later files for the same mnemonic, and the account is the
+one the 0.2.0 browser and Python signers give for it. With a keystore password, add
+`--password-file` (see "Keystore password" below). The command refuses a mnemonic with a path or an
+inline password, the public development phrase, an empty password file or one with a line break, and
+existing output files.
+
 ### Quickstart (built node)
 
 ```sh
@@ -654,8 +673,9 @@ that takes the upgrade; see
 
 **Keystore password.** If the validator's keystore has a password, the keystore
 stores the pair (phrase, password) and re-derives the key with that password on
-every load. The genesis bundle must be derived the same way: derive from
-`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example;
+every load. The genesis bundle must be derived the same way: run
+`key derive-genesis --password-file <file>` with the keystore's password file (or derive from
+`"<mnemonic>///<keystore password>"` with the `derive_genesis_keys` example;
 `scripts/derive-operator-keys.sh` derives from the bare mnemonic only), insert the bare mnemonic with the node's
 `--password` option, and never give `insert-hybrid-key` a `///` password together
 with `--password` (it refuses that combination). Write a `--password-filename` with
@@ -667,9 +687,9 @@ Caution: a secret passed on the command line, such as
 `"<mnemonic>///<keystore password>"`, is written to your shell history and is
 visible to other users of the host in `ps` while the command runs.
 `insert-hybrid-key --suri` also accepts a file path: put the SURI in a file
-(mode 600) and pass the path. `derive_genesis_keys` (and
-`scripts/derive-operator-keys.sh`) take the SURI only as an argument; run them
-on an offline machine and clear the shell history afterwards.
+(mode 600) and pass the path, as does `key derive-genesis --suri`. `derive_genesis_keys` (and
+`scripts/derive-operator-keys.sh`) take the SURI only as an argument; prefer `key derive-genesis`, or
+run them on an offline machine and clear the shell history afterwards.
 
 #### Fresh keys per network
 
