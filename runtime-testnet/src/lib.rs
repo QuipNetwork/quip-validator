@@ -594,6 +594,155 @@ fn authorization_list_refused(
     Ok(())
 }
 
+/// Whether an `eth_transact` `payload` is not exactly its transaction's envelope. Refused with
+/// `InvalidTransaction::Call`, for every transaction type, before revive decodes it. The envelope is:
+/// - the type byte of a typed (EIP-2718) transaction, then one RLP list that spans the rest of the
+///   payload (for legacy, the list alone);
+/// - whose items fill the list and are exactly the signed fields of that type: legacy 9, EIP-2930
+///   11, EIP-1559 12, EIP-7702 13;
+/// - whose fields are all strings, except the list fields: the access list of a typed transaction
+///   (field 7 for EIP-2930, 8 otherwise) and the authorization list of an EIP-7702 one (field 9);
+/// - for a typed transaction, whose access list is a list whose items fill it, each entry a list of
+///   exactly two items that fill it, the second (the storage keys) a list whose items fill it;
+/// - and, for a typed transaction, whose `y_parity` (the third field from the end) is exactly 0 or 1.
+///
+/// Revive's `TransactionSigned::decode` reads the payload with `rlp::decode`, fields with `val_at`
+/// and lists with `list_at`. It ignores bytes after the list. It ignores anything inside the list
+/// after the last field, whether further items or bytes that are not an item. It reads past a
+/// list header that declares too few bytes, because `val_at` goes through `Rlp`'s offset cache.
+/// And `list_at` collects over `Rlp::iter`, which stops silently at the first unreadable item, so
+/// an unreadable tail inside the access list, an entry or a storage-key list is dropped. It reads
+/// `to` with `Rlp::is_empty`, which is true for the empty list as well as the empty string. It passes
+/// a typed `y_parity` to `secp256k1_ecdsa_recover` as the recovery byte, which reads 27 and 28 as 0
+/// and 1 (revive filters this for EIP-7702 authorizations only). The signer
+/// is recovered from the decoded fields. So anyone holding a pending transaction could change those
+/// bytes and submit the same signed transaction (the same signer, nonce and call) as a different
+/// extrinsic, with another hash and, for a longer copy, a larger length, which the signer pays as
+/// length fee.
+///
+/// The authorization list of an EIP-7702 transaction is checked the same way by
+/// [`authorization_list_refused`]. Every other field must be a string, and `rlp` refuses a
+/// non-canonical string header. Revive's own split is followed: a first byte up to `0x7f` is a
+/// transaction type and the list starts after it; anything else is a legacy list. An unknown type
+/// is refused here, as revive refuses it. So is EIP-4844 (type 3), which revive refuses too, so its
+/// blob fields need no check. Only item headers are read, and nothing is allocated. The work is
+/// linear in the access list's entries and keys, which the payload cap bounds.
+fn eth_payload_not_exact(
+    payload: &[u8],
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::{rlp::Rlp, TYPE_EIP1559, TYPE_EIP2930, TYPE_EIP7702};
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    // A list whose items fill its declared payload, with exactly `items` items if given.
+    // `Rlp::iter` stops at the first unreadable item, so a short sum means a malformed tail.
+    let fills = |rlp: &Rlp, items: Option<usize>| -> bool {
+        let Ok(info) = rlp.payload_info() else {
+            return false;
+        };
+        if !rlp.is_list() {
+            return false;
+        }
+        let (mut count, mut used) = (0usize, 0usize);
+        for item in rlp.iter() {
+            count = count.saturating_add(1);
+            if items.is_some_and(|items| count > items) {
+                return false;
+            }
+            used = used.saturating_add(item.as_raw().len());
+        }
+        used == info.value_len && items.is_none_or(|items| count == items)
+    };
+    // (field count, index of the access list, index of the authorization list).
+    let ((fields, access_list, authorization_list), list) = match payload.split_first() {
+        Some((&TYPE_EIP2930, rest)) => ((11, Some(7), None), rest),
+        Some((&TYPE_EIP1559, rest)) => ((12, Some(8), None), rest),
+        Some((&TYPE_EIP7702, rest)) => ((13, Some(8), Some(9)), rest),
+        Some((&kind, _)) if kind > 0x7f => ((9, None, None), payload),
+        _ => return Err(InvalidTransaction::Call),
+    };
+    let rlp = Rlp::new(list);
+    let info = rlp.payload_info().map_err(|_| InvalidTransaction::Call)?;
+    if info.header_len.checked_add(info.value_len) != Some(list.len()) || !fills(&rlp, Some(fields))
+    {
+        return Err(InvalidTransaction::Call);
+    }
+    // Every field that is not a list field is a string: revive reads `to` with `is_empty`, so an
+    // empty list there would decode like the empty string.
+    for (index, field) in rlp.iter().enumerate() {
+        let list_field = Some(index) == access_list || Some(index) == authorization_list;
+        if !list_field && !field.is_data() {
+            return Err(InvalidTransaction::Call);
+        }
+    }
+    // A typed transaction's `y_parity` must be exactly 0 or 1: the recovery reads 27/28 as 0/1, so
+    // `0x1b`/`0x1c` would recover the same signer under another hash.
+    if access_list.is_some() {
+        let y_parity = rlp.at(fields - 3).map_err(|_| InvalidTransaction::Call)?;
+        if !matches!(y_parity.as_raw(), [0x80] | [0x01]) {
+            return Err(InvalidTransaction::Call);
+        }
+    }
+    if let Some(index) = access_list {
+        let access = rlp.at(index).map_err(|_| InvalidTransaction::Call)?;
+        if !fills(&access, None) {
+            return Err(InvalidTransaction::Call);
+        }
+        for entry in access.iter() {
+            let keys_fill = || entry.at(1).is_ok_and(|keys| fills(&keys, None));
+            if !fills(&entry, Some(2)) || !keys_fill() {
+                return Err(InvalidTransaction::Call);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a legacy `eth_transact` `payload` is not EIP-155-protected for this chain: its `v`
+/// (field 6) must be exactly `chain_id * 2 + 35` or `chain_id * 2 + 36`. Refused with
+/// `InvalidTransaction::Call` (owner decision 2026-12-27). Typed transactions are not inspected:
+/// they carry their chain id in a field, and revive refuses a missing or foreign one.
+///
+/// - **Unprotected transactions** (`v` = 27 or 28, or any other `v` below 35, with no chain id)
+///   are refused. Revive admits them on purpose (`into_call`'s `(None, TYPE_LEGACY)` arm), for
+///   keyless "Nick's method" deployments. But then one signed for any EVM chain replays here at a
+///   matching nonce: the reason EIP-7702's chain id 0 is refused too.
+/// - eth-rpc's own refusal of unprotected transactions is an operator default
+///   (`--allow-unprotected-txs` turns it off), so the runtime is the only place this holds as a
+///   protocol rule.
+/// - Deployments that rely on an unprotected transaction (keyless "Nick's method" ones) can't be
+///   made on this chain. CreateX, to be placed at genesis by its own unit, is to be the
+///   deterministic deployer.
+/// - A `v` for another chain id is refused here as well. Revive refuses that too: it derives the
+///   chain id from `v`, and `into_call` compares it with its own. This check pins it before
+///   revive decodes anything, like the EIP-7702 chain-id rule.
+///
+/// `v` is compared as canonical big-endian bytes (`rlp` refuses a leading zero). Nothing is
+/// allocated. The payload is already known to be an exact envelope ([`eth_payload_not_exact`]).
+fn legacy_chain_id_refused(
+    payload: &[u8],
+    chain_id: u64,
+) -> Result<(), sp_runtime::transaction_validity::InvalidTransaction> {
+    use pallet_revive::evm::rlp::Rlp;
+    use sp_runtime::transaction_validity::InvalidTransaction;
+    if payload.first().is_none_or(|kind| *kind <= 0x7f) {
+        return Ok(());
+    }
+    let v = Rlp::new(payload)
+        .at(6)
+        .ok()
+        .filter(|v| v.is_data())
+        .and_then(|v| v.data().ok())
+        .ok_or(InvalidTransaction::Call)?;
+    let protected = [35u128, 36].into_iter().any(|parity| {
+        let expected = u128::from(chain_id) * 2 + parity;
+        let bytes = expected.to_be_bytes();
+        v == &bytes[bytes.iter().take_while(|b| **b == 0).count()..]
+    });
+    if !protected {
+        return Err(InvalidTransaction::Call);
+    }
+    Ok(())
+}
+
 /// `InvalidTransaction::Custom` code for an `eth_transact` payload over
 /// [`MAX_ETH_TRANSACT_PAYLOAD`]. Custom rather than `ExhaustsResources`: the
 /// payload is invalid in every block, not too large for this one, and block
@@ -625,7 +774,10 @@ impl EthExtra for ReviveEthExtra {
 /// Builds the normal transaction extensions used by an Ethereum transaction
 /// after Revive has recovered and validated its secp256k1 signer, and refuses
 /// a payload over [`MAX_ETH_TRANSACT_PAYLOAD`] before the runtime decodes it.
-/// It also refuses an EIP-7702 (type 4) transaction that breaks
+/// It refuses a payload that is not exactly its transaction's envelope
+/// ([`eth_payload_not_exact`]), a legacy transaction that is not EIP-155-protected for this chain
+/// ([`legacy_chain_id_refused`]), and an
+/// EIP-7702 (type 4) transaction that breaks
 /// [`authorization_list_refused`] (more than [`MAX_EIP7702_AUTHORIZATIONS`] authorizations, a
 /// malformed one, or another chain's), before revive decodes the transaction.
 /// `Checkable::check` calls this for every unsigned `eth_transact`, so the cap
@@ -663,11 +815,12 @@ impl EthExtra for EthExtraImpl {
                 ),
             );
         }
-        authorization_list_refused(
-            payload,
-            MAX_EIP7702_AUTHORIZATIONS,
-            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get(),
-        )?;
+        eth_payload_not_exact(payload)?;
+        // Read once: revive's `ChainId` is a storage value.
+        let chain_id =
+            <<Runtime as pallet_revive::Config>::ChainId as frame_support::traits::Get<u64>>::get();
+        legacy_chain_id_refused(payload, chain_id)?;
+        authorization_list_refused(payload, MAX_EIP7702_AUTHORIZATIONS, chain_id)?;
         <ReviveEthExtra as EthExtra>::try_into_checked_extrinsic(payload, encoded_len)
     }
 }
