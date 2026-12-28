@@ -8547,6 +8547,41 @@ fn open_order_ids_the_byte_budget_bounds_the_page_proof() {
     );
 }
 
+/// The public call stops on `MAX_OPEN_ORDER_PAGE_BYTES` (2 MiB). The mock bounds orders to a few
+/// hundred bytes, so each order's stored value is padded to about 700 KiB after its encoding. The
+/// page counts the raw value's length, and decoding reads the order and ignores the padding. Three
+/// such orders reach 2 MiB, so the page ends after the third with a cursor, though `limit` is 1,000.
+#[test]
+fn open_order_ids_stops_on_two_mib_of_order_bytes() {
+    use codec::Encode;
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 4, 0);
+        let keys: Vec<u64> = OpenOrders::<Test>::iter_keys().collect();
+        for &id in &keys {
+            let mut raw = JobOrders::<Test>::get(id)
+                .expect("the order exists")
+                .encode();
+            raw.resize(raw.len() + 700 * 1024, 0);
+            sp_io::storage::set(&JobOrders::<Test>::hashed_key_for(id), &raw);
+            assert!(
+                JobOrders::<Test>::get(id).is_some(),
+                "the padded order still decodes"
+            );
+        }
+        let page = QuantumComputeMempool::open_order_ids(None, 1_000);
+        assert_eq!(
+            page.ids,
+            keys[..3],
+            "2 MiB of order bytes end the page after three orders"
+        );
+        assert_eq!(page.next, Some(keys[2]), "the cursor is the last key read");
+        let rest = QuantumComputeMempool::open_order_ids(page.next, 1_000);
+        assert_eq!(rest.ids, keys[3..], "the walk continues past the budget");
+        assert_eq!(rest.next, None);
+    });
+}
+
 /// The public call uses `MAX_OPEN_ORDER_PAGE_BYTES`.
 #[test]
 fn open_order_ids_uses_the_page_byte_budget() {
