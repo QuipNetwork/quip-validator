@@ -9291,6 +9291,45 @@ mod revive_census {
             .collect()
     }
 
+    /// The largest revive-Σ measured to share a block with census d's 2 MiB remark, for row H: places
+    /// the calldata recursion and the CREATE-chain root at `0x<tag>…` and `0x<tag+1>…`, and returns the
+    /// 9 transactions at frame orders 1 MiB … 4 KiB with calldata of their order plus one CREATE chain
+    /// (constructor memory 1 MiB), from `eth` at nonces 0..10, each at the smallest gas limit that
+    /// applies it.
+    pub(super) fn calldata_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let (with_calldata, creating) = (
+            sp_core::H160::repeat_byte(tag),
+            sp_core::H160::repeat_byte(tag.wrapping_add(1)),
+        );
+        place(
+            chain,
+            vec![
+                (with_calldata, recursion_with_order_calldata()),
+                (creating, creating_root()),
+            ],
+        );
+        let input = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+        let chain: &Chain = chain;
+        let call = |to, input: Vec<u8>, gas, nonce| {
+            eth_bare(payload(chain, eth, Some(to), input, Vec::new(), gas, nonce))
+        };
+        (12..=20u32)
+            .rev()
+            .map(|bits| (with_calldata, input(1u64 << bits)))
+            .chain([(creating, self_creating_initcode())])
+            .enumerate()
+            .map(|(nonce, (to, data))| {
+                let gas = gas_that_applies(chain, funding, |gas| call(to, data.clone(), gas, 0));
+                call(to, data, gas, nonce as u64)
+            })
+            .collect()
+    }
+
     /// `code` padded with zero bytes to EIP-170's 24,576 B, the most a frame can load. Execution never
     /// reaches the padding.
     pub(super) fn padded(mut code: Vec<u8>) -> Vec<u8> {
@@ -10135,8 +10174,8 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
 }
 
 /// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow.
-/// Measured in three layouts (see the body); the heaviest is the regression case with the pinned
-/// revive-Σ, the remark, the VM runs and fillers. Contents:
+/// Measured in four layouts (see the body); the heaviest carries the calldata revive-Σ (9 orders and a
+/// CREATE chain), the remark, the VM runs and fillers. Contents:
 /// row E's worst revive-Σ (`worst_sigma`: calldata of each order with padded code, CREATE chains at
 /// each order and a receipt-limit transaction), census k's VM runs, census d's
 /// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
@@ -10155,9 +10194,12 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     revive_census::with_heap(&mut chain, pages);
     let eth = pallet_revive::evm::Account::from_secret_key([0x81; 32]);
     let eth_plain = pallet_revive::evm::Account::from_secret_key([0x82; 32]);
-    let (funding, funding_plain) = ([fund(&eth)], [fund(&eth_plain)]);
+    let eth_calldata = pallet_revive::evm::Account::from_secret_key([0x83; 32]);
+    let (funding, funding_plain, funding_calldata) =
+        ([fund(&eth)], [fund(&eth_plain)], [fund(&eth_calldata)]);
     let worst = worst_sigma(&mut chain, &eth, &funding, 0x21);
     let plain = plain_sigma(&mut chain, &eth_plain, &funding_plain, 0x11);
+    let calldata = calldata_sigma(&mut chain, &eth_calldata, &funding_calldata, 0x31);
     let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
@@ -10174,10 +10216,13 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
         Vm,
         Fillers,
     }
-    // Three layouts. The block's weight and length decide what fits, so each is measured:
+    // Four layouts. The block's weight and length decide what fits, so each is measured:
     // - the pinned revive-Σ (9 plain orders), then census d's 2 MiB + 1 KiB remark, the VM runs and
     //   fillers: the mixed block that motivated R2 (f0a64ca measured 97.77 MiB), kept as a
     //   regression case;
+    // - the largest revive-Σ measured to share a block with the remark (9 orders with calldata of
+    //   their order and a CREATE chain), then the remark, the VM runs and fillers: the heaviest
+    //   block measured;
     // - the worst revive-Σ first, then the VM runs, the remark and fillers;
     // - the remark first, then the worst revive-Σ right after it, the VM runs and fillers.
     let layouts: Vec<(&str, &[RuntimeCall], Vec<UncheckedExtrinsic>, Vec<Group>)> = vec![
@@ -10185,6 +10230,12 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
             "pinned revive-Σ, then the remark, VM runs and fillers",
             &funding_plain,
             plain.clone(),
+            vec![Group::Revive, Group::Big, Group::Vm, Group::Fillers],
+        ),
+        (
+            "calldata revive-Σ, then the remark, VM runs and fillers",
+            &funding_calldata,
+            calldata.clone(),
             vec![Group::Revive, Group::Big, Group::Vm, Group::Fillers],
         ),
         (
