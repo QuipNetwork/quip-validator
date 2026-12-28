@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::pallet_prelude::BoundedVec;
 use scale_info::TypeInfo;
@@ -466,4 +467,20 @@ impl WinnerPayee {
             Self::V1 { chain_id, address } => *chain_id != 0 && !address.is_zero(),
         }
     }
+}
+
+/// The most order keys one `open_order_ids` page reads (Aeon QUIP-15, residual R7).
+pub const MAX_OPEN_ORDER_PAGE: u32 = 1_000;
+
+/// One page of open order ids (`QuantumComputeMempoolApi::open_order_ids`, API version 2).
+///
+/// `ids` are the live open orders among the keys the page read, in `OpenOrders` storage order
+/// (`Blake2_128Concat`), not numeric order. `next` is the cursor to pass as `start_after` for the
+/// next page: the last key read, when the page read its full `limit` of keys. A page can hold fewer
+/// than `limit` ids, even none, and still have a `next`: stale or expired keys are read but not
+/// returned. `next: None` means the index is exhausted.
+#[derive(Clone, Debug, Decode, Encode, Eq, PartialEq, TypeInfo)]
+pub struct OpenOrderPage {
+    pub ids: Vec<u64>,
+    pub next: Option<u64>,
 }

@@ -273,6 +273,7 @@ impl<T: Config> Get<<T as frame_system::Config>::Hash> for CanonicalDefaultIsing
 }
 
 sp_api::decl_runtime_apis! {
+    #[api_version(2)]
     pub trait QuantumComputeMempoolApi<
         AccountId,
         Balance,
@@ -297,12 +298,18 @@ sp_api::decl_runtime_apis! {
         MinerAccounts: codec::Codec,
         MinerTypes: codec::Codec,
     {
-        /// Open order ids after `start_after`, capped by `limit`.
+        /// One page of open order ids: at most `limit` keys of `OpenOrders`
+        /// (capped at `types::MAX_OPEN_ORDER_PAGE`) are read, in storage
+        /// order, strictly after `start_after`'s key. See
+        /// `types::OpenOrderPage` for the cursor contract.
         ///
         /// The pallet maintains `OpenOrders` as the recovery index. This API
         /// additionally filters lazily expired orders against the current
         /// block without mutating state.
-        fn open_order_ids(start_after: Option<u64>, limit: u32) -> Vec<u64>;
+        ///
+        /// Version 2 (Aeon QUIP-15, residual R7): version 1 returned
+        /// `Vec<u64>` in numeric order and enumerated and sorted every key.
+        fn open_order_ids(start_after: Option<u64>, limit: u32) -> crate::types::OpenOrderPage;
 
         /// Full order payload for a known order id.
         fn job_order(order_id: u64) -> Option<
@@ -1584,26 +1591,37 @@ pub mod pallet {
             OrderTopSolvers::<T>::get(order_id).to_vec()
         }
 
-        pub fn open_order_ids(start_after: Option<u64>, limit: u32) -> Vec<u64> {
-            let limit = limit.min(1_000) as usize;
+        /// One page of open order ids (Aeon QUIP-15, residual R7). It reads at
+        /// most `limit` (capped at `MAX_OPEN_ORDER_PAGE`) keys of `OpenOrders`,
+        /// in storage order, starting strictly after `start_after`'s storage
+        /// key (which need not exist any more), and decodes each key's order to
+        /// drop stale or expired entries. No full scan and no sort: the work is
+        /// O(limit) whatever the index size. See `types::OpenOrderPage`.
+        pub fn open_order_ids(start_after: Option<u64>, limit: u32) -> types::OpenOrderPage {
+            let limit = limit.min(types::MAX_OPEN_ORDER_PAGE) as usize;
             if limit == 0 {
-                return Vec::new();
+                return types::OpenOrderPage {
+                    ids: Vec::new(),
+                    next: None,
+                };
             }
 
-            let mut ids: Vec<u64> = OpenOrders::<T>::iter_keys()
-                .filter(|order_id| start_after.map(|cursor| *order_id > cursor).unwrap_or(true))
-                .collect();
-            ids.sort_unstable();
+            let keys = match start_after {
+                Some(cursor) => {
+                    OpenOrders::<T>::iter_keys_from(OpenOrders::<T>::hashed_key_for(cursor))
+                }
+                None => OpenOrders::<T>::iter_keys(),
+            };
             let now = frame_system::Pallet::<T>::block_number();
-            // Key enumeration/sorting remain O(N)/O(N log N). Decode only until
-            // the requested live page is filled; stale keys may add reads.
-            ids.into_iter()
-                .filter(|order_id| {
-                    #[cfg(test)]
-                    crate::OPEN_ORDER_DECODES.with(|count| count.set(count.get() + 1));
-                    let Some(order) = JobOrders::<T>::get(order_id) else {
-                        return false;
-                    };
+            let mut ids = Vec::new();
+            let mut read = 0usize;
+            let mut last = None;
+            for order_id in keys.take(limit) {
+                read += 1;
+                last = Some(order_id);
+                #[cfg(test)]
+                crate::OPEN_ORDER_DECODES.with(|count| count.set(count.get() + 1));
+                let live = JobOrders::<T>::get(order_id).is_some_and(|order| {
                     order.status == types::OrderStatus::Opened
                         && !lifecycle::is_expired(
                             now,
@@ -1611,9 +1629,15 @@ pub mod pallet {
                             order.first_solution_at,
                             &order.timing,
                         )
-                })
-                .take(limit)
-                .collect()
+                });
+                if live {
+                    ids.push(order_id);
+                }
+            }
+            types::OpenOrderPage {
+                ids,
+                next: if read == limit { last } else { None },
+            }
         }
 
         /// Derive the storage key hash for a job spec tuple.

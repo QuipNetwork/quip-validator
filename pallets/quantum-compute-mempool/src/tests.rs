@@ -310,9 +310,9 @@ fn proposed_jobs_are_discoverable_through_open_order_index() {
         ));
 
         assert!(OpenOrders::<Test>::contains_key(0));
-        assert_eq!(QuantumComputeMempool::open_order_ids(None, 10), vec![0]);
+        assert_eq!(QuantumComputeMempool::open_order_ids(None, 10).ids, vec![0]);
         assert_eq!(
-            QuantumComputeMempool::open_order_ids(Some(0), 10),
+            QuantumComputeMempool::open_order_ids(Some(0), 10).ids,
             Vec::<u64>::new()
         );
         assert_eq!(QuantumComputeMempool::job_order(0).unwrap().proposer, 1);
@@ -341,7 +341,7 @@ fn open_order_ids_filter_lazily_expired_orders() {
 
         assert!(OpenOrders::<Test>::contains_key(0));
         assert_eq!(
-            QuantumComputeMempool::open_order_ids(None, 10),
+            QuantumComputeMempool::open_order_ids(None, 10).ids,
             Vec::<u64>::new()
         );
     });
@@ -905,7 +905,7 @@ fn reclaim_order_returns_reserved_reward_when_no_solutions() {
         assert_eq!(order.status, crate::types::OrderStatus::Closed);
         assert!(!OpenOrders::<Test>::contains_key(0));
         assert_eq!(
-            QuantumComputeMempool::open_order_ids(None, 10),
+            QuantumComputeMempool::open_order_ids(None, 10).ids,
             Vec::<u64>::new()
         );
         assert_eq!(Balances::reserved_balance(1), 0);
@@ -3031,12 +3031,14 @@ fn vv_poc_open_order_ids_limit_one_decodes_one_order() {
         }
 
         crate::OPEN_ORDER_DECODES.with(|count| count.set(0));
-        let ids = QuantumComputeMempool::open_order_ids(None, 1);
+        let ids = QuantumComputeMempool::open_order_ids(None, 1).ids;
         let decodes = crate::OPEN_ORDER_DECODES.with(|count| count.get());
         if decodes > 1 {
             eprintln!("VV-BUG-REPRODUCED: limit=1 decoded {decodes} full orders");
         }
-        assert_eq!(ids, vec![0]);
+        // API version 2 pages in storage order: the first key of the index.
+        let first = OpenOrders::<Test>::iter_keys().next().unwrap();
+        assert_eq!(ids, vec![first]);
         assert_eq!(decodes, 1, "limit=1 should decode only the returned order");
     });
 }
@@ -8358,4 +8360,128 @@ mod answer_retention {
             assert!(!readable(ids[0]));
         });
     }
+}
+
+/// Inserts `count` open orders with ids from `first`, copies of order 0 (which the caller
+/// proposed), plus `stale` index keys after them that have no order behind them.
+fn seed_open_orders(first: u64, count: u64, stale: u64) {
+    let template = JobOrders::<Test>::get(0).unwrap();
+    for id in first..first + count {
+        JobOrders::<Test>::insert(id, template.clone());
+        OpenOrders::<Test>::insert(id, ());
+    }
+    for id in first + count..first + count + stale {
+        OpenOrders::<Test>::insert(id, ());
+    }
+}
+
+fn propose_order_zero() {
+    let spec_id = register_spec();
+    assert_ok!(QuantumComputeMempool::propose_job(
+        RuntimeOrigin::signed(1),
+        spec_id,
+        sample_params(),
+        100,
+        JobMode::Open,
+        RewardResolution::SingleBest,
+        10,
+        5,
+        ResultDelivery::OnChainOnly,
+    ));
+}
+
+/// R4 (Aeon QUIP-15, residual R7): a page reads at most `MAX_OPEN_ORDER_PAGE` keys, whatever
+/// `limit` asks for.
+#[test]
+fn open_order_ids_caps_the_page() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 1_500, 0);
+        crate::OPEN_ORDER_DECODES.with(|count| count.set(0));
+        let page = QuantumComputeMempool::open_order_ids(None, u32::MAX);
+        let decodes = crate::OPEN_ORDER_DECODES.with(|count| count.get());
+        assert_eq!(page.ids.len(), crate::types::MAX_OPEN_ORDER_PAGE as usize);
+        assert_eq!(decodes, crate::types::MAX_OPEN_ORDER_PAGE as usize);
+        assert_eq!(page.next, page.ids.last().copied());
+        let empty = QuantumComputeMempool::open_order_ids(None, 0);
+        assert_eq!(
+            empty,
+            crate::types::OpenOrderPage {
+                ids: vec![],
+                next: None
+            }
+        );
+    });
+}
+
+/// Pages follow `OpenOrders` storage order, continue from `next` (also past pages of stale keys
+/// only), and together return every live order exactly once.
+#[test]
+fn open_order_ids_pages_cover_every_live_order_in_storage_order() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 40, 25);
+        let expected: Vec<u64> = OpenOrders::<Test>::iter_keys()
+            .filter(|id| JobOrders::<Test>::contains_key(id))
+            .collect();
+        assert_eq!(expected.len(), 41);
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        let mut empty_but_continued = false;
+        loop {
+            let page = QuantumComputeMempool::open_order_ids(cursor, 3);
+            pages += 1;
+            assert!(page.ids.len() <= 3);
+            empty_but_continued |= page.ids.is_empty() && page.next.is_some();
+            seen.extend(page.ids);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+            assert!(pages <= 66 / 3 + 2, "the pages do not terminate");
+        }
+        assert_eq!(seen, expected, "storage order, every live order once");
+        assert!(empty_but_continued, "a page of stale keys still continues");
+    });
+}
+
+/// A cursor whose order has gone still continues, from its storage key.
+#[test]
+fn open_order_ids_continues_from_a_removed_cursor() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 9, 0);
+        let first = QuantumComputeMempool::open_order_ids(None, 4);
+        let cursor = first.next.unwrap();
+        let expected = QuantumComputeMempool::open_order_ids(Some(cursor), 100).ids;
+        OpenOrders::<Test>::remove(cursor);
+        JobOrders::<Test>::remove(cursor);
+        assert_eq!(
+            QuantumComputeMempool::open_order_ids(Some(cursor), 100).ids,
+            expected
+        );
+        assert!(!expected.is_empty());
+    });
+}
+
+/// The read is O(limit): the storage proof for a 10-key page out of 10,000 open orders stays
+/// small. Enumerating every key, as API version 1 did, touches all 10,000.
+#[test]
+fn open_order_ids_reads_are_bounded_by_limit_not_orders() {
+    use codec::Encode;
+    let mut ext = new_test_ext();
+    ext.execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 10_000, 0);
+    });
+    ext.commit_all().unwrap();
+    let (page, proof) = ext.execute_and_prove(|| QuantumComputeMempool::open_order_ids(None, 10));
+    assert_eq!(page.ids.len(), 10);
+    let size = proof.encoded_size();
+    assert!(
+        size < 64 * 1024,
+        "page proof is {size} bytes; the read is not O(limit)"
+    );
 }
