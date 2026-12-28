@@ -253,6 +253,33 @@ mod tests {
         assert!(chain_spec::validator_rehearsal_chain_spec().is_ok());
     }
 
+    /// R2 (owner decision 2026-12-27): every chain spec this binary builds from a preset carries the
+    /// runtime heap in its raw genesis, `:heappages` (`0x3a686561707061676573`) = `RUNTIME_HEAP_PAGES`
+    /// as a little-endian u64. The pinned live-testnet spec predates it and is unchanged.
+    #[test]
+    fn preset_specs_carry_the_runtime_heap_in_raw_genesis() {
+        let expected = format!(
+            "0x{}",
+            sp_core::hexdisplay::HexDisplay::from(
+                &quip_protocol_runtime::RUNTIME_HEAP_PAGES.to_le_bytes()
+            )
+        );
+        for (name, spec) in [
+            ("dev", chain_spec::development_chain_spec()),
+            ("local", chain_spec::local_chain_spec()),
+            ("local3", chain_spec::local_three_validator_chain_spec()),
+            ("rehearsal", chain_spec::validator_rehearsal_chain_spec()),
+        ] {
+            let raw = spec.expect("builds").as_json(true).expect("raw spec");
+            let json: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            assert_eq!(
+                json["genesis"]["raw"]["top"]["0x3a686561707061676573"].as_str(),
+                Some(expected.as_str()),
+                "{name}: raw genesis `:heappages`"
+            );
+        }
+    }
+
     #[test]
     fn testnet_chain_spec_is_available() {
         assert!(chain_spec::quip_testnet_chain_spec().is_ok());

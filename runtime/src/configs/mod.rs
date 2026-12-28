@@ -855,8 +855,12 @@ impl pallet_revive::Config for Runtime {
     // (a contract instantiating another contract).
     type UploadOrigin = ReviveDeployOrigin;
     type InstantiateOrigin = ReviveDeployOrigin;
-    type RuntimeMemory = ConstU32<{ 128 * 1024 * 1024 }>;
-    type PVFMemory = ConstU32<{ 512 * 1024 * 1024 }>;
+    // The runtime heap, 256 MiB (`RUNTIME_HEAP_BYTES`). Revive's integrity test gives contracts half
+    // of it and requires `MEMORY_REQUIRED` + `BLOCK_BUILDER_BYTES` (62.1 MiB) to fit that half.
+    type RuntimeMemory = ConstU32<{ RUNTIME_HEAP_BYTES as u32 }>;
+    // What an importer holds: twice the heap (#11557), 512 MiB. Revive bounds a block's events by
+    // (PVFMemory - RuntimeMemory) / 2 = 128 MiB in its integrity test.
+    type PVFMemory = ConstU32<{ 2 * RUNTIME_HEAP_BYTES as u32 }>;
     type ChainId = pallet_evm_chain_id::ChainId<Runtime>;
     type NativeToEthRatio = ReviveNativeToEthRatio;
     type FeeInfo =
@@ -980,7 +984,7 @@ parameter_types! {
     /// a running total.
     ///
     /// Why a per-run cap bounds the whole block. Importers run every extrinsic
-    /// in one 128 MiB heap (`Core_execute_block`), and the freeing-bump
+    /// in one heap (`Core_execute_block`; 256 MiB, `RUNTIME_HEAP_BYTES`), and the freeing-bump
     /// allocator reuses a freed chunk only within its own power-of-two size
     /// order (`sc-allocator` `freeing_bump.rs`: `Order::from_size` +
     /// per-order free lists). VM runs are sequential and each frees all of its
@@ -1086,9 +1090,10 @@ parameter_types! {
     ///
     /// At `L = 1 MiB`, on the measured terms: 20.99 + 0.45 + 62.97 + 3.27 ≈
     /// 87.7 MiB (31.5 % free). The budget test sums the PINNED terms, and that
-    /// sum is the gate: 24 × 1 + 1 (fixed-run allowance) + 64 + 4 =
-    /// **93 MiB**, 27.3 % free; with the 25 % floor (32 MiB),
-    /// **125 MiB ≤ 128 MiB**, a margin of 3 MiB. For census `k`'s combined
+    /// sum is the gate: 24 × 1 + 1 (fixed-run allowance) + 64 + 4 + 65
+    /// (revive-Σ, `REVIVE_SIGMA`) = **158 MiB**; with the 25 % floor (64 MiB)
+    /// of the 256 MiB heap, **222 MiB ≤ 256 MiB**, a margin of 34 MiB. (Before
+    /// revive's term and the R2 heap: 93 MiB, 125 ≤ 128.) For census `k`'s combined
     /// block, the summed measured terms (84.4) exceed its real high-water
     /// (75.0), because Σ vs empty and census d both contain the block-level
     /// share; this is a property of that block, not a bound.
@@ -1664,9 +1669,9 @@ pub const VM_FIXED_RUN_MEASURED: u64 = 474_784;
 /// The main uncharged source is `EQUALITY`/`ATLEAST`/`ATLEASTW`'s pre-charge
 /// clones and success-path temporaries (QUI-2546; reachable by programs the
 /// full checker accepts too). Once xqvm charges or borrows them, re-measure
-/// and tighten the pin. The pinned budget at 24 is 93 MiB, 125 MiB with
-/// `MIN_FREE`; the largest pin the 128 MiB heap allows with `MIN_FREE` is 27
-/// (27 + 1 + 64 + 4 + 32), set by the block-residency term.
+/// and tighten the pin. The pinned budget at 24 is 158 MiB, 222 MiB with
+/// `MIN_FREE`; the largest pin the 256 MiB heap allows with `MIN_FREE` is 58
+/// (58 + 1 + 64 + 4 + 65 + 64).
 ///
 /// History: 20 until census covered the clones in every order, then 21, then
 /// 24 with the mixed-family holders and the headroom above (A6). Under xqvm
@@ -1749,10 +1754,15 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// holds 49.50 MiB as a legacy transaction and 49.33 MiB as an EIP-1559 one
 /// whose access list fills the rest of the cap.
 ///
-/// **pallet-revive contract execution is closed by origin (QUI-2549):** only
+/// **Revive has its own term, [`REVIVE_SIGMA`] (CreateX unit, 2026-12-28).** This term
+/// assumes no revive work in the residency-worst block: census `rg` (a revive recursion in that
+/// block) measures 66.7 MiB, over this term alone and within this term plus [`REVIVE_SIGMA`],
+/// which the census asserts.
+///
+/// **Before that, pallet-revive contract execution was closed by origin (QUI-2549):** only
 /// Root and Foundation members may upload or instantiate code
 /// ([`ReviveDeployOrigin`]), and a fresh genesis holds no contracts. The
-/// budget has no revive term; the closure rests on measurement: under the
+/// budget had no revive term; the closure rested on measurement: under the
 /// previous 5 MiB length, a block carrying a revive contract's recursion and a
 /// signed `set_code` of 4 MiB or more was admitted by the builder and its
 /// import failed with "Allocator ran out of space" (`eth_transact` is
@@ -1783,9 +1793,31 @@ pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 #[doc(hidden)]
 pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 
+/// Revive's term in the importer budget, revive-Σ: 65 MiB, pinned as the measured worst + 25 %, the
+/// same rule as xqvm's Σ (CreateX unit, 2026-12-28; `audit-evidence/2026-12-27-createx/census/`).
+///
+/// - **What it bounds:** the heap a block's contract transactions hold.
+///   - One transaction reaches about 26–29 MiB: census `ra` (26 frames, each with 1 MiB of EVM
+///     memory), `rb` (plus 128 KiB of calldata in and out per call), `rc` (a 25-deep CREATE chain).
+///   - Transactions at different frame-memory orders can't reuse each other's freed blocks, so a
+///     block of them holds about twice that. Census `re` measures it, at most 51.99 MiB over five
+///     variants (orders, repeats, order, step-wise growth). 52 + 25 % = 65.
+/// - **Declared against measured:** revive declares `MEMORY_REQUIRED` 52.5 MiB +
+///   `BLOCK_BUILDER_BYTES` 9.6 MiB = 62.1 MiB per transaction, about 2x what one measures. That is
+///   the margin that makes the additive budget safe, not a figure to budget on.
+/// - **Stops:** census `re` must stay ≤ this / 1.25, each of `ra`–`rd` ≤ this, and `rg` ≤
+///   [`VM_BLOCK_RESIDENCY`] + this.
+#[doc(hidden)]
+pub const REVIVE_SIGMA: u64 = 65 * 1024 * 1024;
+
+/// The runtime heap in bytes: [`crate::RUNTIME_HEAP_PAGES`] 64 KiB pages, 256 MiB.
+#[doc(hidden)]
+pub const RUNTIME_HEAP_BYTES: u64 = crate::RUNTIME_HEAP_PAGES * 64 * 1024;
+
 /// The importer-heap budget from the pinned terms: Σ_orders(k·L) + the
-/// fixed-run allowance + block residency + the non-VM baseline. The budget
-/// test checks it against the heap; census `g` checks a real block against it.
+/// fixed-run allowance + block residency + the non-VM baseline + revive-Σ.
+/// The budget test checks it against the heap; census `g` checks a real
+/// block against it.
 #[doc(hidden)]
 pub fn vm_importer_budget() -> u64 {
     VM_SIGMA_ORDERS_PER_L
@@ -1793,6 +1825,7 @@ pub fn vm_importer_budget() -> u64 {
         .saturating_add(VM_FIXED_RUN_ALLOWANCE)
         .saturating_add(VM_BLOCK_RESIDENCY)
         .saturating_add(VM_NON_VM_BASELINE)
+        .saturating_add(REVIVE_SIGMA)
 }
 
 /// Heap footprint of the compute mempool's per-extrinsic retained
@@ -2171,14 +2204,13 @@ mod xqvm_weights {
     ///
     /// The budget covers the Operational class at its `BlockLength` limit
     /// (QUI-2548, closed by `BlockLength` and measured by census d and k) and
-    /// has no revive term: pallet-revive contract execution is closed by origin
-    /// instead (QUI-2549). See `VM_BLOCK_RESIDENCY`.
+    /// revive's contract execution through `REVIVE_SIGMA` (CreateX unit). See
+    /// `VM_BLOCK_RESIDENCY`.
     #[test]
     fn vm_memory_budget_stays_under_the_runtime_heap() {
-        /// `sc_executor::DEFAULT_HEAP_ALLOC_PAGES`, in bytes: 2048 64 KiB
-        /// pages. Restated rather than imported -- it is a client-side
-        /// constant and the runtime does not depend on the executor.
-        const RUNTIME_HEAP_BYTES: u64 = 2048 * 64 * 1024; // 128 MiB
+        // The relaunch heap: `RUNTIME_HEAP_PAGES` (4,096) pages, 256 MiB, which the genesis writes to
+        // `:heappages`.
+        const HEAP_BYTES: u64 = RUNTIME_HEAP_BYTES;
 
         // Whole-block VM growth across allocator orders, measured as a ratio of
         // the per-run cap L, under xqvm 0.6.0: the mixed-family order sweep,
@@ -2225,15 +2257,20 @@ mod xqvm_weights {
         // structural gate over a 64 KiB, 2,048-block program, 1.36 MiB (census
         // `l_store_program_verify_peak`; 3.76 MiB under the full checker).
         const NON_VM_BASELINE: u64 = VM_NON_VM_BASELINE;
+        // Revive's contract transactions in the block: revive-Σ, measured worst (census `re`, 51.99 MiB)
+        // + 25 %. Revive declares 62.1 MiB per transaction and one measures 26-29 MiB; that 2x is the
+        // margin behind the additive model, not a budgeted figure.
+        const REVIVE: u64 = REVIVE_SIGMA;
         // Keep at least a quarter of the heap free (owner/architect gate).
-        const MIN_FREE: u64 = RUNTIME_HEAP_BYTES / 4; // 32 MiB
+        const MIN_FREE: u64 = HEAP_BYTES / 4; // 64 MiB
 
         let vm_term =
             SIGMA_ORDERS_PER_L.saturating_mul(MaxVmMemory::get().max(MaxTransformVmMemory::get()));
         let budget = vm_term
             .saturating_add(FIXED_RUN)
             .saturating_add(BLOCK_RESIDENCY)
-            .saturating_add(NON_VM_BASELINE);
+            .saturating_add(NON_VM_BASELINE)
+            .saturating_add(REVIVE);
         assert_eq!(
             budget,
             vm_importer_budget(),
@@ -2263,20 +2300,27 @@ mod xqvm_weights {
             );
         }
 
-        // The pinned sum at the shipped caps, spelled out so a change to any
-        // term shows here: 24 x 1 MiB + 1 MiB + 64 MiB + 4 MiB = 93 MiB, and
-        // with MIN_FREE 125 MiB of the 128 MiB heap (a margin of 3 MiB).
+        // The pinned sum at the shipped caps, spelled out so a change to any term shows here. The five
+        // terms, each declared or measured-worst + 25 % with a census stop:
+        // - Σ·L 24 x 1 MiB (measured, census k);
+        // - the fixed run 1 MiB (measured, census i);
+        // - block residency 64 MiB (measured, census d);
+        // - the non-VM baseline 4 MiB (measured, census f and l);
+        // - revive-Σ 65 MiB (measured, census re).
+        // They sum to 158 MiB; with MIN_FREE, 222 MiB of the 256 MiB heap, a margin of 34 MiB. The worst
+        // block measured with every term in it (census rh: revive-Σ, the VM runs and the residency
+        // block) holds 97.8 MiB, so the additive model is about 1.6x conservative.
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
             budget,
-            93 * MIB,
+            158 * MIB,
             "pinned importer budget at the shipped caps"
         );
-        assert_eq!(budget.saturating_add(MIN_FREE), 125 * MIB);
+        assert_eq!(budget.saturating_add(MIN_FREE), 222 * MIB);
         assert!(
-            budget.saturating_add(MIN_FREE) <= RUNTIME_HEAP_BYTES,
+            budget.saturating_add(MIN_FREE) <= HEAP_BYTES,
             "importer budget {budget} bytes + {MIN_FREE} min-free exceeds the \
-             {RUNTIME_HEAP_BYTES} byte heap (VM term {vm_term}); lower MaxVmMemory/\
+             {HEAP_BYTES} byte heap (VM term {vm_term}); lower MaxVmMemory/\
              MaxTransformVmMemory or re-measure the terms",
         );
     }

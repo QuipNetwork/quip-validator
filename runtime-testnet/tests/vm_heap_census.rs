@@ -63,6 +63,20 @@ type Executor = WasmExecutor<SubstrateHostFunctions>;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
+/// The runtime heap the census measures against, in MiB: `RUNTIME_HEAP_PAGES` (4,096) pages, 256 MiB,
+/// the relaunch genesis's `:heappages` (owner decision R2, 2026-12-27).
+const HEAP_MIB: f64 = (quip_testnet_runtime::configs::RUNTIME_HEAP_BYTES / MIB) as f64;
+
+/// The census executor: the runtime heap is `RUNTIME_HEAP_PAGES`, as `:heappages` sets it for a
+/// relaunch node's authoring and import.
+fn census_executor() -> Executor {
+    let pages = u32::try_from(quip_testnet_runtime::RUNTIME_HEAP_PAGES).expect("fits");
+    let heap = sc_executor::HeapAllocStrategy::Static { extra_pages: pages };
+    Executor::builder()
+        .with_onchain_heap_alloc_strategy(heap)
+        .with_offchain_heap_alloc_strategy(heap)
+        .build()
+}
 /// The shipped per-run VM cap (`MaxVmMemory`, owner's second decision of
 /// 2026-11-22: 1 MiB, a power of two).
 const SHIPPED_CAP: u64 = 1_048_576;
@@ -1240,7 +1254,7 @@ impl Chain {
         let genesis_hash = TestExternalities::new(genesis.clone())
             .execute_with(|| frame_system::BlockHash::<Runtime>::get(0));
         Self {
-            executor: Executor::builder().build(),
+            executor: census_executor(),
             genesis,
             genesis_hash,
             attacker,
@@ -1819,7 +1833,7 @@ fn a_poc_direct_faulting_and_batch_wrappers() {
     }
     println!("SUMMARY poc: direct5_imports={ok5} direct4_imports={ok4} wrapped={wrapped:?}");
     // W1-002 regression + mutation control. At the shipped per-run cap
-    // (MaxVmMemory = 1 MiB) the whole-block VM growth stays under the 128 MiB
+    // (MaxVmMemory = 1 MiB) the whole-block VM growth stays under the runtime
     // heap, so the auditor's attack block -- which trapped every importer at the
     // old 16 MiB cap -- now imports, directly and under every batch wrapper.
     // Reverting MaxVmMemory to 16 MiB fails this test: the block traps on import.
@@ -3149,7 +3163,7 @@ fn signed_authorization(
 /// the author's heap for applying it (a fresh instance after the funding transfer), and the
 /// importer's net high-water for a block of it plus the fillers census d uses, through finalize.
 /// The bounds: the import net plus 1 MiB of margin is at most `VM_BLOCK_RESIDENCY`, and the block
-/// leaves a quarter of the 128 MiB heap free. The type-4 row adds one decoded
+/// leaves a quarter of the runtime heap (`HEAP_MIB`) free. The type-4 row adds one decoded
 /// `AuthorizationListEntry` (about 180 B), cloned into `eth_call`, and one key recovery.
 /// What it measures: the decode-and-recovery case. The authorization is skipped on the nonce and
 /// the call goes to an address with no code; `q2_type4_applied_delegation_at_cap` measures the
@@ -3280,8 +3294,8 @@ fn q_type4_eth_transact_at_cap() {
             mib(net)
         );
         assert!(
-            mib(heap) <= 128.0 * 0.75,
-            "(q) {label}: high-water {:.3} MiB leaves under 25 % of 128 MiB free",
+            mib(heap) <= HEAP_MIB * 0.75,
+            "(q) {label}: high-water {:.3} MiB leaves under 25 % of {HEAP_MIB} MiB free",
             mib(heap)
         );
         nets.push((author, net));
@@ -3437,8 +3451,8 @@ fn q2_type4_applied_delegation_at_cap() {
         mib(net)
     );
     assert!(
-        mib(heap) <= 128.0 * 0.75,
-        "(q2) high-water {:.3} MiB leaves under 25 % of 128 MiB free",
+        mib(heap) <= HEAP_MIB * 0.75,
+        "(q2) high-water {:.3} MiB leaves under 25 % of {HEAP_MIB} MiB free",
         mib(heap)
     );
 }
@@ -4103,7 +4117,7 @@ fn k_combined_block_with_holders_at_cap() {
             let (imported, heap) = chain.import(&block);
             println!(
                 "COMBINED+HOLDERS@L={}KiB [{name}]: supplied {supplied}, included {}, {} of {} VM runs, \
-                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; \
+                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of {HEAP_MIB} MiB free; \
                  import {}",
                 l / KIB,
                 applied.len(),
@@ -4112,7 +4126,7 @@ fn k_combined_block_with_holders_at_cap() {
                 block.encode().len() as f64 / MIB as f64,
                 mib(heap),
                 mib(heap.saturating_sub(empty_import)),
-                (128.0 - mib(heap)) / 128.0 * 100.0,
+                (HEAP_MIB - mib(heap)) / HEAP_MIB * 100.0,
                 if imported.is_ok() { "IMPORTED" } else { "TRAP" }
             );
             assert!(
@@ -4120,7 +4134,7 @@ fn k_combined_block_with_holders_at_cap() {
                 "[{name}] L={} KiB block must import",
                 l / KIB
             );
-            if mib(heap) > 128.0 * 0.75 {
+            if mib(heap) > HEAP_MIB * 0.75 {
                 low_free.push((l, name, mib(heap)));
             }
         };
@@ -4288,7 +4302,7 @@ fn k_combined_block_with_holders_at_cap() {
         println!(
             "COMBINED+HOLDERS@L={}KiB [vm-then-set_code]: {} VM runs + a signed set_code of {p} B \
              ({binds} binds; largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
-             encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB \
+             encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of {HEAP_MIB} MiB \
              free; import {}",
             l / KIB,
             vm_calls.len(),
@@ -4296,7 +4310,7 @@ fn k_combined_block_with_holders_at_cap() {
             block.encode().len() as f64 / MIB as f64,
             mib(heap),
             mib(heap.saturating_sub(empty_import)),
-            (128.0 - mib(heap)) / 128.0 * 100.0,
+            (HEAP_MIB - mib(heap)) / HEAP_MIB * 100.0,
             if imported.is_ok() { "IMPORTED" } else { "TRAP" }
         );
         assert!(
@@ -4304,7 +4318,7 @@ fn k_combined_block_with_holders_at_cap() {
             "[vm-then-set_code] L={} KiB block must import: {imported:?}",
             l / KIB
         );
-        if mib(heap) > 128.0 * 0.75 {
+        if mib(heap) > HEAP_MIB * 0.75 {
             low_free.push((l, "vm-then-set_code".into(), mib(heap)));
         }
     }
@@ -4330,7 +4344,7 @@ fn k_combined_block_with_holders_at_cap() {
     );
     assert!(
         low_free.is_empty(),
-        "blocks leave under 25% of the 128 MiB heap free: {low_free:?}"
+        "blocks leave under 25% of the {HEAP_MIB} MiB heap free: {low_free:?}"
     );
 }
 
@@ -4592,7 +4606,7 @@ fn f_non_vm_baseline_submit_proof() {
         .expect("miner registers");
     });
     let sub = Chain {
-        executor: Executor::builder().build(),
+        executor: census_executor(),
         genesis: snapshot(&mut seeded),
         genesis_hash: chain.genesis_hash,
         attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
@@ -4706,7 +4720,6 @@ fn g_combined_block_imports_at_cap() {
     // so a change to any of them flows through here.
     use quip_testnet_runtime::configs::vm_importer_budget;
     let term_sum_mib = vm_importer_budget() as f64 / MIB as f64;
-    const HEAP_MIB: f64 = 128.0;
 
     for (order, calls) in [
         ("remark-first", {
@@ -4927,7 +4940,7 @@ fn h_submit_solution_with_transform_imports() {
         order_id
     });
     let seeded = Chain {
-        executor: Executor::builder().build(),
+        executor: census_executor(),
         genesis: snapshot(&mut ext),
         genesis_hash: chain.genesis_hash,
         attacker: HybridPair::from_seed_slice(&[0xA7; 32]).expect("valid seed"),
@@ -5426,7 +5439,7 @@ fn assert_decode_refusal(trap: &str, what: &str) {
 /// mythos F58): a non-VM block must stay within 64 MiB -- its importer
 /// high-water, net of the empty block, within `VM_BLOCK_RESIDENCY` -- and a
 /// block over it fails (`NON_VM_OVER_RESIDENCY`). Only blocks carrying an
-/// Operational Foundation upgrade proposal are judged on the 96 MiB floor
+/// Operational Foundation upgrade proposal are judged on the floor (75 % of the runtime heap)
 /// instead, and they do not come through here. The floor is also checked, as
 /// an outer bound every block meets.
 fn judge_non_vm(label: &str, heap: u32, net: u32, residency: u64, failures: &mut Vec<Failure>) {
@@ -5444,17 +5457,17 @@ fn judge_non_vm(label: &str, heap: u32, net: u32, residency: u64, failures: &mut
     }
 }
 
-/// The 25 % free floor: a high-water over 96 MiB of the 128 MiB heap fails.
+/// The 25 % free floor: a high-water over 75 % of the runtime heap (`HEAP_MIB`) fails.
 /// The owner's rule judges only blocks carrying an Operational Foundation
 /// upgrade proposal on this floor alone (the F42 exception); for every other
 /// block it is an outer bound beside the 64 MiB rule.
 fn judge_floor(label: &str, heap: u32, failures: &mut Vec<Failure>) {
-    if mib(heap) > 128.0 * 0.75 {
+    if mib(heap) > HEAP_MIB * 0.75 {
         failures.push((
             label.to_string(),
             UNDER_FREE_FLOOR,
             format!(
-                "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                "high-water {:.3} MiB leaves less than 25 % of {HEAP_MIB} MiB free",
                 mib(heap)
             ),
         ));
@@ -5469,7 +5482,7 @@ const XQVM_OVER_RESIDENCY: &str = "XQVM block's non-VM part over VM_BLOCK_RESIDE
 const NON_VM_OVER_RESIDENCY: &str = "non-VM block over VM_BLOCK_RESIDENCY";
 
 /// The blocks carrying an Operational Foundation upgrade proposal that census
-/// m expects between the 64 MiB line and the 96 MiB floor -- the owner's F42
+/// m expects between the 64 MiB line and the floor (75 % of the runtime heap) -- the owner's F42
 /// exception, the only blocks allowed there -- as an exact set, labels with
 /// the numbers inside parentheses masked. None today: the worst, census k's VM
 /// runs beside the largest proposal, is 61.74 MiB net.
@@ -5587,9 +5600,9 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// The criterion is the owner's (D3/D4): zero import traps; non-VM blocks
 /// within 64 MiB (`VM_BLOCK_RESIDENCY`); XQVM blocks keep their non-VM part
 /// within 64 MiB; only blocks carrying an Operational Foundation upgrade
-/// proposal are judged on the floor (at most 96 MiB, a quarter of the 128 MiB
-/// heap free; the F42 exception). Any block breaking it lands in `failures`.
-/// The upgrade-proposal blocks between 64 and 96 MiB are pinned as an exact set
+/// proposal are judged on the floor (at most 75 % of the runtime heap, 192 MiB of
+/// 256 MiB; the F42 exception). Any block breaking it lands in `failures`.
+/// The upgrade-proposal blocks between 64 MiB and the floor are pinned as an exact set
 /// (none today). The worst non-VM block at D4 is census d's, 50.972 MiB: a
 /// 2,099,621 B remark (or a signed `set_code` of that body) with weightless
 /// Operational fillers to the Operational length (claude_reviewer C-D4a;
@@ -6799,7 +6812,7 @@ fn m_decode_expansion_family() {
     }
 
     // 3. Blocks with census k's VM runs at the shipped cap (XQVM blocks):
-    //    the high-water must leave a quarter of the 128 MiB heap free, and the
+    //    the high-water must leave a quarter of the runtime heap free, and the
     //    block's non-VM content -- the same parts without the VM runs -- must
     //    keep within VM_BLOCK_RESIDENCY (64 MiB), the budget the VM runs are
     //    counted beside. D1's case (claude's M5), claude_reviewer F18's M6 and
@@ -7020,7 +7033,7 @@ fn m_decode_expansion_family() {
             }
             // The owner's F42 exception: a block carrying an Operational
             // Foundation upgrade proposal is judged on the floor only; between
-            // 64 and 96 MiB it is pinned below.
+            // 64 MiB and the floor it is pinned below.
             judge_floor(label, heap, &mut failures);
             if u64::from(net) > residency {
                 upgrade_over_line.push(label.to_string());
@@ -7038,12 +7051,12 @@ fn m_decode_expansion_family() {
     // The owner's rule (D3/D4, mythos F58): zero import traps; non-VM blocks
     // within 64 MiB; XQVM blocks keep their non-VM part within 64 MiB; only
     // blocks carrying an Operational Foundation upgrade proposal are judged on
-    // the floor (at most 96 MiB).
+    // the floor (at most 75 % of the runtime heap).
     assert!(
         failures.is_empty(),
         "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
     );
-    // The upgrade-proposal blocks between 64 and 96 MiB, pinned as an exact
+    // The upgrade-proposal blocks between 64 MiB and the floor, pinned as an exact
     // set (architect, D4): they pass under the exception, but a block that
     // starts or stops crossing the line shows up here. Labels are compared with
     // the numbers inside parentheses masked.
@@ -7973,8 +7986,8 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// the bare `apply_authorized_upgrade` block and the `close` block carry no
 /// Foundation upgrade proposal, so they stay within 64 MiB
 /// (`VM_BLOCK_RESIDENCY`); only the `propose` block, which carries the
-/// Operational Foundation upgrade proposal, is judged on the floor (at most 96
-/// MiB, a quarter of the 128 MiB heap free; the F42 exception).
+/// Operational Foundation upgrade proposal, is judged on the floor (at most 75 %
+/// of the runtime heap, 192 MiB of 256 MiB; the F42 exception).
 ///
 /// The bare route's stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
 /// the executor decompresses it through the padding, compiles and
@@ -8010,7 +8023,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     let exhausts: ApplyExtrinsicResult = Err(TransactionValidityError::Invalid(
         InvalidTransaction::ExhaustsResources,
     ));
-    let floor = 128.0 * 0.75;
+    let floor = HEAP_MIB * 0.75;
     let line = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64;
     let compressed = bumped_compressed_runtime();
     // The node reads the padded blob's version: the new spec_version, this
@@ -8922,7 +8935,7 @@ mod family_census {
         };
         let call: RuntimeCall = pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into();
         let sub = Chain {
-            executor: Executor::builder().build(),
+            executor: census_executor(),
             genesis,
             genesis_hash: chain.genesis_hash,
             attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
@@ -9040,9 +9053,21 @@ mod family_census {
 mod revive_census {
     use super::*;
 
-    /// The heaps each revive row runs at: 2,048 pages (128 MiB, the executor's default today) and
-    /// 4,096 pages (256 MiB, the relaunch heap the owner chose, decision R2 of 2026-12-27).
-    pub(super) const HEAP_PAGES: [u32; 2] = [2048, 4096];
+    /// The heaps each revive row runs at: 2,048 pages (128 MiB, the executor's default) and
+    /// `RUNTIME_HEAP_PAGES` (4,096 pages, 256 MiB, the relaunch heap, decision R2 of 2026-12-27).
+    /// The pinned figures and the stops are the relaunch heap's.
+    pub(super) const HEAP_PAGES: [u32; 2] = [2048, RELAUNCH_PAGES];
+    const RELAUNCH_PAGES: u32 = quip_testnet_runtime::RUNTIME_HEAP_PAGES as u32;
+
+    /// Whether `pages` is the relaunch heap, where the stops apply.
+    pub(super) fn at_relaunch(pages: u32) -> bool {
+        u64::from(pages) == quip_testnet_runtime::RUNTIME_HEAP_PAGES
+    }
+
+    /// `REVIVE_SIGMA` in MiB.
+    pub(super) fn revive_sigma_mib() -> f64 {
+        quip_testnet_runtime::configs::REVIVE_SIGMA as f64 / MIB as f64
+    }
 
     /// `chain` executing with a heap of `pages` 64 KiB pages, on-chain and off-chain.
     pub(super) fn with_heap(chain: &mut Chain, pages: u32) {
@@ -9399,6 +9424,14 @@ fn ra_revive_recursion_full_frames_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rA) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
 }
 
 /// Revive census row B: row A, and each frame calls the next with `CALLDATA_BYTES` (128 KiB) of input
@@ -9455,6 +9488,14 @@ fn rb_revive_recursion_with_calldata_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rB) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
 }
 
 /// Revive census row C: a CREATE chain. A placed root contract `CREATE`s 49,152 B of initcode
@@ -9530,6 +9571,14 @@ fn rc_revive_create_chain_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rC) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
 }
 
 /// Revive census row D: the largest access list the payload cap allows, and a call emitting
@@ -9620,6 +9669,14 @@ fn rd_revive_access_list_and_logs_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rD) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
 }
 
 /// Revive census row E, revive-Σ: one block of row-A transactions, each at a different frame-memory
@@ -9728,6 +9785,15 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
         mib(single_doubling),
         mib(nets.iter().copied().max().unwrap_or_default())
     );
+    let worst = nets.iter().copied().max().unwrap_or_default();
+    if at_relaunch(pages) {
+        assert!(
+            mib(worst) * 1.25 <= revive_sigma_mib(),
+            "(rE) STOP: revive-Σ {:.3} MiB + 25 % exceeds REVIVE_SIGMA {:.1} MiB -- re-pin it",
+            mib(worst),
+            revive_sigma_mib()
+        );
+    }
 }
 
 /// Revive census row F: row E's revive-Σ block with census k's VM runs (its Σ sweep, holders and
@@ -9861,6 +9927,15 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
         matches!(results.get(2), Some(Ok(Ok(())))),
         "(rG) [{pages} pages] the big remark applies"
     );
+    if at_relaunch(pages) {
+        let split = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64
+            + revive_sigma_mib();
+        assert!(
+            mib(net) <= split,
+            "(rG) STOP: net {:.3} MiB over VM_BLOCK_RESIDENCY + REVIVE_SIGMA {split:.1} MiB",
+            mib(net)
+        );
+    }
 }
 
 /// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow:
@@ -9948,4 +10023,11 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    if at_relaunch(pages) {
+        assert!(
+            mib(heap) <= HEAP_MIB * 0.75,
+            "(rH) STOP: high-water {:.3} MiB leaves under 25 % of the {HEAP_MIB} MiB heap free",
+            mib(heap)
+        );
+    }
 }

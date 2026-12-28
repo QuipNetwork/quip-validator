@@ -22,6 +22,46 @@ pub(crate) type HostFunctions = (
 
 type RuntimeExecutor = sc_executor::WasmExecutor<HostFunctions>;
 
+/// The heaps the node's executor uses, `(on-chain, off-chain)`, from `--default-heap-pages`.
+///
+/// On-chain calls (authoring and import) read the chain's `:heappages`, which the relaunch genesis
+/// sets to `RUNTIME_HEAP_PAGES` (owner decision R2, 2026-12-27). Their fallback, for a chain
+/// without the key, stays the executor's default (2,048 pages), so this binary still agrees with
+/// every other node on such a chain. Off-chain calls (RPC dry runs such as eth-rpc's
+/// `eth_call`/`eth_estimateGas`, offchain workers, the pool) never read `:heappages`, so they
+/// default to `RUNTIME_HEAP_PAGES`: a contract call that fits a block also fits a dry run. An
+/// explicit `--default-heap-pages` sets both, as before.
+fn heap_strategies(
+    default_heap_pages: Option<u64>,
+) -> (
+    sc_executor::HeapAllocStrategy,
+    sc_executor::HeapAllocStrategy,
+) {
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+    let pages = |pages: u64| HeapAllocStrategy::Static {
+        extra_pages: u32::try_from(pages).unwrap_or(u32::MAX),
+    };
+    match default_heap_pages {
+        Some(given) => (pages(given), pages(given)),
+        None => (
+            DEFAULT_HEAP_ALLOC_STRATEGY,
+            pages(quip_protocol_runtime::RUNTIME_HEAP_PAGES),
+        ),
+    }
+}
+
+/// `sc_service::new_wasm_executor`, with the off-chain heap from [`heap_strategies`].
+fn wasm_executor(config: &sc_service::config::ExecutorConfiguration) -> RuntimeExecutor {
+    let (onchain, offchain) = heap_strategies(config.default_heap_pages);
+    RuntimeExecutor::builder()
+        .with_execution_method(config.wasm_method)
+        .with_onchain_heap_alloc_strategy(onchain)
+        .with_offchain_heap_alloc_strategy(offchain)
+        .with_max_runtime_instances(config.max_runtime_instances)
+        .with_runtime_cache_size(config.runtime_cache_size)
+        .build()
+}
+
 pub(crate) type FullClient = sc_service::TFullClient<Block, RuntimeApi, RuntimeExecutor>;
 type FullBackend = sc_service::TFullBackend<Block>;
 type FullSelectChain = sc_consensus::LongestChain<FullBackend, Block>;
@@ -82,7 +122,7 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
         })
         .transpose()?;
 
-    let executor = sc_service::new_wasm_executor::<HostFunctions>(&config.executor);
+    let executor = wasm_executor(&config.executor);
     let (client, backend, keystore_container, task_manager) =
         sc_service::new_full_parts::<Block, RuntimeApi, _>(
             config,
@@ -392,4 +432,25 @@ pub fn new_full<
     }
 
     Ok(task_manager)
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::heap_strategies;
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+
+    /// Without `--default-heap-pages`, off-chain calls get the runtime heap and on-chain calls keep the
+    /// executor's default (they read `:heappages` where a chain sets it). With the flag, both follow it.
+    #[test]
+    fn off_chain_calls_default_to_the_runtime_heap() {
+        let runtime_heap = HeapAllocStrategy::Static {
+            extra_pages: u32::try_from(quip_protocol_runtime::RUNTIME_HEAP_PAGES).unwrap(),
+        };
+        assert_eq!(
+            heap_strategies(None),
+            (DEFAULT_HEAP_ALLOC_STRATEGY, runtime_heap)
+        );
+        let given = HeapAllocStrategy::Static { extra_pages: 1024 };
+        assert_eq!(heap_strategies(Some(1024)), (given, given));
+    }
 }

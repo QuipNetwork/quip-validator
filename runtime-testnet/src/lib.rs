@@ -705,6 +705,14 @@ impl EthExtra for EthExtraImpl {
 /// the extrinsic type and revive's fee code, which builds that type.
 pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 
+/// The runtime's heap, in 64 KiB Wasm pages: 4,096 pages, 256 MiB (owner decision R2, 2026-12-27).
+/// The relaunch genesis writes it to `:heappages`, which block authoring and import read; import runs
+/// on twice it (#11557). Off-chain calls (RPC dry runs, the pool) use the node's default instead, so
+/// RPC and eth-rpc operators run `--default-heap-pages 4096`. Every memory bound derives from this:
+/// the importer budget's heap ([`configs::RUNTIME_HEAP_BYTES`]), revive's `RuntimeMemory` and
+/// `PVFMemory`, and the census harness's heap.
+pub const RUNTIME_HEAP_PAGES: u64 = 4096;
+
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
 // code as a `Vec<u8>`, counted at its length, which is under the Operational
 // block length, behind call boxes, each counted at `size_of::<RuntimeCall>()`:
