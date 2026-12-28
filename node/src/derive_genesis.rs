@@ -644,5 +644,13 @@ mod tests {
         let (prefix, account) = ss58_account(&op.tx_account_ss58).unwrap();
         assert_eq!(prefix, quip_protocol_runtime::configs::SS58Prefix::get());
         assert_eq!(account, bundle.account);
+        // The preset requires each operator's stash to be its BABE key's account; the printed
+        // stash is that by construction.
+        let babe = HybridBabePublic::from_slice(&bundle.babe_pub).unwrap();
+        let derived: [u8; 32] = account_id_from_public(&babe).into();
+        assert_eq!(
+            derived, bundle.account,
+            "the stash is the BABE key's account"
+        );
     }
 }
