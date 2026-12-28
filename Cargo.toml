@@ -96,6 +96,7 @@ sp-core = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6
 sp-genesis-builder = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
 sp-inherents = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
 sp-io = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
+sp-state-machine = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
 sp-keystore = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
 sp-keyring = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
 sp-runtime = { git = "https://github.com/QuipNetwork/polkadot-sdk.git", tag = "v0.6.0", default-features = false }
