@@ -85,6 +85,28 @@ fake_node error
 QUIP_NODE_READY_TIMEOUT=4 wait_for_dev_node "$fake_pid" "$fake_log" "$fake_url" >"$work/out" 2>&1
 check "an error reply fails" 1 $?
 
+# The deadline passing just before a request: curl is never started with --max-time 0. The PID
+# check (`kill -0`) is stubbed to move the clock past the deadline, as a slow second would.
+(
+  calls="$work/curl-calls"
+  : >"$calls"
+  kill() { SECONDS=$((SECONDS + 100)); return 0; }
+  curl() { echo "$*" >>"$calls"; return 7; }
+  QUIP_NODE_READY_TIMEOUT=5 wait_for_dev_node "$$" /dev/null "http://127.0.0.1:9" >"$work/out" 2>&1
+  status=$?
+  [[ $status == 1 && ! -s "$calls" ]] && grep -q "did not become ready within 5s" "$work/out"
+)
+check "no request is made once the deadline has passed" 0 $?
+
+# Without python3 the wait says so at once instead of looking like a slow node.
+(
+  command() { [[ "$1 $2" == "-v python3" ]] && return 1; builtin command "$@"; }
+  QUIP_NODE_READY_TIMEOUT=60 wait_for_dev_node "$$" /dev/null "http://127.0.0.1:9" >"$work/out" 2>&1
+  status=$?
+  [[ $status == 1 ]] && grep -q "needs python3" "$work/out"
+)
+check "a missing python3 is reported, not waited out" 0 $?
+
 # The default is 900 s: a node ready after 3 s passes with no variable set.
 fake_node listen 3
 (unset QUIP_NODE_READY_TIMEOUT; wait_for_dev_node "$fake_pid" "$fake_log" "$fake_url" >/dev/null 2>&1)

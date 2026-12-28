@@ -21,6 +21,11 @@ wait_for_dev_node() {
     echo "ERROR: QUIP_NODE_READY_TIMEOUT must be a positive whole number of seconds, not '$timeout'" >&2
     return 1
   fi
+  # The reply check needs python3; without it every poll would fail and look like a slow node.
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: wait_for_dev_node needs python3 to check the node's reply" >&2
+    return 1
+  fi
   local deadline=$((SECONDS + timeout)) left response
   while ((SECONDS < deadline)); do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -29,6 +34,8 @@ wait_for_dev_node() {
       return 1
     fi
     left=$((deadline - SECONDS))
+    # The deadline can pass between the loop test and here; curl's --max-time 0 means no limit.
+    ((left > 0)) || break
     ((left > 10)) && left=10
     # A failed or incomplete transfer (curl's exit status) is not a reply.
     if response="$(curl --silent --fail --max-time "$left" \
