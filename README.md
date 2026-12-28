@@ -417,7 +417,10 @@ Open-order pagination (`QuantumComputeMempoolApi::open_order_ids`, API version 2
 residual R7 closed). It returns the live ids among them and a `next` cursor; a page of stale or
 expired entries can be empty and still continue. Ids come in `OpenOrders` storage order, not
 numeric order. Version 1 returned a plain `Vec<u64>` in numeric order and enumerated and sorted
-every key; clients must switch to the page type.
+every key; clients must switch to the page type. Storage order supports a full scan, not "orders
+newer than N": walk every page at one block hash for a consistent snapshot, since across blocks an
+order opened during the walk can land behind the cursor and be missed until the next walk. New
+orders are found from the pallet's events.
 
 Before release, run the reference-machine benchmarks for the 32 maximum-size
 solution deletions (QUIP-28), ED reserve/refund (QUIP-29), expiry fairness cursor

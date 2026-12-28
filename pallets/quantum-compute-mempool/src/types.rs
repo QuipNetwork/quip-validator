@@ -479,6 +479,11 @@ pub const MAX_OPEN_ORDER_PAGE: u32 = 1_000;
 /// next page: the last key read, when the page read its full `limit` of keys. A page can hold fewer
 /// than `limit` ids, even none, and still have a `next`: stale or expired keys are read but not
 /// returned. `next: None` means the index is exhausted.
+///
+/// Storage order supports a full scan, not "orders newer than N": a new order lands at a
+/// pseudo-random position, possibly behind a cursor already passed. Walk every page at one block
+/// hash for a consistent snapshot; across blocks, an order opened during the walk can be missed
+/// until the next walk. New orders are found from the pallet's events.
 #[derive(Clone, Debug, Decode, Encode, Eq, PartialEq, TypeInfo)]
 pub struct OpenOrderPage {
     pub ids: Vec<u64>,
