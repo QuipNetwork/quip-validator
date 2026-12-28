@@ -2740,6 +2740,7 @@ mod tests {
     #[test]
     fn createx_deploys_for_anyone_where_it_predicts() {
         use crate::createx::CREATEX_ADDRESS;
+        use pallet_revive::AddressMapper as _;
         use sp_core::H160;
 
         let keccak = sp_io::hashing::keccak_256;
@@ -2800,11 +2801,11 @@ mod tests {
             assert!(!crate::FoundationMembership::members().contains(&outsider));
             // A Substrate account maps its address before it calls revive, as any caller must.
             assert_ok!(Revive::map_account(RuntimeOrigin::signed(outsider.clone())));
-            let call = |data: Vec<u8>| {
+            let call_with = |data: Vec<u8>, value: sp_core::U256| {
                 let result = Revive::bare_call(
                     RuntimeOrigin::signed(outsider.clone()),
                     CREATEX_ADDRESS,
-                    0u32.into(),
+                    value,
                     pallet_revive::TransactionLimits::WeightAndDeposit {
                         weight_limit: Weight::from_parts(500_000_000_000, 20 * 1024 * 1024),
                         deposit_limit: 1_000 * UNIT,
@@ -2818,6 +2819,7 @@ mod tests {
                 assert_eq!(result.data.len(), 32);
                 H160::from_slice(&result.data[12..])
             };
+            let call = |data: Vec<u8>| call_with(data, 0u32.into());
             let code_at = |address: H160| Revive::code(&address);
 
             // CreateX's own predictions match the independent ones.
@@ -2857,6 +2859,62 @@ mod tests {
                 assert_eq!(code_at(address), vec![0x00], "runtime code at {address:?}");
             }
             assert_eq!(Revive::evm_nonce(&proxy), 2, "the proxy created at nonce 1");
+
+            // `deployCreate2AndInit` with value: the constructor gets `constructorAmount`, the init
+            // call `initCallAmount` (empty data, so the new contract's runtime `STOP` takes it), and
+            // CreateX refunds its own balance to `refundAddress`. Revive's `BALANCE` is the
+            // reducible balance, so CreateX keeps its ED and refunds the rest.
+            let eth = |native: Balance| {
+                sp_core::U256::from(native)
+                    * sp_core::U256::from(
+                        <Runtime as pallet_revive::Config>::NativeToEthRatio::get(),
+                    )
+            };
+            let mut salt_init = [0x33u8; 32];
+            salt_init[20] = 0x00;
+            let guarded_init = keccak(&salt_init);
+            let expected_init = create2(CREATEX_ADDRESS, guarded_init, keccak(&init_code));
+            let refund_to = H160::repeat_byte(0x44);
+            let address_word = |address: H160| {
+                let mut word = [0u8; 32];
+                word[12..].copy_from_slice(address.as_bytes());
+                word
+            };
+            let amount = |native: Balance| eth(native).to_big_endian();
+            // (bytes32 salt, bytes initCode, bytes data, (uint256,uint256) values, address refund)
+            let init_padded = padded(&init_code);
+            let input = [
+                selector("deployCreate2AndInit(bytes32,bytes,bytes,(uint256,uint256),address)"),
+                salt_init.to_vec(),
+                word(6 * 32).to_vec(),
+                word(6 * 32 + 32 + init_padded.len() as u64).to_vec(),
+                amount(UNIT).to_vec(),
+                amount(UNIT).to_vec(),
+                address_word(refund_to).to_vec(),
+                word(init_code.len() as u64).to_vec(),
+                init_padded,
+                word(0).to_vec(),
+            ]
+            .concat();
+            let initialised = call_with(input, eth(3 * UNIT));
+            assert_eq!(initialised, expected_init, "deployCreate2AndInit");
+            assert_eq!(code_at(initialised), vec![0x00]);
+            // In EVM terms (revive keeps an account's ED under its EVM balance): the new contract
+            // holds both amounts, `refundAddress` the refund, and CreateX nothing.
+            assert_eq!(
+                Revive::evm_balance(&initialised),
+                eth(2 * UNIT),
+                "constructor + init"
+            );
+            assert_eq!(Revive::evm_balance(&refund_to), eth(UNIT), "the refund");
+            assert_eq!(Revive::evm_balance(&CREATEX_ADDRESS), 0u32.into());
+            let createx_account =
+                <Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&CREATEX_ADDRESS);
+            assert_eq!(
+                Balances::free_balance(&createx_account),
+                EXISTENTIAL_DEPOSIT,
+                "CreateX ends at its ED"
+            );
         });
     }
 
