@@ -2230,9 +2230,11 @@ mod tests {
             .sum::<u128>();
         // Approved operational funds plus the synthetic 100-UNIT custody fixture.
         assert_eq!(explicit_issuance, 10_220 * crate::UNIT);
+        // Plus the two EDs revive's genesis mints: its pallet account and CreateX's.
+        assert_eq!(crate::EXISTENTIAL_DEPOSIT, crate::UNIT / 1_000);
         assert_eq!(
-            explicit_issuance.checked_add(crate::EXISTENTIAL_DEPOSIT),
-            Some(10_220 * crate::UNIT + crate::UNIT / 1_000)
+            explicit_issuance.checked_add(GENESIS_MINTED_DEPOSITS),
+            Some(10_220 * crate::UNIT + 2 * crate::EXISTENTIAL_DEPOSIT)
         );
         // This also checks actual TotalIssuance and the named Revive account.
         assert_launch_storage(patch, 20_049, 5, 6);
