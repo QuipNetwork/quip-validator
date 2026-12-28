@@ -9168,8 +9168,14 @@ mod revive_census {
     /// constructor creates the next until revive's depth refuses. Each stores its child's address in
     /// its slot 0 (revive emits no event for a nested create), and returns empty runtime code.
     pub(super) fn self_creating_initcode() -> Vec<u8> {
+        self_creating_initcode_at(FRAME_MEMORY)
+    }
+
+    /// [`self_creating_initcode`] with constructor memory `m` (at most 1 MiB) in place of 1 MiB.
+    pub(super) fn self_creating_initcode_at(m: u64) -> Vec<u8> {
+        let at = u32::try_from(m - 32).expect("fits").to_be_bytes();
         let mut code = vec![
-            0x60, 0x01, 0x62, 0x0f, 0xff, 0xe0, 0x52, // MSTORE(1 MiB - 32, 1)
+            0x60, 0x01, 0x62, at[1], at[2], at[3], 0x52, // MSTORE(m - 32, 1)
             0x38, 0x60, 0x00, 0x60, 0x00, 0x39, // CODECOPY(0, 0, codesize)
             0x38, 0x60, 0x00, 0x60, 0x00, 0xf0, // CREATE(0, 0, codesize)
             0x60, 0x00, 0x55, // SSTORE(0, the child's address, or 0 if refused)
@@ -9202,25 +9208,28 @@ mod revive_census {
         ]
     }
 
-    /// Row E's worst variant, for rows F and H: places the calldata recursion and the CREATE-chain root
-    /// at `0x<tag>…` and `0x<tag+1>…`, and returns the 9 transactions at frame orders 1 MiB … 4 KiB with
-    /// calldata of their order plus the CREATE chain, from `eth` at nonces 0..10, at one gas limit that
-    /// applies each shape.
+    /// Row E's worst variant, for rows F and H: places the calldata recursion with its code padded to
+    /// 24,576 B, the CREATE-chain root and a receipt-limit emitter at `0x<tag>…`, `0x<tag+1>…` and
+    /// `0x<tag+2>…`. Returns, from `eth` at consecutive nonces and one gas limit that applies each
+    /// shape: the 9 transactions at frame orders 1 MiB … 4 KiB with calldata of their order, a
+    /// CREATE chain at each constructor-memory order 1 MiB … 64 KiB, and a receipt-limit transaction.
     pub(super) fn worst_sigma(
         chain: &mut Chain,
         eth: &pallet_revive::evm::Account,
         funding: &[RuntimeCall],
         tag: u8,
     ) -> Vec<UncheckedExtrinsic> {
-        let (with_calldata, creating) = (
+        let (with_calldata, creating, receipt) = (
             sp_core::H160::repeat_byte(tag),
             sp_core::H160::repeat_byte(tag.wrapping_add(1)),
+            sp_core::H160::repeat_byte(tag.wrapping_add(2)),
         );
         place(
             chain,
             vec![
-                (with_calldata, recursion_with_order_calldata()),
+                (with_calldata, padded(recursion_with_order_calldata())),
                 (creating, creating_root()),
+                (receipt, logs(RECEIPT_LIMIT_LOGS)),
             ],
         );
         let input = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
@@ -9231,18 +9240,34 @@ mod revive_census {
         let gas = [
             (with_calldata, input(FRAME_MEMORY)),
             (creating, self_creating_initcode()),
+            (receipt, Vec::new()),
         ]
         .into_iter()
         .map(|(to, data)| gas_that_applies(chain, funding, |gas| call(to, data.clone(), gas, 0)))
         .max()
         .expect("shapes");
-        let mut txs: Vec<UncheckedExtrinsic> = (12..=20u32)
+        let shapes: Vec<(sp_core::H160, Vec<u8>)> = (12..=20u32)
             .rev()
-            .enumerate()
-            .map(|(nonce, bits)| call(with_calldata, input(1u64 << bits), gas, nonce as u64))
+            .map(|bits| (with_calldata, input(1u64 << bits)))
+            .chain(
+                (16..=20u32)
+                    .rev()
+                    .map(|bits| (creating, self_creating_initcode_at(1u64 << bits))),
+            )
+            .chain([(receipt, Vec::new())])
             .collect();
-        txs.push(call(creating, self_creating_initcode(), gas, 9));
-        txs
+        shapes
+            .into_iter()
+            .enumerate()
+            .map(|(nonce, (to, data))| call(to, data, gas, nonce as u64))
+            .collect()
+    }
+
+    /// `code` padded with zero bytes to EIP-170's 24,576 B, the most a frame can load. Execution never
+    /// reaches the padding.
+    pub(super) fn padded(mut code: Vec<u8>) -> Vec<u8> {
+        code.resize(24_576, 0);
+        code
     }
 
     /// The most 64 KiB events one transaction keeps: 31. A 32nd goes over `MAX_RECEIPT_LOGS_BYTES`
@@ -9781,11 +9806,13 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
     use revive_census::*;
     let mut chain = Chain::new();
     revive_census::with_heap(&mut chain, pages);
-    let (at_once, doubling, with_calldata, creating) = (
+    let (at_once, doubling, with_calldata, creating, padded_calldata, receipt) = (
         sp_core::H160::repeat_byte(0x0e),
         sp_core::H160::repeat_byte(0x1e),
         sp_core::H160::repeat_byte(0x2e),
         sp_core::H160::repeat_byte(0x3e),
+        sp_core::H160::repeat_byte(0x4e),
+        sp_core::H160::repeat_byte(0x5e),
     );
     place(
         &mut chain,
@@ -9794,6 +9821,8 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
             (doubling, recursion_doubling()),
             (with_calldata, recursion_with_order_calldata()),
             (creating, creating_root()),
+            (padded_calldata, padded(recursion_with_order_calldata())),
+            (receipt, logs(RECEIPT_LIMIT_LOGS)),
         ],
     );
     let eth = pallet_revive::evm::Account::from_secret_key([0xe1; 32]);
@@ -9817,6 +9846,8 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
         (doubling, frames(FRAME_MEMORY)),
         (with_calldata, frames_and_calldata(FRAME_MEMORY)),
         (creating, self_creating_initcode()),
+        (padded_calldata, frames_and_calldata(FRAME_MEMORY)),
+        (receipt, Vec::new()),
     ]
     .into_iter()
     .map(|(contract, input)| {
@@ -9856,6 +9887,11 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
         ms.iter().map(|&m| (contract, input(m))).collect()
     };
     let create_chain = vec![(creating, self_creating_initcode())];
+    let create_chains_per_order: Vec<(sp_core::H160, Vec<u8>)> = orders(16..=20)
+        .into_iter()
+        .map(|m| (creating, self_creating_initcode_at(m)))
+        .collect();
+    let receipt_tx = vec![(receipt, Vec::new())];
     let variants: Vec<(&str, Vec<(sp_core::H160, Vec<u8>)>)> =
         vec![
         (
@@ -9883,6 +9919,28 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
         (
             "the 9 orders with calldata of their order, and a CREATE chain",
             [of(with_calldata, &frames_and_calldata, &pinned), create_chain.clone()].concat(),
+        ),
+        (
+            "the 9 orders with calldata of their order, code padded to 24,576 B",
+            of(padded_calldata, &frames_and_calldata, &pinned),
+        ),
+        (
+            "the pinned set and a receipt-limit transaction (31 events of 64 KiB)",
+            [of(at_once, &frames, &pinned), receipt_tx.clone()].concat(),
+        ),
+        (
+            "the pinned set and a CREATE chain at each constructor-memory order (1 MiB ... 64 KiB)",
+            [of(at_once, &frames, &pinned), create_chains_per_order.clone()].concat(),
+        ),
+        (
+            "all of them: calldata of each order with padded code, a CREATE chain at each order and a \
+             receipt-limit transaction",
+            [
+                of(padded_calldata, &frames_and_calldata, &pinned),
+                create_chains_per_order.clone(),
+                receipt_tx.clone(),
+            ]
+            .concat(),
         ),
     ];
     let mut nets = Vec::new();
@@ -9925,8 +9983,8 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
     }
 }
 
-/// Revive census row F: row E's worst revive-Σ block (calldata of each order and a CREATE chain)
-/// with census k's VM runs (its Σ sweep, holders and stack run at the shipped cap) in the same
+/// Revive census row F: row E's worst revive-Σ block (calldata of each order with padded code,
+/// CREATE chains and a receipt-limit transaction) with census k's VM runs (its Σ sweep, holders and stack run at the shipped cap) in the same
 /// block, as many of each as the block admits.
 #[test]
 #[ignore = "revive census row: slow, run manually (release)"]
@@ -10049,8 +10107,8 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
 }
 
 /// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow:
-/// row E's worst revive-Σ (9 transactions at frame orders 1 MiB ... 4 KiB with calldata of their order,
-/// and a CREATE chain), census k's VM runs, census d's
+/// row E's worst revive-Σ (`worst_sigma`: calldata of each order with padded code, CREATE chains at
+/// each order and a receipt-limit transaction), census k's VM runs, census d's
 /// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
 /// which says what limited the block.
 #[test]
