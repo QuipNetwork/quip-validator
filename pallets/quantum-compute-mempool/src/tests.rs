@@ -8639,8 +8639,10 @@ fn open_order_ids_reads_are_bounded_by_limit_not_orders() {
         size < 64 * 1024,
         "page proof is {size} bytes; the read is not O(limit)"
     );
-    // Exactly the page's reads, not just O(limit): the proof equals that of reading the first 10
-    // keys, their 10 orders and the block number by hand. One key read too many adds to it.
+    // The page's reads, not just O(limit): the proof equals that of reading the first 10 keys,
+    // their 10 orders and the block number by hand. A hidden read of 3 or more extra keys makes it
+    // larger; one or two extra keys can sit in trie nodes the page has already proved, so equal
+    // proof sizes don't show the exact count of keys read.
     let (_, reference) = ext.execute_and_prove(|| {
         frame_system::Pallet::<Test>::block_number();
         for order_id in OpenOrders::<Test>::iter_keys().take(10) {

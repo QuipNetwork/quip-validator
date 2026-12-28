@@ -486,7 +486,8 @@ pub const MAX_OPEN_ORDER_PAGE_BYTES: u32 = 2 * 1024 * 1024;
 /// `MAX_OPEN_ORDER_PAGE_BYTES`. `next` is the cursor to pass as `start_after` for the next page: the
 /// last key read, when the page stopped on either limit. A page can hold fewer than `limit` ids,
 /// even none, and still have a `next`: stale or expired keys are read but not returned, and large
-/// orders end a page early. `next: None` means the index is exhausted.
+/// orders end a page early. With a positive `limit`, `next: None` means the index is exhausted. With
+/// `limit` 0 the page is empty, with `next: None`, and the index isn't read.
 ///
 /// Storage order supports a full scan, not "orders newer than N": a new order lands at a
 /// pseudo-random position, possibly behind a cursor already passed. Walk every page at one block
