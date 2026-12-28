@@ -10283,23 +10283,70 @@ fn ri_revive_top_level_create_at(pages: u32) {
         );
     }
 
-    // The same create as a signed `instantiate_with_code` from the census signer.
-    let weight_limit = <Runtime as frame_system::Config>::BlockWeights::get()
+    // The same create as a signed `instantiate_with_code` from the census signer. A substrate
+    // account must first map itself to its EVM address (`map_account`, which an eth signer gets
+    // automatically), so that goes first, at nonce 0. The create's weight limit plus the call's own
+    // weight must fit `max_extrinsic`, so the limit is the largest of a ladder below it that applies
+    // alone, as the eth path picks its gas. A top-level create's address is `create1` of the
+    // signer's address and its signing nonce, 1 here.
+    let map: RuntimeCall = pallet_revive::Call::<Runtime>::map_account {}.into();
+    let max_extrinsic = <Runtime as frame_system::Config>::BlockWeights::get()
         .get(DispatchClass::Normal)
         .max_extrinsic
         .expect("a normal extrinsic limit");
-    let instantiate: RuntimeCall = pallet_revive::Call::<Runtime>::instantiate_with_code {
-        value: 0,
-        weight_limit,
-        storage_deposit_limit: 1_000 * UNIT,
-        code: self_creating_initcode(),
-        data: Vec::new(),
-        salt: None,
-    }
-    .into();
-    let (results, heap, net) = in_block(&chain, vec![Item::Signed(instantiate)]);
+    let instantiate = |weight_limit: frame_support::weights::Weight| -> RuntimeCall {
+        pallet_revive::Call::<Runtime>::instantiate_with_code {
+            value: 0,
+            weight_limit,
+            storage_deposit_limit: 1_000 * UNIT,
+            code: self_creating_initcode(),
+            data: Vec::new(),
+            salt: None,
+        }
+        .into()
+    };
+    let signed_root = {
+        use pallet_revive::AddressMapper as _;
+        pallet_revive::create1(
+            &<Runtime as pallet_revive::Config>::AddressMapper::to_address(&attacker),
+            1,
+        )
+    };
+    let (weight_limit, signed_created) = [2u64, 4, 8, 16]
+        .into_iter()
+        .map(|part| max_extrinsic.saturating_div(part))
+        .find_map(|weight_limit| {
+            match alone(&chain, &[map.clone()], &chain.sign(instantiate(weight_limit), 1), || {
+                chain_length(signed_root)
+            }) {
+                (Ok(Ok(Ok(()))), _, length) => Some((weight_limit, length)),
+                (result, _, _) => {
+                    println!(
+                        "(rI) [{pages} pages] signed create, weight limit {weight_limit:?}: {result:?}"
+                    );
+                    None
+                }
+            }
+        })
+        .expect("some weight limit applies the signed create");
+    println!(
+        "(rI) [{pages} pages] signed create, weight limit {weight_limit:?}: chain below the root \
+         {signed_created}"
+    );
+    assert!(
+        signed_created >= 20,
+        "(rI) [{pages} pages] the signed chain runs deep: {signed_created} contracts"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(map), Item::Signed(instantiate(weight_limit))],
+    );
     assert!(
         matches!(results.first(), Some(Ok(Ok(())))),
+        "(rI) [{pages} pages] the signer maps its account: {results:?}"
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
         "(rI) [{pages} pages] the signed create applies: {results:?}"
     );
     println!(
