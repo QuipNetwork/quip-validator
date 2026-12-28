@@ -4,7 +4,10 @@
 //! The runtime code is CreateX's deployed runtime bytecode, vendored as
 //! `contracts/createx/runtime.bin`. It was fetched with `eth_getCode` at `CREATEX_ADDRESS` from
 //! Ethereum mainnet and Optimism (byte-identical), and its keccak256 is the runtime code hash
-//! CreateX's README publishes for the canonical deployment.
+//! CreateX's current README publishes for the canonical deployment. The v1.0.0 tag's README doesn't
+//! carry that hash, but the tag rebuilds the bytes: its creation code (keccak `0x12ec8615…f22f`,
+//! CreateX's published creation hash) holds this runtime as its template, with `_SELF` written at
+//! its 25 `MSTORE` targets (`contracts/createx/README.md`).
 //!
 //! **The code is only correct at `CREATEX_ADDRESS`.** CreateX's source has
 //! `address internal immutable _SELF = address(this)`, so the deployed bytes embed the address as

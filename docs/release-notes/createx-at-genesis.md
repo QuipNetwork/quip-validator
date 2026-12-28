@@ -6,7 +6,9 @@ Owner decision 2026-12-27: CreateX at relaunch.
 - **CreateX is at its canonical address, `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed`, from genesis.**
   - It's CreateX's deployed runtime bytecode (11,838 B), the same bytes as on Ethereum mainnet and Optimism.
   - Its keccak256 is `0xbd8a7ea8cfca7b4e5f5041d7d4b17bc317c5ce42cfbc42066a00cf26b43eb53f`, the runtime code
-    hash CreateX's README publishes. Check it with `eth_getCode` and keccak256 before relying on it.
+    hash CreateX's current README publishes. The v1.0.0 tag rebuilds the same bytes from its creation code, whose
+    keccak is CreateX's published creation hash (`contracts/createx/README.md`). Check it with `eth_getCode` and
+    keccak256 before relying on it.
   - The account starts at nonce 1, like any contract revive creates.
 - **Anyone can deploy EVM code.** CreateX `CREATE`s, `CREATE2`s and `CREATE3`s whatever init code its caller
   passes, and a nested EVM `CREATE` takes no origin check.
@@ -42,6 +44,15 @@ Owner decision 2026-12-27: CreateX at relaunch.
   other code there, a balance-only or nonce-only entry, the code with a balance, storage or another nonce,
   a second entry, a `balances` entry for CreateX's account, or that account in revive's `mappedAccounts`. An
   identical entry is accepted.
+- **Every genesis contract holds its own code reference, with no deposit.** Revive's genesis stores a placed
+  contract's code with no reference for the contract itself (refcount 0) and a recorded deposit it never holds.
+  An EIP-7702 delegation to the contract followed by its clearing would then delete the code, and refund that
+  deposit out of other uploaders' held deposits.
+  - `build_state` gives the code one reference per contract, deposit 0 and revive's pallet account as owner,
+    as a Root upload stores it.
+  - It rewrites revive's `CodeInfoOf` through a mirror of a private SDK layout, and fails the build if the value
+    isn't what revive's genesis writes. **Re-read it at every SDK repin.** A fork fix of revive's genesis
+    replaces it, with the same genesis bytes.
 - **Genesis issuance grows by one existential deposit.** Revive's genesis mints the ED into each account it
   creates: its own pallet account, and now CreateX's. Total issuance is the allocations plus two EDs.
 
