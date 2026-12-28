@@ -368,6 +368,10 @@ pub const MAINNET_CHAIN_ID: u64 = 20_049;
 pub const MAINNET_LAUNCH_AT: Option<u64> = None;
 const VALIDATOR_BOND: crate::Balance = 2_000 * crate::UNIT;
 const TEST_CURRENCY_ENDOWMENT: crate::Balance = 1u128 << 60;
+/// What genesis mints outside the explicit allocations: one existential deposit each into revive's
+/// pallet account and into CreateX's account, both created by revive's genesis build (SDK
+/// `frame/revive/src/lib.rs`, `GenesisConfig::build`).
+const GENESIS_MINTED_DEPOSITS: crate::Balance = 2 * crate::EXISTENTIAL_DEPOSIT;
 
 // Canonical labels also define the reserved sentinel set. Keep this independent
 // of the unresolved marker so clearing the marker cannot hide placeholder seats.
@@ -492,7 +496,7 @@ fn babe_public_is_valid(babe: &BabeId) -> bool {
 pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
     use frame_support::traits::BuildGenesisConfig;
 
-    let config: RuntimeGenesisConfig =
+    let mut config: RuntimeGenesisConfig =
         serde_json::from_slice(json).map_err(|e| format!("Invalid JSON blob: {e}"))?;
     for (field, entries) in [
         ("session.keys", &config.session.keys),
@@ -518,7 +522,9 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
             "Invalid BABE public key in babe.authorities[{index}]"
         ));
     }
+    place_createx(&mut config)?;
     config.build();
+    createx_is_placed()?;
     // The runtime heap (owner decision R2, 2026-12-27): `:heappages`, which block authoring and import
     // read, from the one constant. Written here rather than through a config field, so no preset or
     // JSON patch can set it differently. (A hand-written raw spec bypasses `build_state`; the relaunch
@@ -528,6 +534,108 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
         sp_core::storage::well_known_keys::HEAP_PAGES,
         &codec::Encode::encode(&crate::RUNTIME_HEAP_PAGES),
     );
+    Ok(())
+}
+
+/// CreateX at its canonical address in every genesis this runtime builds (owner decision
+/// 2026-12-27: CreateX at relaunch; see `crate::createx`).
+///
+/// - **Placement:** the canonical entry goes into revive's genesis `accounts`: `CREATEX_ADDRESS`, no
+///   balance, nonce `CREATEX_GENESIS_NONCE`, `CREATEX_RUNTIME_CODE` and no storage.
+/// - **An identical entry** already in the config is left as it is.
+/// - **Any other genesis entry for that address refuses the build:** a different revive entry
+///   (other code, a balance, a nonce or storage), a second entry, a balance in `balances.balances`
+///   for its account, or that account in revive's `mappedAccounts`. Code that isn't CreateX's at
+///   CreateX's address would make every address CreateX's users predict wrong, and a balance or
+///   nonce entry would change its account before the code is placed.
+fn place_createx(config: &mut RuntimeGenesisConfig) -> Result<(), String> {
+    use crate::createx::{CREATEX_ADDRESS, CREATEX_GENESIS_NONCE, CREATEX_RUNTIME_CODE};
+    use pallet_revive::AddressMapper as _;
+
+    let canonical = pallet_revive::genesis::Account::<crate::Runtime> {
+        address: CREATEX_ADDRESS,
+        balance: Default::default(),
+        nonce: CREATEX_GENESIS_NONCE,
+        contract_data: Some(pallet_revive::genesis::ContractData {
+            code: CREATEX_RUNTIME_CODE.to_vec().into(),
+            storage: Default::default(),
+        }),
+    };
+    let entries: Vec<usize> = config
+        .revive
+        .accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, account)| account.address == CREATEX_ADDRESS)
+        .map(|(index, _)| index)
+        .collect();
+    match entries.as_slice() {
+        [] => config.revive.accounts.push(canonical),
+        [index] if config.revive.accounts[*index] == canonical => {}
+        indices => {
+            return Err(format!(
+                "revive.accounts{indices:?} at CreateX's address {CREATEX_ADDRESS:?}: only the \
+                 canonical CreateX entry (its runtime code, nonce {CREATEX_GENESIS_NONCE}, no balance \
+                 or storage) may sit there"
+            ))
+        }
+    }
+    let account =
+        <crate::Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&CREATEX_ADDRESS);
+    if let Some(index) = config
+        .balances
+        .balances
+        .iter()
+        .position(|(who, _)| *who == account)
+    {
+        return Err(format!(
+            "balances.balances[{index}] funds CreateX's account {account:?}: CreateX's genesis \
+             account takes only the canonical revive entry"
+        ));
+    }
+    if let Some(index) = config
+        .revive
+        .mapped_accounts
+        .iter()
+        .position(|who| *who == account)
+    {
+        return Err(format!(
+            "revive.mappedAccounts[{index}] is CreateX's account {account:?}: CreateX's genesis account \
+             takes only the canonical revive entry"
+        ));
+    }
+    Ok(())
+}
+
+/// Revive's genesis build logs and skips an entry it can't place, so `build_state` checks the
+/// result: CreateX's address holds a contract with CreateX's code hash and code, at nonce
+/// `CREATEX_GENESIS_NONCE`.
+fn createx_is_placed() -> Result<(), String> {
+    use crate::createx::{
+        CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_GENESIS_NONCE, CREATEX_RUNTIME_CODE,
+    };
+    let info = pallet_revive::AccountInfo::<crate::Runtime>::load_contract(&CREATEX_ADDRESS)
+        .ok_or_else(|| {
+            format!(
+                "CreateX's address {CREATEX_ADDRESS:?} holds no contract after the genesis build"
+            )
+        })?;
+    if info.code_hash.0 != CREATEX_CODE_HASH {
+        return Err(format!(
+            "CreateX's contract has code hash {:?} after the genesis build",
+            info.code_hash
+        ));
+    }
+    if pallet_revive::Pallet::<crate::Runtime>::code(&CREATEX_ADDRESS) != CREATEX_RUNTIME_CODE {
+        return Err("CreateX's stored code differs from its runtime code".into());
+    }
+    let nonce = pallet_revive::Pallet::<crate::Runtime>::evm_nonce(&CREATEX_ADDRESS);
+    if nonce != CREATEX_GENESIS_NONCE {
+        return Err(format!(
+            "CreateX's account has nonce {nonce} after the genesis build, not \
+             {CREATEX_GENESIS_NONCE}"
+        ));
+    }
     Ok(())
 }
 
@@ -805,7 +913,7 @@ fn validate_mainnet_funding(
     funding
         .balances
         .iter()
-        .try_fold(crate::EXISTENTIAL_DEPOSIT, |total, (_, amount)| {
+        .try_fold(GENESIS_MINTED_DEPOSITS, |total, (_, amount)| {
             total.checked_add(*amount)
         })
         .ok_or_else(|| String::from("mainnet genesis blocked: total issuance overflows"))?;
@@ -1446,6 +1554,7 @@ mod tests {
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state(&bytes).expect("genesis preset builds storage without panic");
+            assert_createx_is_at_its_address();
             // R2: every built genesis carries the runtime heap.
             assert_eq!(
                 sp_io::storage::get(sp_core::storage::well_known_keys::HEAP_PAGES)
@@ -1577,6 +1686,158 @@ mod tests {
             local_three_validator_config_genesis(),
             pallet_evm_chain_id::LOCAL_CHAIN_ID,
         );
+    }
+
+    /// Read back independently of `build_state`'s own check: CreateX's address holds a contract with
+    /// CreateX's code hash and code, at nonce 1, and its account holds only the ED revive minted.
+    fn assert_createx_is_at_its_address() {
+        use crate::createx::{CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_RUNTIME_CODE};
+        use pallet_revive::AddressMapper as _;
+        let info = pallet_revive::AccountInfo::<crate::Runtime>::load_contract(&CREATEX_ADDRESS)
+            .expect("CreateX's address holds a contract");
+        assert_eq!(info.code_hash.0, CREATEX_CODE_HASH);
+        assert_eq!(
+            pallet_revive::Pallet::<crate::Runtime>::code(&CREATEX_ADDRESS),
+            CREATEX_RUNTIME_CODE
+        );
+        assert_eq!(
+            pallet_revive::Pallet::<crate::Runtime>::evm_nonce(&CREATEX_ADDRESS),
+            1
+        );
+        let account = frame_system::Account::<crate::Runtime>::get(
+            <crate::Runtime as pallet_revive::Config>::AddressMapper::to_account_id(
+                &CREATEX_ADDRESS,
+            ),
+        );
+        assert_eq!(account.data.free, crate::EXISTENTIAL_DEPOSIT);
+        assert_eq!(account.data.reserved, 0);
+    }
+
+    /// `build_state` places CreateX unless the config already holds the identical entry, and refuses
+    /// every other genesis entry for CreateX's address or account. Each case starts from the
+    /// development preset.
+    #[test]
+    fn createx_placement_keeps_an_identical_entry_and_refuses_any_other() {
+        use crate::createx::{CREATEX_ADDRESS, CREATEX_RUNTIME_CODE};
+        use pallet_revive::AddressMapper as _;
+
+        let preset = sp_io::TestExternalities::new_empty().execute_with(|| {
+            let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+            merge_json(&mut full, development_config_genesis());
+            full
+        });
+        let base = || preset.clone();
+        let build = |full: &Value| {
+            sp_io::TestExternalities::new_empty()
+                .execute_with(|| build_state(&serde_json::to_vec(full).unwrap()))
+        };
+        let code = format!("0x{}", hex::encode(CREATEX_RUNTIME_CODE));
+        let address = format!("{CREATEX_ADDRESS:?}");
+        let canonical =
+            serde_json::json!({ "address": address, "nonce": 1, "code": code, "storage": {} });
+        let with_entries = |entries: Vec<Value>| {
+            let mut full = base();
+            full["revive"]["accounts"] = Value::Array(entries);
+            full
+        };
+        // The fallback account of an unmapped address; the mapper reads storage for the mapping.
+        let createx_account = sp_io::TestExternalities::new_empty().execute_with(|| {
+            <crate::Runtime as pallet_revive::Config>::AddressMapper::to_account_id(
+                &CREATEX_ADDRESS,
+            )
+        });
+
+        // The identical entry is kept, once.
+        sp_io::TestExternalities::new_empty().execute_with(|| {
+            build_state(&serde_json::to_vec(&with_entries(vec![canonical.clone()])).unwrap())
+                .expect("an identical entry builds");
+            assert_createx_is_at_its_address();
+        });
+
+        let refusals: Vec<(&str, Value)> = vec![
+            (
+                "other code",
+                with_entries(vec![serde_json::json!({
+                    "address": address, "nonce": 1, "code": "0x6000", "storage": {},
+                })]),
+            ),
+            (
+                // Revive's `ContractData` requires `storage`, and the account flattens it as an
+                // `Option`, so code without a storage map parses as an EOA entry with a nonce.
+                "the code without a storage map",
+                with_entries(vec![serde_json::json!({
+                    "address": address, "nonce": 1, "code": code,
+                })]),
+            ),
+            (
+                "a balance-only entry",
+                with_entries(vec![
+                    serde_json::json!({ "address": address, "balance": "0x1" }),
+                ]),
+            ),
+            (
+                "a nonce-only entry",
+                with_entries(vec![serde_json::json!({ "address": address, "nonce": 1 })]),
+            ),
+            (
+                "the canonical entry with a balance",
+                with_entries(vec![serde_json::json!({
+                    "address": address, "nonce": 1, "code": code, "storage": {}, "balance": "0x1",
+                })]),
+            ),
+            (
+                "the canonical entry with storage",
+                with_entries(vec![serde_json::json!({
+                    "address": address, "nonce": 1, "code": code,
+                    "storage": { format!("0x{}", "00".repeat(32)): format!("0x{}", "01".repeat(32)) },
+                })]),
+            ),
+            (
+                "the canonical entry at another nonce",
+                with_entries(vec![serde_json::json!({
+                    "address": address, "nonce": 2, "code": code, "storage": {},
+                })]),
+            ),
+            (
+                "the canonical entry twice",
+                with_entries(vec![canonical.clone(), canonical.clone()]),
+            ),
+        ];
+        for (case, full) in refusals {
+            let refused = build(&full).expect_err(case);
+            assert!(
+                refused.contains("at CreateX's address"),
+                "{case}: {refused}"
+            );
+        }
+
+        let mut funded = base();
+        funded["balances"]["balances"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!([createx_account.clone(), crate::UNIT]));
+        let refused = build(&funded).expect_err("a balance for CreateX's account");
+        assert!(refused.contains("funds CreateX's account"), "{refused}");
+
+        let mut mapped = base();
+        mapped["revive"]["mappedAccounts"] = serde_json::json!([createx_account]);
+        let refused = build(&mapped).expect_err("CreateX's account in mappedAccounts");
+        assert!(refused.contains("revive.mappedAccounts"), "{refused}");
+    }
+
+    /// The check after the build catches a genesis without CreateX: built without the placement, it
+    /// fails at the account.
+    #[test]
+    fn createx_is_placed_fails_without_the_placement() {
+        use frame_support::traits::BuildGenesisConfig;
+        let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+        merge_json(&mut full, development_config_genesis());
+        let config: crate::RuntimeGenesisConfig = serde_json::from_value(full).unwrap();
+        sp_io::TestExternalities::new_empty().execute_with(|| {
+            config.build();
+            let refused = createx_is_placed().expect_err("no CreateX without the placement");
+            assert!(refused.contains("holds no contract"), "{refused}");
+        });
     }
 
     #[test]
@@ -1854,17 +2115,25 @@ mod tests {
                 pallet_vesting::StorageVersion::<crate::Runtime>::get(),
                 pallet_vesting::Releases::V1
             );
-            // SDK 845eb99 frame/revive/src/lib.rs:791-800 mints one ED
-            // into this named pallet account. This is the only technical
-            // genesis deposit outside the explicit operational allocations.
-            let revive_account = pallet_revive::Pallet::<crate::Runtime>::account_id();
-            assert!(funding
-                .balances
-                .iter()
-                .all(|(who, _)| who != &revive_account));
-            let revive = frame_system::Account::<crate::Runtime>::get(&revive_account);
-            assert_eq!(revive.data.free, crate::EXISTENTIAL_DEPOSIT);
-            assert_eq!(revive.data.reserved, 0);
+            // Revive's genesis build mints one ED into its named pallet
+            // account and one into CreateX's account. These are the only
+            // technical genesis deposits outside the explicit operational
+            // allocations (`GENESIS_MINTED_DEPOSITS`).
+            use pallet_revive::AddressMapper as _;
+            let createx_account =
+                <crate::Runtime as pallet_revive::Config>::AddressMapper::to_account_id(
+                    &crate::createx::CREATEX_ADDRESS,
+                );
+            for minted in [
+                pallet_revive::Pallet::<crate::Runtime>::account_id(),
+                createx_account,
+            ] {
+                assert!(funding.balances.iter().all(|(who, _)| who != &minted));
+                let account = frame_system::Account::<crate::Runtime>::get(&minted);
+                assert_eq!(account.data.free, crate::EXISTENTIAL_DEPOSIT);
+                assert_eq!(account.data.reserved, 0);
+            }
+            assert_eq!(GENESIS_MINTED_DEPOSITS, 2 * crate::EXISTENTIAL_DEPOSIT);
             assert_eq!(
                 pallet_balances::TotalIssuance::<crate::Runtime>::get(),
                 funding
@@ -1872,7 +2141,7 @@ mod tests {
                     .iter()
                     .map(|(_, amount)| amount)
                     .sum::<u128>()
-                    .checked_add(crate::EXISTENTIAL_DEPOSIT)
+                    .checked_add(GENESIS_MINTED_DEPOSITS)
                     .unwrap()
             );
             assert_eq!(
@@ -2062,13 +2331,16 @@ mod tests {
             .try_fold(0u128, |total, (_, amount)| total.checked_add(*amount))
             .unwrap();
         let builder_float = u128::MAX.checked_sub(other_allocations).unwrap();
-        // The explicit allocations sum to MAX exactly. Only the separately
-        // minted revive ED makes total issuance unrepresentable.
+        // The explicit allocations sum to MAX less one ED. They fit with
+        // revive's own ED, and only CreateX's ED, the second of the
+        // separately minted deposits, makes total issuance unrepresentable.
+        let builder_float = builder_float - crate::EXISTENTIAL_DEPOSIT;
         let explicit_sum = other_allocations.checked_add(builder_float).unwrap();
-        assert_eq!(explicit_sum, u128::MAX);
+        assert_eq!(explicit_sum, u128::MAX - crate::EXISTENTIAL_DEPOSIT);
         assert!(explicit_sum
             .checked_add(crate::EXISTENTIAL_DEPOSIT)
-            .is_none());
+            .is_some());
+        assert!(explicit_sum.checked_add(GENESIS_MINTED_DEPOSITS).is_none());
         inputs.spec_builder_float = Some(builder_float);
         assert_eq!(
             mainnet_genesis(inputs).err().as_deref(),
