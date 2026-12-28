@@ -337,6 +337,21 @@ live-testnet-spec:
     - python3 scripts/check-live-testnet-spec.py
     - python3 scripts/test-live-testnet-spec.py
 
+# The dev-node readiness wait the browser-signer and XQVM on-chain jobs use, against a fake slow
+# node (seconds, no build): a node within QUIP_NODE_READY_TIMEOUT passes, a slower or exited one
+# fails, and a malformed deadline is refused.
+wait-for-dev-node-selftest:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 10m
+  # Explicit, so merge request pipelines include it.
+  rules:
+    - when: on_success
+  script:
+    - bash scripts/test-wait-for-dev-node.sh
+
 # Both runtime trees must stay identical outside the approved network values.
 runtime-parity:
   stage: test

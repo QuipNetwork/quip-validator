@@ -7,6 +7,7 @@ litep2p backend is exercised; libp2p coverage is outside this smoke test.
 """
 
 import argparse
+import os
 import copy
 import json
 from pathlib import Path
@@ -110,12 +111,19 @@ def run_node(binary, spec, base, log_path, timeout):
     print(f"{log_path.stem}: RPC genesis {GENESIS_HASH}; zero peers; observed Kademlia query and >=10s after RPC; no outbound dial logged")
 
 
+def default_ready_timeout():
+    """QUIP_NODE_READY_TIMEOUT seconds, default 900: the same deadline as the dev-node scripts
+    (wait-for-dev-node.sh). A debug node on a loaded CI runner has taken about four minutes to
+    answer RPC, past the previous 300 s."""
+    return float(os.environ.get("QUIP_NODE_READY_TIMEOUT", "900"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("node", type=Path)
     parser.add_argument("--log-dir", type=Path, required=True)
     # Cold compilation of the historical Wasm is substantial in a debug node.
-    parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--timeout", type=float, default=default_ready_timeout())
     args = parser.parse_args()
     require(args.timeout > 0, "--timeout must be positive")
     binary = args.node.resolve(strict=True)

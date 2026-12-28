@@ -181,35 +181,12 @@ echo "== Starting the node =="
 "$node_binary" --dev --tmp --no-prometheus >"$node_log" 2>&1 &
 node_pid="$!"
 
-# 300s, not the 120s a laptop needs. A CI runner starts this node while
-# still compiling the rest of the pipeline, and the node lost that race on
-# !75: it had printed only its startup banner when the window closed.
-ready=false
-for _ in $(seq 1 300); do
-  if ! kill -0 "$node_pid" 2>/dev/null; then
-    cat "$node_log"
-    echo "ERROR: node exited during startup" >&2
-    exit 1
-  fi
-
-  response="$(curl --silent --show-error \
-    --header 'content-type: application/json' \
-    --data '{"id":1,"jsonrpc":"2.0","method":"system_health","params":[]}' \
-    http://127.0.0.1:9944 2>/dev/null || true)"
-
-  if [[ "$response" == *'"result"'* ]]; then
-    ready=true
-    break
-  fi
-
-  sleep 1
-done
-
-if [[ "$ready" != true ]]; then
-  cat "$node_log"
-  echo "ERROR: node did not become ready" >&2
-  exit 1
-fi
+# A wall-clock deadline, QUIP_NODE_READY_TIMEOUT seconds (default 900), not the 120s a laptop needs:
+# a CI runner starts this node while still compiling the rest of the pipeline, and a debug node
+# builds the dev genesis in Wasm. See wait-for-dev-node.sh.
+# shellcheck source=wait-for-dev-node.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wait-for-dev-node.sh"
+wait_for_dev_node "$node_pid" "$node_log"
 
 echo "== Running the on-chain suite =="
 if ! QUIP_WS_URL=ws://127.0.0.1:9944 \
