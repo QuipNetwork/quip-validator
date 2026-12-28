@@ -1546,3 +1546,309 @@ fn a_legacy_transaction_must_be_protected_for_this_chain() {
         );
     });
 }
+
+/// CreateX's code survives an EIP-7702 delegation to CreateX and its clearing, on the real path.
+/// A delegation adds a reference to its target's code (revive's `CodeInfo` refcount) and clearing
+/// it removes one; at refcount 1 revive deletes the code and refunds its recorded deposit from the
+/// pallet's code-deposit hold. A deployed contract holds one reference for its own instance
+/// (revive's `exec.rs`), but revive's genesis stores a contract's code without it, with a recorded
+/// deposit it never held; `build_state` gives every genesis contract that reference and deposit 0
+/// (`give_genesis_contracts_their_instance_reference`).
+///
+/// Built through `build_state`, as every genesis is: an account delegates itself to CreateX in its
+/// own type-4 transaction and revokes in the next. Afterwards CreateX's code and code info are still
+/// stored, the code-deposit hold and CreateX's balance are as they were, and CreateX still deploys.
+/// NC: without the rewrite, the clearing reaches the refund and this test fails.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn createx_keeps_its_code_through_a_delegation_and_its_clearing() {
+    use crate::createx::{CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_RUNTIME_CODE};
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_io::TestExternalities::new_empty();
+    ext.execute_with(|| {
+        crate::genesis_config_presets::build_state(&json).expect("the default config builds");
+        System::set_block_number(1);
+        // `CodeInfoOf[hash]` exists while the code is stored (revive's `CodeInfo` isn't exported).
+        let code_info_stored = || {
+            let mut key = frame_support::storage::storage_prefix(b"Revive", b"CodeInfoOf").to_vec();
+            key.extend_from_slice(&CREATEX_CODE_HASH);
+            frame_support::storage::unhashed::exists(&key)
+        };
+        let held = || {
+            use frame_support::traits::fungible::InspectHold;
+            Balances::balance_on_hold(
+                &pallet_revive::HoldReason::CodeUploadDepositReserve.into(),
+                &Revive::account_id(),
+            )
+        };
+        assert!(code_info_stored());
+        let held_before = held();
+        let createx_balance = || Revive::evm_balance(&CREATEX_ADDRESS);
+        let createx_balance_before = createx_balance();
+
+        let secret = [0x7au8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        funded(&id);
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let delegate = signed_authorization(secret, chain_id, CREATEX_ADDRESS, 1);
+        let first = type4_payload(&authority, 0, elsewhere_address(), vec![delegate]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(first)), Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), Some(CREATEX_ADDRESS));
+
+        funded(&id);
+        let revoke = signed_authorization(secret, chain_id, sp_core::H160::zero(), 3);
+        let second = type4_payload(&authority, 2, elsewhere_address(), vec![revoke]);
+        let cleared = Executive::apply_extrinsic(bare_eth(second));
+        println!("the clearing transaction: {cleared:?}");
+        assert_eq!(cleared, Ok(Ok(())));
+        assert_eq!(delegation_of(authority.address()), None, "cleared");
+
+        assert!(
+            code_info_stored(),
+            "CreateX's code info survives the clearing"
+        );
+        assert_eq!(Revive::code(&CREATEX_ADDRESS), CREATEX_RUNTIME_CODE);
+        assert_eq!(held(), held_before, "no code deposit refunded");
+        assert_eq!(
+            createx_balance(),
+            createx_balance_before,
+            "nothing paid to CreateX"
+        );
+        // CreateX still deploys: `deployCreate` lands at `create1(CreateX, 1)` with the code.
+        let init = evm_initcode(&[0x00]);
+        let mut input = sp_io::hashing::keccak_256(b"deployCreate(bytes)")[..4].to_vec();
+        for word in [0x20u64, init.len() as u64] {
+            input.extend_from_slice(&[0u8; 24]);
+            input.extend_from_slice(&word.to_be_bytes());
+        }
+        input.extend_from_slice(&init);
+        input.resize(4 + 64 + init.len().div_ceil(32) * 32, 0);
+        let caller = Account::from_secret_key([0x7b; 32]);
+        funded(&caller.substrate_account());
+        // An Ethereum key's account is mapped natively.
+        let deployed = Revive::bare_call(
+            RuntimeOrigin::signed(caller.substrate_account()),
+            CREATEX_ADDRESS,
+            0u32.into(),
+            pallet_revive::TransactionLimits::WeightAndDeposit {
+                weight_limit: Weight::from_parts(500_000_000_000, 20 * 1024 * 1024),
+                deposit_limit: 1_000 * UNIT,
+            },
+            input,
+            &pallet_revive::ExecConfig::new_substrate_tx(),
+        )
+        .result
+        .expect("CreateX executes");
+        assert!(!deployed.did_revert(), "deployCreate: {:?}", deployed.data);
+        let created = sp_core::H160::from_slice(&deployed.data[12..]);
+        let rlp = [&[0xd6, 0x94][..], CREATEX_ADDRESS.as_bytes(), &[1]].concat();
+        assert_eq!(
+            created,
+            sp_core::H160::from_slice(&sp_io::hashing::keccak_256(&rlp)[12..])
+        );
+        assert_eq!(Revive::code(&created), vec![0x00]);
+    });
+}
+
+/// A Root `Revive::set_code` that moves CreateX's address to other code, with a delegation to
+/// CreateX still standing. What revive does, documented:
+/// - `set_code` adds a reference to the new code and drops CreateX's instance reference from the
+///   old one. The delegation's reference remains, so CreateX's original code stays stored.
+/// - Clearing the delegation drops the last reference, and revive removes the code. Its deposit
+///   is 0 (`give_genesis_contracts_their_instance_reference`), so nothing is refunded and the
+///   code-deposit hold and CreateX's balance are unchanged.
+///
+/// Before the rewrite, the clearing would have refunded the never-held deposit from the hold, or
+/// failed when the hold was short.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_root_set_code_away_from_createx_removes_its_code_without_a_refund() {
+    use crate::createx::{CREATEX_ADDRESS, CREATEX_CODE_HASH};
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_io::TestExternalities::new_empty();
+    ext.execute_with(|| {
+        crate::genesis_config_presets::build_state(&json).expect("the default config builds");
+        System::set_block_number(1);
+        let createx_code = sp_core::H256(CREATEX_CODE_HASH);
+        let code_info_stored = |hash: sp_core::H256| {
+            frame_support::storage::unhashed::exists(
+                &crate::genesis_config_presets::revive_code_key(b"CodeInfoOf", hash),
+            )
+        };
+        let held = || {
+            use frame_support::traits::fungible::InspectHold;
+            Balances::balance_on_hold(
+                &pallet_revive::HoldReason::CodeUploadDepositReserve.into(),
+                &Revive::account_id(),
+            )
+        };
+        let other = deploy_probe_target();
+        let other_code = pallet_revive::AccountInfo::<Runtime>::load_contract(&other)
+            .expect("the probe contract")
+            .code_hash;
+        let held_before = held();
+        let createx_balance_before = Revive::evm_balance(&CREATEX_ADDRESS);
+
+        let secret = [0x7cu8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        funded(&id);
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let delegate = signed_authorization(secret, chain_id, CREATEX_ADDRESS, 1);
+        let first = type4_payload(&authority, 0, elsewhere_address(), vec![delegate]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(first)), Ok(Ok(())));
+        assert_eq!(
+            crate::genesis_config_presets::genesis_code_info(createx_code)
+                .unwrap()
+                .refcount,
+            2,
+            "CreateX's instance and the delegation"
+        );
+
+        assert_ok!(Revive::set_code(
+            RuntimeOrigin::root(),
+            CREATEX_ADDRESS,
+            other_code
+        ));
+        assert_eq!(
+            pallet_revive::AccountInfo::<Runtime>::load_contract(&CREATEX_ADDRESS)
+                .unwrap()
+                .code_hash,
+            other_code
+        );
+        assert_eq!(
+            crate::genesis_config_presets::genesis_code_info(createx_code)
+                .unwrap()
+                .refcount,
+            1,
+            "the delegation still holds CreateX's original code"
+        );
+
+        funded(&id);
+        let revoke = signed_authorization(secret, chain_id, sp_core::H160::zero(), 3);
+        let second = type4_payload(&authority, 2, elsewhere_address(), vec![revoke]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(second)), Ok(Ok(())));
+        assert!(
+            !code_info_stored(createx_code),
+            "the last reference gone, revive removes the code"
+        );
+        assert!(!frame_support::storage::unhashed::exists(
+            &crate::genesis_config_presets::revive_code_key(b"PristineCode", createx_code)
+        ));
+        assert_eq!(held(), held_before, "no code deposit refunded");
+        assert_eq!(
+            Revive::evm_balance(&CREATEX_ADDRESS),
+            createx_balance_before
+        );
+    });
+}
+
+/// A byte-identical clone of CreateX, deployed through CreateX's `deployCreate`, is a second
+/// instance of CreateX's code: the clone's constructor adds a reference (revive's `exec.rs`) and
+/// charges no code deposit, since the code is already stored. With CreateX's genesis instance
+/// holding its reference, the count goes 1 → 2. A delegation to CreateX then takes it to 3 and its
+/// clearing back to 2. Through all of it CreateX's code stays stored, the code-deposit hold and
+/// CreateX's balance don't move, and both CreateX and the clone answer.
+///
+/// NC: without the genesis rewrite, the clone takes the count only 0 → 1, and this test fails
+/// there.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_createx_clone_adds_a_reference_and_both_survive_a_delegation_cycle() {
+    use crate::createx::{CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_RUNTIME_CODE};
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_io::TestExternalities::new_empty();
+    ext.execute_with(|| {
+        crate::genesis_config_presets::build_state(&json).expect("the default config builds");
+        System::set_block_number(1);
+        let createx_code = sp_core::H256(CREATEX_CODE_HASH);
+        let refcount = || {
+            crate::genesis_config_presets::genesis_code_info(createx_code)
+                .expect("CreateX's code info")
+                .refcount
+        };
+        let held = || {
+            use frame_support::traits::fungible::InspectHold;
+            Balances::balance_on_hold(
+                &pallet_revive::HoldReason::CodeUploadDepositReserve.into(),
+                &Revive::account_id(),
+            )
+        };
+        let caller = Account::from_secret_key([0x7d; 32]);
+        funded(&caller.substrate_account());
+        let call = |to: sp_core::H160, input: Vec<u8>| {
+            let result = Revive::bare_call(
+                RuntimeOrigin::signed(caller.substrate_account()),
+                to,
+                0u32.into(),
+                pallet_revive::TransactionLimits::WeightAndDeposit {
+                    weight_limit: Weight::from_parts(1_000_000_000_000, 40 * 1024 * 1024),
+                    deposit_limit: 1_000 * UNIT,
+                },
+                input,
+                &pallet_revive::ExecConfig::new_substrate_tx(),
+            )
+            .result
+            .expect("the call executes");
+            assert!(!result.did_revert(), "reverted: {:?}", result.data);
+            result.data
+        };
+        let answers = |to: sp_core::H160| {
+            let mut input =
+                sp_io::hashing::keccak_256(b"computeCreateAddress(uint256)")[..4].to_vec();
+            input.extend_from_slice(&[0u8; 31]);
+            input.push(1);
+            assert_eq!(call(to, input).len(), 32, "{to:?} answers");
+        };
+        assert_eq!(refcount(), 1, "CreateX's genesis instance");
+        let held_before = held();
+        let balance_before = Revive::evm_balance(&CREATEX_ADDRESS);
+
+        // The clone: init code that copies CreateX's runtime after a 15-byte prefix and returns it.
+        let len = u16::try_from(CREATEX_RUNTIME_CODE.len())
+            .unwrap()
+            .to_be_bytes();
+        let mut init = vec![
+            0x61, len[0], len[1], 0x61, 0x00, 0x0f, 0x60, 0x00, 0x39, // CODECOPY(0, 15, len)
+            0x61, len[0], len[1], 0x60, 0x00, 0xf3, // RETURN(0, len)
+        ];
+        init.extend_from_slice(CREATEX_RUNTIME_CODE);
+        let mut input = sp_io::hashing::keccak_256(b"deployCreate(bytes)")[..4].to_vec();
+        for word in [0x20u64, init.len() as u64] {
+            input.extend_from_slice(&[0u8; 24]);
+            input.extend_from_slice(&word.to_be_bytes());
+        }
+        input.extend_from_slice(&init);
+        input.resize(4 + 64 + init.len().div_ceil(32) * 32, 0);
+        let clone = sp_core::H160::from_slice(&call(CREATEX_ADDRESS, input)[12..]);
+        assert_eq!(
+            Revive::code(&clone),
+            CREATEX_RUNTIME_CODE,
+            "a byte-identical clone"
+        );
+        assert_eq!(refcount(), 2, "the clone is a second instance");
+        assert_eq!(held(), held_before, "no code deposit for stored code");
+
+        let secret = [0x7eu8; 32];
+        let authority = Account::from_secret_key(secret);
+        let id = authority.substrate_account();
+        funded(&id);
+        let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+        let delegate = signed_authorization(secret, chain_id, CREATEX_ADDRESS, 1);
+        let first = type4_payload(&authority, 0, elsewhere_address(), vec![delegate]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(first)), Ok(Ok(())));
+        assert_eq!(refcount(), 3, "and the delegation");
+        funded(&id);
+        let revoke = signed_authorization(secret, chain_id, sp_core::H160::zero(), 3);
+        let second = type4_payload(&authority, 2, elsewhere_address(), vec![revoke]);
+        assert_eq!(Executive::apply_extrinsic(bare_eth(second)), Ok(Ok(())));
+        assert_eq!(refcount(), 2, "the clearing drops only the delegation's");
+
+        assert_eq!(Revive::code(&CREATEX_ADDRESS), CREATEX_RUNTIME_CODE);
+        assert_eq!(held(), held_before);
+        assert_eq!(Revive::evm_balance(&CREATEX_ADDRESS), balance_before);
+        answers(CREATEX_ADDRESS);
+        answers(clone);
+    });
+}

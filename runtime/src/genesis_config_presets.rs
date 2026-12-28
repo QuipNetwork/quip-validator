@@ -523,7 +523,15 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
         ));
     }
     place_createx(&mut config)?;
+    let genesis_contracts: Vec<sp_core::H160> = config
+        .revive
+        .accounts
+        .iter()
+        .filter(|account| account.contract_data.is_some())
+        .map(|account| account.address)
+        .collect();
     config.build();
+    give_genesis_contracts_their_instance_reference(&genesis_contracts)?;
     createx_is_placed()?;
     // The runtime heap (owner decision R2, 2026-12-27): `:heappages`, which block authoring and import
     // read, from the one constant. Written here rather than through a config field, so no preset or
@@ -607,9 +615,121 @@ fn place_createx(config: &mut RuntimeGenesisConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// `pallet_revive`'s `CodeInfo` (`vm/mod.rs`), which the pallet doesn't export, mirrored field for
+/// field at the SDK pin (v0.6.0) so `build_state` can correct what revive's genesis stores.
+///
+/// **This mirrors a private layout: re-read it at every SDK repin.** The follow-up fixes revive's
+/// genesis in the fork and deletes this rewrite; the genesis it builds must stay byte-identical.
+#[derive(codec::Encode, codec::Decode, Debug, PartialEq)]
+pub(crate) struct GenesisCodeInfo {
+    pub(crate) owner: AccountId,
+    #[codec(compact)]
+    pub(crate) deposit: crate::Balance,
+    #[codec(compact)]
+    pub(crate) refcount: u64,
+    pub(crate) code_len: u32,
+    /// `BytecodeType`: `Pvm` = 0, `Evm` = 1.
+    pub(crate) code_type: u8,
+    pub(crate) behaviour_version: u32,
+}
+
+/// `BytecodeType::Evm`'s index.
+const BYTECODE_TYPE_EVM: u8 = 1;
+
+/// The storage key of revive's `CodeInfoOf[code_hash]` (identity hasher), or of `PristineCode`.
+pub(crate) fn revive_code_key(item: &[u8], code_hash: sp_core::H256) -> Vec<u8> {
+    use frame_support::traits::PalletInfoAccess;
+    let pallet = <pallet_revive::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+    let mut key = frame_support::storage::storage_prefix(pallet.as_bytes(), item).to_vec();
+    key.extend_from_slice(code_hash.as_bytes());
+    key
+}
+
+/// `CodeInfoOf[code_hash]` read through the mirror: the whole value must decode.
+pub(crate) fn genesis_code_info(code_hash: sp_core::H256) -> Result<GenesisCodeInfo, String> {
+    use codec::Decode;
+    let bytes = sp_io::storage::get(&revive_code_key(b"CodeInfoOf", code_hash))
+        .ok_or_else(|| format!("no code info for {code_hash:?}"))?;
+    let mut input = &bytes[..];
+    let info = GenesisCodeInfo::decode(&mut input)
+        .map_err(|e| format!("code info for {code_hash:?} doesn't decode: {e:?}"))?;
+    if !input.is_empty() {
+        return Err(format!(
+            "code info for {code_hash:?} has {} bytes past its layout: revive's `CodeInfo` changed",
+            input.len()
+        ));
+    }
+    Ok(info)
+}
+
+/// Revive's genesis stores a placed contract's code through `ContractBlob::from_evm_runtime_code`:
+/// refcount 0 and a recorded deposit that is never held. A deployed contract instead holds one
+/// reference for its own instance (`exec.rs`, on the constructor) and a held deposit. With refcount
+/// 0, an EIP-7702 delegation to the contract and its clearing (or a Root `set_code` after a
+/// delegation) reaches `decrement_refcount` at 1, which refunds the unheld deposit from the code
+/// deposit hold other uploaders paid into, or fails when the hold is short, and deletes the code.
+///
+/// So each code hash a genesis contract runs gets one reference per contract address (a later
+/// entry for the same address replaces the contract and takes nothing more), deposit 0 and the
+/// pallet account as owner: what a Root upload stores (`from_evm_runtime_code_with_deposit`), so a
+/// refund short-circuits and nobody can remove the code by the owner path.
+///
+/// It fails closed: the value must decode through the mirror with no bytes left, its `code_len`
+/// must be the stored code's, it must be EVM code, and it must still be what revive's genesis
+/// writes, refcount 0 and a non-zero deposit. A fixed SDK genesis therefore fails the build
+/// instead of being counted twice.
+fn give_genesis_contracts_their_instance_reference(
+    addresses: &[sp_core::H160],
+) -> Result<(), String> {
+    use alloc::collections::BTreeMap;
+    use codec::{Decode, Encode};
+    let mut instances: BTreeMap<sp_core::H256, u64> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for address in addresses {
+        if !seen.insert(*address) {
+            continue;
+        }
+        let contract = pallet_revive::AccountInfo::<crate::Runtime>::load_contract(address)
+            .ok_or_else(|| {
+                format!("revive's genesis didn't place the contract entry {address:?}")
+            })?;
+        *instances.entry(contract.code_hash).or_default() += 1;
+    }
+    for (code_hash, count) in instances {
+        let mut info = genesis_code_info(code_hash)?;
+        let code = sp_io::storage::get(&revive_code_key(b"PristineCode", code_hash))
+            .ok_or_else(|| format!("no code stored for {code_hash:?}"))?;
+        let code = Vec::<u8>::decode(&mut &code[..])
+            .map_err(|e| format!("code for {code_hash:?} doesn't decode: {e:?}"))?;
+        if usize::try_from(info.code_len).ok() != Some(code.len()) {
+            return Err(format!(
+                "code info for {code_hash:?} gives {} bytes, the code has {}",
+                info.code_len,
+                code.len()
+            ));
+        }
+        if info.code_type != BYTECODE_TYPE_EVM {
+            return Err(format!("genesis code {code_hash:?} isn't EVM code"));
+        }
+        if info.refcount != 0 || info.deposit == 0 {
+            return Err(format!(
+                "genesis code {code_hash:?} has refcount {} and deposit {}, not what revive's \
+                 genesis writes (0 and non-zero): re-read this rewrite against the SDK",
+                info.refcount, info.deposit
+            ));
+        }
+        info.refcount = count;
+        info.deposit = 0;
+        info.owner = pallet_revive::Pallet::<crate::Runtime>::account_id();
+        sp_io::storage::set(&revive_code_key(b"CodeInfoOf", code_hash), &info.encode());
+    }
+    Ok(())
+}
+
 /// Revive's genesis build logs and skips an entry it can't place, so `build_state` checks the
 /// result: CreateX's address holds a contract with CreateX's code hash and code, at nonce
-/// `CREATEX_GENESIS_NONCE`.
+/// `CREATEX_GENESIS_NONCE`, and its code info holds one reference, deposit 0 and the pallet's
+/// account (`give_genesis_contracts_their_instance_reference`).
 fn createx_is_placed() -> Result<(), String> {
     use crate::createx::{
         CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_GENESIS_NONCE, CREATEX_RUNTIME_CODE,
@@ -628,6 +748,16 @@ fn createx_is_placed() -> Result<(), String> {
     }
     if pallet_revive::Pallet::<crate::Runtime>::code(&CREATEX_ADDRESS) != CREATEX_RUNTIME_CODE {
         return Err("CreateX's stored code differs from its runtime code".into());
+    }
+    let code_info = genesis_code_info(sp_core::H256(CREATEX_CODE_HASH))?;
+    if code_info.refcount != 1
+        || code_info.deposit != 0
+        || code_info.owner != pallet_revive::Pallet::<crate::Runtime>::account_id()
+    {
+        return Err(format!(
+            "CreateX's code info after the genesis build is {code_info:?}: not one reference, \
+             deposit 0 and the pallet's account"
+        ));
     }
     let nonce = pallet_revive::Pallet::<crate::Runtime>::evm_nonce(&CREATEX_ADDRESS);
     if nonce != CREATEX_GENESIS_NONCE {
@@ -1823,6 +1953,67 @@ mod tests {
         mapped["revive"]["mappedAccounts"] = serde_json::json!([createx_account]);
         let refused = build(&mapped).expect_err("CreateX's account in mappedAccounts");
         assert!(refused.contains("revive.mappedAccounts"), "{refused}");
+    }
+
+    /// The genesis code rewrite refuses everything but what revive's genesis writes, so it can't
+    /// double-count or misread a changed layout. On a built genesis (refcount 1, deposit 0, as a
+    /// fixed SDK genesis would leave it) it fails, and it fails on a value with a byte past the
+    /// mirrored layout, a `code_len` that isn't the code's, and PVM code.
+    #[test]
+    fn the_genesis_code_rewrite_fails_closed() {
+        use crate::createx::{CREATEX_ADDRESS, CREATEX_CODE_HASH};
+        use codec::Encode;
+        let json = serde_json::to_vec(&crate::RuntimeGenesisConfig::default()).unwrap();
+        let hash = sp_core::H256(CREATEX_CODE_HASH);
+        let key = revive_code_key(b"CodeInfoOf", hash);
+        let built = || {
+            let mut ext = sp_io::TestExternalities::new_empty();
+            ext.execute_with(|| build_state(&json).expect("the default config builds"));
+            ext
+        };
+        let rewrite = || give_genesis_contracts_their_instance_reference(&[CREATEX_ADDRESS]);
+        built().execute_with(|| {
+            let refused = rewrite().expect_err("already rewritten");
+            assert!(
+                refused.contains("not what revive's genesis writes"),
+                "{refused}"
+            );
+        });
+        // The values revive's genesis writes, then one field off at a time.
+        let genesis_written = || {
+            let mut info = genesis_code_info(hash).unwrap();
+            info.refcount = 0;
+            info.deposit = crate::UNIT;
+            info
+        };
+        built().execute_with(|| {
+            let mut bytes = genesis_written().encode();
+            bytes.push(0);
+            sp_io::storage::set(&key, &bytes);
+            let refused = rewrite().expect_err("a byte past the layout");
+            assert!(refused.contains("bytes past its layout"), "{refused}");
+        });
+        built().execute_with(|| {
+            let mut info = genesis_written();
+            info.code_len += 1;
+            sp_io::storage::set(&key, &info.encode());
+            let refused = rewrite().expect_err("code_len");
+            assert!(refused.contains("the code has"), "{refused}");
+        });
+        built().execute_with(|| {
+            let mut info = genesis_written();
+            info.code_type = 0;
+            sp_io::storage::set(&key, &info.encode());
+            let refused = rewrite().expect_err("PVM");
+            assert!(refused.contains("isn't EVM code"), "{refused}");
+        });
+        // Control: the values revive's genesis writes are rewritten.
+        built().execute_with(|| {
+            sp_io::storage::set(&key, &genesis_written().encode());
+            rewrite().expect("revive's genesis values are rewritten");
+            let info = genesis_code_info(hash).unwrap();
+            assert_eq!((info.refcount, info.deposit), (1, 0));
+        });
     }
 
     /// The check after the build catches a genesis without CreateX: built without the placement, it
