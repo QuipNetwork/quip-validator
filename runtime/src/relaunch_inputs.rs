@@ -51,8 +51,11 @@ impl OperatorBundle {
 pub struct RawRelaunchInputs {
     pub launch_at: Option<u64>,
     pub council: Vec<String>,
+    pub council_ss58: Vec<String>,
     pub faucet_authority: String,
+    pub faucet_authority_ss58: String,
     pub ising_spec_builder: String,
+    pub ising_spec_builder_ss58: String,
     pub operators: Vec<OperatorBundle>,
 }
 
@@ -126,7 +129,13 @@ pub fn parse(text: &str) -> Result<RawRelaunchInputs, String> {
             }
         } else {
             let key = match key {
-                "launch_at" | "council" | "faucet_authority" | "ising_spec_builder" => key,
+                "launch_at"
+                | "council"
+                | "council_ss58"
+                | "faucet_authority"
+                | "faucet_authority_ss58"
+                | "ising_spec_builder"
+                | "ising_spec_builder_ss58" => key,
                 _ => return Err(fail(&format!("unknown key `{key}`"))),
             };
             if seen_top.contains(&key) {
@@ -139,8 +148,12 @@ pub fn parse(text: &str) -> Result<RawRelaunchInputs, String> {
                 ("launch_at", _) => return Err(fail("`launch_at` is Unix seconds, or \"\"")),
                 ("council", Value::List(list)) => inputs.council = list,
                 ("council", _) => return Err(fail("`council` is a list of strings")),
+                ("council_ss58", Value::List(list)) => inputs.council_ss58 = list,
+                ("council_ss58", _) => return Err(fail("`council_ss58` is a list of strings")),
                 ("faucet_authority", Value::Str(s)) => inputs.faucet_authority = s,
+                ("faucet_authority_ss58", Value::Str(s)) => inputs.faucet_authority_ss58 = s,
                 ("ising_spec_builder", Value::Str(s)) => inputs.ising_spec_builder = s,
+                ("ising_spec_builder_ss58", Value::Str(s)) => inputs.ising_spec_builder_ss58 = s,
                 _ => return Err(fail(&format!("`{key}` is a string"))),
             }
         }

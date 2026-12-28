@@ -577,14 +577,23 @@ back, with the field names `quip-network-node key derive-genesis` prints:
 - the three operators, as `[[operator]]` tables with `tx_account_hex`, `babe_pub` and `grandpa_pub`
   (stash, BABE and GRANDPA key per operator, all fresh; see "Fresh keys per network"), plus the
   cross-checks `operator`, `hostname` and `tx_account_ss58`;
-- `council`: three account hexes;
-- `faucet_authority` and `ising_spec_builder`;
+- `council`: three account hexes, and `council_ss58`: the same three as SS58 addresses;
+- `faucet_authority` and `ising_spec_builder`, each with its `_ss58` companion;
 - `launch_at`, in Unix seconds, after the rehearsal.
+
+Every account is given twice, as `0x` hex and as its SS58 address, and the two must encode the same
+account with prefix 42; each operator table also needs its `operator` number. A missing companion or
+a mismatch keeps export blocked, so a mistyped hex value can't become a genesis account.
 
 They are chosen at release. Every empty value keeps the `quip-testnet-relaunch` preset blocked with a
 named error, and a malformed one is refused with an error naming the field: bad hex or length, a
-`tx_account_ss58` that doesn't encode its `tx_account_hex` with prefix 42, or an `operator` number
-that isn't its table's position. `cargo test` checks the file
+`tx_account_ss58` (or `_ss58` companion) that doesn't encode its hex value with prefix 42, a hex value
+without `0x`, or an `operator` number that isn't its table's position.
+
+**The file is frozen once the network launches.** Never edit it afterwards: the launched operators'
+keys are forbidden on mainnet through this file, so editing it would drop them from that set. A later
+relaunch adds a new inputs file and keeps the earlier keys forbidden. The commit that fills the file
+for the launch also adds a test pinning those keys into mainnet's forbidden set. `cargo test` checks the file
 (`the_shipped_relaunch_inputs_block_export`, `a_filled_relaunch_inputs_file_exports`). The faucet authority and spec builder must be non-operator accounts: the preset refuses any
 privileged account that is the account of a genesis BABE key, because whoever holds
 that key's keystore controls the account. Mainnet applies the same rule to validator

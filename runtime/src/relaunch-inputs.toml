@@ -10,21 +10,33 @@
 # - Values are `"string"`, an unsigned integer, or `["string", ...]` on one line.
 # - `[[operator]]` starts an operator table; the top-level keys come before the first one.
 # - Unknown or repeated keys are refused. Hex values start with 0x.
+# - Every account is given twice, as `..._hex` (or the list/field itself) and as its SS58 address,
+#   and the two must encode the same account with this chain's prefix (42). `key derive-genesis`
+#   prints both lines.
+#
+# Frozen once the network launches: never edit it afterwards. The launched operators' keys are
+# forbidden on mainnet through this file, so editing it would drop them. A later relaunch adds a new
+# file and keeps the earlier keys forbidden.
 
 # The intended launch instant, in Unix seconds. Left empty until after the rehearsal.
 launch_at = ""
 
-# Three council accounts (their `tx_account_hex`), distinct and none an operator's stash.
+# Three council accounts (their `tx_account_hex`), distinct and none an operator's stash, and the
+# same three as SS58 addresses, in the same order.
 council = []
+council_ss58 = []
 
 # The faucet authority and the Ising spec builder (`tx_account_hex`). Each is its own account,
 # never derived from a validator mnemonic.
 faucet_authority = ""
+faucet_authority_ss58 = ""
 ising_spec_builder = ""
+ising_spec_builder_ss58 = ""
 
 # The three operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
 # genesis. `operator`, `hostname` and `tx_account_ss58` are cross-checks: `operator` must be the
-# table's position, and `tx_account_ss58` must encode `tx_account_hex`.
+# table's position, and `tx_account_ss58` must encode `tx_account_hex`; both are required once the
+# table is filled.
 [[operator]]
 operator = 1
 hostname = ""

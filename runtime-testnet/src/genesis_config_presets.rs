@@ -1185,22 +1185,80 @@ fn relaunch_inputs() -> Result<RelaunchInputs, String> {
 fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
     let blocked = |reason: String| format!("testnet relaunch genesis blocked: {reason}");
     let raw = crate::relaunch_inputs::parse(text).map_err(blocked)?;
-    let account = |value: &str, source: String| -> Result<Option<AccountId>, String> {
+    let ss58_prefix = crate::configs::SS58Prefix::get();
+    // Every hex value is written `0x…` (N3).
+    let hex = |value: &str, source: &str| -> Result<(), String> {
+        if value.starts_with("0x") {
+            Ok(())
+        } else {
+            Err(blocked(format!("{source} must start with 0x")))
+        }
+    };
+    // Every account comes with its SS58 address, which must encode the same account with this
+    // chain's prefix: a mistyped hex value would otherwise become a genesis account (N1).
+    let same_account = |address: &str, who: &AccountId, source: &str| -> Result<(), String> {
+        let (prefix, encoded) = crate::relaunch_inputs::ss58_account(address)
+            .map_err(|e| blocked(format!("{source}: {e}")))?;
+        if prefix != ss58_prefix {
+            return Err(blocked(format!(
+                "{source} uses SS58 prefix {prefix}, not this chain's {ss58_prefix}"
+            )));
+        }
+        if encoded != <AccountId as AsRef<[u8; 32]>>::as_ref(who)[..] {
+            return Err(blocked(format!(
+                "{source} encodes a different account than its hex value"
+            )));
+        }
+        Ok(())
+    };
+    let account = |value: &str,
+                   address: &str,
+                   source: String,
+                   address_source: String|
+     -> Result<Option<AccountId>, String> {
         if value.is_empty() {
+            if !address.is_empty() {
+                return Err(blocked(format!(
+                    "{address_source} is set but {source} is empty"
+                )));
+            }
             return Ok(None);
         }
-        try_tx_account_from_hex(value, &source)
-            .map(Some)
-            .map_err(blocked)
+        if address.is_empty() {
+            return Err(blocked(format!("{address_source} is empty")));
+        }
+        hex(value, &source)?;
+        let who = try_tx_account_from_hex(value, &source).map_err(blocked)?;
+        same_account(address, &who, &address_source)?;
+        Ok(Some(who))
+    };
+    let council_ss58_count = |expected: usize| -> Result<(), String> {
+        if raw.council_ss58.len() == expected {
+            Ok(())
+        } else {
+            Err(blocked(format!(
+                "relaunch-inputs.toml `council_ss58` lists {} addresses, not the {expected} of `council`",
+                raw.council_ss58.len()
+            )))
+        }
     };
     let council = match raw.council.len() {
-        0 => None,
+        0 => {
+            council_ss58_count(0)?;
+            None
+        }
         3 => {
+            council_ss58_count(3)?;
             let mut seats = Vec::new();
-            for (index, value) in raw.council.iter().enumerate() {
+            for (index, (value, address)) in raw.council.iter().zip(&raw.council_ss58).enumerate() {
                 seats.push(
-                    account(value, format!("relaunch-inputs.toml council[{index}]"))?
-                        .expect("a list item is not empty"),
+                    account(
+                        value,
+                        address,
+                        format!("relaunch-inputs.toml council[{index}]"),
+                        format!("relaunch-inputs.toml council_ss58[{index}]"),
+                    )?
+                    .expect("a list item is not empty"),
                 );
             }
             Some([seats[0].clone(), seats[1].clone(), seats[2].clone()])
@@ -1213,11 +1271,15 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
     };
     let faucet_authority = account(
         &raw.faucet_authority,
+        &raw.faucet_authority_ss58,
         "relaunch-inputs.toml `faucet_authority`".into(),
+        "relaunch-inputs.toml `faucet_authority_ss58`".into(),
     )?;
     let ising_spec_builder = account(
         &raw.ising_spec_builder,
+        &raw.ising_spec_builder_ss58,
         "relaunch-inputs.toml `ising_spec_builder`".into(),
+        "relaunch-inputs.toml `ising_spec_builder_ss58`".into(),
     )?;
     let operators = if raw.operators.iter().all(|operator| operator.is_empty()) {
         None
@@ -1228,20 +1290,22 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
                 raw.operators.len()
             )));
         }
-        let ss58_prefix = crate::configs::SS58Prefix::get();
         let mut authorities = Vec::new();
         for (index, operator) in raw.operators.iter().enumerate() {
             let position = index + 1;
             let source =
                 |field: &str| format!("relaunch-inputs.toml operator {position} `{field}`");
-            if let Some(number) = operator.operator {
-                if number != position as u64 {
+            match operator.operator {
+                None => return Err(blocked(format!("{} is missing", source("operator")))),
+                Some(number) if number != position as u64 => {
                     return Err(blocked(format!(
-                        "relaunch-inputs.toml [[operator]] table {position} says operator = {number}"
-                    )));
+                    "relaunch-inputs.toml [[operator]] table {position} says operator = {number}"
+                )))
                 }
+                Some(_) => {}
             }
             for (field, value) in [
+                ("tx_account_ss58", &operator.tx_account_ss58),
                 ("tx_account_hex", &operator.tx_account_hex),
                 ("babe_pub", &operator.babe_pub),
                 ("grandpa_pub", &operator.grandpa_pub),
@@ -1250,26 +1314,21 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
                     return Err(blocked(format!("{} is empty", source(field))));
                 }
             }
+            for (field, value) in [
+                ("tx_account_hex", &operator.tx_account_hex),
+                ("babe_pub", &operator.babe_pub),
+                ("grandpa_pub", &operator.grandpa_pub),
+            ] {
+                hex(value, &source(field))?;
+            }
             let stash =
                 try_tx_account_from_hex(&operator.tx_account_hex, &source("tx_account_hex"))
                     .map_err(blocked)?;
-            if !operator.tx_account_ss58.is_empty() {
-                let (prefix, encoded) =
-                    crate::relaunch_inputs::ss58_account(&operator.tx_account_ss58)
-                        .map_err(|e| blocked(format!("{}: {e}", source("tx_account_ss58"))))?;
-                if prefix != ss58_prefix {
-                    return Err(blocked(format!(
-                        "{} uses SS58 prefix {prefix}, not this chain's {ss58_prefix}",
-                        source("tx_account_ss58")
-                    )));
-                }
-                if encoded != <AccountId as AsRef<[u8; 32]>>::as_ref(&stash)[..] {
-                    return Err(blocked(format!(
-                        "{} encodes a different account than `tx_account_hex`",
-                        source("tx_account_ss58")
-                    )));
-                }
-            }
+            same_account(
+                &operator.tx_account_ss58,
+                &stash,
+                &source("tx_account_ss58"),
+            )?;
             let babe = try_babe_authority_from_public_hex(&operator.babe_pub, &source("babe_pub"))
                 .map_err(blocked)?;
             let grandpa = try_grandpa_authority_from_public_hex(
@@ -3033,11 +3092,23 @@ mod tests {
             .map(|seat| format!("\"{}\"", hex_of(seat.as_ref())))
             .collect::<Vec<_>>()
             .join(", ");
+        let council_ss58 = inputs
+            .council
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|seat| format!("\"{}\"", seat.to_ss58check()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let faucet = inputs.faucet_authority.as_ref().unwrap();
+        let builder = inputs.ising_spec_builder.as_ref().unwrap();
         let mut text = format!(
-            "launch_at = {}\ncouncil = [{council}]\nfaucet_authority = \"{}\"\nising_spec_builder = \"{}\"\n",
+            "launch_at = {}\ncouncil = [{council}]\ncouncil_ss58 = [{council_ss58}]\nfaucet_authority = \"{}\"\nfaucet_authority_ss58 = \"{}\"\nising_spec_builder = \"{}\"\nising_spec_builder_ss58 = \"{}\"\n",
             inputs.launch_at.unwrap(),
-            hex_of(inputs.faucet_authority.as_ref().unwrap().as_ref()),
-            hex_of(inputs.ising_spec_builder.as_ref().unwrap().as_ref()),
+            hex_of(faucet.as_ref()),
+            faucet.to_ss58check(),
+            hex_of(builder.as_ref()),
+            builder.to_ss58check(),
         );
         for (index, (stash, babe, grandpa)) in inputs.operators.as_ref().unwrap().iter().enumerate()
         {
@@ -3162,6 +3233,58 @@ mod tests {
                 format!("nickname = \"x\"\n{text}"),
                 "unknown key `nickname`".into(),
             ),
+            // N1: every account comes with its SS58 address, which must match.
+            (
+                replace_once(&format!(", \"{}\"]", fixture_council()[2].to_ss58check()), "]"),
+                "`council_ss58` lists 2 addresses, not the 3 of `council`".into(),
+            ),
+            (
+                replace_once(
+                    &fixture_council()[1].to_ss58check(),
+                    &fixture_council()[0].to_ss58check(),
+                ),
+                "council_ss58[1] encodes a different account than its hex value".into(),
+            ),
+            (
+                replace_once(
+                    &format!(
+                        "faucet_authority_ss58 = \"{}\"",
+                        fixture.faucet_authority.as_ref().unwrap().to_ss58check()
+                    ),
+                    "faucet_authority_ss58 = \"\"",
+                ),
+                "`faucet_authority_ss58` is empty".into(),
+            ),
+            (
+                replace_once(
+                    &format!(
+                        "ising_spec_builder = \"{}\"",
+                        hex_of(fixture.ising_spec_builder.as_ref().unwrap().as_ref())
+                    ),
+                    "ising_spec_builder = \"\"",
+                ),
+                "`ising_spec_builder_ss58` is set but relaunch-inputs.toml `ising_spec_builder` is empty".into(),
+            ),
+            (
+                replace_once("operator = 1\n", ""),
+                "operator 1 `operator` is missing".into(),
+            ),
+            (
+                replace_once(
+                    &format!("tx_account_ss58 = \"{}\"", stash1.to_ss58check()),
+                    "tx_account_ss58 = \"\"",
+                ),
+                "operator 1 `tx_account_ss58` is empty".into(),
+            ),
+            // N3: hex values start with 0x.
+            (
+                replace_once(&council[0], &council[0][2..]),
+                "council[0] must start with 0x".into(),
+            ),
+            (
+                replace_once(&hex_of(babe1.as_ref()), &hex_of(babe1.as_ref())[2..]),
+                "operator 1 `babe_pub` must start with 0x".into(),
+            ),
         ];
         for (case, expected) in cases {
             let error = super::relaunch_inputs_from(&case)
@@ -3208,11 +3331,28 @@ mod tests {
         stale.operators = Some([live, operators[1].clone(), operators[2].clone()]);
         let mut derived = fixture.clone();
         derived.faucet_authority = Some(operators[0].0.clone());
-        for (case, inputs) in [
-            ("repeated council seat", repeated),
-            ("council seat is an operator", overlapping),
-            ("live testnet operator", stale),
-            ("BABE-derived faucet authority", derived),
+        // Each case names the guard that must fire (N4).
+        for (case, inputs, guard) in [
+            (
+                "repeated council seat",
+                repeated,
+                "three distinct council seats are required",
+            ),
+            (
+                "council seat is an operator",
+                overlapping,
+                "council member is also a validator operator",
+            ),
+            (
+                "live testnet operator",
+                stale,
+                "Validator 1 stash is reused from",
+            ),
+            (
+                "BABE-derived faucet authority",
+                derived,
+                "faucet authority is the account of genesis BABE key",
+            ),
         ] {
             let read = super::relaunch_inputs_from(&relaunch_inputs_text(&inputs))
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -3220,6 +3360,10 @@ mod tests {
             assert!(
                 error.starts_with("testnet relaunch genesis blocked: "),
                 "{case}: {error}"
+            );
+            assert!(
+                error.contains(guard),
+                "{case}: expected {guard:?}, got {error}"
             );
         }
     }
