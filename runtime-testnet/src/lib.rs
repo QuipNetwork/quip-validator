@@ -1,13 +1,13 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![recursion_limit = "256"]
 
-// QUI-2549: benchmark builds open pallet-revive deployment to any signed
-// account (`configs::ReviveDeployOrigin`). A release build must never carry
-// that carve-out.
+// QUI-2549: benchmark builds open pallet-revive code upload, and so PVM
+// deployment, to any signed account (`configs::ReviveDeployOrigin`). A release
+// build must never carry that carve-out.
 #[cfg(all(feature = "runtime-benchmarks", feature = "on-chain-release-build"))]
 compile_error!(
     "`runtime-benchmarks` must not be combined with `on-chain-release-build`: benchmark \
-     builds open pallet-revive deployment to any signed account (QUI-2549)"
+     builds open pallet-revive PVM deployment to any signed account (QUI-2549)"
 );
 
 #[cfg(feature = "std")]
@@ -2555,10 +2555,11 @@ mod tests {
         }
     }
 
-    // QUI-2549: pallet-revive deployment is restricted to Root and Foundation
-    // members (`configs::ReviveDeployOrigin`). These run in the normal build,
-    // which pins the restriction against the `runtime-benchmarks` carve-out.
-    #[cfg(not(feature = "runtime-benchmarks"))]
+    // pallet-revive deployment: EVM creation is open to any signed account
+    // (`configs::ReviveInstantiateOrigin`); PVM code is restricted to Root and
+    // Foundation members (QUI-2549, `configs::ReviveDeployOrigin`). The PVM tests
+    // run in the normal build, which pins the restriction against the
+    // `runtime-benchmarks` carve-out.
     use frame_support::dispatch::DispatchResultWithPostInfo;
     use frame_support::{assert_ok, traits::UnfilteredDispatchable, weights::Weight};
 
@@ -2575,8 +2576,7 @@ mod tests {
 
     /// claude_reviewer's recursion contract (`z_revive_evm3`, "mem 1 MiB +
     /// self-recursion"): touch memory at 1 MiB, then call itself with all
-    /// remaining gas. The shape whose import the VM budget does not cover.
-    #[cfg(not(feature = "runtime-benchmarks"))]
+    /// remaining gas. Census `rg` measures it within `REVIVE_SIGMA`.
     fn recursion_contract() -> Vec<u8> {
         let mut runtime = vec![0x60_u8, 0x01, 0x62, 0x0F, 0xFF, 0xFF, 0x53];
         runtime.extend_from_slice(&[
@@ -2625,99 +2625,255 @@ mod tests {
         })
     }
 
-    /// A signed account outside the Foundation cannot deploy through any path:
-    /// `upload_code`, `instantiate_with_code` (claude_reviewer's recursion
-    /// contract among them), `instantiate` of an existing hash, the Ethereum
-    /// create path (`eth_instantiate_with_code`, what `eth_transact` with no
-    /// `to` becomes) and `eth_substrate_call` wrapping a deploy. EIP-7702 is
-    /// not a deploy path but runs deployed code at the delegating account's
-    /// own address without `InstantiateOrigin`; `ReviveDeployOrigin`'s docs
-    /// state the review rule that follows from it.
-    // runtime-benchmarks deploys via `EnsureSigned`, refusing Root; this tests production.
+    /// The errors of the Ethereum calls that reverted so far (`EthExtrinsicRevert`). A failed eth
+    /// call is rolled back and still dispatches `Ok`, so eth-path outcomes are read from these and
+    /// from state, never from the dispatch result alone.
+    fn eth_reverts() -> Vec<sp_runtime::DispatchError> {
+        System::events()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                RuntimeEvent::Revive(pallet_revive::Event::EthExtrinsicRevert {
+                    dispatch_error,
+                }) => Some(dispatch_error),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many contracts `deployer` has instantiated (`Instantiated` events). The instantiating
+    /// account is the created code's owner and pays its deposits.
+    fn instantiations(deployer: &AccountId) -> usize {
+        use pallet_revive::AddressMapper;
+        let address = <Runtime as pallet_revive::Config>::AddressMapper::to_address(deployer);
+        System::events()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    &record.event,
+                    RuntimeEvent::Revive(pallet_revive::Event::Instantiated { deployer: d, .. })
+                        if *d == address
+                )
+            })
+            .count()
+    }
+
+    /// The `EthTransaction` origin `eth_transact` converts to, which becomes the signer.
+    fn eth_origin(who: &AccountId) -> RuntimeOrigin {
+        RuntimeOrigin::from(pallet_revive::Origin::<Runtime>::EthTransaction(
+            who.clone(),
+        ))
+    }
+
+    /// Fund the transaction-fee hold the eth path settles its fee from. A real `eth_transact`
+    /// fills it in its fee extension, which a direct dispatch skips; unfunded, every eth call
+    /// reverts with `TxFeeOverdraw`.
+    fn fund_eth_fee_hold() {
+        use frame_support::traits::fungible::Balanced;
+        use pallet_revive::evm::fees::InfoT;
+        <Runtime as pallet_revive::Config>::FeeInfo::deposit_txfee(<Balances as Balanced<
+            AccountId,
+        >>::issue(
+            1_000_000 * UNIT
+        ));
+    }
+
+    fn eth_create(who: &AccountId, code: Vec<u8>) -> DispatchResultWithPostInfo {
+        Revive::eth_instantiate_with_code(
+            eth_origin(who),
+            0u32.into(),
+            Weight::from_parts(10_000_000_000, 10 * 1024 * 1024),
+            u64::MAX.into(),
+            code,
+            vec![],
+            vec![],
+            0u32.into(),
+            0,
+        )
+    }
+
+    /// Code that starts with the PVM magic (`polkavm` `BLOB_MAGIC`) is PVM. The origin is checked
+    /// before the blob is read, so the rest needn't be a program.
+    #[cfg(not(feature = "runtime-benchmarks"))]
+    fn pvm_blob() -> Vec<u8> {
+        let mut blob = b"PVM\0".to_vec();
+        blob.extend_from_slice(&[0; 32]);
+        blob
+    }
+
+    /// Any signed account, outside the Foundation, creates EVM contracts on every path and owns
+    /// them (owner decision, 2026-12-28): `instantiate_with_code` (claude_reviewer's recursion
+    /// contract among them), the Ethereum create (`eth_instantiate_with_code`, what `eth_transact`
+    /// with no `to` becomes), `eth_substrate_call` wrapping a create, `dispatch_as_fallback_account`,
+    /// and both dry runs. Eth-path creates are checked by state.
+    #[allow(deprecated)]
+    #[test]
+    fn evm_deployment_is_open_to_any_signed_account() {
+        use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
+        revive_ext().execute_with(|| {
+            let outsider = signer("//Alice");
+            funded(&outsider);
+            assert_ok!(Revive::map_account(RuntimeOrigin::signed(outsider.clone())));
+            let signed = || RuntimeOrigin::signed(outsider.clone());
+            let before = Balances::free_balance(&outsider);
+
+            for (salt, code) in [(1, evm_initcode(&[0x00])), (2, recursion_contract())] {
+                assert_ok!(instantiate_call(code, salt).dispatch_bypass_filter(signed()));
+            }
+            assert_eq!(instantiations(&outsider), 2);
+            assert!(
+                Balances::free_balance(&outsider) < before,
+                "the creator pays the deposits"
+            );
+
+            fund_eth_fee_hold();
+            assert_ok!(eth_create(&outsider, evm_initcode(&[0x01])));
+            assert_eq!(eth_reverts(), vec![], "the eth create did not revert");
+            assert_eq!(instantiations(&outsider), 3, "the eth signer created it");
+
+            assert_ok!(Revive::eth_substrate_call(
+                eth_origin(&outsider),
+                Box::new(instantiate_call(evm_initcode(&[0x02]), 3).into()),
+                vec![],
+            ));
+            assert_eq!(eth_reverts(), vec![], "eth_substrate_call did not revert");
+            assert_eq!(instantiations(&outsider), 4);
+
+            // `dispatch_as_fallback_account` creates as the outsider's fallback account, which
+            // pays the deposits.
+            {
+                use pallet_revive::AddressMapper as _;
+                let address =
+                    <Runtime as pallet_revive::Config>::AddressMapper::to_address(&outsider);
+                funded(
+                    &<Runtime as pallet_revive::Config>::AddressMapper::to_fallback_account_id(
+                        &address,
+                    ),
+                );
+            }
+            let all = || {
+                System::events()
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.event,
+                            RuntimeEvent::Revive(pallet_revive::Event::Instantiated { .. })
+                        )
+                    })
+                    .count()
+            };
+            let created_before = all();
+            assert_ok!(Revive::dispatch_as_fallback_account(
+                signed(),
+                Box::new(instantiate_call(evm_initcode(&[0x03]), 4).into()),
+            ));
+            assert_eq!(all(), created_before + 1);
+
+            // The dry runs: the `ReviveApi` instantiate, and the eth dry run behind
+            // `eth_estimateGas` and `eth_call`.
+            let dry_run = <Runtime>::instantiate(
+                outsider.clone(),
+                0,
+                None,
+                None,
+                pallet_revive::pallet_revive_types::runtime_api::CodeV1::Upload(evm_initcode(&[
+                    0x04,
+                ])),
+                vec![],
+                None,
+            );
+            assert_ok!(dry_run.result.map(|_| ()));
+            use pallet_revive::AddressMapper as _;
+            let tx = pallet_revive::evm::GenericTransaction {
+                from: Some(
+                    <Runtime as pallet_revive::Config>::AddressMapper::to_address(&outsider),
+                ),
+                to: None,
+                input: evm_initcode(&[0x05]).into(),
+                ..Default::default()
+            };
+            let eth_dry_run = Revive::dry_run_eth_transact(tx, None, true, None);
+            assert!(eth_dry_run.is_ok(), "eth dry run: {eth_dry_run:?}");
+        });
+    }
+
+    /// A signed account outside the Foundation cannot put PVM code on chain through any path:
+    /// `upload_code` (of any code), `instantiate_with_code` with PVM code, `instantiate` of a stored
+    /// hash, the Ethereum create, `eth_substrate_call`, `dispatch_as_fallback_account`, and the dry
+    /// runs. EIP-7702 is not a deploy path but runs deployed code at the delegating account's own
+    /// address; `ReviveDeployOrigin`'s docs state the review rule for Foundation PVM code.
+    // runtime-benchmarks uploads via `EnsureSigned`; this tests production.
     #[cfg(not(feature = "runtime-benchmarks"))]
     // stable2609 deprecates `ReviveApi::upload_code` in favour of
     // `upload_code_versioned`, which it delegates to.
     #[allow(deprecated)]
     #[test]
-    fn revive_deployment_is_refused_to_non_members_on_every_path() {
+    fn pvm_deployment_is_refused_to_non_members_on_every_path() {
         use frame_support::{assert_err_ignore_postinfo, assert_noop};
+        use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
         use sp_runtime::DispatchError::BadOrigin;
         revive_ext().execute_with(|| {
             let outsider = signer("//Alice");
             funded(&outsider);
             assert_ok!(Revive::map_account(RuntimeOrigin::signed(outsider.clone())));
             let signed = || RuntimeOrigin::signed(outsider.clone());
+            let stored = sp_core::H256::repeat_byte(7);
 
-            assert_noop!(
-                Revive::upload_code(signed(), evm_initcode(&[0x00]), 1_000 * UNIT),
+            for code in [pvm_blob(), evm_initcode(&[0x00])] {
+                assert_noop!(Revive::upload_code(signed(), code, 1_000 * UNIT), BadOrigin);
+            }
+            assert_err_ignore_postinfo!(
+                instantiate_call(pvm_blob(), 1).dispatch_bypass_filter(signed()),
                 BadOrigin
             );
-            for (salt, code) in [(1, evm_initcode(&[0x00])), (2, recursion_contract())] {
-                let call = instantiate_call(code, salt);
-                assert_err_ignore_postinfo!(call.dispatch_bypass_filter(signed()), BadOrigin);
-            }
             assert_err_ignore_postinfo!(
                 Revive::instantiate(
                     signed(),
                     0,
                     Weight::from_parts(10_000_000_000, 10 * 1024 * 1024),
                     1_000 * UNIT,
-                    sp_core::H256::repeat_byte(7),
+                    stored,
                     vec![],
                     None,
                 ),
                 BadOrigin
             );
 
-            // The Ethereum paths: `eth_transact` is converted to these calls
-            // with the `EthTransaction` origin, which becomes the signer.
-            let eth = || {
-                RuntimeOrigin::from(pallet_revive::Origin::<Runtime>::EthTransaction(
-                    outsider.clone(),
-                ))
-            };
-            let created = Revive::eth_instantiate_with_code(
-                eth(),
-                0u32.into(),
-                Weight::from_parts(10_000_000_000, 10 * 1024 * 1024),
-                u64::MAX.into(),
-                recursion_contract(),
-                vec![],
-                vec![],
-                0u32.into(),
-                0,
+            fund_eth_fee_hold();
+            assert_ok!(eth_create(&outsider, pvm_blob()));
+            assert_eq!(
+                eth_reverts(),
+                vec![BadOrigin],
+                "the eth PVM create is refused"
             );
-            let wrapped = Revive::eth_substrate_call(
-                eth(),
-                Box::new(instantiate_call(evm_initcode(&[0x00]), 3).into()),
+            assert_ok!(Revive::eth_substrate_call(
+                eth_origin(&outsider),
+                Box::new(instantiate_call(pvm_blob(), 2).into()),
                 vec![],
+            ));
+            assert_eq!(
+                eth_reverts(),
+                vec![BadOrigin, BadOrigin],
+                "so is a wrapped one"
             );
-            let refused = |result: &DispatchResultWithPostInfo| {
-                result.as_ref().err().map(|e| e.error) == Some(BadOrigin)
-                    || System::events().iter().any(|record| {
-                        matches!(
-                            &record.event,
-                            RuntimeEvent::Revive(pallet_revive::Event::EthExtrinsicRevert {
-                                dispatch_error: BadOrigin
-                            })
-                        )
-                    })
-            };
-            assert!(refused(&created), "eth create: {created:?}");
-            assert!(refused(&wrapped), "eth_substrate_call: {wrapped:?}");
 
-            // `dispatch_as_fallback_account` dispatches its inner call as the
-            // outsider's (non-member) fallback account.
             let fallback = Revive::dispatch_as_fallback_account(
                 signed(),
-                Box::new(instantiate_call(evm_initcode(&[0x00]), 4).into()),
+                Box::new(instantiate_call(pvm_blob(), 3).into()),
             );
             assert_eq!(fallback.map_err(|e| e.error), Err(BadOrigin));
 
-            // The dry-run API reports the same refusal.
-            use pallet_revive::runtime_decl_for_revive_api::ReviveApi as _;
-            let dry_run = <Runtime>::upload_code(outsider.clone(), evm_initcode(&[0x00]), None);
-            assert_eq!(dry_run.map(|_| ()), Err(BadOrigin));
+            let dry_upload = <Runtime>::upload_code(outsider.clone(), pvm_blob(), None);
+            assert_eq!(dry_upload.map(|_| ()), Err(BadOrigin));
+            let dry_instantiate = <Runtime>::instantiate(
+                outsider.clone(),
+                0,
+                None,
+                None,
+                pallet_revive::pallet_revive_types::runtime_api::CodeV1::Existing(stored),
+                vec![],
+                None,
+            );
+            assert_eq!(dry_instantiate.result.map(|_| ()), Err(BadOrigin));
             assert!(!instantiated(&outsider), "no contract was deployed");
         });
     }
@@ -2869,9 +3025,17 @@ mod tests {
             funded(&deployer);
             assert_eq!(System::account_nonce(&deployer), 0);
             assert_eq!(System::providers(&deployer), 1);
+            let funded_balance = Balances::free_balance(&deployer);
             assert_eq!(root_deploy(2), Ok(()));
             assert_eq!(System::providers(&deployer), 1);
-            assert!(instantiated(&deployer));
+            assert!(
+                instantiated(&deployer),
+                "the Root deployer owns the created code"
+            );
+            assert!(
+                Balances::free_balance(&deployer) < funded_balance,
+                "and pays its deposits"
+            );
         });
     }
 
