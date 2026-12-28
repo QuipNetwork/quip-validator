@@ -7,8 +7,10 @@ litep2p backend is exercised; libp2p coverage is outside this smoke test.
 """
 
 import argparse
+import os
 import copy
 import json
+import math
 from pathlib import Path
 import re
 import signal
@@ -110,14 +112,30 @@ def run_node(binary, spec, base, log_path, timeout):
     print(f"{log_path.stem}: RPC genesis {GENESIS_HASH}; zero peers; observed Kademlia query and >=10s after RPC; no outbound dial logged")
 
 
+def default_ready_timeout():
+    """QUIP_NODE_READY_TIMEOUT seconds, default 900: the same deadline, with the same syntax, as the
+    dev-node scripts (wait-for-dev-node.sh), a positive whole number of seconds. Under CI load a
+    debug node has not answered RPC within the previous 300 s."""
+    value = os.environ.get("QUIP_NODE_READY_TIMEOUT", "900")
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        raise SystemExit(
+            f"QUIP_NODE_READY_TIMEOUT must be a positive whole number of seconds, not {value!r}"
+        )
+    return float(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("node", type=Path)
     parser.add_argument("--log-dir", type=Path, required=True)
     # Cold compilation of the historical Wasm is substantial in a debug node.
-    parser.add_argument("--timeout", type=float, default=300)
+    # Without --timeout: QUIP_NODE_READY_TIMEOUT, else 900 (read only then, so a malformed variable
+    # never breaks an explicit --timeout or --help).
+    parser.add_argument("--timeout", type=float, default=None)
     args = parser.parse_args()
-    require(args.timeout > 0, "--timeout must be positive")
+    if args.timeout is None:
+        args.timeout = default_ready_timeout()
+    require(math.isfinite(args.timeout) and args.timeout > 0, "--timeout must be positive and finite")
     binary = args.node.resolve(strict=True)
     args.log_dir.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parent.parent / "chain-specs/quip-testnet.json"
