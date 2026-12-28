@@ -1186,13 +1186,19 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
     let blocked = |reason: String| format!("testnet relaunch genesis blocked: {reason}");
     let raw = crate::relaunch_inputs::parse(text).map_err(blocked)?;
     let ss58_prefix = crate::configs::SS58Prefix::get();
-    // Every hex value is written `0x…` (N3).
-    let hex = |value: &str, source: &str| -> Result<(), String> {
-        if value.starts_with("0x") {
-            Ok(())
-        } else {
-            Err(blocked(format!("{source} must start with 0x")))
+    // Every hex value is written `0x` and exactly twice its byte length in hex digits, checked
+    // before the (permissive) decoder: no odd length, no padding, no whitespace.
+    let hex = |value: &str, source: &str, bytes: usize| -> Result<(), String> {
+        let Some(digits) = value.strip_prefix("0x") else {
+            return Err(blocked(format!("{source} must start with 0x")));
+        };
+        if digits.len() != 2 * bytes || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(blocked(format!(
+                "{source} must be 0x and exactly {} hex digits",
+                2 * bytes
+            )));
         }
+        Ok(())
     };
     // Every account comes with its SS58 address, which must encode the same account with this
     // chain's prefix: a mistyped hex value would otherwise become a genesis account (N1).
@@ -1227,7 +1233,7 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
         if address.is_empty() {
             return Err(blocked(format!("{address_source} is empty")));
         }
-        hex(value, &source)?;
+        hex(value, &source, 32)?;
         let who = try_tx_account_from_hex(value, &source).map_err(blocked)?;
         same_account(address, &who, &address_source)?;
         Ok(Some(who))
@@ -1314,12 +1320,16 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
                     return Err(blocked(format!("{} is empty", source(field))));
                 }
             }
-            for (field, value) in [
-                ("tx_account_hex", &operator.tx_account_hex),
-                ("babe_pub", &operator.babe_pub),
-                ("grandpa_pub", &operator.grandpa_pub),
+            for (field, value, bytes) in [
+                ("tx_account_hex", &operator.tx_account_hex, 32),
+                ("babe_pub", &operator.babe_pub, HybridBabePublic::LEN),
+                (
+                    "grandpa_pub",
+                    &operator.grandpa_pub,
+                    HybridGrandpaPublic::LEN,
+                ),
             ] {
-                hex(value, &source(field))?;
+                hex(value, &source(field), bytes)?;
             }
             let stash =
                 try_tx_account_from_hex(&operator.tx_account_hex, &source("tx_account_hex"))
@@ -1337,6 +1347,31 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
             )
             .map_err(blocked)?;
             authorities.push((stash, babe, grandpa));
+        }
+        // On this testnet an operator's stash is its BABE key's account (README "Relaunch release
+        // inputs"), and the three stashes are distinct. Checked here, with named errors, rather
+        // than left to the genesis builder's assertion.
+        for (index, (stash, babe, _)) in authorities.iter().enumerate() {
+            let position = index + 1;
+            let derived = HybridBabePublic::from_slice(babe.as_slice())
+                .map(|public| account_id_from_public(&public))
+                .map_err(|()| {
+                    blocked(format!(
+                        "relaunch-inputs.toml operator {position} `babe_pub` is malformed"
+                    ))
+                })?;
+            if *stash != derived {
+                return Err(blocked(format!(
+                    "relaunch-inputs.toml operator {position} `tx_account_hex` is not the account \
+                     of its `babe_pub` (the testnet stash is the BABE key's account)"
+                )));
+            }
+            if let Some(earlier) = authorities[..index].iter().position(|(s, _, _)| s == stash) {
+                return Err(blocked(format!(
+                    "relaunch-inputs.toml operators {} and {position} have the same stash",
+                    earlier + 1
+                )));
+            }
         }
         Some([
             authorities[0].clone(),
@@ -3184,15 +3219,46 @@ mod tests {
             ),
             (
                 replace_once(&council[1], "0xzz"),
-                "council[1]: malformed hex".into(),
+                "council[1] must be 0x and exactly 64 hex digits".into(),
             ),
             (
                 replace_once(&council[2], "0x1234"),
-                "exactly 32 bytes".into(),
+                "council[2] must be 0x and exactly 64 hex digits".into(),
             ),
             (
                 replace_once(&hex_of(babe1.as_ref()), &short_babe),
-                "operator 1 `babe_pub`: hybrid BABE public has wrong byte length".into(),
+                "operator 1 `babe_pub` must be 0x and exactly".into(),
+            ),
+            // Exact hex: 63 digits (a leading zero dropped) and trailing whitespace are refused,
+            // though the decoder alone would accept both.
+            (
+                replace_once(&council[0], &format!("0x{}", &council[0][3..])),
+                "council[0] must be 0x and exactly 64 hex digits".into(),
+            ),
+            (
+                replace_once(&format!("\"{}\"", council[0]), &format!("\"{} \"", council[0])),
+                "council[0] must be 0x and exactly 64 hex digits".into(),
+            ),
+            // A stash that is not its row's BABE key account: two rows' BABE keys swapped.
+            (
+                {
+                    let (_, babe2, _) = &operators[1];
+                    let (a, b) = (hex_of(babe1.as_ref()), hex_of(babe2.as_ref()));
+                    replace_once(&a, "SWAP").replacen(&b, &a, 1).replacen("SWAP", &b, 1)
+                },
+                "operator 1 `tx_account_hex` is not the account of its `babe_pub`".into(),
+            ),
+            // The same operator twice: same stash (and companion), the BABE check passes.
+            (
+                {
+                    let (_, babe2, grandpa2) = &operators[1];
+                    let (_, _, grandpa1) = &operators[0];
+                    let mut t = replace_once(&stash2.to_ss58check(), &stash1.to_ss58check());
+                    t = t.replacen(&hex_of(stash2.as_ref()), &hex_of(stash1.as_ref()), 1);
+                    t = t.replacen(&hex_of(babe2.as_ref()), &hex_of(babe1.as_ref()), 1);
+                    t.replacen(&hex_of(grandpa2.as_ref()), &hex_of(grandpa1.as_ref()), 1)
+                },
+                "operators 1 and 2 have the same stash".into(),
             ),
             (
                 replace_once(
