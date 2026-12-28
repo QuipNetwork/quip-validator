@@ -870,8 +870,19 @@ pub const MAX_CALL_SIZE: usize = 4 * 1024 * 1024;
 /// runtime's genesis), or after Root lowers it with `System::set_heap_pages`, it runs on the
 /// executor's 128 MiB, where its importer budget does not fit. So it must reach a chain only through
 /// a genesis built by this runtime, or by an upgrade that also sets `:heappages` to this value, and
-/// Root must not lower the key.
+/// Root must not lower the key. The council's `CouncilRootCalls` policy keeps `set_heap_pages`
+/// within `RUNTIME_HEAP_PAGES..=MAX_RUNTIME_HEAP_PAGES`.
 pub const RUNTIME_HEAP_PAGES: u64 = 4096;
+
+/// The most `:heappages` the council may set: twice `RUNTIME_HEAP_PAGES` (512 MiB of heap).
+///
+/// The key is a `u64`, but the executor narrows it to the `u32` `extra_pages` (`h as _` in
+/// `sc-executor`), so a larger value can wrap to fewer pages than `RUNTIME_HEAP_PAGES`. Import
+/// doubles `extra_pages` and adds the module's initial pages, and Wasm32 memory stops at 65,536
+/// pages. At this bound, import asks for 16,384 pages plus the initial ones.
+pub const MAX_RUNTIME_HEAP_PAGES: u64 = 2 * RUNTIME_HEAP_PAGES;
+// Import's doubled heap, with room for the module's initial pages, stays inside Wasm32 memory.
+const _: () = assert!(2 * MAX_RUNTIME_HEAP_PAGES + 1024 <= 65_536);
 
 // QUI-2790 D3c: a runtime upgrade must always decode. Its call carries the
 // code as a `Vec<u8>`, counted at its length, which is under the Operational

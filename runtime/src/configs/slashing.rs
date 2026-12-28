@@ -275,10 +275,13 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
                 }
                 // The importer budget rests on the runtime heap (owner decision R2):
                 // `:heappages` must stay at `RUNTIME_HEAP_PAGES` or above. Raising it is
-                // allowed. The other Root paths to the key (`set_storage`, `kill_storage`,
-                // `kill_prefix`) are refused outright below.
+                // allowed up to `MAX_RUNTIME_HEAP_PAGES`: the executor narrows the key to a
+                // `u32` and import doubles it, so a larger value can wrap below the floor or
+                // overrun Wasm32 memory. The other Root paths to the key (`set_storage`,
+                // `kill_storage`, `kill_prefix`) are refused outright below.
                 RuntimeCall::System(frame_system::Call::set_heap_pages { pages })
-                    if *pages < crate::RUNTIME_HEAP_PAGES =>
+                    if !(crate::RUNTIME_HEAP_PAGES..=crate::MAX_RUNTIME_HEAP_PAGES)
+                        .contains(pages) =>
                 {
                     Err(RootCallError::Denied)
                 }

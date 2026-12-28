@@ -2715,33 +2715,57 @@ fn the_proof_check_charge_covers_every_benchmarked_case() {
     }
 }
 
-/// The runtime heap can't be lowered through the council (owner decision R2: the importer budget
-/// rests on `:heappages` = `RUNTIME_HEAP_PAGES`). Root reaches the chain only through
+/// The council keeps the runtime heap in its supported range (owner decision R2: the importer
+/// budget rests on `:heappages` = `RUNTIME_HEAP_PAGES`). Root reaches the chain only through
 /// `dispatch_as_root`, whose policy refuses:
-/// - `set_heap_pages` below `RUNTIME_HEAP_PAGES`, bare and nested in `utility::batch`,
-///   `utility::dispatch_as`, `proxy::proxy` and `dispatch_as_root`;
+/// - `set_heap_pages` outside `RUNTIME_HEAP_PAGES..=MAX_RUNTIME_HEAP_PAGES`, bare and nested in
+///   `utility::batch`, `utility::dispatch_as`, `proxy::proxy` and `dispatch_as_root`. Above the
+///   range that includes values past `u32::MAX`, which the executor would wrap (`2^32 + 2048` acts
+///   as 2,048 pages);
 /// - every raw-storage path to the key: `set_storage` (even raising it), `kill_storage`, and
 ///   `kill_prefix` with any prefix of `:heappages` (including `:` and the empty prefix).
 ///
-/// Raising the heap with `set_heap_pages` stays allowed. A refused motion leaves `:heappages` as it
-/// was.
+/// Raising the heap with `set_heap_pages` up to `MAX_RUNTIME_HEAP_PAGES` stays allowed. A refused
+/// motion, low or high, leaves `:heappages` as it was.
 #[test]
-fn the_runtime_heap_cannot_be_lowered_through_the_council() {
+fn the_council_keeps_the_runtime_heap_in_its_supported_range() {
     use frame_support::assert_noop;
     use sp_core::storage::well_known_keys::HEAP_PAGES;
     ext().execute_with(|| {
         sp_io::storage::set(HEAP_PAGES, &crate::RUNTIME_HEAP_PAGES.encode());
         let pages = |pages: u64| RuntimeCall::System(frame_system::Call::set_heap_pages { pages });
         let low = pages(crate::RUNTIME_HEAP_PAGES - 1);
+        let high = pages(crate::MAX_RUNTIME_HEAP_PAGES + 1);
+        let wrapping = pages((1u64 << 32) + 2048);
+        assert_eq!(crate::MAX_RUNTIME_HEAP_PAGES, 2 * crate::RUNTIME_HEAP_PAGES);
         assert!(!is_allowed(&pages(2048)), "set_heap_pages(2048)");
         assert!(!is_allowed(&low), "set_heap_pages(RUNTIME_HEAP_PAGES - 1)");
+        assert!(
+            !is_allowed(&high),
+            "set_heap_pages(MAX_RUNTIME_HEAP_PAGES + 1)"
+        );
+        for beyond_u32 in [
+            1u64 << 32,
+            (1u64 << 32) + 2048,
+            (1u64 << 32) + crate::RUNTIME_HEAP_PAGES,
+            u64::MAX,
+        ] {
+            assert!(
+                !is_allowed(&pages(beyond_u32)),
+                "set_heap_pages({beyond_u32}) past u32::MAX"
+            );
+        }
+        assert!(
+            !is_allowed(&pages(u64::from(u32::MAX))),
+            "set_heap_pages(u32::MAX)"
+        );
         assert!(
             is_allowed(&pages(crate::RUNTIME_HEAP_PAGES)),
             "at the runtime heap"
         );
         assert!(
-            is_allowed(&pages(crate::RUNTIME_HEAP_PAGES * 2)),
-            "raising it"
+            is_allowed(&pages(crate::MAX_RUNTIME_HEAP_PAGES)),
+            "raising it to the upper endpoint"
         );
         let nested = [
             RuntimeCall::Utility(pallet_utility::Call::batch {
@@ -2760,6 +2784,21 @@ fn the_runtime_heap_cannot_be_lowered_through_the_council() {
                 call: Box::new(low.clone()),
             }),
         ];
+        for refused in [&low, &high, &wrapping] {
+            let nested = [
+                RuntimeCall::Utility(pallet_utility::Call::batch {
+                    calls: vec![refused.clone().into()],
+                }),
+                RuntimeCall::ValidatorAdmission(
+                    pallet_validator_admission::Call::dispatch_as_root {
+                        call: Box::new(refused.clone()),
+                    },
+                ),
+            ];
+            for call in nested {
+                assert!(!is_allowed(&call), "nested: {call:?}");
+            }
+        }
         for call in nested {
             assert!(!is_allowed(&call), "nested: {call:?}");
         }
@@ -2785,22 +2824,27 @@ fn the_runtime_heap_cannot_be_lowered_through_the_council() {
         for call in raw {
             assert!(!is_allowed(&call), "raw storage: {call:?}");
         }
-        // End to end: the motion is refused and `:heappages` is unchanged.
-        assert_noop!(
-            crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(pages(2048))),
-            pallet_validator_admission::Error::<Runtime>::RootCallDenied
-        );
-        assert_eq!(
-            sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
-            Some(crate::RUNTIME_HEAP_PAGES.encode())
-        );
-        assert_ok!(crate::ValidatorAdmission::dispatch_as_root(
-            council(),
-            Box::new(pages(crate::RUNTIME_HEAP_PAGES * 2))
-        ));
-        assert_eq!(
-            sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
-            Some((crate::RUNTIME_HEAP_PAGES * 2).encode())
-        );
+        // End to end: each refused motion leaves `:heappages` unchanged, low, high or wrapping.
+        for refused in [pages(2048), high.clone(), wrapping.clone()] {
+            assert_noop!(
+                crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(refused)),
+                pallet_validator_admission::Error::<Runtime>::RootCallDenied
+            );
+            assert_eq!(
+                sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
+                Some(crate::RUNTIME_HEAP_PAGES.encode())
+            );
+        }
+        // Both endpoints dispatch.
+        for allowed in [crate::MAX_RUNTIME_HEAP_PAGES, crate::RUNTIME_HEAP_PAGES] {
+            assert_ok!(crate::ValidatorAdmission::dispatch_as_root(
+                council(),
+                Box::new(pages(allowed))
+            ));
+            assert_eq!(
+                sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
+                Some(allowed.encode())
+            );
+        }
     });
 }
