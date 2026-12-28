@@ -414,7 +414,9 @@ order history off chain before this window ends.
 
 Open-order pagination (`QuantumComputeMempoolApi::open_order_ids`, API version 2) reads at most
 `limit` index keys per page, capped at 1,000, in storage order, and decodes only those (QUIP-15;
-residual R7 closed). It returns the live ids among them and a `next` cursor; a page of stale or
+residual R7 closed). A page also stops after the order that brings the encoded order bytes it has
+read to 2 MiB (`MAX_OPEN_ORDER_PAGE_BYTES`), so one anonymous `state_call` reads at most that plus
+one order, however large the orders. It returns the live ids among them and a `next` cursor; a page of stale or
 expired entries can be empty and still continue. Ids come in `OpenOrders` storage order, not
 numeric order. Version 1 returned a plain `Vec<u64>` in numeric order and enumerated and sorted
 every key; clients must switch to the page type. Storage order supports a full scan, not "orders

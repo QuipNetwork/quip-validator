@@ -8464,6 +8464,109 @@ fn open_order_ids_a_short_page_ends_the_walk() {
     });
 }
 
+/// The encoded size of order `id`, as the page counts it.
+fn encoded_order_len(id: u64) -> u32 {
+    use codec::Encode;
+    JobOrders::<Test>::get(id)
+        .expect("the order exists")
+        .encode()
+        .len() as u32
+}
+
+/// A page stops on its byte budget before `limit`: with a budget of three orders' bytes it reads
+/// exactly three keys, and its cursor is the last key read. Walking on in such pages covers every
+/// live order once, in storage order, and the last page ends the walk.
+#[test]
+fn open_order_ids_stops_on_its_byte_budget_and_continues() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 20, 0);
+        let order = encoded_order_len(1);
+        let budget = 3 * order;
+        let keys: Vec<u64> = OpenOrders::<Test>::iter_keys().collect();
+        let first = QuantumComputeMempool::open_order_ids_within(None, 1_000, budget);
+        assert_eq!(first.ids, keys[..3], "three orders' bytes end the page");
+        assert_eq!(first.next, Some(keys[2]), "the cursor is the last key read");
+
+        let mut seen = first.ids.clone();
+        let mut cursor = first.next;
+        let mut pages = 1;
+        while let Some(next) = cursor {
+            let page = QuantumComputeMempool::open_order_ids_within(Some(next), 1_000, budget);
+            assert!(
+                page.ids.len() <= 3,
+                "a page reads at most its budget plus one order"
+            );
+            seen.extend(page.ids);
+            cursor = page.next;
+            pages += 1;
+            assert!(pages <= 21, "the pages do not terminate");
+        }
+        assert_eq!(seen, keys, "every live order once, in storage order");
+    });
+}
+
+/// The byte budget bounds what a page reads, however large `limit` is: with 2,000 orders, a page
+/// with `limit` 1,000 and a budget of four orders' bytes proves exactly its four keys, their orders
+/// and the block number. Without the budget, the same call reads 1,000 orders.
+#[test]
+fn open_order_ids_the_byte_budget_bounds_the_page_proof() {
+    use codec::Encode;
+    let mut ext = new_test_ext();
+    let budget = ext.execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 2_000, 0);
+        4 * encoded_order_len(1)
+    });
+    ext.commit_all().unwrap();
+    let (page, proof) =
+        ext.execute_and_prove(|| QuantumComputeMempool::open_order_ids_within(None, 1_000, budget));
+    assert_eq!(page.ids.len(), 4, "four orders' bytes end the page");
+    let (_, reference) = ext.execute_and_prove(|| {
+        frame_system::Pallet::<Test>::block_number();
+        for order_id in OpenOrders::<Test>::iter_keys().take(4) {
+            JobOrders::<Test>::get(order_id);
+        }
+    });
+    let (_, unbudgeted) = ext
+        .execute_and_prove(|| QuantumComputeMempool::open_order_ids_within(None, 1_000, u32::MAX));
+    println!(
+        "budgeted page proof {} B (reference {} B); without the budget {} B",
+        proof.encoded_size(),
+        reference.encoded_size(),
+        unbudgeted.encoded_size()
+    );
+    assert_eq!(
+        proof.encoded_size(),
+        reference.encoded_size(),
+        "the budgeted page reads exactly its four keys and their orders"
+    );
+    assert!(
+        unbudgeted.encoded_size() > 10 * proof.encoded_size(),
+        "the control: without the budget the page reads far more"
+    );
+}
+
+/// The public call uses `MAX_OPEN_ORDER_PAGE_BYTES`.
+#[test]
+fn open_order_ids_uses_the_page_byte_budget() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 30, 5);
+        for limit in [1, 7, 1_000] {
+            assert_eq!(
+                QuantumComputeMempool::open_order_ids(None, limit),
+                QuantumComputeMempool::open_order_ids_within(
+                    None,
+                    limit,
+                    crate::types::MAX_OPEN_ORDER_PAGE_BYTES
+                ),
+            );
+        }
+        assert_eq!(crate::types::MAX_OPEN_ORDER_PAGE_BYTES, 2 * 1024 * 1024);
+    });
+}
+
 /// A cursor whose order has gone still continues, from its storage key.
 #[test]
 fn open_order_ids_continues_from_a_removed_cursor() {

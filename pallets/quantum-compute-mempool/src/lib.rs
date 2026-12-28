@@ -1595,9 +1595,23 @@ pub mod pallet {
         /// most `limit` (capped at `MAX_OPEN_ORDER_PAGE`) keys of `OpenOrders`,
         /// in storage order, starting strictly after `start_after`'s storage
         /// key (which need not exist any more), and decodes each key's order to
-        /// drop stale or expired entries. No full scan and no sort: the work is
-        /// O(limit) whatever the index size. See `types::OpenOrderPage`.
+        /// drop stale or expired entries. It also stops after the order that
+        /// brings the encoded bytes read to `MAX_OPEN_ORDER_PAGE_BYTES`. No full
+        /// scan and no sort: the work is bounded by both limits whatever the
+        /// index size. See `types::OpenOrderPage`.
         pub fn open_order_ids(start_after: Option<u64>, limit: u32) -> types::OpenOrderPage {
+            Self::open_order_ids_within(start_after, limit, types::MAX_OPEN_ORDER_PAGE_BYTES)
+        }
+
+        /// [`Self::open_order_ids`] with `byte_budget` in place of
+        /// `MAX_OPEN_ORDER_PAGE_BYTES`, so tests can reach the budget with the
+        /// mock's small orders. Each order is read once, raw, so its encoded
+        /// size is counted exactly, then decoded from those bytes.
+        pub(crate) fn open_order_ids_within(
+            start_after: Option<u64>,
+            limit: u32,
+            byte_budget: u32,
+        ) -> types::OpenOrderPage {
             let limit = limit.min(types::MAX_OPEN_ORDER_PAGE) as usize;
             if limit == 0 {
                 return types::OpenOrderPage {
@@ -1615,13 +1629,18 @@ pub mod pallet {
             let now = frame_system::Pallet::<T>::block_number();
             let mut ids = Vec::new();
             let mut read = 0usize;
+            let mut bytes = 0usize;
+            let mut over_budget = false;
             let mut last = None;
             for order_id in keys.take(limit) {
                 read += 1;
                 last = Some(order_id);
                 #[cfg(test)]
                 crate::OPEN_ORDER_DECODES.with(|count| count.set(count.get() + 1));
-                let live = JobOrders::<T>::get(order_id).is_some_and(|order| {
+                let raw = sp_io::storage::get(&JobOrders::<T>::hashed_key_for(order_id));
+                bytes = bytes.saturating_add(raw.as_ref().map_or(0, |raw| raw.len()));
+                let order = raw.and_then(|raw| JobOrderOf::<T>::decode(&mut &raw[..]).ok());
+                let live = order.is_some_and(|order| {
                     order.status == types::OrderStatus::Opened
                         && !lifecycle::is_expired(
                             now,
@@ -1633,10 +1652,18 @@ pub mod pallet {
                 if live {
                     ids.push(order_id);
                 }
+                if bytes >= byte_budget as usize {
+                    over_budget = true;
+                    break;
+                }
             }
             types::OpenOrderPage {
                 ids,
-                next: if read == limit { last } else { None },
+                next: if read == limit || over_budget {
+                    last
+                } else {
+                    None
+                },
             }
         }
 
