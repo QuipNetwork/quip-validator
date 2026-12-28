@@ -608,16 +608,33 @@ fn metadata_anchor_storage_path() -> std::path::PathBuf {
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 fn default_genesis_storage_bytes() -> Vec<u8> {
-    let storage = RuntimeGenesisConfig::default().build_storage().unwrap();
-    assert!(
-        storage.children_default.is_empty(),
-        "default genesis gained child storage; extend the anchor format deliberately"
-    );
-    let entries: Vec<_> = storage
-        .top
-        .into_iter()
-        .map(|(key, value)| (hex::encode(key), hex::encode(value)))
-        .collect();
+    // The genesis storage a node builds: the runtime's own `GenesisBuilder::build_state`, the function
+    // the node calls through Wasm for every chain spec, here called natively on the default config.
+    // So the anchor covers what that function writes beyond the pallets' genesis (`:heappages`, owner
+    // decision R2), not just `BuildStorage`. `:code` is excluded by name: the node writes it, and it
+    // would move this anchor with every runtime change.
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_io::TestExternalities::new_empty();
+    let entries: Vec<_> = ext.execute_with(|| {
+        <Runtime as sp_genesis_builder::runtime_decl_for_genesis_builder::GenesisBuilder<
+            quip_testnet_runtime::Block,
+        >>::build_state(json)
+        .expect("the default config builds");
+        let mut entries = Vec::new();
+        let mut key = Vec::new();
+        while let Some(next) = sp_io::storage::next_key(&key) {
+            assert!(
+                !next.starts_with(b":child_storage:"),
+                "default genesis gained child storage; extend the anchor format deliberately"
+            );
+            if next != sp_core::storage::well_known_keys::CODE {
+                let value = sp_io::storage::get(&next).expect("a listed key has a value");
+                entries.push((hex::encode(&next), hex::encode(value)));
+            }
+            key = next;
+        }
+        entries
+    });
     let mut bytes = serde_json::to_vec_pretty(&entries).unwrap();
     bytes.push(b'\n');
     bytes

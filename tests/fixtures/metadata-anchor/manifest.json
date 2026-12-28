@@ -3,12 +3,12 @@
   "captured_from": "native",
   "files": {
     "quip-storage.json": {
-      "bytes": 9329,
-      "sha256": "e1d1123e401b9e3be4018495028634319297facf70dc8430fdb4d9962305781c"
+      "bytes": 9389,
+      "sha256": "50d1b51e095c709e8e1302d149309fbe3e167403279dc92d65f04c3387c6cff5"
     },
     "quip-testnet-storage.json": {
-      "bytes": 9345,
-      "sha256": "f85b583fd2cda2dcec6f42ec7f4f3d21eee7ef38d4c203c4f6103395c3eaccd7"
+      "bytes": 9405,
+      "sha256": "3fec308b121cef71d517a44e944cb0beff0c497fc1b69e93c8a7a0fb2d4131f9"
     },
     "quip-testnet.scale": {
       "bytes": 317855,
@@ -22,18 +22,18 @@
   "metadata_version": 16,
   "native_wasm_metadata_equal": true,
   "provenance": {
-    "base_commit": "06ffcd5 (reconcile/port-pin-b: the stable2612 port with bench-bot weights 7be4441 (reference machine, job 19331612475); polkadot-sdk caefca14a5e7; WASM_BUILD_TYPE=release)",
-    "capture_command": "env -u SKIP_WASM_BUILD WASM_BUILD_TYPE=release RUSTUP_TOOLCHAIN=1.95.0 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture",
-    "cargo_lock_sha256": "a444e154b2ff94f30328ee62e888da04d83a7f31b88d555ebca49091853eea90",
-    "change": "Re-anchor after the bench-bot weights (7be4441), replacing the stable2612 port capture (f771627). Constants only: System.BlockWeights (base_extrinsic 321,085 -> 328,655 ns ref time, and the class limits that include it), Xqvm.WeightPerStep and QuantumComputeMempool.VmWeightPerStep (29,502 -> 29,132 ps), Xqvm.MaxStepLimit (25,399,484 -> 25,722,297). Types, calls, storage and default genesis unchanged. The review diff is `cargo run -p metadata-surface -- OLD.scale NEW.scale` with OLD from `git show 7be4441:tests/fixtures/metadata-anchor/<runtime>.scale`. The f771627 capture's own change: Re-anchor for the stable2612 port (spec 122 / transaction 8 unchanged), replacing the reconciled relaunch capture (bd88ac8). The review diff is `cargo run -p metadata-surface -- [--types] OLD.scale NEW.scale` with OLD from `git show a390439:tests/fixtures/metadata-anchor/<runtime>.scale`: System.BlockWeights (max_extrinsic includes base_extrinsic, #14359); Balances drops MaxFreezes and FreezeIdentifier, gains RuntimeFreezeReason (#12900) and call 11 force_unreserve_named; Revive: eth_call's signature, errors 68-70, MaxOutsideFrameLogs = 0, AccountInfoOf and NativeDepositOf hashed Blake2_128Concat (were Identity), new SyntheticReceiptInfo, ReceiptLogsCommitted, OutsideFrameLogs, OutsideFrameLogsBytes. Default genesis: two pallet storage versions (keys 3c118a67...a429: 4 -> 5; 735f040a...a429: 0 -> 6).",
+    "base_commit": "b48be84 (reconcile/createx: R2, the 256 MiB runtime heap, on acff2d9) + the anchor change, on the merge with adbb211 (1556cb5)",
+    "capture_command": "SKIP_WASM_BUILD=1 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture (native capture; the embedded-Wasm comparison runs in the gate)",
+    "cargo_lock_sha256": "bd0c1d374efc422f9f0ff82718538bbe978a3b1cf8a9ae2581379c76482785a2",
+    "change": "Re-anchor of the default-genesis storage only, after the anchor moved to the runtime's own GenesisBuilder::build_state (the function the node calls for every chain spec) in place of RuntimeGenesisConfig::build_storage. Exactly one key added in each runtime: :heappages (3a686561707061676573) = 0010000000000000 (4096 as u64 LE, RUNTIME_HEAP_PAGES, owner decision R2 of 2026-12-27). :code is excluded by name. Metadata (.scale) unchanged, byte for byte. The previous capture's own change: Re-anchor after the bench-bot weights (7be4441), replacing the stable2612 port capture (f771627). Constants only: System.BlockWeights (base_extrinsic 321,085 -> 328,655 ns ref time, and the class limits that include it), Xqvm.WeightPerStep and QuantumComputeMempool.VmWeightPerStep (29,502 -> 29,132 ps), Xqvm.MaxStepLimit (25,399,484 -> 25,722,297). Types, calls, storage and default genesis unchanged. The review diff is `cargo run -p metadata-surface -- OLD.scale NEW.scale` with OLD from `git show 7be4441:tests/fixtures/metadata-anchor/<runtime>.scale`. The f771627 capture's own change: Re-anchor for the stable2612 port (spec 122 / transaction 8 unchanged), replacing the reconciled relaunch capture (bd88ac8). The review diff is `cargo run -p metadata-surface -- [--types] OLD.scale NEW.scale` with OLD from `git show a390439:tests/fixtures/metadata-anchor/<runtime>.scale`: System.BlockWeights (max_extrinsic includes base_extrinsic, #14359); Balances drops MaxFreezes and FreezeIdentifier, gains RuntimeFreezeReason (#12900) and call 11 force_unreserve_named; Revive: eth_call's signature, errors 68-70, MaxOutsideFrameLogs = 0, AccountInfoOf and NativeDepositOf hashed Blake2_128Concat (were Identity), new SyntheticReceiptInfo, ReceiptLogsCommitted, OutsideFrameLogs, OutsideFrameLogsBytes. Default genesis: two pallet storage versions (keys 3c118a67...a429: 4 -> 5; 735f040a...a429: 0 -> 6).",
     "enforced": false,
     "features": [
       "default",
       "std"
     ],
-    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: aarch64-apple-darwin\nrelease: 1.95.0\nLLVM version: 22.1.2\n"
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: aarch64-apple-darwin\nrelease: 1.95.0\nLLVM version: 22.1.2"
   },
-  "storage_format": "Sorted [hex key, hex value] pairs from RuntimeGenesisConfig::default().build_storage().top, no excluded keys; child storage must be empty",
+  "storage_format": "Sorted [hex key, hex value] pairs of the top-level storage the runtime's GenesisBuilder::build_state writes for RuntimeGenesisConfig::default(), called natively; :code excluded by name; child storage must be empty",
   "wasm_verification": {
     "SKIP_WASM_BUILD": "unset",
     "build_profile": "test (embedded release Wasm from substrate-wasm-builder)",
