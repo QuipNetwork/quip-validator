@@ -9202,6 +9202,49 @@ mod revive_census {
         ]
     }
 
+    /// Row E's worst variant, for rows F and H: places the calldata recursion and the CREATE-chain root
+    /// at `0x<tag>…` and `0x<tag+1>…`, and returns the 9 transactions at frame orders 1 MiB … 4 KiB with
+    /// calldata of their order plus the CREATE chain, from `eth` at nonces 0..10, at one gas limit that
+    /// applies each shape.
+    pub(super) fn worst_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let (with_calldata, creating) = (
+            sp_core::H160::repeat_byte(tag),
+            sp_core::H160::repeat_byte(tag.wrapping_add(1)),
+        );
+        place(
+            chain,
+            vec![
+                (with_calldata, recursion_with_order_calldata()),
+                (creating, creating_root()),
+            ],
+        );
+        let input = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+        let chain: &Chain = chain;
+        let call = |to, input: Vec<u8>, gas, nonce| {
+            eth_bare(payload(chain, eth, Some(to), input, Vec::new(), gas, nonce))
+        };
+        let gas = [
+            (with_calldata, input(FRAME_MEMORY)),
+            (creating, self_creating_initcode()),
+        ]
+        .into_iter()
+        .map(|(to, data)| gas_that_applies(chain, funding, |gas| call(to, data.clone(), gas, 0)))
+        .max()
+        .expect("shapes");
+        let mut txs: Vec<UncheckedExtrinsic> = (12..=20u32)
+            .rev()
+            .enumerate()
+            .map(|(nonce, bits)| call(with_calldata, input(1u64 << bits), gas, nonce as u64))
+            .collect();
+        txs.push(call(creating, self_creating_initcode(), gas, 9));
+        txs
+    }
+
     /// `chain` with each `(address, code)` placed in its genesis.
     pub(super) fn place(chain: &mut Chain, contracts: Vec<(sp_core::H160, Vec<u8>)>) {
         let mut state = chain.state();
@@ -9858,8 +9901,9 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
     }
 }
 
-/// Revive census row F: row E's revive-Σ block with census k's VM runs (its Σ sweep, holders and
-/// stack run at the shipped cap) in the same block, as many of each as the block admits.
+/// Revive census row F: row E's worst revive-Σ block (calldata of each order and a CREATE chain)
+/// with census k's VM runs (its Σ sweep, holders and stack run at the shipped cap) in the same
+/// block, as many of each as the block admits.
 #[test]
 #[ignore = "revive census row: slow, run manually (release)"]
 fn rf_revive_sigma_with_the_vm_worst() {
@@ -9872,57 +9916,37 @@ fn rf_revive_sigma_with_the_vm_worst_at(pages: u32) {
     use revive_census::*;
     let mut chain = Chain::new();
     revive_census::with_heap(&mut chain, pages);
-    let contract = sp_core::H160::repeat_byte(0x0f);
-    place(&mut chain, vec![(contract, recursion())]);
     let eth = pallet_revive::evm::Account::from_secret_key([0xf1; 32]);
     let funding = [fund(&eth)];
-    let orders: Vec<u64> = (12..=20u32).rev().map(|bits| 1u64 << bits).collect();
-    let xt = |m: u64, gas: u64, nonce: u64| {
-        let input = [word(25), word(m)].concat();
-        eth_bare(payload(
-            &chain,
-            &eth,
-            Some(contract),
-            input,
-            Vec::new(),
-            gas,
-            nonce,
-        ))
-    };
-    let gas = gas_that_applies(&chain, &funding, |gas| xt(FRAME_MEMORY, gas, 0));
+    let revive = worst_sigma(&mut chain, &eth, &funding, 0x2f);
     let (vm_calls, _, n_sweep, n_holders) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
     let mut items = vec![Item::Signed(funding[0].clone())];
-    items.extend(
-        orders
-            .iter()
-            .enumerate()
-            .map(|(nonce, &m)| Item::Raw(xt(m, gas, nonce as u64))),
-    );
+    items.extend(revive.iter().cloned().map(Item::Raw));
     items.extend(vm_calls.iter().cloned().map(Item::Signed));
     let (results, heap, net) = in_block(&chain, items);
     let revive_applied = results
         .iter()
         .skip(1)
-        .take(orders.len())
+        .take(revive.len())
         .filter(|r| matches!(r, Ok(Ok(()))))
         .count();
     let vm_included = results
         .iter()
-        .skip(1 + orders.len())
+        .skip(1 + revive.len())
         .filter(|r| r.is_ok())
         .count();
     println!(
         "(rF) [{pages} pages] revive-Σ ({revive_applied} of {} applied) + census k's VM runs ({vm_included} of {} \
          included; {n_sweep} sweep + {n_holders} holder + stack): block import high-water {:.3} MiB \
          (net {:.3} MiB)",
-        orders.len(),
+        revive.len(),
         vm_calls.len(),
         mib(heap),
         mib(net)
     );
     assert_eq!(
         revive_applied,
-        orders.len(),
+        revive.len(),
         "(rF) [{pages} pages] every revive transaction applies"
     );
 }
@@ -10001,7 +10025,8 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
 }
 
 /// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow:
-/// revive-Σ (9 row-A transactions at frame orders 1 MiB ... 4 KiB), census k's VM runs, census d's
+/// row E's worst revive-Σ (9 transactions at frame orders 1 MiB ... 4 KiB with calldata of their order,
+/// and a CREATE chain), census k's VM runs, census d's
 /// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
 /// which says what limited the block.
 #[test]
@@ -10016,24 +10041,9 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     use revive_census::*;
     let mut chain = Chain::new();
     revive_census::with_heap(&mut chain, pages);
-    let contract = sp_core::H160::repeat_byte(0x11);
-    place(&mut chain, vec![(contract, recursion())]);
     let eth = pallet_revive::evm::Account::from_secret_key([0x81; 32]);
     let funding = [fund(&eth)];
-    let orders: Vec<u64> = (12..=20u32).rev().map(|bits| 1u64 << bits).collect();
-    let xt = |m: u64, gas: u64, nonce: u64| {
-        let input = [word(25), word(m)].concat();
-        eth_bare(payload(
-            &chain,
-            &eth,
-            Some(contract),
-            input,
-            Vec::new(),
-            gas,
-            nonce,
-        ))
-    };
-    let gas = gas_that_applies(&chain, &funding, |gas| xt(FRAME_MEMORY, gas, 0));
+    let revive = worst_sigma(&mut chain, &eth, &funding, 0x21);
     let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
@@ -10043,23 +10053,18 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     };
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
     let mut items = vec![Item::Signed(funding[0].clone())];
-    items.extend(
-        orders
-            .iter()
-            .enumerate()
-            .map(|(nonce, &m)| Item::Raw(xt(m, gas, nonce as u64))),
-    );
+    items.extend(revive.iter().cloned().map(Item::Raw));
     items.push(Item::Signed(remark(2 * MIB as usize + 1024)));
     items.extend(vm_calls.iter().cloned().map(Item::Signed));
     items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
     let (results, heap, net) = in_block(&chain, items);
     let ok = |r: &ApplyExtrinsicResult| r.is_ok();
-    let revive_applied = results[1..=orders.len()]
+    let revive_applied = results[1..=revive.len()]
         .iter()
         .filter(|r| matches!(r, Ok(Ok(()))))
         .count();
-    let big = results.get(1 + orders.len()).is_some_and(ok);
-    let vm_start = 2 + orders.len();
+    let big = results.get(1 + revive.len()).is_some_and(ok);
+    let vm_start = 2 + revive.len();
     let vm_included = results
         .iter()
         .skip(vm_start)
@@ -10080,7 +10085,7 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     println!(
         "(rH) [{pages} pages] revive-Σ {revive_applied}/{}, big remark {big}, VM runs {vm_included}/{}, \
          fillers {fillers}; refusals {refusals:?}: block import high-water {:.3} MiB (net {:.3} MiB)",
-        orders.len(),
+        revive.len(),
         vm_calls.len(),
         mib(heap),
         mib(net)
@@ -10089,11 +10094,11 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     // most of census k's VM runs and fillers included, and only resource refusals for the rest.
     assert_eq!(
         revive_applied,
-        orders.len(),
+        revive.len(),
         "(rH) every revive transaction applies"
     );
     assert!(
-        matches!(results.get(1 + orders.len()), Some(Ok(Ok(())))),
+        matches!(results.get(1 + revive.len()), Some(Ok(Ok(())))),
         "(rH) the big remark applies"
     );
     assert!(
