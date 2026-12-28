@@ -351,8 +351,9 @@ emptied to zero is still topped up by the sender (QUI-2810).
 (`ReviveInstantiateOrigin`). The creating account owns the created code and pays its storage deposits;
 Root creates as `ReviveRootDeployer`, which governance must fund first. PVM code stays with Root and
 Foundation members (`ReviveDeployOrigin`, QUI-2549): `upload_code` of any code, PVM creation, and
-`instantiate` of a stored hash need it. Open EVM deployment is within the importer budget, whose
-revive term (`REVIVE_SIGMA`) is measured from attacker-sized EVM shapes. This needs the SDK's
+`instantiate` of a stored hash need it. Open EVM deployment is within the importer budget as
+measured: its revive term (`REVIVE_SIGMA`) is the worst of attacker-sized EVM workloads plus a 25 %
+margin, a measurement rather than a proof for every EVM program, and no PVM frame. This needs the SDK's
 instantiate-origin policy, which this tree's pin carries.
 
 We deliberately keep the SDK's permissionless `Revive.batch_map_accounts`

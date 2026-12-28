@@ -771,7 +771,8 @@ parameter_types! {
 /// Foundation PVM deployment needs its worst-case memory reviewed against the budget.
 ///
 /// **The memory budget assumes this origin.** `REVIVE_SIGMA` is pinned from EVM contract shapes (census
-/// rows `ra`–`rh`), which bound any EVM code, whoever deploys it. PVM code reaches the chain only
+/// rows `ra`–`rh`): the measured worst of attacker-sized EVM workloads plus a 25 % margin, whoever
+/// deploys them. It is not a proof of a bound for every possible EVM program. PVM code reaches the chain only
 /// behind this origin. Widening it beyond Root and the Foundation needs PVM census rows and a re-pin
 /// of `REVIVE_SIGMA` first.
 ///
@@ -800,9 +801,10 @@ pub type ReviveDeployOrigin = frame_system::EnsureSigned<AccountId>;
 /// `instantiate` of stored code also need [`ReviveDeployOrigin`]. A contract's own
 /// `CREATE`/`CREATE2` checks no origin and always builds EVM code.
 ///
-/// Open EVM deployment is within the importer budget: `REVIVE_SIGMA` is measured from
-/// attacker-sized EVM shapes (memory, calldata, code, `CREATE` chains and recursion at every
-/// order), not from reviewed contracts.
+/// Open EVM deployment is within the importer budget as measured: `REVIVE_SIGMA` is the worst of
+/// attacker-sized EVM workloads (memory, calldata, code, `CREATE` chains and recursion at every
+/// order) plus a 25 % margin, not a figure for reviewed contracts. It is a measurement, not a proof
+/// for every EVM program, and it covers no PVM frame.
 pub type ReviveInstantiateOrigin = frame_support::traits::EitherOf<
     frame_system::EnsureRootWithSuccess<AccountId, ReviveRootDeployer>,
     frame_system::EnsureSigned<AccountId>,
