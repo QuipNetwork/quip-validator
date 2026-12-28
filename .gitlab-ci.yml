@@ -795,6 +795,52 @@ benchmark-machine:
   script:
     - quip-network-node benchmark machine --chain quip-testnet --allow-fail
 
+# Runtime Wasm release artefacts (owner ops decision, QUI-2877). On a release tag (`v*`) this
+# builds both runtimes as they ship (`on-chain-release-build`, compact and compressed), and
+# attaches each blob, its BLAKE2b-256 code hash (what `authorize_upgrade` takes) and its SHA-256
+# to the tag's GitLab release, which it creates when there is none. An existing release's name and
+# description are never changed. The files also stay as job artefacts. This is the CI image's
+# build, not a reproducible-build attestation.
+#
+# Authentication: RELEASE_API_TOKEN when set (a masked, protected project access token with the
+# `api` scope and at least the Developer role), otherwise CI_JOB_TOKEN. A refused request fails
+# the job and names that permission; publishing is never skipped. `check` runs before anything is
+# uploaded and fails on a missing, empty or mismatched artefact.
+release:runtime-wasm:
+  extends: .cargo-host-cache
+  stage: release
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: false
+  timeout: 120m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d/
+  variables:
+    # Own-slot ceiling for two release runtime builds with the metadata hash; not measured yet,
+    # so the first tag run's prune log sets it. A low ceiling only costs cache, never a red job.
+    CI_CACHE_MAX_SIZE: 60GiB
+    WASM_BUILD_TYPE: release
+  script:
+    - python3 scripts/test-release-runtime-wasm.py
+    - cargo build --release --locked --features on-chain-release-build -p quip-protocol-runtime -p quip-testnet-runtime
+    - python3 scripts/release-runtime-wasm.py assemble "$CI_COMMIT_TAG" "$CARGO_TARGET_DIR/release/wbuild" dist
+    - python3 scripts/release-runtime-wasm.py publish "$CI_COMMIT_TAG" dist
+  artifacts:
+    expire_in: never
+    paths:
+      - dist/
+
+# The release job's script, against stub blobs and a stub GitLab API (seconds, no build): a
+# missing, empty or tampered artefact fails `check`, and a refused token fails `publish`.
+release-runtime-wasm-selftest:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 10m
+  script:
+    - python3 scripts/test-release-runtime-wasm.py
+
 # Shared publish rules. Container images are published on release tags ONLY —
 # branch pushes (main/v0.2 merges) never build or push images. Floating
 # consumer tags are resolved by resolve-floating-tag: only a stable SemVer
