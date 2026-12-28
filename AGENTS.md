@@ -5,7 +5,8 @@ This file provides guidance to coding assistants (Claude Code, Codex, Cursor, et
 ## Overview
 
 Quip Network solochain node built on Substrate. The workspace pins the
-Quip fork of the Polkadot SDK at tag `v0.6.0` (`2783cb5`, branch `v0.6`)
+Quip fork of the Polkadot SDK at tag `v0.6.1` (`cfb0ba8`, branch `v0.6`; `v0.6.0`, `2783cb5`, plus the
+EVM-instantiate-origin policy of PR #40)
 (reconciliation step B, `caefca1`: upstream `polkadot-stable2612` merged into the audit
 remediations, `v0.4.1`'s Quip hybrid-crypto changes and the log sanitization; step C,
 `2783cb5`: pallet-revive charges the termination beneficiary's `AccountInfoOf` read, and
