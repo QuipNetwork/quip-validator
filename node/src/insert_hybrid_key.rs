@@ -114,27 +114,7 @@ impl InsertHybridKeyCmd {
             ));
         }
 
-        // `Public` implements both `AsRef<[u8]>` and `AsRef<InnerPublic>` since
-        // upstream `d125cbde` (polkadot-sdk v0.2). Bind the public to a local
-        // first, then disambiguate the byte-slice borrow explicitly.
-        let (key_type, public_bytes) = match self.scheme {
-            HybridScheme::HybridBabeH444 => {
-                let pair = HybridBabePair::from_string(suri, password_str)
-                    .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?;
-                let key_type = sp_consensus_babe::KEY_TYPE;
-                let public = pair.public();
-                let bytes: &[u8] = public.as_ref();
-                (key_type, bytes.to_vec())
-            }
-            HybridScheme::HybridGrandpaH244 => {
-                let pair = HybridGrandpaPair::from_string(suri, password_str)
-                    .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?;
-                let key_type = sp_consensus_grandpa::KEY_TYPE;
-                let public = pair.public();
-                let bytes: &[u8] = public.as_ref();
-                (key_type, bytes.to_vec())
-            }
-        };
+        let (key_type, public_bytes) = derive_public(self.scheme, suri, password_str)?;
 
         let keystore: KeystorePtr = LocalKeystore::open(keystore_path, password)?.into();
 
@@ -164,13 +144,42 @@ impl InsertHybridKeyCmd {
     }
 }
 
+/// The key type and public key that inserting `suri` under `scheme` files, derived as the
+/// keystore re-derives it on every load: `from_string(suri, keystore_password)`. Shared with
+/// `key derive-genesis`, whose genesis publics must be these bytes.
+pub(crate) fn derive_public(
+    scheme: HybridScheme,
+    suri: &str,
+    password: Option<&str>,
+) -> sc_cli::Result<(sp_core::crypto::KeyTypeId, Vec<u8>)> {
+    // `Public` implements both `AsRef<[u8]>` and `AsRef<InnerPublic>` since
+    // upstream `d125cbde` (polkadot-sdk v0.2). Bind the public to a local
+    // first, then disambiguate the byte-slice borrow explicitly.
+    Ok(match scheme {
+        HybridScheme::HybridBabeH444 => {
+            let pair = HybridBabePair::from_string(suri, password)
+                .map_err(|e| invalid_suri("hybrid-babe-h444", &e))?;
+            let public = pair.public();
+            let bytes: &[u8] = public.as_ref();
+            (sp_consensus_babe::KEY_TYPE, bytes.to_vec())
+        }
+        HybridScheme::HybridGrandpaH244 => {
+            let pair = HybridGrandpaPair::from_string(suri, password)
+                .map_err(|e| invalid_suri("hybrid-grandpa-h244", &e))?;
+            let public = pair.public();
+            let bytes: &[u8] = public.as_ref();
+            (sp_consensus_grandpa::KEY_TYPE, bytes.to_vec())
+        }
+    })
+}
+
 /// The error for a SURI that does not parse.
 ///
 /// It names the kind of problem in fixed words and never shows the SURI:
 /// `SecretStringError::InvalidFormat` carries a full copy of the input
 /// (`InvalidCharacterInfo`), so its `Debug` and `Display` print the
 /// mnemonic and the password. Only the variant is used here.
-fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
+pub(crate) fn invalid_suri(scheme: &str, e: &SecretStringError) -> Error {
     let reason = quip_transaction_crypto::secret_uri::rejection_reason(e);
     Error::Input(format!(
         "invalid SURI for {scheme}: {reason}; the SURI is not shown"
@@ -217,7 +226,7 @@ fn genesis_note(spec_json: Option<&str>, public: &[u8]) -> Option<&'static str> 
 /// public development phrase and store the public dev key (Hacken WP2 F-2026-0444). `//Alice`,
 /// `//Alice///pw` and `/x` have a phrase part and are accepted (dev use; mainnet genesis is
 /// guarded by #7). The error does not show the input.
-fn reject_empty_phrase(suri: &str) -> sc_cli::Result<()> {
+pub(crate) fn reject_empty_phrase(suri: &str) -> sc_cli::Result<()> {
     quip_transaction_crypto::secret_uri::check_phrase(suri)
         .map_err(|reason| Error::Input(reason.into()))
 }
@@ -231,13 +240,13 @@ fn suri_has_password(suri: &str) -> bool {
     sp_core::crypto::SecretUri::from_str(suri).is_ok_and(|uri| uri.password.is_some())
 }
 
-enum SuriInput<'a> {
+pub(crate) enum SuriInput<'a> {
     Literal(&'a str),
     Text(Zeroizing<String>),
 }
 
 impl SuriInput<'_> {
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Literal(s) => s,
             Self::Text(text) => text.strip_prefix('\u{feff}').unwrap_or(text).trim(),
@@ -258,7 +267,7 @@ impl SuriInput<'_> {
 ///
 /// Mirrors the file-or-literal-or-prompt handling in
 /// `sc_cli::commands::utils::read_uri`.
-fn read_suri(
+pub(crate) fn read_suri(
     suri: Option<&str>,
     prompt: impl FnOnce() -> std::io::Result<String>,
 ) -> sc_cli::Result<SuriInput<'_>> {
