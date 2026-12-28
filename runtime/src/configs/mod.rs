@@ -1813,7 +1813,11 @@ pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 ///     transactions at different orders add class by class.
 ///   - Census `re` measures twelve variants: frame orders, repeats, order, step-wise growth,
 ///     calldata of each order, padded code, CREATE chains at each order, a receipt-limit
-///     transaction, and combinations.
+///     transaction, and combinations. At the gas limit the census picks (the smallest that
+///     dispatches), a CREATE chain records one contract, not 25: the frames still go to full depth
+///     and the deep CREATEs fail and unwind. A review probe at the gas that completes all 25
+///     measured the same heap (27.38 against 27.37 MiB at 1 MiB constructor memory) and no layout
+///     above 68.05, so the figures stand.
 ///   - The worst is 68.05 MiB: calldata of each order with padded code, CREATE chains at each order
 ///     and a receipt-limit transaction, in one block. 68.05 + 25 % = 85.07, so 86.
 /// - **Declared against measured:** revive declares `MEMORY_REQUIRED` 52.5 MiB +
@@ -2325,8 +2329,8 @@ mod xqvm_weights {
         // - the non-VM baseline 4 MiB (measured, census f and l);
         // - revive-Σ 86 MiB (measured, census re).
         // They sum to 179 MiB; with MIN_FREE, 243 MiB of the 256 MiB heap, a margin of 13 MiB. The
-        // heaviest combined block measured (census rh: the pinned revive-Σ, census d's 2 MiB remark,
-        // the VM runs and fillers) holds 97.8 MiB, so the additive model is about 1.8x conservative.
+        // heaviest combined block measured (census rh: the calldata revive-Σ, census d's 2 MiB remark,
+        // the VM runs and fillers) holds 102.2 MiB, so the additive model is about 1.75x conservative.
         // Row E's pin has about 0.9 MiB of slack: a revive or allocator change that grows it trips
         // the census STOP, and the fix is a re-measure and a re-pin or a trimmed Σ term, not a
         // larger heap.
