@@ -806,7 +806,9 @@ benchmark-machine:
 # `api` scope and at least the Developer role), otherwise CI_JOB_TOKEN. A refused request fails
 # the job and names that permission; publishing is never skipped. `check` runs before anything is
 # uploaded and fails on a missing, empty or mismatched artefact.
-release:runtime-wasm:
+# No `:` in the name: `.cargo-host-cache` puts $CI_JOB_NAME in CARGO_TARGET_DIR, and Cargo refuses a
+# library search path with a `:` in it.
+release-runtime-wasm:
   extends: .cargo-host-cache
   stage: release
   image: $TOOLCHAIN_IMAGE
@@ -838,6 +840,9 @@ release-runtime-wasm-selftest:
   tags: [docker, amd64]
   interruptible: true
   timeout: 10m
+  # Explicit, so merge request pipelines include it as well as tag and branch pipelines.
+  rules:
+    - when: on_success
   script:
     - python3 scripts/test-release-runtime-wasm.py
 

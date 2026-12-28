@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble, check and publish the runtime Wasm release artefacts of a `v*` tag.
 
-The `release:runtime-wasm` CI job runs, on a release tag:
+The `release-runtime-wasm` CI job runs, on a release tag:
 
     release-runtime-wasm.py assemble <tag> <wbuild-dir> <dist-dir>
     release-runtime-wasm.py check    <tag> <dist-dir>
@@ -118,6 +118,8 @@ def check(tag, dist):
     listed = {}
     for line in (dist / "SHA256SUMS").read_text().splitlines():
         digest, _, name = line.partition("  ")
+        if name in listed:
+            raise ReleaseError(f"SHA256SUMS lists {name} twice")
         listed[name] = digest
     if set(listed) != set(expected_files(tag)):
         raise ReleaseError("SHA256SUMS does not list exactly the six artefacts")
@@ -125,6 +127,17 @@ def check(tag, dist):
         if sha256((dist / name).read_bytes()) != digest:
             raise ReleaseError(f"SHA256SUMS does not match {name}")
     print(f"release-runtime-wasm: check PASS ({tag}: {len(listed)} artefacts)")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: an authenticated call that is redirected fails on its 3xx, and the
+    token is never sent to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class Api:
@@ -161,7 +174,7 @@ class Api:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url(path), data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with _OPENER.open(request, timeout=120) as response:
                 status, body_bytes = response.status, response.read()
         except urllib.error.HTTPError as error:
             status, body_bytes = error.code, error.read()
@@ -227,19 +240,25 @@ def publish(tag, dist, api):
         )
         print(f"release-runtime-wasm: created release {tag}")
     _, links = api.call("GET", f"releases/{tag_path}/assets/links", "reading release links")
-    linked = {link.get("name") for link in links or []}
+    linked = {}
+    for link in links or []:
+        linked.setdefault(link.get("name"), set()).add(link.get("url"))
     for name in names:
+        url = api.url(f"{package}/{urllib.parse.quote(name, safe='')}")
         if name in linked:
+            # A link of this name that points anywhere else is a conflict, never left to stand in
+            # for this file, and never edited.
+            if linked[name] != {url}:
+                raise ReleaseError(
+                    f"the release already links {name} to another URL; refusing to treat it as "
+                    "this file's link (existing links and notes are left as they are)"
+                )
             continue
         api.call(
             "POST",
             f"releases/{tag_path}/assets/links",
             f"linking {name} to the release",
-            body={
-                "name": name,
-                "url": api.url(f"{package}/{urllib.parse.quote(name, safe='')}"),
-                "link_type": "package",
-            },
+            body={"name": name, "url": url, "link_type": "package"},
         )
     print(f"release-runtime-wasm: published {len(names)} files for {tag}")
 

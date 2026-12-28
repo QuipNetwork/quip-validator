@@ -61,10 +61,11 @@ def assembled(root):
 class StubGitLab:
     """Just enough of the GitLab API: generic package PUT, release GET/POST, links GET/POST."""
 
-    def __init__(self, release_exists=False, refuse=None, links=()):
+    def __init__(self, release_exists=False, refuse=None, links=(), redirect=None):
         self.release = {"description": "hand-written notes"} if release_exists else None
         self.refuse = refuse  # (method, path fragment) answered with 403
-        self.links = list(links)
+        self.redirect = redirect  # (method, path fragment) answered with 302 to /elsewhere
+        self.links = list(links)  # [{"name", "url"}]
         self.uploads = {}
         self.calls = []
         stub = self
@@ -83,8 +84,17 @@ class StubGitLab:
             def handle_any(self, method):
                 length = int(self.headers.get("Content-Length") or 0)
                 data = self.rfile.read(length) if length else b""
+                if "/projects/" not in self.path:
+                    stub.calls.append((method, self.path, self.headers.get("JOB-TOKEN")))
+                    return self.reply(200, {})
                 path = self.path.split("/projects/", 1)[1].split("/", 1)[1]
                 stub.calls.append((method, path, self.headers.get("JOB-TOKEN")))
+                if stub.redirect and method == stub.redirect[0] and stub.redirect[1] in path:
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return None
                 if stub.refuse and method == stub.refuse[0] and stub.refuse[1] in path:
                     return self.reply(403, {"message": "403 Forbidden"})
                 if method == "GET" and path.startswith("packages/generic/"):
@@ -102,8 +112,9 @@ class StubGitLab:
                     if stub.release is None:
                         return self.reply(404)
                     if method == "GET":
-                        return self.reply(200, [{"name": n} for n in stub.links])
-                    stub.links.append(json.loads(data)["name"])
+                        return self.reply(200, stub.links)
+                    link = json.loads(data)
+                    stub.links.append({"name": link["name"], "url": link["url"]})
                     return self.reply(201, {})
                 if method == "GET" and path.startswith("releases/"):
                     return self.reply(200, stub.release) if stub.release else self.reply(404)
@@ -170,14 +181,18 @@ def main():
         release.publish(TAG, dist, stub.api())
         expect("publish uploads every file byte for byte", stub.uploads == {n: (dist / n).read_bytes() for n in names})
         expect("publish creates the missing release", stub.release and stub.release.get("tag_name") == TAG)
-        expect("publish links every file once", sorted(stub.links) == sorted(names))
+        expect("publish links every file once, to its package URL", sorted(l["name"] for l in stub.links) == sorted(names) and all(l["url"].endswith(l["name"]) for l in stub.links))
         expect("publish authenticates with the job token", all(c[2] == "job-token" for c in stub.calls))
         stub.close()
 
-        stub = StubGitLab(release_exists=True, links=names[:2])
+        def link(api, name):
+            return {"name": name, "url": api.url(f"packages/generic/runtime-wasm/{TAG}/{name}")}
+
+        stub = StubGitLab(release_exists=True)
+        stub.links = [link(stub.api(), n) for n in names[:2]]
         release.publish(TAG, dist, stub.api())
         expect("an existing release keeps its description", stub.release == {"description": "hand-written notes"})
-        expect("only the missing links are added", sorted(stub.links) == sorted(names))
+        expect("only the missing links are added", sorted(l["name"] for l in stub.links) == sorted(names) and len(stub.links) == len(names))
         expect("no release is created when one exists", not any(c[:2] == ("POST", "releases") for c in stub.calls))
         stub.close()
 
@@ -204,7 +219,7 @@ def main():
         release.publish(TAG, dist, stub.api())
         puts = len([c for c in stub.calls if c[0] == "PUT"])
         expect("a re-run with identical files uploads nothing", puts == before == len(names))
-        expect("and links each file once", sorted(stub.links) == sorted(names))
+        expect("and links each file once", sorted(l["name"] for l in stub.links) == sorted(names))
         stub.uploads[names[3]] = b"another build"
         published = dict(stub.uploads)
         fails("a re-run with different bytes", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
@@ -215,6 +230,28 @@ def main():
         release.publish(TAG, dist, stub.api())
         expect("a half-finished publish completes", stub.uploads == {n: (dist / n).read_bytes() for n in names})
         stub.close()
+
+        # A link of the same name pointing elsewhere is a conflict: fail, add nothing, edit nothing.
+        stub = StubGitLab(release_exists=True)
+        stub.links = [{"name": n, "url": "https://example.invalid/other"} for n in names]
+        before_links = list(stub.links)
+        fails("existing links to other URLs", lambda: release.publish(TAG, dist, stub.api()), "another URL")
+        expect("no link was added or changed", stub.links == before_links)
+        expect("the release notes are untouched", stub.release == {"description": "hand-written notes"})
+        stub.close()
+
+        # Redirects are refused: the 3xx fails the call and nothing follows it.
+        for redirect in [("POST", "releases"), ("GET", "releases/")]:
+            stub = StubGitLab(redirect=redirect)
+            fails(f"a redirected {redirect[0]} {redirect[1]}", lambda s=stub: release.publish(TAG, dist, s.api()), "HTTP 302")
+            expect(f"the redirect of {redirect[0]} {redirect[1]} was not followed", not any(c[1] == "/elsewhere" for c in stub.calls))
+            stub.close()
+
+        case = root / "duplicate-sum"
+        shutil.copytree(dist, case)
+        sums = (case / "SHA256SUMS").read_text()
+        (case / "SHA256SUMS").write_text(f"{'0' * 64}  {names[0]}\n" + sums)
+        fails("a SHA256SUMS row repeated", lambda: release.check(TAG, case), "twice")
 
         case = root / "missing-for-publish"
         shutil.copytree(dist, case)
