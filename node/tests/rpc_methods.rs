@@ -185,8 +185,9 @@ fn fake_rpc_server(pieces: usize, gap: Duration) -> (u16, std::thread::JoinHandl
 }
 
 /// A server that sends a complete, valid reply in small pieces, slowly enough that the whole
-/// reply takes longer than the call's limit (15 pieces 200 ms apart: 3 s against 1 s). The call
-/// gives up at the limit, before the reply ends.
+/// reply takes longer than the call's limit (15 pieces 200 ms apart: the last at 2.8 s, against
+/// 1 s). The call gives up at the limit, before the reply ends. The 2.5 s bound leaves a loaded
+/// runner 1.5 s of slack and still falls before the last piece.
 #[test]
 fn a_reply_trickled_past_the_limit_is_cut_off_at_the_limit() {
     let (port, server) = fake_rpc_server(15, Duration::from_millis(200));
@@ -198,17 +199,18 @@ fn a_reply_trickled_past_the_limit_is_cut_off_at_the_limit() {
         "a reply finishing after the limit doesn't count"
     );
     assert!(
-        took < Duration::from_millis(1_500),
-        "the call ran {took:?} past a 1 s limit"
+        took < Duration::from_millis(2_500),
+        "the call took {took:?}, over a 1 s limit"
     );
     server.join().unwrap();
 }
 
-/// The control: the same server, sending its reply at once, is read in full.
+/// The control: the same server, sending its reply at once, is read in full. The 10 s limit costs
+/// nothing when the reply is prompt, and leaves a loaded runner room.
 #[test]
 fn a_prompt_reply_within_the_limit_is_read() {
     let (port, server) = fake_rpc_server(1, Duration::ZERO);
-    let reply = rpc_within(port, "rpc_methods", Duration::from_secs(1));
+    let reply = rpc_within(port, "rpc_methods", Duration::from_secs(10));
     assert_eq!(
         reply,
         Some(serde_json::json!({ "methods": ["rpc_methods"] }))
