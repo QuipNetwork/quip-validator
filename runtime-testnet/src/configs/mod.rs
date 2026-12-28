@@ -751,9 +751,9 @@ parameter_types! {
     };
 }
 
-/// Who may upload pallet-revive code, and so deploy PVM code (QUI-2549, owner decision
-/// `dec_20261125_185005_b31add86`, narrowed to PVM by the owner's open-EVM-deploy decision of
-/// 2026-12-28): Root, owning deposits as [`ReviveRootDeployer`], or a Foundation member's own
+/// Who may upload pallet-revive code, and so deploy PVM code (QUI-2549, owner decision of
+/// 2026-11-25, narrowed to PVM by owner decision 2026-12-28, Linear QUI-2871 E9): Root, owning
+/// deposits as [`ReviveRootDeployer`], or a Foundation member's own
 /// signed extrinsic, owning them itself. It is pallet-revive's `UploadOrigin`, which under the
 /// SDK's Quip policy gates every top-level route to PVM code: `upload_code` (of any code),
 /// `instantiate_with_code` with PVM code, and `instantiate` of stored code (which is PVM only),
@@ -793,8 +793,8 @@ pub type ReviveDeployOrigin = frame_support::traits::EitherOf<
 pub type ReviveDeployOrigin = frame_system::EnsureSigned<AccountId>;
 
 /// Who may create pallet-revive contracts: any signed account, owning the created code and paying
-/// its deposits, or Root, owning them as [`ReviveRootDeployer`] (owner decision, 2026-12-28: EVM
-/// deployment is open). It is pallet-revive's `InstantiateOrigin`. Under the SDK's Quip policy it is
+/// its deposits, or Root, owning them as [`ReviveRootDeployer`] (owner decision 2026-12-28, Linear
+/// QUI-2871 E9: EVM deployment is open). It is pallet-revive's `InstantiateOrigin`. Under the SDK's Quip policy it is
 /// the only origin an EVM create checks: `instantiate_with_code` with EVM init code and an
 /// `eth_transact` create (`eth_instantiate_with_code`, signed by the Ethereum signer), also through
 /// `eth_substrate_call`, `dispatch_as_fallback_account` and the dry-run APIs. PVM creation and
