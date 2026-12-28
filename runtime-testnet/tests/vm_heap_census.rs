@@ -9245,6 +9245,25 @@ mod revive_census {
         txs
     }
 
+    /// The most 64 KiB events one transaction keeps: 31. A 32nd goes over `MAX_RECEIPT_LOGS_BYTES`
+    /// (2 MiB counts the encoded logs) and the frame fails, keeping none.
+    pub(super) const RECEIPT_LIMIT_LOGS: u8 = 31;
+
+    /// The number of `ContractEmitted` events so far in the block.
+    pub(super) fn events_emitted() -> usize {
+        frame_system::Pallet::<Runtime>::events()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.event,
+                    quip_testnet_runtime::RuntimeEvent::Revive(
+                        pallet_revive::Event::ContractEmitted { .. }
+                    )
+                )
+            })
+            .count()
+    }
+
     /// `chain` with each `(address, code)` placed in its genesis.
     pub(super) fn place(chain: &mut Chain, contracts: Vec<(sp_core::H160, Vec<u8>)>) {
         let mut state = chain.state();
@@ -9645,7 +9664,8 @@ fn rc_revive_create_chain_at(pages: u32) {
 }
 
 /// Revive census row D: the largest access list the payload cap allows, and a call emitting
-/// `MAX_RECEIPT_LOGS_BYTES` (2 MiB) of events: 64 KiB events, as many as revive admits.
+/// `MAX_RECEIPT_LOGS_BYTES` (2 MiB) of events: 64 KiB events, as many as revive keeps (31; a 32nd
+/// goes over the limit and the frame keeps none).
 #[test]
 #[ignore = "revive census row: slow, run manually (release)"]
 fn rd_revive_access_list_and_logs() {
@@ -9690,7 +9710,8 @@ fn rd_revive_access_list_and_logs_at(pages: u32) {
         }
         eth_bare(build(list))
     };
-    // The most 64 KiB events revive admits in one transaction.
+    // The most 64 KiB events revive keeps in one transaction. An eth transaction whose contract
+    // reverts still dispatches `Ok`, so the search checks that every event was kept.
     let (count, to, gas) = emitters
         .iter()
         .rev()
@@ -9703,17 +9724,20 @@ fn rd_revive_access_list_and_logs_at(pages: u32) {
             ]
             .into_iter()
             .find(|&gas| {
-                matches!(
-                    alone(&chain, &funding, &at_cap(*to, gas), || ()).0,
-                    Ok(Ok(Ok(())))
-                )
+                let (result, _, kept) = alone(&chain, &funding, &at_cap(*to, gas), events_emitted);
+                matches!(result, Ok(Ok(Ok(())))) && kept == usize::from(*count)
             })
             .map(|gas| (*count, *to, gas))
         })
-        .expect("some event count applies");
+        .expect("some event count is kept");
+    assert_eq!(
+        count, RECEIPT_LIMIT_LOGS,
+        "(rD) the receipt limit keeps 31 events of 64 KiB"
+    );
     let xt = at_cap(to, gas);
     let len = xt.encode().len();
-    let (result, author, _) = alone(&chain, &funding, &xt, || ());
+    let (result, author, kept) = alone(&chain, &funding, &xt, events_emitted);
+    assert_eq!(kept, usize::from(count), "(rD) every event is kept");
     println!(
         "(rD) [{pages} pages] access list to the cap (extrinsic {len} B) and {count} events of 64 KiB: dispatch \
          {result:?}, author apply heap {:.3} MiB",
