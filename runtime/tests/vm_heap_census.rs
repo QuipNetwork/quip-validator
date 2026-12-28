@@ -10085,6 +10085,29 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
         mib(heap),
         mib(net)
     );
+    // The block must really carry the mix: every revive transaction applied, the big remark applied,
+    // most of census k's VM runs and fillers included, and only resource refusals for the rest.
+    assert_eq!(
+        revive_applied,
+        orders.len(),
+        "(rH) every revive transaction applies"
+    );
+    assert!(
+        matches!(results.get(1 + orders.len()), Some(Ok(Ok(())))),
+        "(rH) the big remark applies"
+    );
+    assert!(
+        vm_included * 10 >= vm_calls.len() * 9,
+        "(rH) at least 90 % of the VM runs are included"
+    );
+    assert!(
+        fillers >= 100,
+        "(rH) the fillers reach the block's limit: {fillers}"
+    );
+    assert!(
+        refusals.iter().all(|r| r.contains("ExhaustsResources")),
+        "(rH) only resource refusals: {refusals:?}"
+    );
     if at_relaunch(pages) {
         assert!(
             mib(heap) <= HEAP_MIB * 0.75,
