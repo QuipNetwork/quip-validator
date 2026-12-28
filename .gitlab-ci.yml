@@ -811,6 +811,9 @@ benchmark-machine:
 release-runtime-wasm:
   extends: .cargo-host-cache
   stage: release
+  # One publisher at a time, across all tags and pipelines: two runs for one tag would race
+  # between reading what is published and uploading. The byte comparison in `publish` stays.
+  resource_group: runtime-wasm-release
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: false

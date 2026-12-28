@@ -164,10 +164,10 @@ class Api:
     def url(self, path):
         return f"{self.base}/projects/{self.project}/{path}"
 
-    def call(self, method, path, what, body=None, data=None, allow_404=False, raw=False):
-        """Returns (status, parsed JSON or None; the raw bytes when `raw`). A 404 is returned only
-        when `allow_404`; any other status but 200/201 raises, naming what was being done and the
-        permission it needs."""
+    def call(self, method, path, what, body=None, data=None, allow_404=False):
+        """Returns (status, parsed JSON or None). A 404 is returned only when `allow_404`; any
+        other status but 200/201 raises, naming what was being done and the permission it
+        needs."""
         headers = {self.token_header: self.token}
         if body is not None:
             data = json.dumps(body).encode()
@@ -181,8 +181,6 @@ class Api:
         except urllib.error.URLError as error:
             raise ReleaseError(f"{what}: {error.reason}") from error
         if status in (200, 201):
-            if raw:
-                return status, body_bytes
             return status, (json.loads(body_bytes) if body_bytes else None)
         if status == 404 and allow_404:
             return status, None
@@ -197,6 +195,27 @@ class Api:
         raise ReleaseError(f"{what}: HTTP {status}{hint}")
 
 
+def published_sha256(api, tag):
+    """{file name: set of SHA-256s} of the files already in this tag's generic package, from the
+    packages API. Several entries for one name (a registry that allows duplicates) all count."""
+    query = urllib.parse.urlencode(
+        {"package_type": "generic", "package_name": PACKAGE, "package_version": tag}
+    )
+    _, packages = api.call("GET", f"packages?{query}", "listing the published package")
+    digests = {}
+    for package in packages or []:
+        if package.get("name") != PACKAGE or package.get("version") != tag:
+            continue
+        _, files = api.call(
+            "GET",
+            f"packages/{package['id']}/package_files?per_page=100",
+            "listing the published package's files",
+        )
+        for entry in files or []:
+            digests.setdefault(entry.get("file_name"), set()).add(entry.get("file_sha256"))
+    return digests
+
+
 def publish(tag, dist, api):
     check(tag, dist)
     names = expected_files(tag) + ["SHA256SUMS"]
@@ -204,23 +223,30 @@ def publish(tag, dist, api):
     package = f"packages/generic/{PACKAGE}/{tag_path}"
     # A file already published for this tag is never replaced: a re-run (a retried job, or a tag
     # pushed again) rebuilds, and the build is not reproducible, so a new upload could change the
-    # blob and code hash behind links someone has already used. Identical bytes are skipped, which
-    # makes a retry after a half-finished publish safe; different bytes fail the job.
+    # blob and code hash behind links someone has already used. Published files are compared by
+    # the SHA-256 the packages API reports, with no download (gitlab.com answers a package
+    # download with a redirect, which `call` refuses). Identical files are skipped, which makes a
+    # retry after a half-finished publish safe; a different one fails the job.
+    # Every published file is compared before anything is uploaded, so a conflict on the last
+    # file leaves the registry as it was.
+    published = published_sha256(api, tag)
     for name in names:
-        file_path = f"{package}/{urllib.parse.quote(name, safe='')}"
+        if name in published and published[name] != {sha256((dist / name).read_bytes())}:
+            raise ReleaseError(
+                f"{name} is already published for {tag} with different bytes; refusing to "
+                "replace it (a rebuild is not reproducible, and its hash may be in use)"
+            )
+    for name in names:
         data = (dist / name).read_bytes()
-        status, published = api.call(
-            "GET", file_path, f"reading the published {name}", allow_404=True, raw=True
-        )
-        if status != 404:
-            if published != data:
-                raise ReleaseError(
-                    f"{name} is already published for {tag} with different bytes; refusing to "
-                    "replace it (a rebuild is not reproducible, and its hash may be in use)"
-                )
+        if name in published:
             print(f"release-runtime-wasm: {name} already published, identical; skipped")
             continue
-        api.call("PUT", file_path, f"uploading {name} to the generic package registry", data=data)
+        api.call(
+            "PUT",
+            f"{package}/{urllib.parse.quote(name, safe='')}",
+            f"uploading {name} to the generic package registry",
+            data=data,
+        )
     status, _ = api.call("GET", f"releases/{tag_path}", "reading the release", allow_404=True)
     if status == 404:
         api.call(
@@ -243,16 +269,18 @@ def publish(tag, dist, api):
     linked = {}
     for link in links or []:
         linked.setdefault(link.get("name"), set()).add(link.get("url"))
+    urls = {name: api.url(f"{package}/{urllib.parse.quote(name, safe='')}") for name in names}
+    # Every existing link is checked before any is added. A link of one of these names that points
+    # anywhere else is a conflict, never left to stand in for the file, and never edited.
     for name in names:
-        url = api.url(f"{package}/{urllib.parse.quote(name, safe='')}")
+        if name in linked and linked[name] != {urls[name]}:
+            raise ReleaseError(
+                f"the release already links {name} to another URL; refusing to treat it as "
+                "this file's link (existing links and notes are left as they are)"
+            )
+    for name in names:
+        url = urls[name]
         if name in linked:
-            # A link of this name that points anywhere else is a conflict, never left to stand in
-            # for this file, and never edited.
-            if linked[name] != {url}:
-                raise ReleaseError(
-                    f"the release already links {name} to another URL; refusing to treat it as "
-                    "this file's link (existing links and notes are left as they are)"
-                )
             continue
         api.call(
             "POST",

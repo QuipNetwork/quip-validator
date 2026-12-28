@@ -11,6 +11,7 @@
   missing release refused too (no silent skip).
 """
 
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -19,6 +20,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.parse
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("release", HERE / "release-runtime-wasm.py")
@@ -98,13 +100,23 @@ class StubGitLab:
                 if stub.refuse and method == stub.refuse[0] and stub.refuse[1] in path:
                     return self.reply(403, {"message": "403 Forbidden"})
                 if method == "GET" and path.startswith("packages/generic/"):
-                    name = path.rsplit("/", 1)[1]
-                    if name not in stub.uploads:
-                        return self.reply(404)
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(stub.uploads[name])))
+                    # As on gitlab.com: a package download redirects to object storage.
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
-                    return self.wfile.write(stub.uploads[name])
+                    return None
+                if method == "GET" and path.startswith("packages?"):
+                    query = dict(p.split("=", 1) for p in path.split("?", 1)[1].split("&"))
+                    if not stub.uploads or query.get("package_name") != "runtime-wasm":
+                        return self.reply(200, [])
+                    version = urllib.parse.unquote(query["package_version"])
+                    return self.reply(200, [{"id": 7, "name": "runtime-wasm", "version": version}])
+                if method == "GET" and path.startswith("packages/7/package_files"):
+                    return self.reply(200, [
+                        {"file_name": n, "file_sha256": hashlib.sha256(d).hexdigest()}
+                        for n, d in stub.uploads.items()
+                    ])
                 if method == "PUT" and path.startswith("packages/generic/"):
                     stub.uploads[path.rsplit("/", 1)[1]] = data
                     return self.reply(201, {"message": "201 Created"})
@@ -224,11 +236,13 @@ def main():
         published = dict(stub.uploads)
         fails("a re-run with different bytes", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
         expect("nothing published was replaced", stub.uploads == published)
+        expect("no package file was downloaded", not any(c[0] == "GET" and c[1].startswith("packages/generic/") for c in stub.calls))
         stub.close()
         stub = StubGitLab()
         stub.uploads[names[0]] = (dist / names[0]).read_bytes()
         release.publish(TAG, dist, stub.api())
         expect("a half-finished publish completes", stub.uploads == {n: (dist / n).read_bytes() for n in names})
+        expect("without re-uploading the published file", sum(1 for c in stub.calls if c[0] == "PUT") == len(names) - 1)
         stub.close()
 
         # A link of the same name pointing elsewhere is a conflict: fail, add nothing, edit nothing.
@@ -238,6 +252,20 @@ def main():
         fails("existing links to other URLs", lambda: release.publish(TAG, dist, stub.api()), "another URL")
         expect("no link was added or changed", stub.links == before_links)
         expect("the release notes are untouched", stub.release == {"description": "hand-written notes"})
+        stub.close()
+
+        # A lone conflict on the last name: nothing is linked or uploaded first.
+        stub = StubGitLab(release_exists=True)
+        stub.links = [{"name": names[-1], "url": "https://example.invalid/other"}]
+        before_links = list(stub.links)
+        fails("a conflict on the last link only", lambda: release.publish(TAG, dist, stub.api()), "another URL")
+        expect("no link was posted before it", stub.links == before_links and not any(c[0] == "POST" and c[1].endswith("assets/links") for c in stub.calls))
+        expect("and the notes are untouched", stub.release == {"description": "hand-written notes"})
+        stub.close()
+        stub = StubGitLab()
+        stub.uploads[names[-1]] = b"another build"
+        fails("a published-file conflict on the last name", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
+        expect("nothing was uploaded before it", not any(c[0] == "PUT" for c in stub.calls))
         stub.close()
 
         # Redirects are refused: the 3xx fails the call and nothing follows it.
