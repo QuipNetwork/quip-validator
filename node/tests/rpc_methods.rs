@@ -215,3 +215,42 @@ fn a_prompt_reply_within_the_limit_is_read() {
     );
     server.join().unwrap();
 }
+
+/// `common`'s parser reads `QUIP_NODE_READY_TIMEOUT` as `scripts/wait-for-dev-node.sh` does.
+#[test]
+fn ready_timeout_parses_as_the_shell_wait_does() {
+    assert_eq!(
+        common::parse_ready_timeout(None),
+        Ok(Duration::from_secs(900))
+    );
+    for (value, secs) in [("1", 1), ("42", 42), ("900", 900), ("3600", 3600)] {
+        assert_eq!(
+            common::parse_ready_timeout(Some(value)),
+            Ok(Duration::from_secs(secs)),
+            "{value:?}"
+        );
+    }
+    for bad in [
+        "",
+        "0",
+        "00",
+        "012",
+        "-5",
+        "+5",
+        "abc",
+        "1.5",
+        "1e3",
+        "inf",
+        " 5",
+        "5 ",
+        "5s",
+        "99999999999999999999999",
+    ] {
+        let error = common::parse_ready_timeout(Some(bad)).expect_err(bad);
+        assert!(
+            error.contains("must be a positive whole number"),
+            "{bad:?}: {error}"
+        );
+        assert!(error.contains(&format!("'{bad}'")), "{bad:?}: {error}");
+    }
+}
