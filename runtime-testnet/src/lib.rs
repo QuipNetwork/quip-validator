@@ -2574,7 +2574,7 @@ mod tests {
         code
     }
 
-    /// claude_reviewer's recursion contract (`z_revive_evm3`, "mem 1 MiB +
+    /// The recursion contract from review (`z_revive_evm3`, "mem 1 MiB +
     /// self-recursion"): touch memory at 1 MiB, then call itself with all
     /// remaining gas. Census `rg` measures it within `REVIVE_SIGMA`.
     fn recursion_contract() -> Vec<u8> {
@@ -2692,16 +2692,23 @@ mod tests {
     }
 
     /// Code that starts with the PVM magic (`polkavm` `BLOB_MAGIC`) is PVM. The origin is checked
-    /// before the blob is read, so the rest needn't be a program.
+    /// before the program is parsed, so the body needn't be a program. The header carries a valid
+    /// blob length (a version byte, then the length as a little-endian `u64` at offset 5), so an
+    /// eth create's input splits into this whole blob as code and no constructor data, as a real
+    /// PVM deployment's would.
     #[cfg(not(feature = "runtime-benchmarks"))]
     fn pvm_blob() -> Vec<u8> {
+        const BODY: usize = 32;
+        let total = (4 + 1 + 8 + BODY) as u64;
         let mut blob = b"PVM\0".to_vec();
-        blob.extend_from_slice(&[0; 32]);
+        blob.push(0);
+        blob.extend_from_slice(&total.to_le_bytes());
+        blob.extend_from_slice(&[0; BODY]);
         blob
     }
 
     /// Any signed account, outside the Foundation, creates EVM contracts on every path and owns
-    /// them (owner decision, 2026-12-28): `instantiate_with_code` (claude_reviewer's recursion
+    /// them (owner decision 2026-12-28, Linear QUI-2871 E9): `instantiate_with_code` (the recursion
     /// contract among them), the Ethereum create (`eth_instantiate_with_code`, what `eth_transact`
     /// with no `to` becomes), `eth_substrate_call` wrapping a create, `dispatch_as_fallback_account`,
     /// and both dry runs. Eth-path creates are checked by state.
@@ -2874,6 +2881,34 @@ mod tests {
                 None,
             );
             assert_eq!(dry_instantiate.result.map(|_| ()), Err(BadOrigin));
+            // The dry runs with PVM code to upload: the `ReviveApi` instantiate and the eth dry
+            // run behind `eth_estimateGas` and `eth_call`.
+            let dry_pvm_create = <Runtime>::instantiate(
+                outsider.clone(),
+                0,
+                None,
+                None,
+                pallet_revive::pallet_revive_types::runtime_api::CodeV1::Upload(pvm_blob()),
+                vec![],
+                None,
+            );
+            assert_eq!(dry_pvm_create.result.map(|_| ()), Err(BadOrigin));
+            {
+                use pallet_revive::AddressMapper as _;
+                let tx = pallet_revive::evm::GenericTransaction {
+                    from: Some(
+                        <Runtime as pallet_revive::Config>::AddressMapper::to_address(&outsider),
+                    ),
+                    to: None,
+                    input: pvm_blob().into(),
+                    ..Default::default()
+                };
+                let eth_dry_run = Revive::dry_run_eth_transact(tx, None, true, None);
+                assert!(
+                    matches!(&eth_dry_run, Err(pallet_revive::EthTransactError::Message(m)) if m.contains("BadOrigin")),
+                    "eth dry run of a PVM create is refused by origin: {eth_dry_run:?}"
+                );
+            }
             assert!(!instantiated(&outsider), "no contract was deployed");
         });
     }
