@@ -1049,3 +1049,500 @@ fn a_relayed_delegation_to_a_non_contract_address_is_held() {
         assert_eq!(System::account_nonce(&id), 1);
     });
 }
+
+/// The transactions the envelope rule is tested on, each a plain call from `sender` at nonce 0
+/// to an address with no code: legacy; EIP-2930 with an access list; EIP-1559 with an empty one
+/// and with one; EIP-7702 (which also delegates a fresh authority) with one. Also a legacy and an
+/// EIP-1559 create (`to` empty), for the `to` field's encoding.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn payload_of_each_type(sender: &Account) -> Vec<(&'static str, Vec<u8>)> {
+    let chain_id: u64 = <Runtime as pallet_revive::Config>::ChainId::get();
+    let to = sp_core::H160::repeat_byte(0x66);
+    let fee = Revive::evm_base_fee();
+    let gas = sp_core::U256::from(10_000_000_000u64);
+    // Two entries: one with storage keys, one without (an empty key list, for the
+    // string-in-a-list-position copy).
+    let access_list = vec![
+        pallet_revive::evm::AccessListEntry {
+            address: sp_core::H160::repeat_byte(0x68),
+            storage_keys: vec![
+                sp_core::H256::repeat_byte(0x01),
+                sp_core::H256::repeat_byte(0x02),
+            ],
+        },
+        pallet_revive::evm::AccessListEntry {
+            address: sp_core::H160::repeat_byte(0x69),
+            storage_keys: Vec::new(),
+        },
+    ];
+    let legacy = pallet_revive::evm::TransactionLegacyUnsigned {
+        chain_id: Some(chain_id.into()),
+        gas,
+        gas_price: fee,
+        to: Some(to),
+        ..Default::default()
+    };
+    let eip2930 = pallet_revive::evm::Transaction2930Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        gas_price: fee,
+        to: Some(to),
+        access_list: access_list.clone(),
+        ..Default::default()
+    };
+    let eip1559 = |access_list| Transaction1559Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        gas_price: fee,
+        max_fee_per_gas: fee,
+        to: Some(to),
+        access_list,
+        ..Default::default()
+    };
+    let authority = [0xc0u8; 32];
+    let eip7702 = pallet_revive::evm::Transaction7702Unsigned {
+        chain_id: chain_id.into(),
+        gas,
+        max_fee_per_gas: fee,
+        to,
+        access_list: access_list.clone(),
+        authorization_list: vec![signed_authorization(
+            authority,
+            chain_id,
+            sp_core::H160::repeat_byte(0x67),
+            0,
+        )],
+        ..Default::default()
+    };
+    let legacy_create = pallet_revive::evm::TransactionLegacyUnsigned {
+        to: None,
+        ..legacy.clone()
+    };
+    let eip1559_create = Transaction1559Unsigned {
+        to: None,
+        ..eip1559(Vec::new())
+    };
+    let sign = |tx| sender.sign_transaction(tx).signed_payload();
+    vec![
+        (
+            "legacy",
+            sign(TransactionUnsigned::TransactionLegacyUnsigned(legacy)),
+        ),
+        (
+            "EIP-2930",
+            sign(TransactionUnsigned::Transaction2930Unsigned(eip2930)),
+        ),
+        (
+            "EIP-1559, empty access list",
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559(
+                Vec::new(),
+            ))),
+        ),
+        (
+            "EIP-1559",
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559(
+                access_list,
+            ))),
+        ),
+        (
+            "EIP-7702",
+            sign(TransactionUnsigned::Transaction7702Unsigned(eip7702)),
+        ),
+        (
+            "legacy create",
+            sign(TransactionUnsigned::TransactionLegacyUnsigned(
+                legacy_create,
+            )),
+        ),
+        (
+            "EIP-1559 create",
+            sign(TransactionUnsigned::Transaction1559Unsigned(eip1559_create)),
+        ),
+    ]
+}
+
+/// The fee `who` paid in this block's events.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn fee_paid_by(who: &AccountId) -> Balance {
+    System::events()
+        .into_iter()
+        .find_map(|record| match record.event {
+            RuntimeEvent::TransactionPayment(
+                pallet_transaction_payment::Event::TransactionFeePaid {
+                    who: payer,
+                    actual_fee,
+                    ..
+                },
+            ) if payer == *who => Some(actual_fee),
+            _ => None,
+        })
+        .expect("the payer's fee event")
+}
+
+/// `payload` (a type byte, if any, then one RLP list) with its list's items `inner` re-framed:
+/// `extra` added inside the list after the last field, then `after` after the list.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn reframed(payload: &[u8], inner: &[u8], extra: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut list = pallet_revive::evm::rlp::RlpStream::new_list(1);
+    list.append_raw(&[inner, extra].concat(), 1);
+    let kind = if payload[0] <= 0x7f {
+        &payload[..1]
+    } else {
+        &payload[..0]
+    };
+    [kind, &list.out()[..], after].concat()
+}
+
+/// An RLP list over `items`, then `extra` inside it after the last item.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn list_of(items: &[&[u8]], extra: &[u8]) -> Vec<u8> {
+    let mut list = pallet_revive::evm::rlp::RlpStream::new_list(1);
+    list.append_raw(&[&items.concat()[..], extra].concat(), 1);
+    list.out().to_vec()
+}
+
+/// Every way of changing an exact payload's bytes without changing what revive decodes from it.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn tampered(exact: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    use pallet_revive::evm::rlp::Rlp;
+    let list = if exact[0] <= 0x7f { &exact[1..] } else { exact };
+    let info = Rlp::new(list).payload_info().expect("an RLP list");
+    let inner = &list[info.header_len..];
+    let last = Rlp::new(list).iter().last().expect("fields").as_raw().len();
+    let (head, tail) = inner.split_at(inner.len() - last);
+    let mut copies = vec![
+        ("one byte after the list", [exact, &[0x00][..]].concat()),
+        ("4 KiB after the list", [exact, &[0x5a; 4096][..]].concat()),
+        (
+            "a list header that leaves out the last field",
+            reframed(exact, head, &[], tail),
+        ),
+        (
+            "an extra item in the list",
+            reframed(exact, inner, &[0x80], &[]),
+        ),
+        (
+            "a byte in the list that is not an item",
+            reframed(exact, inner, &[0xf8], &[]),
+        ),
+    ];
+    let fields: Vec<&[u8]> = Rlp::new(list).iter().map(|field| field.as_raw()).collect();
+    // A create's empty `to` (field 3 of legacy, 4 of EIP-2930, 5 of EIP-1559) as an empty list,
+    // which revive's `is_empty` reads the same way.
+    let to = match exact[0] {
+        pallet_revive::evm::TYPE_EIP2930 => Some(4),
+        pallet_revive::evm::TYPE_EIP1559 => Some(5),
+        kind if kind > 0x7f => Some(3),
+        _ => None,
+    };
+    if let Some(to) = to.filter(|to| fields[*to] == [0x80]) {
+        let mut inner = fields.clone();
+        inner[to] = &[0xc0];
+        copies.push((
+            "`to` as an empty list",
+            reframed(exact, &inner.concat(), &[], &[]),
+        ));
+    }
+    // A typed transaction's `y_parity` (the third field from the end) plus 27, which the signer
+    // recovery reads as the same recovery id.
+    if exact[0] <= 0x7f {
+        let y_parity = fields.len() - 3;
+        let shifted: &[u8] = match fields[y_parity] {
+            [0x80] => &[0x1b],
+            [0x01] => &[0x1c],
+            other => panic!("a y_parity of {other:?}"),
+        };
+        let mut inner = fields.clone();
+        inner[y_parity] = shifted;
+        copies.push((
+            "`y_parity` + 27",
+            reframed(exact, &inner.concat(), &[], &[]),
+        ));
+    }
+    // The access list: field 7 of an EIP-2930 transaction, field 8 of the other typed ones.
+    let index = match exact[0] {
+        pallet_revive::evm::TYPE_EIP2930 => 7,
+        kind if kind <= 0x7f => 8,
+        _ => return copies,
+    };
+    let with_access_list = |access_list: Vec<u8>| {
+        let mut inner = fields.clone();
+        inner[index] = &access_list;
+        reframed(exact, &inner.concat(), &[], &[])
+    };
+    let access = Rlp::new(fields[index]);
+    let entries: Vec<&[u8]> = access.iter().map(|entry| entry.as_raw()).collect();
+    copies.push((
+        "an unreadable tail in the access list",
+        with_access_list(list_of(&entries, &[0xf8])),
+    ));
+    // A string where a list belongs: revive's `list_at` reads the empty string as an empty list.
+    if fields[index] == [0xc0] {
+        copies.push((
+            "the empty access list as a string",
+            with_access_list(vec![0x80]),
+        ));
+    }
+    if let Some(position) = access
+        .iter()
+        .position(|entry| entry.at(1).is_ok_and(|keys| keys.as_raw() == [0xc0]))
+    {
+        let entry = access.at(position).expect("entry");
+        let replaced = list_of(&[entry.at(0).expect("address").as_raw(), &[0x80]], &[]);
+        let mut items: Vec<&[u8]> = entries.clone();
+        items[position] = &replaced;
+        copies.push((
+            "an empty storage-key list as a string",
+            with_access_list(list_of(&items, &[])),
+        ));
+    }
+    if let Some(entry) = access.iter().next() {
+        let address = entry.at(0).expect("address").as_raw();
+        let keys = entry.at(1).expect("keys");
+        let key_items: Vec<&[u8]> = keys.iter().map(|key| key.as_raw()).collect();
+        // The first entry replaced by `first`, the others kept.
+        let first_replaced = |first: Vec<u8>| {
+            let mut items: Vec<&[u8]> = entries.clone();
+            items[0] = &first;
+            with_access_list(list_of(&items, &[]))
+        };
+        copies.push((
+            "an extra item in an access-list entry",
+            first_replaced(list_of(&[address, keys.as_raw()], &[0x80])),
+        ));
+        copies.push((
+            "an unreadable tail in a storage-key list",
+            first_replaced(list_of(&[address, &list_of(&key_items, &[0xf8])], &[])),
+        ));
+    }
+    copies
+}
+
+/// An `eth_transact` payload must be exactly its transaction's envelope, for every transaction
+/// type (found in review of !204, pre-existing).
+///
+/// Revive's decode:
+/// - ignores bytes after the list, and items or junk inside the list after the last field;
+/// - reads past a list header that declares too few bytes;
+/// - drops an unreadable tail inside the access list, an access-list entry or a storage-key list,
+///   and an entry's items after the storage keys (found in review of this change);
+/// - reads a create's empty `to` as empty whether it is the empty string or the empty list (found
+///   in review of this change);
+/// - recovers a typed transaction's signer with a `y_parity` of 27 or 28 as with 0 or 1 (found in
+///   review of this change);
+/// - recovers the signer from the decoded fields.
+///
+/// So each tampered copy is the same signed transaction under another extrinsic hash, and a
+/// longer copy is a larger length, which the signer pays as length fee. Every tampered copy is
+/// refused in validation and when a block applies it; the exact payload is admitted and applies.
+///
+/// NC: through revive's own conversion (`apply_without_the_walk`, without this runtime's checks),
+/// each tampered copy applies and moves the nonce, and its length fee follows its length: a longer
+/// copy costs the signer more than the exact payload. The re-framed header that leaves out the
+/// last field is as long as the exact payload or a byte shorter, and costs the same or less.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn an_eth_payload_must_be_exactly_its_envelope() {
+    let sender = Account::from_secret_key([0xc1; 32]);
+    let who = sender.substrate_account();
+    // Signed outside any block: the fee and the chain id come from the runtime's genesis.
+    let payloads = revive_ext().execute_with(|| payload_of_each_type(&sender));
+    for (kind, exact) in payloads {
+        let exact_fee = revive_ext().execute_with(|| {
+            funded(&who);
+            for (how, copy) in tampered(&exact) {
+                assert_eq!(
+                    Executive::validate_transaction(
+                        TransactionSource::External,
+                        bare_eth(copy.clone()),
+                        System::block_hash(0),
+                    ),
+                    Err(InvalidTransaction::Call.into()),
+                    "{kind}, {how}: validation"
+                );
+                assert_eq!(
+                    Executive::apply_extrinsic(bare_eth(copy)),
+                    Err(InvalidTransaction::Call.into()),
+                    "{kind}, {how}: block application"
+                );
+            }
+            assert_eq!(System::account_nonce(&who), 0, "{kind}: nothing applied");
+            assert!(
+                Executive::validate_transaction(
+                    TransactionSource::External,
+                    bare_eth(exact.clone()),
+                    System::block_hash(0),
+                )
+                .is_ok(),
+                "{kind}: the exact payload is admitted"
+            );
+            assert_eq!(
+                Executive::apply_extrinsic(bare_eth(exact.clone())),
+                Ok(Ok(())),
+                "{kind}"
+            );
+            assert_eq!(System::account_nonce(&who), 1, "{kind}");
+            fee_paid_by(&who)
+        });
+        for (how, copy) in tampered(&exact) {
+            assert_ne!(
+                copy, exact,
+                "{kind}, {how}: other bytes, so another extrinsic hash"
+            );
+            let length = copy.len().cmp(&exact.len());
+            revive_ext().execute_with(|| {
+                funded(&who);
+                assert_eq!(
+                    apply_without_the_walk(copy),
+                    Ok(Ok(())),
+                    "NC {kind}, {how}: revive applies the copy"
+                );
+                assert_eq!(System::account_nonce(&who), 1, "NC {kind}, {how}");
+                let fee = fee_paid_by(&who);
+                println!(
+                    "NC {kind}, {how}: fee {fee} planck against {exact_fee} for the exact payload"
+                );
+                // The length fee follows the copy's length: more for a longer copy, the same for one
+                // as long, less for a shorter one (a short header can drop a length byte).
+                assert_eq!(
+                    fee.cmp(&exact_fee),
+                    length,
+                    "NC {kind}, {how}: the fee follows the length"
+                );
+            });
+        }
+    }
+}
+
+/// A legacy call from `sender` at nonce 0 for `chain_id` (`None`: unprotected), with gas `gas`.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn legacy_for(sender: &Account, chain_id: Option<u64>, gas: u64) -> Vec<u8> {
+    let tx = pallet_revive::evm::TransactionLegacyUnsigned {
+        chain_id: chain_id.map(Into::into),
+        gas: gas.into(),
+        gas_price: Revive::evm_base_fee(),
+        to: Some(sp_core::H160::repeat_byte(0x66)),
+        ..Default::default()
+    };
+    sender
+        .sign_transaction(TransactionUnsigned::TransactionLegacyUnsigned(tx))
+        .signed_payload()
+}
+
+/// A legacy transaction's `v` (field 6), as a number.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn legacy_v(payload: &[u8]) -> u64 {
+    let v = pallet_revive::evm::rlp::Rlp::new(payload)
+        .at(6)
+        .expect("v")
+        .data()
+        .expect("a string")
+        .to_vec();
+    v.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+}
+
+/// A legacy transaction must be EIP-155-protected for this chain (owner decision 2026-12-27).
+/// - Unprotected transactions, `v` = 27 and `v` = 28, are refused in validation and when a block
+///   applies them, and the nonce stays 0.
+/// - A legacy transaction for another chain id is refused the same way.
+/// - One for this chain id is admitted and applies.
+///
+/// NC: through revive's own conversion (`apply_without_the_walk`), an unprotected transaction
+/// applies and moves the nonce, so the refusal is this runtime's. The foreign chain id is refused
+/// by revive too.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn a_legacy_transaction_must_be_protected_for_this_chain() {
+    let sender = Account::from_secret_key([0xc3; 32]);
+    let who = sender.substrate_account();
+    let chain_id: u64 = revive_ext().execute_with(<Runtime as pallet_revive::Config>::ChainId::get);
+    // Unprotected, signed until both recovery ids have appeared: v = 27 and v = 28.
+    let unprotected: Vec<(u64, Vec<u8>)> = revive_ext().execute_with(|| {
+        let mut found: Vec<(u64, Vec<u8>)> = Vec::new();
+        // Each signature's recovery id is 0 or 1 at random; 64 tries find both.
+        for gas in 10_000_000_000u64..10_000_000_064 {
+            let payload = legacy_for(&sender, None, gas);
+            let v = legacy_v(&payload);
+            if !found.iter().any(|(seen, _)| *seen == v) {
+                found.push((v, payload));
+            }
+            if found.len() == 2 {
+                break;
+            }
+        }
+        found.sort();
+        found
+    });
+    assert_eq!(
+        unprotected.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        vec![27, 28]
+    );
+    let (foreign, own) = revive_ext().execute_with(|| {
+        (
+            legacy_for(&sender, Some(chain_id + 1), 10_000_000_000),
+            legacy_for(&sender, Some(chain_id), 10_000_000_000),
+        )
+    });
+    let refused = unprotected
+        .iter()
+        .map(|(v, payload)| (format!("unprotected, v = {v}"), payload.clone()))
+        .chain([(format!("for chain id {}", chain_id + 1), foreign.clone())]);
+    for (what, payload) in refused {
+        revive_ext().execute_with(|| {
+            funded(&who);
+            assert_eq!(
+                Executive::validate_transaction(
+                    TransactionSource::External,
+                    bare_eth(payload.clone()),
+                    System::block_hash(0),
+                ),
+                Err(InvalidTransaction::Call.into()),
+                "{what}: validation"
+            );
+            assert_eq!(
+                Executive::apply_extrinsic(bare_eth(payload)),
+                Err(InvalidTransaction::Call.into()),
+                "{what}: block application"
+            );
+            assert_eq!(System::account_nonce(&who), 0, "{what}");
+        });
+    }
+    revive_ext().execute_with(|| {
+        funded(&who);
+        assert_eq!(
+            (legacy_v(&own) - 35) / 2,
+            chain_id,
+            "v = chain_id * 2 + 35 or 36"
+        );
+        assert!(
+            Executive::validate_transaction(
+                TransactionSource::External,
+                bare_eth(own.clone()),
+                System::block_hash(0),
+            )
+            .is_ok(),
+            "EIP-155 for this chain id is admitted"
+        );
+        assert_eq!(Executive::apply_extrinsic(bare_eth(own)), Ok(Ok(())));
+        assert_eq!(System::account_nonce(&who), 1);
+    });
+    for (v, payload) in unprotected {
+        revive_ext().execute_with(|| {
+            funded(&who);
+            assert_eq!(
+                apply_without_the_walk(payload),
+                Ok(Ok(())),
+                "NC: revive applies the unprotected transaction, v = {v}"
+            );
+            assert_eq!(System::account_nonce(&who), 1, "NC v = {v}");
+        });
+    }
+    revive_ext().execute_with(|| {
+        funded(&who);
+        assert_eq!(
+            apply_without_the_walk(foreign),
+            Err(InvalidTransaction::Call.into()),
+            "revive refuses a foreign EIP-155 chain id itself"
+        );
+    });
+}
