@@ -1090,9 +1090,9 @@ parameter_types! {
     ///
     /// At `L = 1 MiB`, on the measured terms: 20.99 + 0.45 + 62.97 + 3.27 ≈
     /// 87.7 MiB (31.5 % free). The budget test sums the PINNED terms, and that
-    /// sum is the gate: 24 × 1 + 1 (fixed-run allowance) + 64 + 4 + 74
-    /// (revive-Σ, `REVIVE_SIGMA`) = **167 MiB**; with the 25 % floor (64 MiB)
-    /// of the 256 MiB heap, **231 MiB ≤ 256 MiB**, a margin of 25 MiB. (Before
+    /// sum is the gate: 24 × 1 + 1 (fixed-run allowance) + 64 + 4 + 86
+    /// (revive-Σ, `REVIVE_SIGMA`) = **179 MiB**; with the 25 % floor (64 MiB)
+    /// of the 256 MiB heap, **243 MiB ≤ 256 MiB**, a margin of 13 MiB. (Before
     /// revive's term and the R2 heap: 93 MiB, 125 ≤ 128.) For census `k`'s combined
     /// block, the summed measured terms (84.4) exceed its real high-water
     /// (75.0), because Σ vs empty and census d both contain the block-level
@@ -1669,9 +1669,9 @@ pub const VM_FIXED_RUN_MEASURED: u64 = 474_784;
 /// The main uncharged source is `EQUALITY`/`ATLEAST`/`ATLEASTW`'s pre-charge
 /// clones and success-path temporaries (QUI-2546; reachable by programs the
 /// full checker accepts too). Once xqvm charges or borrows them, re-measure
-/// and tighten the pin. The pinned budget at 24 is 167 MiB, 231 MiB with
-/// `MIN_FREE`; the largest pin the 256 MiB heap allows with `MIN_FREE` is 49
-/// (49 + 1 + 64 + 4 + 74 + 64).
+/// and tighten the pin. The pinned budget at 24 is 179 MiB, 243 MiB with
+/// `MIN_FREE`; the largest pin the 256 MiB heap allows with `MIN_FREE` is 37
+/// (37 + 1 + 64 + 4 + 86 + 64).
 ///
 /// History: 20 until census covered the clones in every order, then 21, then
 /// 24 with the mixed-family holders and the headroom above (A6). Under xqvm
@@ -1793,24 +1793,31 @@ pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 #[doc(hidden)]
 pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 
-/// Revive's term in the importer budget, revive-Σ: 74 MiB, pinned as the measured worst + 25 %, the
+/// Revive's term in the importer budget, revive-Σ: 86 MiB, pinned as the measured worst + 25 %, the
 /// same rule as xqvm's Σ (CreateX unit, 2026-12-28; `audit-evidence/2026-12-27-createx/census/`).
 ///
 /// - **What it bounds:** the heap a block's contract transactions hold.
-///   - One transaction reaches about 26–29 MiB: census `ra` (26 frames, each with 1 MiB of EVM
-///     memory), `rb` (plus 128 KiB of calldata in and out per call), `rc` (a 25-deep CREATE chain).
-///   - Transactions at different frame-memory orders can't reuse each other's freed blocks, so a
-///     block of them holds about twice that. Calldata and return buffers of each order, and a
-///     CREATE chain's initcode, add in their own size classes. Census `re` measures eight
-///     variants (orders, repeats, order, step-wise growth, calldata of each order, a CREATE chain,
-///     both); the worst is 58.52 MiB, the calldata-and-CREATE one. 58.52 + 25 % = 73.15, so 74.
+///   - **Per frame,** revive keeps attacker-sized buffers: EVM memory up to 1 MiB, its input up to
+///     `CALLDATA_BYTES` (128 KiB), its code up to 24,576 B plus a jump table, and on CREATE up to
+///     49,152 B of initcode. A transaction has up to 26 frames.
+///   - **Per transaction,** the receipt accumulator and the eth block builder's IR hold up to the
+///     2 MiB receipt limit, in classes of 2 MiB and more.
+///   - **Per block,** the freeing-bump allocator reuses a freed block only in its own size class, so
+///     transactions at different orders add class by class.
+///   - Census `re` measures twelve variants: frame orders, repeats, order, step-wise growth,
+///     calldata of each order, padded code, CREATE chains at each order, a receipt-limit
+///     transaction, and combinations.
+///   - The worst is 68.05 MiB: calldata of each order with padded code, CREATE chains at each order
+///     and a receipt-limit transaction, in one block. 68.05 + 25 % = 85.07, so 86.
 /// - **Declared against measured:** revive declares `MEMORY_REQUIRED` 52.5 MiB +
-///   `BLOCK_BUILDER_BYTES` 9.6 MiB = 62.1 MiB per transaction, about 2x what one measures. That is
-///   the margin that makes the additive budget safe, not a figure to budget on.
+///   `BLOCK_BUILDER_BYTES` 9.6 MiB = 62.1 MiB per transaction. One transaction measures 26–29 MiB
+///   for the plain shapes (census `ra`, `rb`, `rc`), and up to about 39 MiB with 128 KiB of
+///   calldata, padded code and a log in every frame (a review probe). The declared figure is a
+///   margin per transaction, not a figure to budget on; the block-level term is the measured one.
 /// - **Stops:** census `re` must stay ≤ this / 1.25, each of `ra`–`rd` ≤ this, and `rg` ≤
 ///   [`VM_BLOCK_RESIDENCY`] + this.
 #[doc(hidden)]
-pub const REVIVE_SIGMA: u64 = 74 * 1024 * 1024;
+pub const REVIVE_SIGMA: u64 = 86 * 1024 * 1024;
 
 /// The runtime heap in bytes: [`crate::RUNTIME_HEAP_PAGES`] 64 KiB pages, 256 MiB.
 #[doc(hidden)]
@@ -2259,7 +2266,7 @@ mod xqvm_weights {
         // structural gate over a 64 KiB, 2,048-block program, 1.36 MiB (census
         // `l_store_program_verify_peak`; 3.76 MiB under the full checker).
         const NON_VM_BASELINE: u64 = VM_NON_VM_BASELINE;
-        // Revive's contract transactions in the block: revive-Σ, measured worst (census `re`, 58.52 MiB)
+        // Revive's contract transactions in the block: revive-Σ, measured worst (census `re`, 68.05 MiB)
         // + 25 %, rounded up. Revive declares 62.1 MiB per transaction and one measures 26-29 MiB; that 2x is the
         // margin behind the additive model, not a budgeted figure.
         const REVIVE: u64 = REVIVE_SIGMA;
@@ -2308,17 +2315,17 @@ mod xqvm_weights {
         // - the fixed run 1 MiB (measured, census i);
         // - block residency 64 MiB (measured, census d);
         // - the non-VM baseline 4 MiB (measured, census f and l);
-        // - revive-Σ 74 MiB (measured, census re).
-        // They sum to 167 MiB; with MIN_FREE, 231 MiB of the 256 MiB heap, a margin of 25 MiB. The worst
+        // - revive-Σ 86 MiB (measured, census re).
+        // They sum to 179 MiB; with MIN_FREE, 243 MiB of the 256 MiB heap, a margin of 13 MiB. The worst
         // block measured with every term in it (census rh: revive-Σ, the VM runs and the residency
-        // block) holds 102.2 MiB, so the additive model is about 1.6x conservative.
+        // block, revive-Σ first) holds 77.5 MiB, so the additive model is about 2.3x conservative.
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
             budget,
-            167 * MIB,
+            179 * MIB,
             "pinned importer budget at the shipped caps"
         );
-        assert_eq!(budget.saturating_add(MIN_FREE), 231 * MIB);
+        assert_eq!(budget.saturating_add(MIN_FREE), 243 * MIB);
         assert!(
             budget.saturating_add(MIN_FREE) <= HEAP_BYTES,
             "importer budget {budget} bytes + {MIN_FREE} min-free exceeds the \
