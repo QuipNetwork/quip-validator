@@ -8447,6 +8447,23 @@ fn open_order_ids_pages_cover_every_live_order_in_storage_order() {
     });
 }
 
+/// `next: None` means exhausted: a page that read fewer keys than its `limit` has no cursor, and a
+/// full page has one. 7 keys in pages of 5: one full page, then a short one with `next: None`.
+#[test]
+fn open_order_ids_a_short_page_ends_the_walk() {
+    new_test_ext().execute_with(|| {
+        propose_order_zero();
+        seed_open_orders(1, 6, 0);
+        assert_eq!(OpenOrders::<Test>::iter_keys().count(), 7);
+        let first = QuantumComputeMempool::open_order_ids(None, 5);
+        assert_eq!(first.ids.len(), 5);
+        assert!(first.next.is_some(), "a full page has a cursor");
+        let last = QuantumComputeMempool::open_order_ids(first.next, 5);
+        assert_eq!(last.ids.len(), 2);
+        assert_eq!(last.next, None, "a short page ends the walk");
+    });
+}
+
 /// A cursor whose order has gone still continues, from its storage key.
 #[test]
 fn open_order_ids_continues_from_a_removed_cursor() {
