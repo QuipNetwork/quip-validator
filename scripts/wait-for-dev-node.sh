@@ -13,6 +13,9 @@
 # genesis: the node runs the runtime's genesis builder in Wasm, compiled first by a debug-built
 # wasmtime. That happens at node start, inside this window, so no earlier build step can take it
 # out. A hung node still fails.
+#
+# The Rust integration tests that start a `--dev` node read the same variable, with the same syntax
+# and default, through `node/tests/common/mod.rs`.
 
 wait_for_dev_node() {
   local pid=$1 log=$2 url=${3:-http://127.0.0.1:9944}

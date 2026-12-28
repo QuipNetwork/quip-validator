@@ -1,6 +1,8 @@
 //! Hacken WP2 F-2026-20585: the node does not serve the BABE RPC (`babe_epochAuthorship`), and
 //! still authors blocks without it (the BABE worker handle is kept alive).
 
+mod common;
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -25,13 +27,16 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// One JSON-RPC call over HTTP/1.1; `None` while the server is not up.
+/// One JSON-RPC call over HTTP/1.1, reading for at most 10 s; `None` while the server is not up.
 fn rpc(port: u16, method: &str) -> Option<serde_json::Value> {
+    rpc_within(port, method, Duration::from_secs(10))
+}
+
+/// [`rpc`] reading for at most `limit` (non-zero).
+fn rpc_within(port: u16, method: &str, limit: Duration) -> Option<serde_json::Value> {
     let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
+    stream.set_read_timeout(Some(limit)).ok()?;
     write!(
         stream,
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
@@ -68,16 +73,28 @@ fn node_does_not_serve_babe_epoch_authorship_and_keeps_authoring() {
             .expect("node starts"),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(180);
+    // Startup, under QUIP_NODE_READY_TIMEOUT (see `common`). Each request reads for at most the
+    // time left, and a reply that arrives after the deadline doesn't count.
+    let (deadline, timeout) = common::node_ready_deadline();
+    let not_up = || {
+        format!(
+            "RPC server did not come up within {}s (QUIP_NODE_READY_TIMEOUT)",
+            timeout.as_secs()
+        )
+    };
     let methods = loop {
-        if let Some(methods) = rpc(rpc_port, "rpc_methods") {
-            break methods;
-        }
         assert!(
             node.0.try_wait().unwrap().is_none(),
             "node exited during startup"
         );
-        assert!(Instant::now() < deadline, "RPC server did not come up");
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "{}", not_up());
+        if let Some(methods) =
+            rpc_within(rpc_port, "rpc_methods", left.min(Duration::from_secs(10)))
+        {
+            assert!(Instant::now() < deadline, "{}", not_up());
+            break methods;
+        }
         std::thread::sleep(Duration::from_millis(500));
     };
     let methods: Vec<&str> = methods["methods"]
