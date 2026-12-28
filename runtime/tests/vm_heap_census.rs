@@ -10248,7 +10248,8 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
 /// admits. The init code is row C's, at EIP-3860's 49,152 B limit: the constructor grows its memory
 /// to 1 MiB and `CREATE`s its own code, so the chain runs as deep as revive allows. Measured as an
 /// `eth_transact` create (`to: None`) and as a signed `instantiate_with_code`, each applied alone and
-/// imported in a block; the stop is row C's, net ≤ `REVIVE_SIGMA`.
+/// imported in a block, and once more as an EIP-1559 create whose access list fills the payload
+/// towards `MAX_ETH_TRANSACT_PAYLOAD`; the stop is row C's, net ≤ `REVIVE_SIGMA`.
 #[test]
 #[ignore = "revive census row: slow, run manually (release)"]
 fn ri_revive_top_level_create() {
@@ -10321,6 +10322,69 @@ fn ri_revive_top_level_create_at(pages: u32) {
         assert!(
             mib(net) <= revive_sigma_mib(),
             "(rI) STOP: eth create net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+
+    // The same deep create carried in a payload near the cap: EIP-1559 with an access list (255
+    // keys per address) as long as still fits `MAX_ETH_TRANSACT_PAYLOAD`, so the block both decodes
+    // a large payload and runs the chain.
+    let eth_big = pallet_revive::evm::Account::from_secret_key([0xe3; 32]);
+    let funding_big = [fund(&eth_big)];
+    let root_big = pallet_revive::create1(&eth_big.address(), 0);
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let big_payload = |addresses: u8, gas: u64| {
+        payload(
+            &chain,
+            &eth_big,
+            None,
+            self_creating_initcode(),
+            eth_access_list(addresses, 255),
+            gas,
+            0,
+        )
+    };
+    let addresses = (1..=255u8)
+        .rev()
+        .find(|&addresses| big_payload(addresses, 1_000_000_000_000).len() <= cap)
+        .expect("some access list fits the cap");
+    let xt_big = |gas: u64| eth_bare(big_payload(addresses, gas));
+    let (gas_big, _) = deepest_create_gas(
+        &chain,
+        &funding_big,
+        xt_big,
+        root_big,
+        &format!("(rI) [{pages} pages] near-cap"),
+    );
+    let (results, heap, net, big_depth) = in_block_probed(
+        &chain,
+        vec![
+            Item::Signed(funding_big[0].clone()),
+            Item::Raw(xt_big(gas_big)),
+        ],
+        || chain_length(root_big),
+    );
+    println!(
+        "(rI) [{pages} pages] near-cap eth create ({addresses} access-list addresses, payload {} B \
+         of {cap}): chain below the root in the block {big_depth}, block import high-water {:.3} \
+         MiB (net {:.3} MiB)",
+        big_payload(addresses, gas_big).len(),
+        mib(heap),
+        mib(net)
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rI) [{pages} pages] the near-cap eth create applies: {results:?}"
+    );
+    assert!(
+        big_depth >= 20,
+        "(rI) [{pages} pages] the near-cap eth create in the block runs deep: {big_depth} contracts"
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rI) STOP: near-cap eth create net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
             mib(net),
             revive_sigma_mib()
         );
