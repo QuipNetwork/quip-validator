@@ -41,6 +41,8 @@ class H(http.server.BaseHTTPRequestHandler):
         body = b'{"jsonrpc":"2.0","id":1,"result":{"peers":0}}'
         if mode == "error":
             body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"result"}}'
+        if mode == "null":
+            body = b'{"jsonrpc":"2.0","id":1,"result":null}'
         length = len(body)
         if mode == "truncated":
             body = body[: body.index(b"result") + 8]
@@ -107,6 +109,11 @@ check "no request is made once the deadline has passed" 0 $?
 )
 check "a missing python3 is reported, not waited out" 0 $?
 
+# A null result is not readiness: `result` must be an object.
+fake_node null
+QUIP_NODE_READY_TIMEOUT=4 wait_for_dev_node "$fake_pid" "$fake_log" "$fake_url" >"$work/out" 2>&1
+check "a null result fails" 1 $?
+
 # The default is 900 s: a node ready after 3 s passes with no variable set.
 fake_node listen 3
 (unset QUIP_NODE_READY_TIMEOUT; wait_for_dev_node "$fake_pid" "$fake_log" "$fake_url" >/dev/null 2>&1)
@@ -124,10 +131,16 @@ check "an exited node fails" 1 $?
 (( SECONDS - start < 10 ))
 check "and fails without waiting for the deadline" 0 $?
 
-# A malformed deadline fails closed.
+# A malformed deadline fails closed, at once and with its reason. Against an exited pid, so a value
+# that slipped through to the wait would fail with a different message rather than hang.
+sleep 0.1 &
+dead=$!
+wait "$dead"
 for bad in 0 -5 abc 1.5 ""; do
-  QUIP_NODE_READY_TIMEOUT="$bad" wait_for_dev_node "$$" /dev/null "http://127.0.0.1:9" >/dev/null 2>&1
-  check "QUIP_NODE_READY_TIMEOUT='$bad' is refused" 1 $?
+  QUIP_NODE_READY_TIMEOUT="$bad" wait_for_dev_node "$dead" /dev/null "http://127.0.0.1:9" >"$work/out" 2>&1
+  status=$?
+  [[ $status == 1 ]] && grep -q "must be a positive whole number" "$work/out"
+  check "QUIP_NODE_READY_TIMEOUT='$bad' is refused with its reason" 0 $?
 done
 
 # The Python live-spec smoke takes the same default and variable.
