@@ -519,6 +519,15 @@ pub(super) fn build_state(json: &[u8]) -> sp_genesis_builder::Result {
         ));
     }
     config.build();
+    // The runtime heap (owner decision R2, 2026-12-27): `:heappages`, which block authoring and import
+    // read, from the one constant. Written here rather than through a config field, so no preset or
+    // JSON patch can set it differently. (A hand-written raw spec bypasses `build_state`; the relaunch
+    // spec is generated through it, and the relaunch-spec check that asserts `:heappages` comes with
+    // the CreateX placement change.)
+    sp_io::storage::set(
+        sp_core::storage::well_known_keys::HEAP_PAGES,
+        &codec::Encode::encode(&crate::RUNTIME_HEAP_PAGES),
+    );
     Ok(())
 }
 
@@ -1437,6 +1446,13 @@ mod tests {
         let bytes = serde_json::to_vec(&full).expect("merged runtime config serialises");
         sp_io::TestExternalities::new_empty().execute_with(|| {
             build_state(&bytes).expect("genesis preset builds storage without panic");
+            // R2: every built genesis carries the runtime heap.
+            assert_eq!(
+                sp_io::storage::get(sp_core::storage::well_known_keys::HEAP_PAGES)
+                    .map(|bytes| bytes.to_vec()),
+                Some(crate::RUNTIME_HEAP_PAGES.to_le_bytes().to_vec()),
+                "genesis `:heappages` is RUNTIME_HEAP_PAGES"
+            );
             // F1: genesis starts congestion pricing at its floor, today's fee.
             assert_eq!(
                 pallet_transaction_payment::NextFeeMultiplier::<crate::Runtime>::get(),

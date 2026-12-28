@@ -63,7 +63,7 @@ mod tests {
     /// `set_heap_pages` call only succeeds from `dispatch_as_root`.
     fn root_only_call() -> Box<RuntimeCall> {
         Box::new(RuntimeCall::System(frame_system::Call::set_heap_pages {
-            pages: 16,
+            pages: crate::RUNTIME_HEAP_PAGES,
         }))
     }
 

@@ -606,13 +606,32 @@ fn metadata_anchor_storage_path() -> std::path::PathBuf {
     metadata_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
 }
 
+/// The storage `build_state` writes for the default config, then `extra` (a negative control's hook),
+/// built the way the node's genesis builder does: in `BasicExternalities`, taken out with
+/// `into_storages`, so child storage is seen as well as the top level.
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn default_genesis_storage_bytes() -> Vec<u8> {
-    let storage = RuntimeGenesisConfig::default().build_storage().unwrap();
+fn genesis_storage_after(extra: impl FnOnce()) -> sp_core::storage::Storage {
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_state_machine::BasicExternalities::new_empty();
+    ext.execute_with(|| {
+        <Runtime as sp_genesis_builder::runtime_decl_for_genesis_builder::GenesisBuilder<
+            quip_testnet_runtime::Block,
+        >>::build_state(json)
+        .expect("the default config builds");
+        extra();
+    });
+    ext.into_storages()
+}
+
+/// The anchor's bytes for `storage`: the sorted top level, `:code` excluded by name. Child storage
+/// must be empty.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn anchor_bytes(mut storage: sp_core::storage::Storage) -> Vec<u8> {
     assert!(
         storage.children_default.is_empty(),
         "default genesis gained child storage; extend the anchor format deliberately"
     );
+    storage.top.remove(sp_core::storage::well_known_keys::CODE);
     let entries: Vec<_> = storage
         .top
         .into_iter()
@@ -621,6 +640,28 @@ fn default_genesis_storage_bytes() -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(&entries).unwrap();
     bytes.push(b'\n');
     bytes
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn default_genesis_storage_bytes() -> Vec<u8> {
+    // The genesis storage a node builds: the runtime's own `GenesisBuilder::build_state`, the function
+    // the node calls through Wasm for every chain spec, here called natively on the default config,
+    // in `BasicExternalities` as the node's genesis builder does. So the anchor covers what that
+    // function writes beyond the pallets' genesis (`:heappages`, owner decision R2), not just
+    // `BuildStorage`. `:code` is excluded by name: the node writes it, and it would move this anchor
+    // with every runtime change.
+    anchor_bytes(genesis_storage_after(|| {}))
+}
+
+/// NC for the child-storage guard: a default genesis that gained child storage fails the anchor.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+#[should_panic(expected = "default genesis gained child storage")]
+fn the_genesis_anchor_refuses_child_storage() {
+    let storage = genesis_storage_after(|| {
+        sp_io::default_child_storage::set(b"nc-child", b"key", b"value");
+    });
+    let _ = anchor_bytes(storage);
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]

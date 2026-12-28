@@ -63,6 +63,20 @@ type Executor = WasmExecutor<SubstrateHostFunctions>;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
+/// The runtime heap the census measures against, in MiB: `RUNTIME_HEAP_PAGES` (4,096) pages, 256 MiB,
+/// the relaunch genesis's `:heappages` (owner decision R2, 2026-12-27).
+const HEAP_MIB: f64 = (quip_protocol_runtime::configs::RUNTIME_HEAP_BYTES / MIB) as f64;
+
+/// The census executor: the runtime heap is `RUNTIME_HEAP_PAGES`, as `:heappages` sets it for a
+/// relaunch node's authoring and import.
+fn census_executor() -> Executor {
+    let pages = u32::try_from(quip_protocol_runtime::RUNTIME_HEAP_PAGES).expect("fits");
+    let heap = sc_executor::HeapAllocStrategy::Static { extra_pages: pages };
+    Executor::builder()
+        .with_onchain_heap_alloc_strategy(heap)
+        .with_offchain_heap_alloc_strategy(heap)
+        .build()
+}
 /// The shipped per-run VM cap (`MaxVmMemory`, owner's second decision of
 /// 2026-11-22: 1 MiB, a power of two).
 const SHIPPED_CAP: u64 = 1_048_576;
@@ -1240,7 +1254,7 @@ impl Chain {
         let genesis_hash = TestExternalities::new(genesis.clone())
             .execute_with(|| frame_system::BlockHash::<Runtime>::get(0));
         Self {
-            executor: Executor::builder().build(),
+            executor: census_executor(),
             genesis,
             genesis_hash,
             attacker,
@@ -1819,7 +1833,7 @@ fn a_poc_direct_faulting_and_batch_wrappers() {
     }
     println!("SUMMARY poc: direct5_imports={ok5} direct4_imports={ok4} wrapped={wrapped:?}");
     // W1-002 regression + mutation control. At the shipped per-run cap
-    // (MaxVmMemory = 1 MiB) the whole-block VM growth stays under the 128 MiB
+    // (MaxVmMemory = 1 MiB) the whole-block VM growth stays under the runtime
     // heap, so the auditor's attack block -- which trapped every importer at the
     // old 16 MiB cap -- now imports, directly and under every batch wrapper.
     // Reverting MaxVmMemory to 16 MiB fails this test: the block traps on import.
@@ -3149,7 +3163,7 @@ fn signed_authorization(
 /// the author's heap for applying it (a fresh instance after the funding transfer), and the
 /// importer's net high-water for a block of it plus the fillers census d uses, through finalize.
 /// The bounds: the import net plus 1 MiB of margin is at most `VM_BLOCK_RESIDENCY`, and the block
-/// leaves a quarter of the 128 MiB heap free. The type-4 row adds one decoded
+/// leaves a quarter of the runtime heap (`HEAP_MIB`) free. The type-4 row adds one decoded
 /// `AuthorizationListEntry` (about 180 B), cloned into `eth_call`, and one key recovery.
 /// What it measures: the decode-and-recovery case. The authorization is skipped on the nonce and
 /// the call goes to an address with no code; `q2_type4_applied_delegation_at_cap` measures the
@@ -3280,8 +3294,8 @@ fn q_type4_eth_transact_at_cap() {
             mib(net)
         );
         assert!(
-            mib(heap) <= 128.0 * 0.75,
-            "(q) {label}: high-water {:.3} MiB leaves under 25 % of 128 MiB free",
+            mib(heap) <= HEAP_MIB * 0.75,
+            "(q) {label}: high-water {:.3} MiB leaves under 25 % of {HEAP_MIB} MiB free",
             mib(heap)
         );
         nets.push((author, net));
@@ -3437,8 +3451,8 @@ fn q2_type4_applied_delegation_at_cap() {
         mib(net)
     );
     assert!(
-        mib(heap) <= 128.0 * 0.75,
-        "(q2) high-water {:.3} MiB leaves under 25 % of 128 MiB free",
+        mib(heap) <= HEAP_MIB * 0.75,
+        "(q2) high-water {:.3} MiB leaves under 25 % of {HEAP_MIB} MiB free",
         mib(heap)
     );
 }
@@ -4103,7 +4117,7 @@ fn k_combined_block_with_holders_at_cap() {
             let (imported, heap) = chain.import(&block);
             println!(
                 "COMBINED+HOLDERS@L={}KiB [{name}]: supplied {supplied}, included {}, {} of {} VM runs, \
-                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB free; \
+                 encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of {HEAP_MIB} MiB free; \
                  import {}",
                 l / KIB,
                 applied.len(),
@@ -4112,7 +4126,7 @@ fn k_combined_block_with_holders_at_cap() {
                 block.encode().len() as f64 / MIB as f64,
                 mib(heap),
                 mib(heap.saturating_sub(empty_import)),
-                (128.0 - mib(heap)) / 128.0 * 100.0,
+                (HEAP_MIB - mib(heap)) / HEAP_MIB * 100.0,
                 if imported.is_ok() { "IMPORTED" } else { "TRAP" }
             );
             assert!(
@@ -4120,7 +4134,7 @@ fn k_combined_block_with_holders_at_cap() {
                 "[{name}] L={} KiB block must import",
                 l / KIB
             );
-            if mib(heap) > 128.0 * 0.75 {
+            if mib(heap) > HEAP_MIB * 0.75 {
                 low_free.push((l, name, mib(heap)));
             }
         };
@@ -4288,7 +4302,7 @@ fn k_combined_block_with_holders_at_cap() {
         println!(
             "COMBINED+HOLDERS@L={}KiB [vm-then-set_code]: {} VM runs + a signed set_code of {p} B \
              ({binds} binds; largest alone {largest_sc_alone} B, VM extrinsics {vm_len} B), dispatch {:?}, \
-             encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of 128 MiB \
+             encoded {:.2} MiB; importer high-water {:.3} MiB (net {:.3}), {:.1} % of {HEAP_MIB} MiB \
              free; import {}",
             l / KIB,
             vm_calls.len(),
@@ -4296,7 +4310,7 @@ fn k_combined_block_with_holders_at_cap() {
             block.encode().len() as f64 / MIB as f64,
             mib(heap),
             mib(heap.saturating_sub(empty_import)),
-            (128.0 - mib(heap)) / 128.0 * 100.0,
+            (HEAP_MIB - mib(heap)) / HEAP_MIB * 100.0,
             if imported.is_ok() { "IMPORTED" } else { "TRAP" }
         );
         assert!(
@@ -4304,7 +4318,7 @@ fn k_combined_block_with_holders_at_cap() {
             "[vm-then-set_code] L={} KiB block must import: {imported:?}",
             l / KIB
         );
-        if mib(heap) > 128.0 * 0.75 {
+        if mib(heap) > HEAP_MIB * 0.75 {
             low_free.push((l, "vm-then-set_code".into(), mib(heap)));
         }
     }
@@ -4330,7 +4344,7 @@ fn k_combined_block_with_holders_at_cap() {
     );
     assert!(
         low_free.is_empty(),
-        "blocks leave under 25% of the 128 MiB heap free: {low_free:?}"
+        "blocks leave under 25% of the {HEAP_MIB} MiB heap free: {low_free:?}"
     );
 }
 
@@ -4592,7 +4606,7 @@ fn f_non_vm_baseline_submit_proof() {
         .expect("miner registers");
     });
     let sub = Chain {
-        executor: Executor::builder().build(),
+        executor: census_executor(),
         genesis: snapshot(&mut seeded),
         genesis_hash: chain.genesis_hash,
         attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
@@ -4706,7 +4720,6 @@ fn g_combined_block_imports_at_cap() {
     // so a change to any of them flows through here.
     use quip_protocol_runtime::configs::vm_importer_budget;
     let term_sum_mib = vm_importer_budget() as f64 / MIB as f64;
-    const HEAP_MIB: f64 = 128.0;
 
     for (order, calls) in [
         ("remark-first", {
@@ -4927,7 +4940,7 @@ fn h_submit_solution_with_transform_imports() {
         order_id
     });
     let seeded = Chain {
-        executor: Executor::builder().build(),
+        executor: census_executor(),
         genesis: snapshot(&mut ext),
         genesis_hash: chain.genesis_hash,
         attacker: HybridPair::from_seed_slice(&[0xA7; 32]).expect("valid seed"),
@@ -5426,7 +5439,7 @@ fn assert_decode_refusal(trap: &str, what: &str) {
 /// mythos F58): a non-VM block must stay within 64 MiB -- its importer
 /// high-water, net of the empty block, within `VM_BLOCK_RESIDENCY` -- and a
 /// block over it fails (`NON_VM_OVER_RESIDENCY`). Only blocks carrying an
-/// Operational Foundation upgrade proposal are judged on the 96 MiB floor
+/// Operational Foundation upgrade proposal are judged on the floor (75 % of the runtime heap)
 /// instead, and they do not come through here. The floor is also checked, as
 /// an outer bound every block meets.
 fn judge_non_vm(label: &str, heap: u32, net: u32, residency: u64, failures: &mut Vec<Failure>) {
@@ -5444,17 +5457,17 @@ fn judge_non_vm(label: &str, heap: u32, net: u32, residency: u64, failures: &mut
     }
 }
 
-/// The 25 % free floor: a high-water over 96 MiB of the 128 MiB heap fails.
+/// The 25 % free floor: a high-water over 75 % of the runtime heap (`HEAP_MIB`) fails.
 /// The owner's rule judges only blocks carrying an Operational Foundation
 /// upgrade proposal on this floor alone (the F42 exception); for every other
 /// block it is an outer bound beside the 64 MiB rule.
 fn judge_floor(label: &str, heap: u32, failures: &mut Vec<Failure>) {
-    if mib(heap) > 128.0 * 0.75 {
+    if mib(heap) > HEAP_MIB * 0.75 {
         failures.push((
             label.to_string(),
             UNDER_FREE_FLOOR,
             format!(
-                "high-water {:.3} MiB leaves less than 25 % of 128 MiB free",
+                "high-water {:.3} MiB leaves less than 25 % of {HEAP_MIB} MiB free",
                 mib(heap)
             ),
         ));
@@ -5469,7 +5482,7 @@ const XQVM_OVER_RESIDENCY: &str = "XQVM block's non-VM part over VM_BLOCK_RESIDE
 const NON_VM_OVER_RESIDENCY: &str = "non-VM block over VM_BLOCK_RESIDENCY";
 
 /// The blocks carrying an Operational Foundation upgrade proposal that census
-/// m expects between the 64 MiB line and the 96 MiB floor -- the owner's F42
+/// m expects between the 64 MiB line and the floor (75 % of the runtime heap) -- the owner's F42
 /// exception, the only blocks allowed there -- as an exact set, labels with
 /// the numbers inside parentheses masked. None today: the worst, census k's VM
 /// runs beside the largest proposal, is 61.74 MiB net.
@@ -5587,9 +5600,9 @@ fn upgrade_proposal(p: usize) -> RuntimeCall {
 /// The criterion is the owner's (D3/D4): zero import traps; non-VM blocks
 /// within 64 MiB (`VM_BLOCK_RESIDENCY`); XQVM blocks keep their non-VM part
 /// within 64 MiB; only blocks carrying an Operational Foundation upgrade
-/// proposal are judged on the floor (at most 96 MiB, a quarter of the 128 MiB
-/// heap free; the F42 exception). Any block breaking it lands in `failures`.
-/// The upgrade-proposal blocks between 64 and 96 MiB are pinned as an exact set
+/// proposal are judged on the floor (at most 75 % of the runtime heap, 192 MiB of
+/// 256 MiB; the F42 exception). Any block breaking it lands in `failures`.
+/// The upgrade-proposal blocks between 64 MiB and the floor are pinned as an exact set
 /// (none today). The worst non-VM block at D4 is census d's, 50.972 MiB: a
 /// 2,099,621 B remark (or a signed `set_code` of that body) with weightless
 /// Operational fillers to the Operational length (claude_reviewer C-D4a;
@@ -6799,7 +6812,7 @@ fn m_decode_expansion_family() {
     }
 
     // 3. Blocks with census k's VM runs at the shipped cap (XQVM blocks):
-    //    the high-water must leave a quarter of the 128 MiB heap free, and the
+    //    the high-water must leave a quarter of the runtime heap free, and the
     //    block's non-VM content -- the same parts without the VM runs -- must
     //    keep within VM_BLOCK_RESIDENCY (64 MiB), the budget the VM runs are
     //    counted beside. D1's case (claude's M5), claude_reviewer F18's M6 and
@@ -7020,7 +7033,7 @@ fn m_decode_expansion_family() {
             }
             // The owner's F42 exception: a block carrying an Operational
             // Foundation upgrade proposal is judged on the floor only; between
-            // 64 and 96 MiB it is pinned below.
+            // 64 MiB and the floor it is pinned below.
             judge_floor(label, heap, &mut failures);
             if u64::from(net) > residency {
                 upgrade_over_line.push(label.to_string());
@@ -7038,12 +7051,12 @@ fn m_decode_expansion_family() {
     // The owner's rule (D3/D4, mythos F58): zero import traps; non-VM blocks
     // within 64 MiB; XQVM blocks keep their non-VM part within 64 MiB; only
     // blocks carrying an Operational Foundation upgrade proposal are judged on
-    // the floor (at most 96 MiB).
+    // the floor (at most 75 % of the runtime heap).
     assert!(
         failures.is_empty(),
         "QUI-2790: the decode-expansion family is over budget: {failures:#?}"
     );
-    // The upgrade-proposal blocks between 64 and 96 MiB, pinned as an exact
+    // The upgrade-proposal blocks between 64 MiB and the floor, pinned as an exact
     // set (architect, D4): they pass under the exception, but a block that
     // starts or stops crossing the line shows up here. Labels are compared with
     // the numbers inside parentheses masked.
@@ -7973,8 +7986,8 @@ fn code_in(state: &mut TestExternalities) -> Option<Vec<u8>> {
 /// the bare `apply_authorized_upgrade` block and the `close` block carry no
 /// Foundation upgrade proposal, so they stay within 64 MiB
 /// (`VM_BLOCK_RESIDENCY`); only the `propose` block, which carries the
-/// Operational Foundation upgrade proposal, is judged on the floor (at most 96
-/// MiB, a quarter of the 128 MiB heap free; the F42 exception).
+/// Operational Foundation upgrade proposal, is judged on the floor (at most 75 %
+/// of the runtime heap, 192 MiB of 256 MiB; the F42 exception).
 ///
 /// The bare route's stored `:code` is then loaded and run (F39, [`assert_runs_as_upgrade`]):
 /// the executor decompresses it through the padding, compiles and
@@ -8010,7 +8023,7 @@ fn o_runtime_upgrade_end_to_end_at_the_largest_admitted_size() {
     let exhausts: ApplyExtrinsicResult = Err(TransactionValidityError::Invalid(
         InvalidTransaction::ExhaustsResources,
     ));
-    let floor = 128.0 * 0.75;
+    let floor = HEAP_MIB * 0.75;
     let line = quip_protocol_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64;
     let compressed = bumped_compressed_runtime();
     // The node reads the padded blob's version: the new spec_version, this
@@ -8922,7 +8935,7 @@ mod family_census {
         };
         let call: RuntimeCall = pallet_quantum_pow::Call::<Runtime>::submit_proof { proof }.into();
         let sub = Chain {
-            executor: Executor::builder().build(),
+            executor: census_executor(),
             genesis,
             genesis_hash: chain.genesis_hash,
             attacker: HybridPair::from_seed_slice(&[0xA7; 32]).unwrap(),
@@ -9033,4 +9046,1296 @@ mod family_census {
             rows.len()
         );
     }
+}
+
+/// Revive census (CreateX unit, plan §3.6): hand-assembled EVM runtime code, placed through revive's
+/// genesis `accounts`, so no deploy origin is involved; and the harness the rows share.
+mod revive_census {
+    use super::*;
+
+    /// The heaps each revive row runs at: 2,048 pages (128 MiB, the executor's default) and
+    /// `RUNTIME_HEAP_PAGES` (4,096 pages, 256 MiB, the relaunch heap, decision R2 of 2026-12-27).
+    /// The pinned figures and the stops are the relaunch heap's.
+    pub(super) const HEAP_PAGES: [u32; 2] = [2048, RELAUNCH_PAGES];
+    const RELAUNCH_PAGES: u32 = quip_protocol_runtime::RUNTIME_HEAP_PAGES as u32;
+
+    /// Whether `pages` is the relaunch heap, where the stops apply.
+    pub(super) fn at_relaunch(pages: u32) -> bool {
+        u64::from(pages) == quip_protocol_runtime::RUNTIME_HEAP_PAGES
+    }
+
+    /// `REVIVE_SIGMA` in MiB.
+    pub(super) fn revive_sigma_mib() -> f64 {
+        quip_protocol_runtime::configs::REVIVE_SIGMA as f64 / MIB as f64
+    }
+
+    /// `chain` executing with a heap of `pages` 64 KiB pages, on-chain and off-chain.
+    pub(super) fn with_heap(chain: &mut Chain, pages: u32) {
+        let heap = sc_executor::HeapAllocStrategy::Static { extra_pages: pages };
+        chain.executor = Executor::builder()
+            .with_onchain_heap_alloc_strategy(heap)
+            .with_offchain_heap_alloc_strategy(heap)
+            .build();
+    }
+
+    /// `EVM_MEMORY_BYTES`, revive's per-frame EVM memory cap.
+    pub(super) const FRAME_MEMORY: u64 = 1024 * 1024;
+    /// `CALLDATA_BYTES`, revive's cap on a call's input.
+    pub(super) const CALLDATA: u64 = 128 * 1024;
+
+    /// Rows A and E: called with words `(d, m)`, every frame grows its EVM memory to `m` bytes (one
+    /// `MSTORE` at `m - 32`), records `d` with `SSTORE(d, 1)`, and while `d > 0` calls itself with
+    /// `(d - 1, m)`. With `d = 25` that is revive's 26 frames (the root plus `CALL_STACK_DEPTH` 25).
+    pub(super) fn recursion() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x60, 0x20, 0x35, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(m - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x32, 0x57, // if d == 0, to the end
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // MSTORE(32, m)
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x40, 0x60, 0x00, 0x60,
+            0x00, // ret 0/0, args 0/64, value 0
+            0x30, 0x5a, 0xf1, 0x50, 0x00, // CALL(gas, self, ...), POP, STOP
+            0x5b, 0x00, // end: STOP
+        ]
+    }
+
+    /// Row E's gradual variant: [`recursion`], but each frame grows its memory step by step, doubling
+    /// from 32 B (`MSTORE` at `k - 32` for `k` = 32, 64, ... `m`), so every frame reallocates through
+    /// each allocator order below `m` instead of allocating `m` at once.
+    pub(super) fn recursion_doubling() -> Vec<u8> {
+        let mut code = vec![
+            0x60, 0x20, // k = 32
+            0x5b, // loop:
+            0x60, 0x20, 0x35, 0x81, 0x11, 0x60, 0x19,
+            0x57, // if k > m, to the end of the loop
+            0x60, 0x01, 0x81, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(k - 32, 1)
+            0x60, 0x01, 0x1b, // k <<= 1
+            0x60, 0x02, 0x56, // to the loop
+            0x5b, 0x50, // end of the loop: POP k
+        ];
+        // The rest of `recursion` after its single `MSTORE`, with its end target moved.
+        let mut tail = recursion()[10..].to_vec();
+        let moved = 0x32 - 10 + code.len();
+        let end = tail
+            .iter()
+            .position(|b| *b == 0x32)
+            .expect("the end target");
+        tail[end] = u8::try_from(moved).expect("fits");
+        code.extend(tail);
+        code
+    }
+
+    /// Row B: row A at 1 MiB frames, and each call passes `CALLDATA_BYTES` of input and returns
+    /// `CALLDATA_BYTES`, which the caller copies back into its memory. Called with word `d`.
+    pub(super) fn recursion_with_calldata() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x62, 0x0f, 0xff, 0xe0, 0x52, // MSTORE(1 MiB - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x2c, 0x57, // if d == 0, to the return
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x62, 0x02, 0x00, 0x00, 0x60, 0x00, // ret 0 / 128 KiB
+            0x62, 0x02, 0x00, 0x00, 0x60, 0x00, // args 0 / 128 KiB
+            0x60, 0x00, 0x30, 0x5a, 0xf1, 0x50, // value 0, CALL(gas, self, ...), POP
+            0x5b, 0x62, 0x02, 0x00, 0x00, 0x60, 0x00, 0xf3, // return: RETURN(0, 128 KiB)
+        ]
+    }
+
+    /// Row E's calldata variant: called with words `(d, m, c)`, every frame grows its memory to `m`,
+    /// records `d`, and while `d > 0` calls itself with `(d - 1, m, c)`, passing `c` bytes of input and
+    /// taking `c` bytes back; every frame returns `c` bytes. With `c` = the frame order (capped at
+    /// `CALLDATA_BYTES`), the calldata and return buffers land in the same size class as the frame.
+    pub(super) fn recursion_with_order_calldata() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x60, 0x20, 0x35, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(m - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x39, 0x57, // if d == 0, to the return
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // MSTORE(32, m)
+            0x60, 0x40, 0x35, 0x60, 0x40, 0x52, // MSTORE(64, c)
+            0x60, 0x40, 0x35, 0x60, 0x00, // ret 0 / c
+            0x60, 0x40, 0x35, 0x60, 0x00, // args 0 / c
+            0x60, 0x00, 0x30, 0x5a, 0xf1, 0x50, // value 0, CALL(gas, self, ...), POP
+            0x5b, 0x60, 0x40, 0x35, 0x60, 0x00, 0xf3, // return: RETURN(0, c)
+        ]
+    }
+
+    /// Row C's initcode, exactly 49,152 B (EIP-3860's `MAX_INITCODE`): the constructor grows its
+    /// memory to 1 MiB, copies its own code into memory and `CREATE`s that, so each new contract's
+    /// constructor creates the next until revive's depth refuses. Each stores its child's address in
+    /// its slot 0 (revive emits no event for a nested create), and returns empty runtime code.
+    pub(super) fn self_creating_initcode() -> Vec<u8> {
+        self_creating_initcode_at(FRAME_MEMORY)
+    }
+
+    /// [`self_creating_initcode`] with constructor memory `m` (at most 1 MiB) in place of 1 MiB.
+    pub(super) fn self_creating_initcode_at(m: u64) -> Vec<u8> {
+        let at = u32::try_from(m - 32).expect("fits").to_be_bytes();
+        let mut code = vec![
+            0x60, 0x01, 0x62, at[1], at[2], at[3], 0x52, // MSTORE(m - 32, 1)
+            0x38, 0x60, 0x00, 0x60, 0x00, 0x39, // CODECOPY(0, 0, codesize)
+            0x38, 0x60, 0x00, 0x60, 0x00, 0xf0, // CREATE(0, 0, codesize)
+            0x60, 0x00, 0x55, // SSTORE(0, the child's address, or 0 if refused)
+            0x00, // STOP: empty runtime code
+        ];
+        code.resize(49_152, 0);
+        code
+    }
+
+    /// Row C's root contract: it copies its calldata (the initcode) into memory and `CREATE`s it,
+    /// which starts the chain. (It can't carry the initcode itself: 49,152 B is over EIP-170's
+    /// 24,576 B code limit, which revive's genesis enforces.)
+    pub(super) fn creating_root() -> Vec<u8> {
+        vec![
+            0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, calldatasize)
+            0x36, 0x60, 0x00, 0x60, 0x00, 0xf0, // CREATE(0, 0, calldatasize)
+            0x60, 0x00, 0x55, 0x00, // SSTORE(0, the child's address), STOP
+        ]
+    }
+
+    /// Row D: emits `count` events of 64 KiB each (`LOG0` of memory `0..65,536`).
+    pub(super) fn logs(count: u8) -> Vec<u8> {
+        vec![
+            0x60, count, // the counter
+            0x5b,  // loop:
+            0x80, 0x15, 0x60, 0x16, 0x57, // if the counter is 0, to the end
+            0x62, 0x01, 0x00, 0x00, 0x60, 0x00, 0xa0, // LOG0(0, 64 KiB)
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x02, 0x56, // counter - 1, to the loop
+            0x5b, 0x00, // end: STOP
+        ]
+    }
+
+    /// Row E's worst variant, for rows F and H: places the calldata recursion with its code padded to
+    /// 24,576 B, the CREATE-chain root and a receipt-limit emitter at `0x<tag>…`, `0x<tag+1>…` and
+    /// `0x<tag+2>…`. Returns, from `eth` at consecutive nonces, each at the smallest gas limit that
+    /// applies it: the 9 transactions at frame orders 1 MiB … 4 KiB with calldata of their order, a
+    /// CREATE chain at each constructor-memory order 1 MiB … 64 KiB, and a receipt-limit transaction.
+    pub(super) fn worst_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let (with_calldata, creating, receipt) = (
+            sp_core::H160::repeat_byte(tag),
+            sp_core::H160::repeat_byte(tag.wrapping_add(1)),
+            sp_core::H160::repeat_byte(tag.wrapping_add(2)),
+        );
+        place(
+            chain,
+            vec![
+                (with_calldata, padded(recursion_with_order_calldata())),
+                (creating, creating_root()),
+                (receipt, logs(RECEIPT_LIMIT_LOGS)),
+            ],
+        );
+        let input = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+        let chain: &Chain = chain;
+        let call = |to, input: Vec<u8>, gas, nonce| {
+            eth_bare(payload(chain, eth, Some(to), input, Vec::new(), gas, nonce))
+        };
+        // Each shape at the smallest gas limit that applies it, so the block's weight holds as many
+        // of them as it can (an eth transaction reserves its gas limit's weight).
+        let shapes: Vec<(sp_core::H160, Vec<u8>)> = (12..=20u32)
+            .rev()
+            .map(|bits| (with_calldata, input(1u64 << bits)))
+            .chain(
+                (16..=20u32)
+                    .rev()
+                    .map(|bits| (creating, self_creating_initcode_at(1u64 << bits))),
+            )
+            .chain([(receipt, Vec::new())])
+            .collect();
+        shapes
+            .into_iter()
+            .enumerate()
+            .map(|(nonce, (to, data))| {
+                let gas = gas_that_applies(chain, funding, |gas| call(to, data.clone(), gas, 0));
+                call(to, data, gas, nonce as u64)
+            })
+            .collect()
+    }
+
+    /// Row E's pinned set, for row H's regression layout: places row A's recursion at `0x<tag>…` and
+    /// returns the 9 transactions at frame orders 1 MiB … 4 KiB from `eth`, at nonces 0..9 and the
+    /// smallest gas limit that applies them.
+    pub(super) fn plain_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let contract = sp_core::H160::repeat_byte(tag);
+        place(chain, vec![(contract, recursion())]);
+        let chain: &Chain = chain;
+        let call = |m: u64, gas, nonce| {
+            let input = [word(25), word(m)].concat();
+            eth_bare(payload(
+                chain,
+                eth,
+                Some(contract),
+                input,
+                Vec::new(),
+                gas,
+                nonce,
+            ))
+        };
+        let gas = gas_that_applies(chain, funding, |gas| call(FRAME_MEMORY, gas, 0));
+        (12..=20u32)
+            .rev()
+            .enumerate()
+            .map(|(nonce, bits)| call(1u64 << bits, gas, nonce as u64))
+            .collect()
+    }
+
+    /// The largest revive-Σ measured to share a block with census d's 2 MiB remark, for row H: places
+    /// the calldata recursion and the CREATE-chain root at `0x<tag>…` and `0x<tag+1>…`, and returns the
+    /// 9 transactions at frame orders 1 MiB … 4 KiB with calldata of their order plus one CREATE chain
+    /// (constructor memory 1 MiB), from `eth` at nonces 0..10, each at the smallest gas limit that
+    /// applies it.
+    pub(super) fn calldata_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let (with_calldata, creating) = (
+            sp_core::H160::repeat_byte(tag),
+            sp_core::H160::repeat_byte(tag.wrapping_add(1)),
+        );
+        place(
+            chain,
+            vec![
+                (with_calldata, recursion_with_order_calldata()),
+                (creating, creating_root()),
+            ],
+        );
+        let input = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+        let chain: &Chain = chain;
+        let call = |to, input: Vec<u8>, gas, nonce| {
+            eth_bare(payload(chain, eth, Some(to), input, Vec::new(), gas, nonce))
+        };
+        (12..=20u32)
+            .rev()
+            .map(|bits| (with_calldata, input(1u64 << bits)))
+            .chain([(creating, self_creating_initcode())])
+            .enumerate()
+            .map(|(nonce, (to, data))| {
+                let gas = gas_that_applies(chain, funding, |gas| call(to, data.clone(), gas, 0));
+                call(to, data, gas, nonce as u64)
+            })
+            .collect()
+    }
+
+    /// `code` padded with zero bytes to EIP-170's 24,576 B, the most a frame can load. Execution never
+    /// reaches the padding.
+    pub(super) fn padded(mut code: Vec<u8>) -> Vec<u8> {
+        code.resize(24_576, 0);
+        code
+    }
+
+    /// The most 64 KiB events one transaction keeps: 31. A 32nd goes over `MAX_RECEIPT_LOGS_BYTES`
+    /// (2 MiB counts the encoded logs) and the frame fails, keeping none.
+    pub(super) const RECEIPT_LIMIT_LOGS: u8 = 31;
+
+    /// The number of `ContractEmitted` events so far in the block.
+    pub(super) fn events_emitted() -> usize {
+        frame_system::Pallet::<Runtime>::events()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.event,
+                    quip_protocol_runtime::RuntimeEvent::Revive(
+                        pallet_revive::Event::ContractEmitted { .. }
+                    )
+                )
+            })
+            .count()
+    }
+
+    /// `chain` with each `(address, code)` placed in its genesis.
+    pub(super) fn place(chain: &mut Chain, contracts: Vec<(sp_core::H160, Vec<u8>)>) {
+        let mut state = chain.state();
+        state.execute_with(|| {
+            use frame_support::traits::BuildGenesisConfig;
+            pallet_revive::GenesisConfig::<Runtime> {
+                accounts: contracts
+                    .iter()
+                    .map(|(address, code)| pallet_revive::genesis::Account {
+                        address: *address,
+                        balance: sp_core::U256::zero(),
+                        nonce: 0,
+                        contract_data: Some(pallet_revive::genesis::ContractData {
+                            code: pallet_revive::evm::Bytes(code.clone()),
+                            storage: Default::default(),
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+            .build();
+            for (address, _) in &contracts {
+                assert!(
+                    !pallet_revive::Pallet::<Runtime>::code(address).is_empty(),
+                    "the contract is placed"
+                );
+            }
+        });
+        chain.genesis = snapshot(&mut state);
+    }
+
+    /// A 32-byte big-endian word.
+    pub(super) fn word(value: u64) -> Vec<u8> {
+        let mut out = vec![0u8; 24];
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    /// A signed EIP-1559 call (or create, with `to` = `None`) from `eth` at `nonce`.
+    pub(super) fn payload(
+        chain: &Chain,
+        eth: &pallet_revive::evm::Account,
+        to: Option<sp_core::H160>,
+        input: Vec<u8>,
+        access_list: pallet_revive::evm::AccessList,
+        gas: u64,
+        nonce: u64,
+    ) -> Vec<u8> {
+        use pallet_revive::evm::{Bytes, Transaction1559Unsigned, TransactionUnsigned};
+        let (chain_id, base_fee) = chain.state().execute_with(|| {
+            (
+                <<Runtime as pallet_revive::Config>::ChainId as Get<u64>>::get(),
+                pallet_revive::Pallet::<Runtime>::evm_base_fee(),
+            )
+        });
+        let tx = Transaction1559Unsigned {
+            chain_id: sp_core::U256::from(chain_id),
+            gas: gas.into(),
+            gas_price: base_fee,
+            max_fee_per_gas: base_fee,
+            input: Bytes(input),
+            nonce: nonce.into(),
+            to,
+            access_list,
+            ..Default::default()
+        };
+        eth.sign_transaction(TransactionUnsigned::Transaction1559Unsigned(tx))
+            .signed_payload()
+    }
+
+    /// The attacker's transfer funding `eth`.
+    pub(super) fn fund(eth: &pallet_revive::evm::Account) -> RuntimeCall {
+        pallet_balances::Call::<Runtime>::transfer_keep_alive {
+            dest: Address::Id(eth.substrate_account()),
+            value: 10_000 * UNIT,
+        }
+        .into()
+    }
+
+    /// What one extrinsic did when the author applied it alone in block 1 (fresh heap), after the
+    /// funding transfers `funding`: its result, the author's apply heap, and `probe` read in the state
+    /// right after it (then rolled back).
+    pub(super) fn alone<T>(
+        chain: &Chain,
+        funding: &[RuntimeCall],
+        xt: &UncheckedExtrinsic,
+        probe: impl FnOnce() -> T,
+    ) -> (Result<ApplyExtrinsicResult, String>, u32, T) {
+        let mut state = chain.state();
+        chain.call(
+            &mut state,
+            "Core_initialize_block",
+            &chain.header(1).encode(),
+        );
+        let (ts, _) = chain.apply_in_transaction(&mut state, &Chain::timestamp(1), false);
+        assert_eq!(ts, Ok(Ok(())), "timestamp");
+        let who = account_id_from_public(&chain.attacker.public());
+        let mut sign_state = chain.state();
+        for call in funding {
+            let nonce = state.execute_with(|| frame_system::Pallet::<Runtime>::account_nonce(&who));
+            let signed = chain.sign_in(&mut sign_state, call.clone(), nonce);
+            let (funded, _) = chain.apply_in_transaction(&mut state, &signed, false);
+            assert_eq!(funded, Ok(Ok(())), "funding");
+        }
+        state.execute_with(sp_io::storage::start_transaction);
+        let (out, heap) = chain.measured(&mut state, "BlockBuilder_apply_extrinsic", &xt.encode());
+        let result = out.map(|out| ApplyExtrinsicResult::decode(&mut &out[..]).expect("decodes"));
+        let probed = state.execute_with(probe);
+        state.execute_with(sp_io::storage::rollback_transaction);
+        (result, heap, probed)
+    }
+
+    /// The first gas limit in `limits` at which `xt_for(gas)` applies successfully alone.
+    pub(super) fn gas_that_applies(
+        chain: &Chain,
+        funding: &[RuntimeCall],
+        xt_for: impl Fn(u64) -> UncheckedExtrinsic,
+    ) -> u64 {
+        [
+            1_000_000_000u64,
+            10_000_000_000,
+            100_000_000_000,
+            1_000_000_000_000,
+        ]
+        .into_iter()
+        .find(|&gas| matches!(alone(chain, funding, &xt_for(gas), || ()).0, Ok(Ok(Ok(())))))
+        .expect("some gas limit applies it")
+    }
+
+    /// Which of the depth slots `0..=26` `contract` has written.
+    pub(super) fn depth_slots(contract: sp_core::H160) -> Vec<u64> {
+        (0..=26u64)
+            .filter(|slot| {
+                let mut key = [0u8; 32];
+                key[24..].copy_from_slice(&slot.to_be_bytes());
+                matches!(
+                    pallet_revive::Pallet::<Runtime>::get_storage(contract, key),
+                    Ok(Some(_))
+                )
+            })
+            .collect()
+    }
+
+    /// The length of the creation chain from `root`: each contract's slot 0 holds its child's address.
+    pub(super) fn chain_length(root: sp_core::H160) -> usize {
+        let mut length = 0;
+        let mut at = root;
+        while length < 64 {
+            let child = match pallet_revive::Pallet::<Runtime>::get_storage(at, [0u8; 32]) {
+                Ok(Some(value)) if value.iter().any(|b| *b != 0) => {
+                    sp_core::H160::from_slice(&value[value.len() - 20..])
+                }
+                _ => break,
+            };
+            length += 1;
+            at = child;
+        }
+        length
+    }
+
+    /// A block of `items` authored, then imported: (each item's apply result, the importer's
+    /// high-water, net of the empty block's).
+    pub(super) fn in_block(
+        chain: &Chain,
+        items: Vec<Item>,
+    ) -> (Vec<ApplyExtrinsicResult>, u32, u32) {
+        let (empty, _) = chain.author(vec![]);
+        let (_, empty_import) = chain.import(&empty);
+        let (block, results) = author_items(chain, items);
+        let (ok, heap) = chain.import(&block);
+        assert!(ok.is_ok(), "the block imports: {ok:?}");
+        (results, heap, heap.saturating_sub(empty_import))
+    }
+}
+
+/// Revive census row A (CreateX plan §3.6): self-recursion to revive's full depth of 26 frames, each
+/// frame's EVM memory grown to `EVM_MEMORY_BYTES` (1 MiB). One `eth_transact`, as the author
+/// applies it alone and in a block the importer executes. `d = 26` is the control: a 27th frame is
+/// refused. Reports the heaps; the bounds come with the heap decision.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn ra_revive_recursion_full_frames() {
+    for pages in revive_census::HEAP_PAGES {
+        ra_revive_recursion_full_frames_at(pages);
+    }
+}
+
+fn ra_revive_recursion_full_frames_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x0a);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xa1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |d: u64, gas: u64| {
+        let input = [word(d), word(FRAME_MEMORY)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(25, gas));
+    let (result, author, written) = alone(&chain, &funding, &xt(25, gas), || depth_slots(contract));
+    println!(
+        "(rA) [{pages} pages] recursion d = 25, 1 MiB frames: dispatch {result:?}, depth slots {written:?}, author \
+         apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rA) [{pages} pages] all 26 frames ran"
+    );
+    let (over, over_heap, over_written) =
+        alone(&chain, &funding, &xt(26, gas), || depth_slots(contract));
+    println!(
+        "(rA) [{pages} pages] control d = 26: dispatch {over:?}, slots {over_written:?}, author heap {:.3} MiB",
+        mib(over_heap)
+    );
+    assert!(
+        !over_written.contains(&0),
+        "(rA) [{pages} pages] a 27th frame is refused"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(25, gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rA) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rA) [{pages} pages] block import high-water {:.3} MiB (net of the empty block {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rA) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row B: row A, and each frame calls the next with `CALLDATA_BYTES` (128 KiB) of input
+/// and returns `CALLDATA_BYTES`, which the caller copies into its memory.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rb_revive_recursion_with_calldata() {
+    for pages in revive_census::HEAP_PAGES {
+        rb_revive_recursion_with_calldata_at(pages);
+    }
+}
+
+fn rb_revive_recursion_with_calldata_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x0b);
+    place(&mut chain, vec![(contract, recursion_with_calldata())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xb1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |d: u64, gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            word(d),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, |gas| xt(25, gas));
+    let (result, author, written) = alone(&chain, &funding, &xt(25, gas), || depth_slots(contract));
+    println!(
+        "(rB) [{pages} pages] recursion d = 25 with {CALLDATA} B of input and output per call: dispatch {result:?}, \
+         depth slots {written:?}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rB) [{pages} pages] all 26 frames ran"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(25, gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rB) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rB) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rB) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row C: a CREATE chain. A placed root contract `CREATE`s 49,152 B of initcode
+/// (EIP-3860's maximum) whose constructor grows its memory to 1 MiB and `CREATE`s a copy of itself,
+/// until revive's depth refuses.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rc_revive_create_chain() {
+    for pages in revive_census::HEAP_PAGES {
+        rc_revive_create_chain_at(pages);
+    }
+}
+
+fn rc_revive_create_chain_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let root = sp_core::H160::repeat_byte(0x0c);
+    place(&mut chain, vec![(root, creating_root())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xc1; 32]);
+    let funding = [fund(&eth)];
+    let xt = |gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(root),
+            self_creating_initcode(),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    // The gas limit that runs the chain deepest: a nested CREATE that runs out of gas returns 0
+    // and its constructor still succeeds, so the first limit that applies may stop early.
+    let (gas, _) = [
+        1_000_000_000u64,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+    ]
+    .into_iter()
+    .filter_map(
+        |gas| match alone(&chain, &funding, &xt(gas), || chain_length(root)) {
+            (Ok(Ok(Ok(()))), _, length) => {
+                println!("(rC) [{pages} pages] gas {gas}: chain length {length}");
+                Some((gas, length))
+            }
+            _ => None,
+        },
+    )
+    .max_by_key(|(_, length)| *length)
+    .expect("some gas limit applies the chain");
+    let (result, author, created) = alone(&chain, &funding, &xt(gas), || chain_length(root));
+    println!(
+        "(rC) [{pages} pages] CREATE chain of 49,152 B initcode, 1 MiB constructor memory: dispatch {result:?}, \
+         contracts created {created}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert!(
+        created >= 20,
+        "(rC) [{pages} pages] the chain runs deep: {created} contracts"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rC) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rC) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rC) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row D: the largest access list the payload cap allows, and a call emitting
+/// `MAX_RECEIPT_LOGS_BYTES` (2 MiB) of events: 64 KiB events, as many as revive keeps (31; a 32nd
+/// goes over the limit and the frame keeps none).
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rd_revive_access_list_and_logs() {
+    for pages in revive_census::HEAP_PAGES {
+        rd_revive_access_list_and_logs_at(pages);
+    }
+}
+
+fn rd_revive_access_list_and_logs_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let emitters: Vec<(u8, sp_core::H160)> = (28..=32u8)
+        .map(|count| (count, sp_core::H160::repeat_byte(count)))
+        .collect();
+    place(
+        &mut chain,
+        emitters
+            .iter()
+            .map(|(count, address)| (*address, logs(*count)))
+            .collect(),
+    );
+    let eth = pallet_revive::evm::Account::from_secret_key([0xd1; 32]);
+    let funding = [fund(&eth)];
+    let cap = MAX_ETH_TRANSACT_PAYLOAD as usize;
+    let at_cap = |to: sp_core::H160, gas: u64| {
+        let build = |list| payload(&chain, &eth, Some(to), Vec::new(), list, gas, 0);
+        // The most storage keys that fit: 255 per address for as many addresses as fit, then
+        // one more address with as many keys as fit.
+        let addresses = (1..=255u8)
+            .rev()
+            .find(|&n| build(eth_access_list(n, 255)).len() <= cap)
+            .expect("some access list fits");
+        let mut list = eth_access_list(addresses, 255);
+        let extra = (1..=255u8).rev().find_map(|keys| {
+            let mut longer = list.clone();
+            longer.extend(eth_access_list(addresses.saturating_add(1), keys).pop());
+            (build(longer.clone()).len() <= cap).then_some(longer)
+        });
+        if let Some(longer) = extra {
+            list = longer;
+        }
+        eth_bare(build(list))
+    };
+    // The most 64 KiB events revive keeps in one transaction. An eth transaction whose contract
+    // reverts still dispatches `Ok`, so the search checks that every event was kept.
+    let (count, to, gas) = emitters
+        .iter()
+        .rev()
+        .find_map(|(count, to)| {
+            [
+                1_000_000_000u64,
+                10_000_000_000,
+                100_000_000_000,
+                1_000_000_000_000,
+            ]
+            .into_iter()
+            .find(|&gas| {
+                let (result, _, kept) = alone(&chain, &funding, &at_cap(*to, gas), events_emitted);
+                matches!(result, Ok(Ok(Ok(())))) && kept == usize::from(*count)
+            })
+            .map(|gas| (*count, *to, gas))
+        })
+        .expect("some event count is kept");
+    assert_eq!(
+        count, RECEIPT_LIMIT_LOGS,
+        "(rD) the receipt limit keeps 31 events of 64 KiB"
+    );
+    let xt = at_cap(to, gas);
+    let len = xt.encode().len();
+    let (result, author, kept) = alone(&chain, &funding, &xt, events_emitted);
+    assert_eq!(kept, usize::from(count), "(rD) every event is kept");
+    println!(
+        "(rD) [{pages} pages] access list to the cap (extrinsic {len} B) and {count} events of 64 KiB: dispatch \
+         {result:?}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt)],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rD) [{pages} pages] applied: {results:?}"
+    );
+    println!(
+        "(rD) [{pages} pages] block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rD) STOP: net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row E, revive-Σ: one block of row-A transactions, each at a different frame-memory
+/// order (1 MiB, 512 KiB, ... 4 KiB), so the freeing-bump allocator's free lists cannot reuse one
+/// transaction's frames for the next. Against row A alone.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn re_revive_sigma_across_frame_orders() {
+    for pages in revive_census::HEAP_PAGES {
+        re_revive_sigma_across_frame_orders_at(pages);
+    }
+}
+
+fn re_revive_sigma_across_frame_orders_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let (at_once, doubling, with_calldata, creating, padded_calldata, receipt) = (
+        sp_core::H160::repeat_byte(0x0e),
+        sp_core::H160::repeat_byte(0x1e),
+        sp_core::H160::repeat_byte(0x2e),
+        sp_core::H160::repeat_byte(0x3e),
+        sp_core::H160::repeat_byte(0x4e),
+        sp_core::H160::repeat_byte(0x5e),
+    );
+    place(
+        &mut chain,
+        vec![
+            (at_once, recursion()),
+            (doubling, recursion_doubling()),
+            (with_calldata, recursion_with_order_calldata()),
+            (creating, creating_root()),
+            (padded_calldata, padded(recursion_with_order_calldata())),
+            (receipt, logs(RECEIPT_LIMIT_LOGS)),
+        ],
+    );
+    let eth = pallet_revive::evm::Account::from_secret_key([0xe1; 32]);
+    let funding = [fund(&eth)];
+    let call = |contract: sp_core::H160, input: Vec<u8>, gas: u64, nonce: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            nonce,
+        ))
+    };
+    let frames = |m: u64| [word(25), word(m)].concat();
+    let frames_and_calldata = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+    // One gas limit that applies every shape: the largest of their smallest.
+    let gas = [
+        (at_once, frames(FRAME_MEMORY)),
+        (doubling, frames(FRAME_MEMORY)),
+        (with_calldata, frames_and_calldata(FRAME_MEMORY)),
+        (creating, self_creating_initcode()),
+        (padded_calldata, frames_and_calldata(FRAME_MEMORY)),
+        (receipt, Vec::new()),
+    ]
+    .into_iter()
+    .map(|(contract, input)| {
+        gas_that_applies(&chain, &funding, |gas| {
+            call(contract, input.clone(), gas, 0)
+        })
+    })
+    .max()
+    .expect("shapes");
+    let (_, single, _) = alone(
+        &chain,
+        &funding,
+        &call(at_once, frames(FRAME_MEMORY), gas, 0),
+        || (),
+    );
+    let (_, single_doubling, written) = alone(
+        &chain,
+        &funding,
+        &call(doubling, frames(FRAME_MEMORY), gas, 0),
+        || depth_slots(doubling),
+    );
+    assert_eq!(
+        written,
+        (0..=25).collect::<Vec<_>>(),
+        "(rE) the doubling contract runs 26 frames"
+    );
+    let orders = |bits: std::ops::RangeInclusive<u32>| -> Vec<u64> {
+        bits.rev().map(|b| 1u64 << b).collect()
+    };
+    let pinned = orders(12..=20);
+    let mut ascending = pinned.clone();
+    ascending.reverse();
+    let of = |contract: sp_core::H160,
+              input: &dyn Fn(u64) -> Vec<u8>,
+              ms: &[u64]|
+     -> Vec<(sp_core::H160, Vec<u8>)> {
+        ms.iter().map(|&m| (contract, input(m))).collect()
+    };
+    let create_chain = vec![(creating, self_creating_initcode())];
+    let create_chains_per_order: Vec<(sp_core::H160, Vec<u8>)> = orders(16..=20)
+        .into_iter()
+        .map(|m| (creating, self_creating_initcode_at(m)))
+        .collect();
+    let receipt_tx = vec![(receipt, Vec::new())];
+    let variants: Vec<(&str, Vec<(sp_core::H160, Vec<u8>)>)> =
+        vec![
+        (
+            "the pinned set: 9 orders, 1 MiB down to 4 KiB",
+            of(at_once, &frames, &pinned),
+        ),
+        ("16 orders, 1 MiB down to 32 B", of(at_once, &frames, &orders(5..=20))),
+        (
+            "the 9 orders twice",
+            of(at_once, &frames, &[pinned.clone(), pinned.clone()].concat()),
+        ),
+        ("the 9 orders ascending", of(at_once, &frames, &ascending)),
+        (
+            "the 9 orders, each frame growing by doubling",
+            of(doubling, &frames, &pinned),
+        ),
+        (
+            "the 9 orders, each call passing and returning calldata of its order (at most 128 KiB)",
+            of(with_calldata, &frames_and_calldata, &pinned),
+        ),
+        (
+            "the 9 orders and a CREATE chain",
+            [of(at_once, &frames, &pinned), create_chain.clone()].concat(),
+        ),
+        (
+            "the 9 orders with calldata of their order, and a CREATE chain",
+            [of(with_calldata, &frames_and_calldata, &pinned), create_chain.clone()].concat(),
+        ),
+        (
+            "the 9 orders with calldata of their order, code padded to 24,576 B",
+            of(padded_calldata, &frames_and_calldata, &pinned),
+        ),
+        (
+            "the pinned set and a receipt-limit transaction (31 events of 64 KiB)",
+            [of(at_once, &frames, &pinned), receipt_tx.clone()].concat(),
+        ),
+        (
+            "the pinned set and a CREATE chain at each constructor-memory order (1 MiB ... 64 KiB)",
+            [of(at_once, &frames, &pinned), create_chains_per_order.clone()].concat(),
+        ),
+        (
+            "all of them: calldata of each order with padded code, a CREATE chain at each order and a \
+             receipt-limit transaction",
+            [
+                of(padded_calldata, &frames_and_calldata, &pinned),
+                create_chains_per_order.clone(),
+                receipt_tx.clone(),
+            ]
+            .concat(),
+        ),
+    ];
+    let mut nets = Vec::new();
+    for (name, txs) in &variants {
+        let mut items = vec![Item::Signed(funding[0].clone())];
+        items.extend(txs.iter().enumerate().map(|(nonce, (contract, input))| {
+            Item::Raw(call(*contract, input.clone(), gas, nonce as u64))
+        }));
+        let (results, heap, net) = in_block(&chain, items);
+        let applied = results
+            .iter()
+            .skip(1)
+            .filter(|r| matches!(r, Ok(Ok(()))))
+            .count();
+        println!(
+            "(rE) [{pages} pages] revive-Σ, {name}: {applied} of {} applied: block import high-water \
+             {:.3} MiB (net {:.3} MiB)",
+            txs.len(),
+            mib(heap),
+            mib(net)
+        );
+        assert_eq!(applied, txs.len(), "(rE) {name}: every transaction applies");
+        nets.push(net);
+    }
+    println!(
+        "(rE) [{pages} pages] row A alone {:.3} MiB; row A growing by doubling alone {:.3} MiB; revive-Σ \
+         worst of the variants {:.3} MiB",
+        mib(single),
+        mib(single_doubling),
+        mib(nets.iter().copied().max().unwrap_or_default())
+    );
+    let worst = nets.iter().copied().max().unwrap_or_default();
+    if at_relaunch(pages) {
+        assert!(
+            mib(worst) * 1.25 <= revive_sigma_mib(),
+            "(rE) STOP: revive-Σ {:.3} MiB + 25 % exceeds REVIVE_SIGMA {:.1} MiB -- re-pin it",
+            mib(worst),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row F: row E's worst revive-Σ block (calldata of each order with padded code,
+/// CREATE chains and a receipt-limit transaction) with census k's VM runs (its Σ sweep, holders and stack run at the shipped cap) in the same
+/// block, as many of each as the block admits.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rf_revive_sigma_with_the_vm_worst() {
+    for pages in revive_census::HEAP_PAGES {
+        rf_revive_sigma_with_the_vm_worst_at(pages);
+    }
+}
+
+fn rf_revive_sigma_with_the_vm_worst_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xf1; 32]);
+    let funding = [fund(&eth)];
+    let revive = worst_sigma(&mut chain, &eth, &funding, 0x2f);
+    let (vm_calls, _, n_sweep, n_holders) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
+    let mut items = vec![Item::Signed(funding[0].clone())];
+    items.extend(revive.iter().cloned().map(Item::Raw));
+    items.extend(vm_calls.iter().cloned().map(Item::Signed));
+    let (results, heap, net) = in_block(&chain, items);
+    let revive_applied = results
+        .iter()
+        .skip(1)
+        .take(revive.len())
+        .filter(|r| matches!(r, Ok(Ok(()))))
+        .count();
+    let vm_included = results
+        .iter()
+        .skip(1 + revive.len())
+        .filter(|r| r.is_ok())
+        .count();
+    println!(
+        "(rF) [{pages} pages] revive-Σ ({revive_applied} of {} applied) + census k's VM runs ({vm_included} of {} \
+         included; {n_sweep} sweep + {n_holders} holder + stack): block import high-water {:.3} MiB \
+         (net {:.3} MiB)",
+        revive.len(),
+        vm_calls.len(),
+        mib(heap),
+        mib(net)
+    );
+    assert_eq!(
+        revive_applied,
+        revive.len(),
+        "(rF) [{pages} pages] every revive transaction applies"
+    );
+}
+
+/// Revive census row G: census d's residency worst (the 2 MiB + 1 KiB remark on its worst plateau
+/// and 2,049 B remarks to the block limit) with one row-A transaction in the same block.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rg_revive_recursion_in_the_residency_worst_block() {
+    for pages in revive_census::HEAP_PAGES {
+        rg_revive_recursion_in_the_residency_worst_block_at(pages);
+    }
+}
+
+fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let contract = sp_core::H160::repeat_byte(0x10);
+    place(&mut chain, vec![(contract, recursion())]);
+    let eth = pallet_revive::evm::Account::from_secret_key([0x91; 32]);
+    let funding = [fund(&eth)];
+    let xt = |gas: u64| {
+        let input = [word(25), word(FRAME_MEMORY)].concat();
+        eth_bare(payload(
+            &chain,
+            &eth,
+            Some(contract),
+            input,
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, xt);
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    let mut items = vec![
+        Item::Signed(funding[0].clone()),
+        Item::Raw(xt(gas)),
+        Item::Signed(remark(2 * MIB as usize + 1024)),
+    ];
+    items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
+    let (results, heap, net) = in_block(&chain, items);
+    let included = results.iter().filter(|r| r.is_ok()).count();
+    println!(
+        "(rG) [{pages} pages] row A + census d's residency worst: revive {:?}, big remark {:?}, {included} included: \
+         block import high-water {:.3} MiB (net {:.3} MiB)",
+        results.get(1),
+        results.get(2),
+        mib(heap),
+        mib(net)
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rG) [{pages} pages] the revive transaction applies"
+    );
+    assert!(
+        matches!(results.get(2), Some(Ok(Ok(())))),
+        "(rG) [{pages} pages] the big remark applies"
+    );
+    if at_relaunch(pages) {
+        let split = quip_protocol_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64
+            + revive_sigma_mib();
+        assert!(
+            mib(net) <= split,
+            "(rG) STOP: net {:.3} MiB over VM_BLOCK_RESIDENCY + REVIVE_SIGMA {split:.1} MiB",
+            mib(net)
+        );
+    }
+}
+
+/// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow.
+/// Measured in four layouts (see the body); the heaviest carries the calldata revive-Σ (9 orders and a
+/// CREATE chain), the remark, the VM runs and fillers. Contents:
+/// row E's worst revive-Σ (`worst_sigma`: calldata of each order with padded code, CREATE chains at
+/// each order and a receipt-limit transaction), census k's VM runs, census d's
+/// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
+/// which says what limited the block.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rh_revive_sigma_vm_worst_and_residency_in_one_block() {
+    for pages in revive_census::HEAP_PAGES {
+        rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages);
+    }
+}
+
+fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let eth = pallet_revive::evm::Account::from_secret_key([0x81; 32]);
+    let eth_plain = pallet_revive::evm::Account::from_secret_key([0x82; 32]);
+    let eth_calldata = pallet_revive::evm::Account::from_secret_key([0x83; 32]);
+    let (funding, funding_plain, funding_calldata) =
+        ([fund(&eth)], [fund(&eth_plain)], [fund(&eth_calldata)]);
+    let worst = worst_sigma(&mut chain, &eth, &funding, 0x21);
+    let plain = plain_sigma(&mut chain, &eth_plain, &funding_plain, 0x11);
+    let calldata = calldata_sigma(&mut chain, &eth_calldata, &funding_calldata, 0x31);
+    let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    // The groups a layout puts in its block, in order; each records where it starts.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Group {
+        Revive,
+        Big,
+        Vm,
+        Fillers,
+    }
+    // Four layouts. The block's weight and length decide what fits, so each is measured:
+    // - the pinned revive-Σ (9 plain orders), then census d's 2 MiB + 1 KiB remark, the VM runs and
+    //   fillers: the mixed block that motivated R2 (f0a64ca measured 97.77 MiB), kept as a
+    //   regression case;
+    // - the largest revive-Σ measured to share a block with the remark (9 orders with calldata of
+    //   their order and a CREATE chain), then the remark, the VM runs and fillers: the heaviest
+    //   block measured;
+    // - the worst revive-Σ first, then the VM runs, the remark and fillers;
+    // - the remark first, then the worst revive-Σ right after it, the VM runs and fillers.
+    let layouts: Vec<(&str, &[RuntimeCall], Vec<UncheckedExtrinsic>, Vec<Group>)> = vec![
+        (
+            "pinned revive-Σ, then the remark, VM runs and fillers",
+            &funding_plain,
+            plain.clone(),
+            vec![Group::Revive, Group::Big, Group::Vm, Group::Fillers],
+        ),
+        (
+            "calldata revive-Σ, then the remark, VM runs and fillers",
+            &funding_calldata,
+            calldata.clone(),
+            vec![Group::Revive, Group::Big, Group::Vm, Group::Fillers],
+        ),
+        (
+            "worst revive-Σ first, then VM runs, the remark and fillers",
+            &funding,
+            worst.clone(),
+            vec![Group::Revive, Group::Vm, Group::Big, Group::Fillers],
+        ),
+        (
+            "the remark first, then the worst revive-Σ, VM runs and fillers",
+            &funding,
+            worst.clone(),
+            vec![Group::Big, Group::Revive, Group::Vm, Group::Fillers],
+        ),
+    ];
+    let mut heaviest = 0u32;
+    for (name, funding, revive, order) in layouts {
+        let mut items = vec![Item::Signed(funding[0].clone())];
+        let mut spans = Vec::new();
+        for group in &order {
+            let start = items.len();
+            match group {
+                Group::Revive => items.extend(revive.iter().cloned().map(Item::Raw)),
+                Group::Big => items.push(Item::Signed(remark(2 * MIB as usize + 1024))),
+                Group::Vm => items.extend(vm_calls.iter().cloned().map(Item::Signed)),
+                Group::Fillers => items.extend(
+                    (0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))),
+                ),
+            }
+            spans.push((*group, start, items.len() - start));
+        }
+        let (results, heap, net) = in_block(&chain, items);
+        heaviest = heaviest.max(heap);
+        // (attempted, included, dispatched successfully) for a group. A builder that stops after
+        // `MAX_SKIPPED_TRANSACTIONS` refusals leaves the rest unattempted.
+        let tally = |group: Group| {
+            let (_, start, count) = *spans.iter().find(|(g, _, _)| *g == group).expect("group");
+            let attempted: Vec<_> = results.iter().skip(start).take(count).collect();
+            (
+                attempted.len(),
+                count,
+                attempted.iter().filter(|r| r.is_ok()).count(),
+                attempted.iter().filter(|r| matches!(r, Ok(Ok(())))).count(),
+            )
+        };
+        let (revive_try, revive_n, revive_in, revive_ok) = tally(Group::Revive);
+        let (_, _, _, big_ok) = tally(Group::Big);
+        let (vm_try, vm_n, vm_in, _) = tally(Group::Vm);
+        let (filler_try, _, filler_in, _) = tally(Group::Fillers);
+        let refusals: std::collections::BTreeSet<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
+            .collect();
+        println!(
+            "(rH) [{pages} pages] {name}: revive-Σ {revive_ok} dispatched / {revive_in} included / \
+             {revive_try} attempted of {revive_n}, big remark {}, VM runs {vm_in} included / {vm_try} \
+             attempted of {vm_n}, fillers {filler_in} included / {filler_try} attempted; refusals \
+             {refusals:?}: block import high-water {:.3} MiB (net {:.3} MiB)",
+            big_ok == 1,
+            mib(heap),
+            mib(net)
+        );
+        assert!(
+            refusals
+                .iter()
+                .all(|r| r.contains("ExhaustsResources") || r.contains("Future")),
+            "(rH) {name}: only resource refusals: {refusals:?}"
+        );
+        if order[0] == Group::Revive {
+            // Revive-Σ leads: all of it dispatches, and most of the VM runs follow.
+            assert_eq!(
+                revive_ok, revive_n,
+                "(rH) {name}: every revive transaction dispatches"
+            );
+            assert!(
+                vm_in * 10 >= vm_n * 9,
+                "(rH) {name}: at least 90 % of the VM runs are included"
+            );
+        } else {
+            assert_eq!(big_ok, 1, "(rH) {name}: the big remark applies");
+        }
+        if order == [Group::Revive, Group::Big, Group::Vm, Group::Fillers] {
+            // The regression case carries everything, as f0a64ca measured it.
+            assert_eq!(big_ok, 1, "(rH) {name}: the big remark applies");
+            assert!(
+                filler_in >= 100,
+                "(rH) {name}: the fillers reach the block's limit: {filler_in}"
+            );
+        }
+        if at_relaunch(pages) {
+            assert!(
+                mib(heap) <= HEAP_MIB * 0.75,
+                "(rH) STOP: {name}: high-water {:.3} MiB leaves under 25 % of the {HEAP_MIB} MiB heap \
+                 free",
+                mib(heap)
+            );
+        }
+    }
+    println!(
+        "(rH) [{pages} pages] heaviest layout: {:.3} MiB",
+        mib(heaviest)
+    );
 }

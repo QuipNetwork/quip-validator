@@ -93,6 +93,7 @@ quip-transaction-crypto-core.workspace = true
 sc-executor = { workspace = true, default-features = true }
 sc-executor-common = { workspace = true, default-features = true }
 sp-maybe-compressed-blob.workspace = true
+sp-state-machine = { workspace = true, default-features = true }
 subxt-core.workspace = true
 
 # Half of the census's regression tests run the compiled Wasm through the
