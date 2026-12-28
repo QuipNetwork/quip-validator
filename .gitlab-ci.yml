@@ -221,7 +221,9 @@ cargo-test:
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: true
-  timeout: 90m
+  # 2h30, up from 90m: under runner load this job hit "execution took longer than 1h30m" in
+  # pipelines 3255791248, 3255819038 and 3255847388 (2026-12-28).
+  timeout: 150m
   variables:
     # Own-slot ceiling in cargo-sweep's logical bytes, ~1.3x the measured
     # working set (~88-105 GiB: fmt, clippy, tests, node, release runtimes),
@@ -337,6 +339,21 @@ live-testnet-spec:
     - python3 scripts/check-live-testnet-spec.py
     - python3 scripts/test-live-testnet-spec.py
 
+# The dev-node readiness wait the browser-signer and XQVM on-chain jobs use, against a fake slow
+# node (seconds, no build): a node within QUIP_NODE_READY_TIMEOUT passes, a slower or exited one
+# fails, and a malformed deadline is refused.
+wait-for-dev-node-selftest:
+  stage: test
+  image: $TOOLCHAIN_IMAGE
+  tags: [docker, amd64]
+  interruptible: true
+  timeout: 10m
+  # Explicit, so merge request pipelines include it.
+  rules:
+    - when: on_success
+  script:
+    - bash scripts/test-wait-for-dev-node.sh
+
 # Both runtime trees must stay identical outside the approved network values.
 runtime-parity:
   stage: test
@@ -376,7 +393,9 @@ browser-signer-test:
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: true
-  timeout: 15m
+  # The node's readiness wait alone may take QUIP_NODE_READY_TIMEOUT (900 s); this leaves room
+  # for npm ci, the checks before it, the integration test and the node log on a timeout.
+  timeout: 30m
   needs:
     - job: node-build
       artifacts: true
@@ -465,7 +484,9 @@ benchmark-preflight:
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: true
-  timeout: 90m
+  # 2h30, up from 90m: under runner load this job hit "execution took longer than 1h30m" in an
+  # earlier merge request's superseded pipelines (3255791248, 3255819038; 2026-12-28).
+  timeout: 150m
   variables:
     # Own-slot ceiling, logical bytes, ~1.3x the measured ~76 GiB working set.
     CI_CACHE_MAX_SIZE: 100GiB
