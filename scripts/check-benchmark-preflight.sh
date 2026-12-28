@@ -350,7 +350,8 @@ done
 template_list="$(IFS=,; echo "${template_pallets[*]}")"
 untemplated_list="$(IFS=,; echo "${untemplated_pallets[*]}")"
 
-# Excluded benchmarks: exactly one, pallet_revive::v2_migration_step.
+# Excluded benchmarks: when the runtime benchmarks pallet_revive, exactly one,
+# pallet_revive::v2_migration_step.
 # - The benchmark inserts one old-format `CodeInfoOf` entry and asserts that the step's walk of the
 #   whole map costs two step weights. Any contract at genesis adds an entry, and CreateX is at
 #   genesis, so it costs three and fails.
@@ -361,20 +362,31 @@ untemplated_list="$(IFS=,; echo "${untemplated_pallets[*]}")"
 #   genesis instead.
 # - Follow-up A in the CreateX plan forks the benchmark to clear `CodeInfoOf` first, as the v3-v6
 #   benchmarks clear their maps, and removes this exclusion and its guard.
-excluded_benchmarks=(pallet_revive::v2_migration_step)
-if [ "${#excluded_benchmarks[@]}" -ne 1 ] ||
-  [ "${excluded_benchmarks[0]}" != "pallet_revive::v2_migration_step" ]; then
-  echo "ERROR: the preflight excludes exactly pallet_revive::v2_migration_step; got: ${excluded_benchmarks[*]}" >&2
-  exit 1
-fi
-if ! awk -F', ' '$1 == "pallet_revive" && $2 == "v2_migration_step" {found = 1} END {exit !found}' \
-  "$LIST_FILE"; then
-  echo "ERROR: pallet_revive::v2_migration_step is no longer a runtime benchmark: remove its exclusion" >&2
-  exit 1
+# Fail closed: with pallet_revive listed, the list is exactly that name and the benchmark must still
+# be listed. Without pallet_revive (an inventory that doesn't benchmark it) nothing is excluded.
+excluded_benchmarks=()
+case " ${pallets[*]} " in
+  *" pallet_revive "*)
+    excluded_benchmarks=(pallet_revive::v2_migration_step)
+    if [ "${#excluded_benchmarks[@]}" -ne 1 ] ||
+      [ "${excluded_benchmarks[0]}" != "pallet_revive::v2_migration_step" ]; then
+      echo "ERROR: the preflight excludes exactly pallet_revive::v2_migration_step; got: ${excluded_benchmarks[*]}" >&2
+      exit 1
+    fi
+    if ! awk -F', ' '$1 == "pallet_revive" && $2 == "v2_migration_step" {found = 1} END {exit !found}' \
+      "$LIST_FILE"; then
+      echo "ERROR: pallet_revive::v2_migration_step is no longer a runtime benchmark: remove its exclusion" >&2
+      exit 1
+    fi
+    ;;
+esac
+exclude_args=()
+if [ "${#excluded_benchmarks[@]}" -gt 0 ]; then
+  exclude_args=(--exclude-extrinsics "$(IFS=,; echo "${excluded_benchmarks[*]}")")
 fi
 
 run_benchmarks "$template_list" --template .maintain/frame-weight-template.hbs \
-  --exclude-extrinsics "$(IFS=,; echo "${excluded_benchmarks[*]}")"
+  ${exclude_args[@]+"${exclude_args[@]}"}
 run_benchmarks pallet_quantum_compute_mempool --extra \
   --template .maintain/frame-weight-template.hbs
 run_benchmarks "$untemplated_list"
