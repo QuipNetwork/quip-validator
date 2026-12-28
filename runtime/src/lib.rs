@@ -2723,6 +2723,141 @@ mod tests {
         });
     }
 
+    /// EVM deployment is open to anyone through CreateX (owner decision 2026-12-27). An account
+    /// outside the Foundation deploys through `deployCreate`, `deployCreate2` and `deployCreate3` in
+    /// a genesis built by `build_state`. Each address equals CreateX's own `compute…Address` and an
+    /// independent computation here.
+    /// - `CREATE` lands at `create1(CreateX, 1)`: CreateX's genesis nonce. That nonce moves to 2.
+    /// - `CREATE2` lands at `create2(CreateX, keccak256(salt), keccak256(initCode))`. A salt whose
+    ///   first 20 bytes are neither the sender nor zero, with byte 20 = 0, is guarded as its own
+    ///   keccak256.
+    /// - `CREATE3` deploys CreateX's proxy by `CREATE2` and the child from the proxy at nonce 1
+    ///   (`rlp([proxy, 1])`). Revive starts a created contract at nonce 1, so the proxy creates
+    ///   exactly where CreateX predicts, and its nonce moves to 2.
+    #[cfg(not(feature = "runtime-benchmarks"))]
+    #[test]
+    fn createx_deploys_for_anyone_where_it_predicts() {
+        use crate::createx::CREATEX_ADDRESS;
+        use sp_core::H160;
+
+        let keccak = sp_io::hashing::keccak_256;
+        let selector = |signature: &str| keccak(signature.as_bytes())[..4].to_vec();
+        let word = |value: u64| {
+            let mut word = [0u8; 32];
+            word[24..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+        let padded = |data: &[u8]| {
+            let mut out = data.to_vec();
+            out.resize(data.len().div_ceil(32) * 32, 0);
+            out
+        };
+        let with_bytes = |head: Vec<u8>, args: &[[u8; 32]], data: &[u8]| {
+            let offset = 32 * (args.len() as u64 + 1);
+            [
+                head,
+                args.concat(),
+                word(offset).to_vec(),
+                word(data.len() as u64).to_vec(),
+                padded(data),
+            ]
+            .concat()
+        };
+        let create1 = |deployer: H160, nonce: u8| {
+            assert!(nonce > 0 && nonce < 0x80);
+            let rlp = [&[0xd6, 0x94][..], deployer.as_bytes(), &[nonce]].concat();
+            H160::from_slice(&keccak(&rlp)[12..])
+        };
+        let create2 = |deployer: H160, salt: [u8; 32], init_hash: [u8; 32]| {
+            let preimage = [&[0xff][..], deployer.as_bytes(), &salt, &init_hash].concat();
+            H160::from_slice(&keccak(&preimage)[12..])
+        };
+
+        let init_code = evm_initcode(&[0x00]);
+        let mut salt = [0x22u8; 32];
+        salt[..20].copy_from_slice(&[0x11; 20]);
+        salt[20] = 0x00;
+        let guarded = keccak(&salt);
+        // CreateX's CREATE3 proxy: `0x67363d3d37363d34f03d5260086018f3`.
+        let proxy_init = [
+            0x67, 0x36, 0x3d, 0x3d, 0x37, 0x36, 0x3d, 0x34, 0xf0, 0x3d, 0x52, 0x60, 0x08, 0x60,
+            0x18, 0xf3,
+        ];
+        let expected_create = create1(CREATEX_ADDRESS, 1);
+        let expected_create2 = create2(CREATEX_ADDRESS, guarded, keccak(&init_code));
+        let proxy = create2(CREATEX_ADDRESS, guarded, keccak(&proxy_init));
+        let expected_create3 = create1(proxy, 1);
+
+        let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+        let mut ext = sp_io::TestExternalities::new_empty();
+        ext.execute_with(|| {
+            crate::genesis_config_presets::build_state(&json).expect("the default config builds");
+            System::set_block_number(1);
+            let outsider = signer("//CreateXOutsider");
+            funded(&outsider);
+            assert!(!crate::FoundationMembership::members().contains(&outsider));
+            // A Substrate account maps its address before it calls revive, as any caller must.
+            assert_ok!(Revive::map_account(RuntimeOrigin::signed(outsider.clone())));
+            let call = |data: Vec<u8>| {
+                let result = Revive::bare_call(
+                    RuntimeOrigin::signed(outsider.clone()),
+                    CREATEX_ADDRESS,
+                    0u32.into(),
+                    pallet_revive::TransactionLimits::WeightAndDeposit {
+                        weight_limit: Weight::from_parts(500_000_000_000, 20 * 1024 * 1024),
+                        deposit_limit: 1_000 * UNIT,
+                    },
+                    data,
+                    &pallet_revive::ExecConfig::new_substrate_tx(),
+                )
+                .result
+                .expect("CreateX call executes");
+                assert!(!result.did_revert(), "CreateX reverted: {:?}", result.data);
+                assert_eq!(result.data.len(), 32);
+                H160::from_slice(&result.data[12..])
+            };
+            let code_at = |address: H160| Revive::code(&address);
+
+            // CreateX's own predictions match the independent ones.
+            let predicted_create =
+                call([selector("computeCreateAddress(uint256)"), word(1).to_vec()].concat());
+            let predicted_create2 = call(
+                [
+                    selector("computeCreate2Address(bytes32,bytes32)"),
+                    guarded.to_vec(),
+                    keccak(&init_code).to_vec(),
+                ]
+                .concat(),
+            );
+            let predicted_create3 =
+                call([selector("computeCreate3Address(bytes32)"), guarded.to_vec()].concat());
+            assert_eq!(predicted_create, expected_create, "computeCreateAddress");
+            assert_eq!(predicted_create2, expected_create2, "computeCreate2Address");
+            assert_eq!(predicted_create3, expected_create3, "computeCreate3Address");
+
+            // The deployments land there, carry the runtime code, and move the nonces.
+            let created = call(with_bytes(selector("deployCreate(bytes)"), &[], &init_code));
+            assert_eq!(created, expected_create, "deployCreate");
+            assert_eq!(Revive::evm_nonce(&CREATEX_ADDRESS), 2);
+            let created2 = call(with_bytes(
+                selector("deployCreate2(bytes32,bytes)"),
+                &[salt],
+                &init_code,
+            ));
+            assert_eq!(created2, expected_create2, "deployCreate2");
+            let created3 = call(with_bytes(
+                selector("deployCreate3(bytes32,bytes)"),
+                &[salt],
+                &init_code,
+            ));
+            assert_eq!(created3, expected_create3, "deployCreate3");
+            for address in [created, created2, created3] {
+                assert_eq!(code_at(address), vec![0x00], "runtime code at {address:?}");
+            }
+            assert_eq!(Revive::evm_nonce(&proxy), 2, "the proxy created at nonce 1");
+        });
+    }
+
     /// Make `who` the one Foundation member, funded and mapped.
     fn foundation_member(who: &AccountId) {
         funded(who);
