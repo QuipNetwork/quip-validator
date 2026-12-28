@@ -9,7 +9,8 @@
 # - Comments start with `#`.
 # - Values are `"string"`, an unsigned integer, or `["string", ...]` on one line.
 # - `[[operator]]` starts an operator table; the top-level keys come before the first one.
-# - Unknown or repeated keys are refused. Hex values start with 0x.
+# - Unknown or repeated keys are refused. A hex value is 0x and exactly twice its byte length in hex
+#   digits: 64 for an account, the hybrid public key's length for `babe_pub` and `grandpa_pub`.
 # - Every account is given twice, as `..._hex` (or the list/field itself) and as its SS58 address,
 #   and the two must encode the same account with this chain's prefix (42). `key derive-genesis`
 #   prints both lines.
@@ -36,7 +37,8 @@ ising_spec_builder_ss58 = ""
 # The three operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
 # genesis. `operator`, `hostname` and `tx_account_ss58` are cross-checks: `operator` must be the
 # table's position, and `tx_account_ss58` must encode `tx_account_hex`; both are required once the
-# table is filled.
+# table is filled. `tx_account_hex` must be the account of the table's own `babe_pub` (what
+# `key derive-genesis` prints), and the three stashes must be distinct.
 [[operator]]
 operator = 1
 hostname = ""

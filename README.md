@@ -585,10 +585,16 @@ Every account is given twice, as `0x` hex and as its SS58 address, and the two m
 account with prefix 42; each operator table also needs its `operator` number. A missing companion or
 a mismatch keeps export blocked, so a mistyped hex value can't become a genesis account.
 
+Each operator's stash (`tx_account_hex`) must be the account of its own `babe_pub`, which is what
+`key derive-genesis` prints, and the three stashes must be distinct. Every hex value is `0x` and
+exactly twice its byte length in hex digits: 64 for an account, and the hybrid public key's length for
+`babe_pub` and `grandpa_pub`.
+
 They are chosen at release. Every empty value keeps the `quip-testnet-relaunch` preset blocked with a
 named error, and a malformed one is refused with an error naming the field: bad hex or length, a
 `tx_account_ss58` (or `_ss58` companion) that doesn't encode its hex value with prefix 42, a hex value
-without `0x`, or an `operator` number that isn't its table's position.
+without `0x` or with the wrong number of digits, an `operator` number that isn't its table's position,
+a stash that isn't its `babe_pub`'s account, or two operators with the same stash.
 
 **The file is frozen once the network launches.** Never edit it afterwards: the launched operators'
 keys are forbidden on mainnet through this file, so editing it would drop them from that set. A later
