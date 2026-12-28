@@ -3126,6 +3126,82 @@ mod tests {
             "{reason}"
         );
     }
+    /// The relaunch presets, `quip-testnet-relaunch` and `quip-mainnet`, built from their fixtures
+    /// through the runtime's Wasm `GenesisBuilder_build_state`, the path a raw chain spec takes. For
+    /// each:
+    /// - the Wasm-built storage equals the native build, key for key;
+    /// - read back from the Wasm-built storage, CreateX is a contract at its address with the pinned
+    ///   code hash and code, its account is at nonce 1 holding only the ED, and `:heappages` is
+    ///   `RUNTIME_HEAP_PAGES`.
+    ///
+    /// The fixture accounts are test-only, as in the fixtures' own tests. `quip_testnet`, the live
+    /// chain, is not rebuilt: its pinned raw spec is the deployed genesis.
+    #[cfg(not(feature = "runtime-benchmarks"))]
+    #[test]
+    fn relaunch_presets_carry_createx_and_the_heap_through_the_wasm_genesis_builder() {
+        use codec::Decode;
+        use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode};
+        let wasm = crate::WASM_BINARY.expect("this test requires a real runtime Wasm build");
+        let fetcher = WrappedRuntimeCode(wasm.into());
+        let code = RuntimeCode {
+            code_fetcher: &fetcher,
+            heap_pages: None,
+            hash: sp_io::hashing::blake2_256(wasm).to_vec(),
+        };
+        let executor =
+            sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
+        let council = [
+            AccountId::new([50; 32]),
+            AccountId::new([51; 32]),
+            AccountId::new([52; 32]),
+        ];
+        for (name, patch) in [
+            (
+                "quip-testnet-relaunch",
+                testnet_relaunch_genesis(relaunch_inputs(council)).unwrap(),
+            ),
+            (
+                "quip-mainnet",
+                mainnet_genesis(ready_mainnet_fixture()).unwrap(),
+            ),
+        ] {
+            let mut full = serde_json::to_value(crate::RuntimeGenesisConfig::default()).unwrap();
+            merge_json(&mut full, patch);
+            let json = serde_json::to_vec(&full).unwrap();
+
+            let mut through_wasm = sp_state_machine::BasicExternalities::new_empty();
+            let (result, native) = executor.call(
+                &mut through_wasm,
+                &code,
+                "GenesisBuilder_build_state",
+                &json.encode(),
+                // As `sc-chain-spec`'s genesis config builder calls it.
+                CallContext::Offchain,
+            );
+            assert!(!native, "{name}: built in Wasm");
+            let built = sp_genesis_builder::Result::decode(&mut &result.unwrap()[..]).unwrap();
+            assert_eq!(built, Ok(()), "{name}: the Wasm genesis builder builds it");
+            let mut natively = sp_state_machine::BasicExternalities::new_empty();
+            natively.execute_with(|| build_state(&json).expect("the native build"));
+            let (through_wasm, natively) = (through_wasm.into_storages(), natively.into_storages());
+            assert!(through_wasm.children_default.is_empty());
+            assert!(
+                through_wasm.top == natively.top,
+                "{name}: the Wasm and native genesis builds differ"
+            );
+
+            sp_io::TestExternalities::new(through_wasm).execute_with(|| {
+                assert_createx_is_at_its_address();
+                assert_eq!(
+                    sp_io::storage::get(sp_core::storage::well_known_keys::HEAP_PAGES)
+                        .map(|bytes| bytes.to_vec()),
+                    Some(crate::RUNTIME_HEAP_PAGES.to_le_bytes().to_vec()),
+                    "{name}: `:heappages`"
+                );
+            });
+        }
+    }
+
     #[test]
     fn relaunch_council_is_deferred_and_export_is_blocked() {
         assert_eq!(TESTNET_RELAUNCH_COUNCIL_TBD, None);
