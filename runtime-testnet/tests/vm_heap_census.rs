@@ -2862,6 +2862,22 @@ fn d_encoded_block_residency_and_largest_extrinsic() {
         ),
         instantiate,
     ));
+    // An EVM create at the cap (A5b opens EVM creation to every signer): init code far over EIP-3860's
+    // 49,152 B limit, so it is refused after decode, measured like the others.
+    let evm_create = (0..=256usize)
+        .map(|trim| {
+            let overhead = eth_payload(&chain, &eth, None, Vec::new(), gas).len();
+            eth_payload(&chain, &eth, None, vec![0u8; cap - overhead - trim], gas)
+        })
+        .find(|payload| payload.len() <= cap)
+        .expect("some EVM create fits the cap");
+    shapes.push((
+        format!(
+            "EVM create at the cap (init code over 49,152 B; refused after decode), payload {} B",
+            evm_create.len()
+        ),
+        evm_create,
+    ));
     // The largest instantiate with the largest access list that still fits.
     let typed = (1..=255u8)
         .rev()
@@ -10168,6 +10184,206 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
         assert!(
             mib(net) <= split,
             "(rG) STOP: net {:.3} MiB over VM_BLOCK_RESIDENCY + REVIVE_SIGMA {split:.1} MiB",
+            mib(net)
+        );
+    }
+}
+
+/// Revive census row I (open EVM deployment, owner decision 2026-12-28, Linear QUI-2871 E9): a
+/// top-level EVM create by an account outside the Foundation, which `ReviveInstantiateOrigin` now
+/// admits. The init code is row C's, at EIP-3860's 49,152 B limit: the constructor grows its memory
+/// to 1 MiB and `CREATE`s its own code, so the chain runs as deep as revive allows. Measured as an
+/// `eth_transact` create (`to: None`) and as a signed `instantiate_with_code`, each applied alone and
+/// imported in a block; the stop is row C's, net ≤ `REVIVE_SIGMA`.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn ri_revive_top_level_create() {
+    for pages in revive_census::HEAP_PAGES {
+        ri_revive_top_level_create_at(pages);
+    }
+}
+
+fn ri_revive_top_level_create_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let attacker = account_id_from_public(&chain.attacker.public());
+    let not_member = chain.state().execute_with(|| {
+        !pallet_membership::Members::<Runtime, pallet_membership::Instance1>::get()
+            .contains(&attacker)
+    });
+    assert!(
+        not_member,
+        "(rI) the signed creator is outside the Foundation"
+    );
+
+    // The `eth_transact` create: the root contract is the first created at the signer's address.
+    let eth = pallet_revive::evm::Account::from_secret_key([0xe1; 32]);
+    let funding = [fund(&eth)];
+    let root = pallet_revive::create1(&eth.address(), 0);
+    let xt = |gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            None,
+            self_creating_initcode(),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    // The gas limit that runs the chain deepest, as row C picks it.
+    let (gas, _) = [
+        1_000_000_000u64,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+    ]
+    .into_iter()
+    .filter_map(
+        |gas| match alone(&chain, &funding, &xt(gas), || chain_length(root)) {
+            (Ok(Ok(Ok(()))), _, length) => {
+                println!("(rI) [{pages} pages] eth create, gas {gas}: chain length {length}");
+                Some((gas, length))
+            }
+            _ => None,
+        },
+    )
+    .max_by_key(|(_, length)| *length)
+    .expect("some gas limit applies the create");
+    let (result, author, created) = alone(&chain, &funding, &xt(gas), || chain_length(root));
+    println!(
+        "(rI) [{pages} pages] eth create of 49,152 B initcode, 1 MiB constructor memory: dispatch \
+         {result:?}, chain below the root {created}, author apply heap {:.3} MiB",
+        mib(author)
+    );
+    assert!(
+        created >= 20,
+        "(rI) [{pages} pages] the chain runs deep: {created} contracts"
+    );
+    let (results, heap, net) = in_block(
+        &chain,
+        vec![Item::Signed(funding[0].clone()), Item::Raw(xt(gas))],
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rI) [{pages} pages] the eth create applies: {results:?}"
+    );
+    println!(
+        "(rI) [{pages} pages] eth create: block import high-water {:.3} MiB (net {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rI) STOP: eth create net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+
+    // The same create as a signed `instantiate_with_code` from the census signer.
+    let weight_limit = <Runtime as frame_system::Config>::BlockWeights::get()
+        .get(DispatchClass::Normal)
+        .max_extrinsic
+        .expect("a normal extrinsic limit");
+    let instantiate: RuntimeCall = pallet_revive::Call::<Runtime>::instantiate_with_code {
+        value: 0,
+        weight_limit,
+        storage_deposit_limit: 1_000 * UNIT,
+        code: self_creating_initcode(),
+        data: Vec::new(),
+        salt: None,
+    }
+    .into();
+    let (results, heap, net) = in_block(&chain, vec![Item::Signed(instantiate)]);
+    assert!(
+        matches!(results.first(), Some(Ok(Ok(())))),
+        "(rI) [{pages} pages] the signed create applies: {results:?}"
+    );
+    println!(
+        "(rI) [{pages} pages] signed instantiate_with_code: block import high-water {:.3} MiB (net \
+         {:.3} MiB)",
+        mib(heap),
+        mib(net)
+    );
+    if at_relaunch(pages) {
+        assert!(
+            mib(net) <= revive_sigma_mib(),
+            "(rI) STOP: signed create net {:.3} MiB over REVIVE_SIGMA {:.1} MiB",
+            mib(net),
+            revive_sigma_mib()
+        );
+    }
+}
+
+/// Revive census row J: row I's `eth_transact` create in census d's residency-worst block (the
+/// 2 MiB + 1 KiB remark on its worst plateau and 2,049 B remarks to the block limit), as row G does
+/// for a call. The stop is row G's: net ≤ `VM_BLOCK_RESIDENCY` + `REVIVE_SIGMA`.
+#[test]
+#[ignore = "revive census row: slow, run manually (release)"]
+fn rj_revive_top_level_create_in_the_residency_worst_block() {
+    for pages in revive_census::HEAP_PAGES {
+        rj_revive_top_level_create_in_the_residency_worst_block_at(pages);
+    }
+}
+
+fn rj_revive_top_level_create_in_the_residency_worst_block_at(pages: u32) {
+    use revive_census::*;
+    let mut chain = Chain::new();
+    revive_census::with_heap(&mut chain, pages);
+    let eth = pallet_revive::evm::Account::from_secret_key([0xe2; 32]);
+    let funding = [fund(&eth)];
+    let xt = |gas: u64| {
+        eth_bare(payload(
+            &chain,
+            &eth,
+            None,
+            self_creating_initcode(),
+            Vec::new(),
+            gas,
+            0,
+        ))
+    };
+    let gas = gas_that_applies(&chain, &funding, xt);
+    let remark = |p: usize| -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: vec![0u8; p],
+        }
+        .into()
+    };
+    let body0 = opaque_body_len(&chain.sign(remark(0), 0));
+    let mut items = vec![
+        Item::Signed(funding[0].clone()),
+        Item::Raw(xt(gas)),
+        Item::Signed(remark(2 * MIB as usize + 1024)),
+    ];
+    items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
+    let (results, heap, net) = in_block(&chain, items);
+    let included = results.iter().filter(|r| r.is_ok()).count();
+    println!(
+        "(rJ) [{pages} pages] row I's eth create + census d's residency worst: revive {:?}, big \
+         remark {:?}, {included} included: block import high-water {:.3} MiB (net {:.3} MiB)",
+        results.get(1),
+        results.get(2),
+        mib(heap),
+        mib(net)
+    );
+    assert!(
+        matches!(results.get(1), Some(Ok(Ok(())))),
+        "(rJ) [{pages} pages] the eth create applies"
+    );
+    assert!(
+        matches!(results.get(2), Some(Ok(Ok(())))),
+        "(rJ) [{pages} pages] the big remark applies"
+    );
+    if at_relaunch(pages) {
+        let split = quip_testnet_runtime::configs::VM_BLOCK_RESIDENCY as f64 / MIB as f64
+            + revive_sigma_mib();
+        assert!(
+            mib(net) <= split,
+            "(rJ) STOP: net {:.3} MiB over VM_BLOCK_RESIDENCY + REVIVE_SIGMA {split:.1} MiB",
             mib(net)
         );
     }
