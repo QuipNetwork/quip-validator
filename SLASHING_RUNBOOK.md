@@ -186,10 +186,12 @@ offender. Removal from admission affects subsequent elections.
 
 ## Launch operations
 
-Before exporting either new network, provision `MAINNET_LAUNCH_AT` or
-`TESTNET_RELAUNCH_LAUNCH_AT` in the runtime source with its intended launch
-instant in Unix seconds. Both constants remain unset until the owner supplies
-them, and the corresponding presets refuse export with a named reason. This
+Before exporting either new network, provision its intended launch instant in
+Unix seconds: `MAINNET_LAUNCH_AT` in the runtime source, or `launch_at` in
+`runtime/src/relaunch-inputs.toml` (and its byte-identical copy in
+`runtime-testnet/src/`) for the testnet relaunch. Both remain unset until the
+owner supplies them, and the corresponding presets refuse export with a named
+reason. This
 does not add a runnable mainnet or relaunch chain alias.
 
 The instant must match the intended launch: an earlier value backfills the
