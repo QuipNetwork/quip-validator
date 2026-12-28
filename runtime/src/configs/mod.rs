@@ -797,6 +797,11 @@ parameter_types! {
 /// account itself, or a signature by it): the relayer of a delegation chooses
 /// the outer call and could otherwise initialize it first.
 ///
+/// **The memory budget assumes this origin.** `REVIVE_SIGMA` is pinned from EVM contract shapes (census
+/// rows `ra`–`rh`). PVM code reaches the chain only through `upload_code` and instantiate behind this
+/// origin, and PVM frames have their own memory shape, which no census row measures. Widening this
+/// origin beyond Root and the Foundation needs PVM census rows and a re-pin of `REVIVE_SIGMA` first.
+///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
 /// only by benchmark-stage (non-shipping) jobs: `benchmark-weights`, the
@@ -2269,8 +2274,9 @@ mod xqvm_weights {
         // `l_store_program_verify_peak`; 3.76 MiB under the full checker).
         const NON_VM_BASELINE: u64 = VM_NON_VM_BASELINE;
         // Revive's contract transactions in the block: revive-Σ, measured worst (census `re`, 68.05 MiB)
-        // + 25 %, rounded up. Revive declares 62.1 MiB per transaction and one measures 26-29 MiB; that 2x is the
-        // margin behind the additive model, not a budgeted figure.
+        // + 25 %, rounded up. Revive declares 62.1 MiB per transaction; one measures 26-29 MiB for the
+        // plain shapes and up to about 39 MiB at the limits (see `REVIVE_SIGMA`). That is a margin
+        // per transaction, not a budgeted figure.
         const REVIVE: u64 = REVIVE_SIGMA;
         // Keep at least a quarter of the heap free (owner/architect gate).
         const MIN_FREE: u64 = HEAP_BYTES / 4; // 64 MiB
@@ -2319,9 +2325,11 @@ mod xqvm_weights {
         // - the non-VM baseline 4 MiB (measured, census f and l);
         // - revive-Σ 86 MiB (measured, census re).
         // They sum to 179 MiB; with MIN_FREE, 243 MiB of the 256 MiB heap, a margin of 13 MiB. The
-        // heaviest combined block measured (census rh, revive-Σ first: the worst revive-Σ and the VM
-        // runs; census d's 2 MiB remark no longer fits beside them) holds 77.5 MiB, so the additive
-        // model is about 2.3x conservative.
+        // heaviest combined block measured (census rh: the pinned revive-Σ, census d's 2 MiB remark,
+        // the VM runs and fillers) holds 97.8 MiB, so the additive model is about 1.8x conservative.
+        // Row E's pin has about 0.9 MiB of slack: a revive or allocator change that grows it trips
+        // the census STOP, and the fix is a re-measure and a re-pin or a trimmed Σ term, not a
+        // larger heap.
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
             budget,
