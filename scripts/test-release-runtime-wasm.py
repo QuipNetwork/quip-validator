@@ -87,6 +87,14 @@ class StubGitLab:
                 stub.calls.append((method, path, self.headers.get("JOB-TOKEN")))
                 if stub.refuse and method == stub.refuse[0] and stub.refuse[1] in path:
                     return self.reply(403, {"message": "403 Forbidden"})
+                if method == "GET" and path.startswith("packages/generic/"):
+                    name = path.rsplit("/", 1)[1]
+                    if name not in stub.uploads:
+                        return self.reply(404)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(stub.uploads[name])))
+                    self.end_headers()
+                    return self.wfile.write(stub.uploads[name])
                 if method == "PUT" and path.startswith("packages/generic/"):
                     stub.uploads[path.rsplit("/", 1)[1]] = data
                     return self.reply(201, {"message": "201 Created"})
@@ -186,6 +194,26 @@ def main():
             release.publish(TAG, dist, stub.api())
         except release.ReleaseError as error:
             expect("the refusal names the scope and role", "`api` scope" in str(error) and "Developer" in str(error))
+        stub.close()
+
+        # A re-run: identical files are skipped (no PUT), a file published with other bytes fails
+        # the job before anything is replaced.
+        stub = StubGitLab()
+        release.publish(TAG, dist, stub.api())
+        before = len([c for c in stub.calls if c[0] == "PUT"])
+        release.publish(TAG, dist, stub.api())
+        puts = len([c for c in stub.calls if c[0] == "PUT"])
+        expect("a re-run with identical files uploads nothing", puts == before == len(names))
+        expect("and links each file once", sorted(stub.links) == sorted(names))
+        stub.uploads[names[3]] = b"another build"
+        published = dict(stub.uploads)
+        fails("a re-run with different bytes", lambda: release.publish(TAG, dist, stub.api()), "refusing to replace")
+        expect("nothing published was replaced", stub.uploads == published)
+        stub.close()
+        stub = StubGitLab()
+        stub.uploads[names[0]] = (dist / names[0]).read_bytes()
+        release.publish(TAG, dist, stub.api())
+        expect("a half-finished publish completes", stub.uploads == {n: (dist / n).read_bytes() for n in names})
         stub.close()
 
         case = root / "missing-for-publish"

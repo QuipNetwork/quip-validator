@@ -151,10 +151,10 @@ class Api:
     def url(self, path):
         return f"{self.base}/projects/{self.project}/{path}"
 
-    def call(self, method, path, what, body=None, data=None, allow_404=False):
-        """Returns (status, parsed JSON or None). A 404 is returned only when `allow_404`; any
-        other status but 200/201 raises, naming what was being done and the permission it
-        needs."""
+    def call(self, method, path, what, body=None, data=None, allow_404=False, raw=False):
+        """Returns (status, parsed JSON or None; the raw bytes when `raw`). A 404 is returned only
+        when `allow_404`; any other status but 200/201 raises, naming what was being done and the
+        permission it needs."""
         headers = {self.token_header: self.token}
         if body is not None:
             data = json.dumps(body).encode()
@@ -162,13 +162,15 @@ class Api:
         request = urllib.request.Request(self.url(path), data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
-                status, raw = response.status, response.read()
+                status, body_bytes = response.status, response.read()
         except urllib.error.HTTPError as error:
-            status, raw = error.code, error.read()
+            status, body_bytes = error.code, error.read()
         except urllib.error.URLError as error:
             raise ReleaseError(f"{what}: {error.reason}") from error
         if status in (200, 201):
-            return status, (json.loads(raw) if raw else None)
+            if raw:
+                return status, body_bytes
+            return status, (json.loads(body_bytes) if body_bytes else None)
         if status == 404 and allow_404:
             return status, None
         hint = ""
@@ -187,13 +189,25 @@ def publish(tag, dist, api):
     names = expected_files(tag) + ["SHA256SUMS"]
     tag_path = urllib.parse.quote(tag, safe="")
     package = f"packages/generic/{PACKAGE}/{tag_path}"
+    # A file already published for this tag is never replaced: a re-run (a retried job, or a tag
+    # pushed again) rebuilds, and the build is not reproducible, so a new upload could change the
+    # blob and code hash behind links someone has already used. Identical bytes are skipped, which
+    # makes a retry after a half-finished publish safe; different bytes fail the job.
     for name in names:
-        api.call(
-            "PUT",
-            f"{package}/{urllib.parse.quote(name, safe='')}",
-            f"uploading {name} to the generic package registry",
-            data=(dist / name).read_bytes(),
+        file_path = f"{package}/{urllib.parse.quote(name, safe='')}"
+        data = (dist / name).read_bytes()
+        status, published = api.call(
+            "GET", file_path, f"reading the published {name}", allow_404=True, raw=True
         )
+        if status != 404:
+            if published != data:
+                raise ReleaseError(
+                    f"{name} is already published for {tag} with different bytes; refusing to "
+                    "replace it (a rebuild is not reproducible, and its hash may be in use)"
+                )
+            print(f"release-runtime-wasm: {name} already published, identical; skipped")
+            continue
+        api.call("PUT", file_path, f"uploading {name} to the generic package registry", data=data)
     status, _ = api.call("GET", f"releases/{tag_path}", "reading the release", allow_404=True)
     if status == 404:
         api.call(
