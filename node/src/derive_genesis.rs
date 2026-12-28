@@ -63,7 +63,8 @@ pub struct DeriveGenesisCmd {
     pub out: Option<PathBuf>,
 
     /// A file holding the bare mnemonic (its 12-24 words, no `//path` and no `///password`).
-    /// Without this or --generate you are prompted, and the input is not shown.
+    /// Only a file: a mnemonic typed on the command line would land in shell history and the
+    /// process list. Without this or --generate you are prompted, and the input is not shown.
     #[arg(long, value_name = "FILE", value_parser = clap::builder::StringValueParser::new().map(SecretString::new))]
     pub suri: Option<SecretString>,
 
@@ -155,14 +156,20 @@ fn check_bare_mnemonic(phrase: &str) -> sc_cli::Result<()> {
                 .into(),
         ));
     }
-    if bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase).is_err() {
+    let Ok(mnemonic) = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase)
+    else {
         return Err(Error::Input(
             "the input is not an English BIP-39 mnemonic (12-24 words with a valid checksum); \
              the input is not shown"
                 .into(),
         ));
-    }
-    if phrase == sp_core::crypto::DEV_PHRASE {
+    };
+    // By entropy, not by text: a variant of the phrase (other spacing or case) derives the same
+    // development keys.
+    let dev =
+        bip39::Mnemonic::parse_in_normalized(bip39::Language::English, sp_core::crypto::DEV_PHRASE)
+            .expect("the development phrase is a valid mnemonic");
+    if mnemonic.to_entropy() == dev.to_entropy() {
         return Err(Error::Input(
             "this is the public development mnemonic; genesis keys must be fresh".into(),
         ));
@@ -266,6 +273,16 @@ impl DeriveGenesisCmd {
             write_new(&path, 0o600, &contents)?;
             (bundle, Some(path))
         } else {
+            if let Some(suri) = &self.suri {
+                if !Path::new(suri.expose_secret()).is_file() {
+                    return Err(Error::Input(
+                        "--suri takes a file holding the mnemonic, not the mnemonic itself (it \
+                         would land in shell history and the process list); leave --suri out to \
+                         be prompted. The value is not shown"
+                            .into(),
+                    ));
+                }
+            }
             let input = read_suri(
                 self.suri.as_ref().map(|s| s.expose_secret().as_str()),
                 || rpassword::prompt_password("Mnemonic (input hidden): "),
@@ -507,10 +524,32 @@ mod tests {
             "0x".to_owned() + &"11".repeat(32),
             "notaword ".repeat(12).trim().to_owned(),
             GOLDEN_PHRASE.into(),
+            GOLDEN_PHRASE.replace(' ', "  "),
+            format!(" {} ", GOLDEN_PHRASE.to_uppercase()),
         ] {
             let err = check_bare_mnemonic(&bad).expect_err(&bad).to_string();
             assert!(!err.contains(fresh.as_str()), "the error shows the input");
         }
+    }
+
+    /// `--suri` takes only a file: a mnemonic given as its value is refused, unshown.
+    #[test]
+    fn the_suri_must_be_a_file() {
+        let phrase = generate_mnemonic().unwrap();
+        let cmd = DeriveGenesisCmd {
+            generate: false,
+            out: None,
+            suri: Some(SecretString::new(phrase.to_string())),
+            password_file: None,
+            account_only: true,
+            operator: None,
+        };
+        let err = cmd.run().expect_err("a literal mnemonic").to_string();
+        assert!(err.contains("--suri takes a file"), "{err}");
+        assert!(
+            !err.contains(phrase.as_str()),
+            "the error shows the mnemonic"
+        );
     }
 
     #[test]
