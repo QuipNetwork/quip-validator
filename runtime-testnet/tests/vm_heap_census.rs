@@ -9143,6 +9143,26 @@ mod revive_census {
         ]
     }
 
+    /// Row E's calldata variant: called with words `(d, m, c)`, every frame grows its memory to `m`,
+    /// records `d`, and while `d > 0` calls itself with `(d - 1, m, c)`, passing `c` bytes of input and
+    /// taking `c` bytes back; every frame returns `c` bytes. With `c` = the frame order (capped at
+    /// `CALLDATA_BYTES`), the calldata and return buffers land in the same size class as the frame.
+    pub(super) fn recursion_with_order_calldata() -> Vec<u8> {
+        vec![
+            0x60, 0x01, 0x60, 0x20, 0x35, 0x60, 0x20, 0x90, 0x03, 0x52, // MSTORE(m - 32, 1)
+            0x60, 0x00, 0x35, // d
+            0x60, 0x01, 0x81, 0x55, // SSTORE(d, 1)
+            0x80, 0x15, 0x60, 0x39, 0x57, // if d == 0, to the return
+            0x60, 0x01, 0x90, 0x03, 0x60, 0x00, 0x52, // MSTORE(0, d - 1)
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // MSTORE(32, m)
+            0x60, 0x40, 0x35, 0x60, 0x40, 0x52, // MSTORE(64, c)
+            0x60, 0x40, 0x35, 0x60, 0x00, // ret 0 / c
+            0x60, 0x40, 0x35, 0x60, 0x00, // args 0 / c
+            0x60, 0x00, 0x30, 0x5a, 0xf1, 0x50, // value 0, CALL(gas, self, ...), POP
+            0x5b, 0x60, 0x40, 0x35, 0x60, 0x00, 0xf3, // return: RETURN(0, c)
+        ]
+    }
+
     /// Row C's initcode, exactly 49,152 B (EIP-3860's `MAX_INITCODE`): the constructor grows its
     /// memory to 1 MiB, copies its own code into memory and `CREATE`s that, so each new contract's
     /// constructor creates the next until revive's depth refuses. Each stores its child's address in
@@ -9694,18 +9714,24 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
     use revive_census::*;
     let mut chain = Chain::new();
     revive_census::with_heap(&mut chain, pages);
-    let (at_once, doubling) = (
+    let (at_once, doubling, with_calldata, creating) = (
         sp_core::H160::repeat_byte(0x0e),
         sp_core::H160::repeat_byte(0x1e),
+        sp_core::H160::repeat_byte(0x2e),
+        sp_core::H160::repeat_byte(0x3e),
     );
     place(
         &mut chain,
-        vec![(at_once, recursion()), (doubling, recursion_doubling())],
+        vec![
+            (at_once, recursion()),
+            (doubling, recursion_doubling()),
+            (with_calldata, recursion_with_order_calldata()),
+            (creating, creating_root()),
+        ],
     );
     let eth = pallet_revive::evm::Account::from_secret_key([0xe1; 32]);
     let funding = [fund(&eth)];
-    let xt = |contract: sp_core::H160, m: u64, gas: u64, nonce: u64| {
-        let input = [word(25), word(m)].concat();
+    let call = |contract: sp_core::H160, input: Vec<u8>, gas: u64, nonce: u64| {
         eth_bare(payload(
             &chain,
             &eth,
@@ -9716,12 +9742,33 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
             nonce,
         ))
     };
-    let gas = gas_that_applies(&chain, &funding, |gas| xt(at_once, FRAME_MEMORY, gas, 0));
-    let (_, single, _) = alone(&chain, &funding, &xt(at_once, FRAME_MEMORY, gas, 0), || ());
+    let frames = |m: u64| [word(25), word(m)].concat();
+    let frames_and_calldata = |m: u64| [word(25), word(m), word(m.min(CALLDATA))].concat();
+    // One gas limit that applies every shape: the largest of their smallest.
+    let gas = [
+        (at_once, frames(FRAME_MEMORY)),
+        (doubling, frames(FRAME_MEMORY)),
+        (with_calldata, frames_and_calldata(FRAME_MEMORY)),
+        (creating, self_creating_initcode()),
+    ]
+    .into_iter()
+    .map(|(contract, input)| {
+        gas_that_applies(&chain, &funding, |gas| {
+            call(contract, input.clone(), gas, 0)
+        })
+    })
+    .max()
+    .expect("shapes");
+    let (_, single, _) = alone(
+        &chain,
+        &funding,
+        &call(at_once, frames(FRAME_MEMORY), gas, 0),
+        || (),
+    );
     let (_, single_doubling, written) = alone(
         &chain,
         &funding,
-        &xt(doubling, FRAME_MEMORY, gas, 0),
+        &call(doubling, frames(FRAME_MEMORY), gas, 0),
         || depth_slots(doubling),
     );
     assert_eq!(
@@ -9735,33 +9782,48 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
     let pinned = orders(12..=20);
     let mut ascending = pinned.clone();
     ascending.reverse();
-    let variants: Vec<(&str, sp_core::H160, Vec<u64>)> = vec![
+    let of = |contract: sp_core::H160,
+              input: &dyn Fn(u64) -> Vec<u8>,
+              ms: &[u64]|
+     -> Vec<(sp_core::H160, Vec<u8>)> {
+        ms.iter().map(|&m| (contract, input(m))).collect()
+    };
+    let create_chain = vec![(creating, self_creating_initcode())];
+    let variants: Vec<(&str, Vec<(sp_core::H160, Vec<u8>)>)> =
+        vec![
         (
             "the pinned set: 9 orders, 1 MiB down to 4 KiB",
-            at_once,
-            pinned.clone(),
+            of(at_once, &frames, &pinned),
         ),
-        ("16 orders, 1 MiB down to 32 B", at_once, orders(5..=20)),
+        ("16 orders, 1 MiB down to 32 B", of(at_once, &frames, &orders(5..=20))),
         (
             "the 9 orders twice",
-            at_once,
-            [pinned.clone(), pinned.clone()].concat(),
+            of(at_once, &frames, &[pinned.clone(), pinned.clone()].concat()),
         ),
-        ("the 9 orders ascending", at_once, ascending),
+        ("the 9 orders ascending", of(at_once, &frames, &ascending)),
         (
             "the 9 orders, each frame growing by doubling",
-            doubling,
-            pinned.clone(),
+            of(doubling, &frames, &pinned),
+        ),
+        (
+            "the 9 orders, each call passing and returning calldata of its order (at most 128 KiB)",
+            of(with_calldata, &frames_and_calldata, &pinned),
+        ),
+        (
+            "the 9 orders and a CREATE chain",
+            [of(at_once, &frames, &pinned), create_chain.clone()].concat(),
+        ),
+        (
+            "the 9 orders with calldata of their order, and a CREATE chain",
+            [of(with_calldata, &frames_and_calldata, &pinned), create_chain.clone()].concat(),
         ),
     ];
     let mut nets = Vec::new();
-    for (name, contract, ms) in &variants {
+    for (name, txs) in &variants {
         let mut items = vec![Item::Signed(funding[0].clone())];
-        items.extend(
-            ms.iter()
-                .enumerate()
-                .map(|(nonce, &m)| Item::Raw(xt(*contract, m, gas, nonce as u64))),
-        );
+        items.extend(txs.iter().enumerate().map(|(nonce, (contract, input))| {
+            Item::Raw(call(*contract, input.clone(), gas, nonce as u64))
+        }));
         let (results, heap, net) = in_block(&chain, items);
         let applied = results
             .iter()
@@ -9771,11 +9833,11 @@ fn re_revive_sigma_across_frame_orders_at(pages: u32) {
         println!(
             "(rE) [{pages} pages] revive-Σ, {name}: {applied} of {} applied: block import high-water \
              {:.3} MiB (net {:.3} MiB)",
-            ms.len(),
+            txs.len(),
             mib(heap),
             mib(net)
         );
-        assert_eq!(applied, ms.len(), "(rE) {name}: every transaction applies");
+        assert_eq!(applied, txs.len(), "(rE) {name}: every transaction applies");
         nets.push(net);
     }
     println!(
