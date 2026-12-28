@@ -939,12 +939,10 @@ fn validate_mainnet_network_keys(
     authorities: &[(AccountId, BabeId, GrandpaId)],
     accounts: &[(String, &AccountId)],
 ) -> Result<(), String> {
-    let relaunch = TESTNET_RELAUNCH_OPERATORS_TBD
-        .as_ref()
-        .map(|operators| &operators[..]);
+    let relaunch = testnet_relaunch_operators();
     check_network_keys(
         "mainnet",
-        &ForbiddenKeys::build(relaunch),
+        &ForbiddenKeys::build(relaunch.as_ref().map(|operators| &operators[..])),
         authorities,
         accounts,
     )
@@ -1410,7 +1408,47 @@ pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
 /// legacy keys. Once filled in they join the forbidden set of later networks (mainnet).
 /// Append-only: a later relaunch adds a new constant (and forbids these keys too); it never
 /// overwrites this one, so the keys of every earlier network stay forbidden.
-pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
+///
+/// The keys are held as text because a `const` can't build a `BabeId` or `GrandpaId`.
+/// [`testnet_relaunch_operators`] parses them.
+pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[RelaunchOperatorHex; 3]> = None;
+
+/// One relaunch operator's public keys in hex, as `derive_genesis_keys` prints them.
+#[derive(Clone, Copy)]
+pub struct RelaunchOperatorHex {
+    /// The stash (`tx_account_hex`).
+    pub account: &'static str,
+    /// The BABE key (`babe_pub`).
+    pub babe: &'static str,
+    /// The GRANDPA key (`grandpa_pub`).
+    pub grandpa: &'static str,
+}
+
+impl RelaunchOperatorHex {
+    /// Parses operator `number`'s keys (counted from 1). Malformed text panics and names the
+    /// operator and the key, like the live testnet's committed operator files.
+    fn authority(&self, number: usize) -> (AccountId, BabeId, GrandpaId) {
+        (
+            tx_account_from_hex(self.account, &format!("relaunch operator {number} account")),
+            babe_authority_from_public_hex(
+                self.babe,
+                &format!("relaunch operator {number} BABE key"),
+            ),
+            grandpa_authority_from_public_hex(
+                self.grandpa,
+                &format!("relaunch operator {number} GRANDPA key"),
+            ),
+        )
+    }
+}
+
+/// The committed relaunch operators' authorities, or `None` until they are supplied.
+fn testnet_relaunch_operators() -> Option<[(AccountId, BabeId, GrandpaId); 3]> {
+    let operators = TESTNET_RELAUNCH_OPERATORS_TBD?;
+    Some(core::array::from_fn(|index| {
+        operators[index].authority(index + 1)
+    }))
+}
 
 /// Intended relaunch instant; the same timing and rebuild requirements as mainnet.
 pub const TESTNET_RELAUNCH_LAUNCH_AT: Option<u64> = None;
@@ -1519,7 +1557,7 @@ pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
     resolved_launch_at(TESTNET_RELAUNCH_LAUNCH_AT, "TESTNET_RELAUNCH_LAUNCH_AT")?;
     testnet_relaunch_genesis(RelaunchInputs {
         council: TESTNET_RELAUNCH_COUNCIL_TBD,
-        operators: TESTNET_RELAUNCH_OPERATORS_TBD,
+        operators: testnet_relaunch_operators(),
         faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
         ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
         launch_at: TESTNET_RELAUNCH_LAUNCH_AT,
@@ -3392,11 +3430,17 @@ mod tests {
             CallContext::Offchain,
         );
         assert!(!native);
-        let reason = result.unwrap_err().to_string();
-        assert!(
-            reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"),
-            "{reason}"
-        );
+        match quip_testnet_relaunch_config_genesis() {
+            // Every release input is set: the Wasm API returns the native preset.
+            Ok(_) => assert_eq!(
+                Option::<Vec<u8>>::decode(&mut &result.unwrap()[..]).unwrap(),
+                get_preset(&PresetId::from("quip-testnet-relaunch"))
+            ),
+            Err(expected) => {
+                let reason = result.unwrap_err().to_string();
+                assert!(reason.contains(&expected), "{reason}");
+            }
+        }
         let args = Some(PresetId::from("quip-mainnet")).encode();
         let (result, native) = executor.call(
             &mut ext.ext(),
@@ -3489,10 +3533,16 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_council_is_deferred_and_export_is_blocked() {
+    fn relaunch_export_is_blocked_until_the_launch_time_is_set() {
         assert_eq!(TESTNET_RELAUNCH_COUNCIL_TBD, None);
         assert!(preset_names().contains(&PresetId::from("quip-testnet-relaunch")));
         assert!(preset_names().contains(&PresetId::from("quip-mainnet")));
+        // The launch time is the last input: once it is set, the export must work.
+        if TESTNET_RELAUNCH_LAUNCH_AT.is_some() {
+            let preset = get_preset(&PresetId::from("quip-testnet-relaunch"));
+            assert!(preset.is_some_and(|bytes| !bytes.is_empty()));
+            return;
+        }
         let reason = quip_testnet_relaunch_config_genesis().unwrap_err();
         assert!(reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"));
         let panic =
@@ -3705,6 +3755,38 @@ mod tests {
             .contains("TESTNET_RELAUNCH_OPERATORS_TBD"));
     }
 
+    /// The operators' committed text parses to the keys it was printed from, in every slot.
+    #[test]
+    fn relaunch_operator_text_parses_to_the_same_keys() {
+        for (index, (stash, babe, grandpa)) in fresh_relaunch_operators().into_iter().enumerate() {
+            let leak = |bytes: &[u8]| -> &'static str {
+                String::leak(format!("0x{}\n", hex_encode(bytes)))
+            };
+            let text = RelaunchOperatorHex {
+                account: leak(stash.as_ref()),
+                babe: leak(babe.as_slice()),
+                grandpa: leak(grandpa.as_slice()),
+            };
+            assert_eq!(text.authority(index + 1), (stash, babe, grandpa));
+        }
+    }
+
+    /// Malformed operator text fails with the operator and the key named.
+    #[test]
+    fn relaunch_operator_text_names_the_malformed_key() {
+        let text = RelaunchOperatorHex {
+            account: "0x00",
+            babe: "",
+            grandpa: "",
+        };
+        let panic = std::panic::catch_unwind(|| text.authority(2)).unwrap_err();
+        let reason = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            reason.starts_with("relaunch operator 2 account"),
+            "{reason}"
+        );
+    }
+
     /// The relaunch runs the fresh-network guard (decision 6 items 2 and 4, inverted pin): a
     /// stash, BABE key or GRANDPA key of the live testnet, the dev keyring or the bare
     /// development phrase is refused in an operator slot; fresh keys pass (other tests).
@@ -3859,7 +3941,6 @@ mod tests {
     #[test]
     fn launch_presets_require_an_explicit_representable_epoch() {
         assert_eq!(MAINNET_LAUNCH_AT, None);
-        assert_eq!(TESTNET_RELAUNCH_LAUNCH_AT, None);
         let fixture = ready_mainnet_fixture();
         let council = [
             AccountId::new([50; 32]),
@@ -3897,7 +3978,15 @@ mod tests {
             assert_eq!(patch["emissionController"]["startAt"], FIXTURE_LAUNCH_AT);
         }
         assert!(quip_mainnet_config_genesis().is_err());
-        assert!(quip_testnet_relaunch_config_genesis().is_err());
+        // The launch time is the relaunch's last input: without it the export refuses, with it
+        // the export works and carries it.
+        match TESTNET_RELAUNCH_LAUNCH_AT {
+            None => assert!(quip_testnet_relaunch_config_genesis().is_err()),
+            Some(at) => assert_eq!(
+                quip_testnet_relaunch_config_genesis().unwrap()["emissionController"]["startAt"],
+                at
+            ),
+        }
         for patch in [
             development_config_genesis(),
             local_config_genesis(),
