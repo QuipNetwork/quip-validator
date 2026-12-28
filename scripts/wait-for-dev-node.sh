@@ -3,14 +3,16 @@
 #
 # wait_for_dev_node <node pid> <node log> [rpc url]
 #
-# Polls `system_health` until it answers, against a wall-clock deadline of
-# QUIP_NODE_READY_TIMEOUT seconds (default 900). Fails closed: the node exiting, or the deadline
-# passing, prints the node log and returns 1.
+# Polls `system_health` until a complete, well-formed reply arrives, against a wall-clock deadline
+# of QUIP_NODE_READY_TIMEOUT seconds (default 900). Each request is capped by the time left, and
+# the deadline and the node are checked again before success is returned, so a late reply cannot
+# pass. Fails closed: the node exiting, or the deadline passing, prints the node log and returns 1.
 #
-# Why 900 s: a debug node builds the dev genesis by running the runtime's genesis builder in Wasm,
-# and compiles that Wasm with a debug-built wasmtime first. On a CI runner shared with cargo-test
-# jobs this has taken about four minutes, past the previous 300 s. That work happens at node start,
-# inside this window, so no earlier build step can take it out. A hung node still fails.
+# Why 900 s: under CI load a debug `--dev` node has reached genesis about four minutes after
+# starting and has not answered RPC within the previous 300 s. The likely cost is building the dev
+# genesis: the node runs the runtime's genesis builder in Wasm, compiled first by a debug-built
+# wasmtime. That happens at node start, inside this window, so no earlier build step can take it
+# out. A hung node still fails.
 
 wait_for_dev_node() {
   local pid=$1 log=$2 url=${3:-http://127.0.0.1:9944}
@@ -19,21 +21,29 @@ wait_for_dev_node() {
     echo "ERROR: QUIP_NODE_READY_TIMEOUT must be a positive whole number of seconds, not '$timeout'" >&2
     return 1
   fi
-  local deadline=$((SECONDS + timeout)) response
+  local deadline=$((SECONDS + timeout)) left response
   while ((SECONDS < deadline)); do
     if ! kill -0 "$pid" 2>/dev/null; then
       cat "$log"
       echo "ERROR: node exited during startup" >&2
       return 1
     fi
-    response="$(curl --silent --show-error --max-time 10 \
+    left=$((deadline - SECONDS))
+    ((left > 10)) && left=10
+    # A failed or incomplete transfer (curl's exit status) is not a reply.
+    if response="$(curl --silent --fail --max-time "$left" \
       --header 'content-type: application/json' \
       --data '{"id":1,"jsonrpc":"2.0","method":"system_health","params":[]}' \
-      "$url" 2>/dev/null || true)"
-    if [[ "$response" == *'"result"'* ]]; then
+      "$url" 2>/dev/null)" &&
+      printf '%s' "$response" | python3 -I -c '
+import json, sys
+reply = json.load(sys.stdin)
+sys.exit(0 if isinstance(reply, dict) and isinstance(reply.get("result"), dict) else 1)
+' 2>/dev/null &&
+      ((SECONDS < deadline)) && kill -0 "$pid" 2>/dev/null; then
       return 0
     fi
-    sleep 1
+    ((SECONDS < deadline)) && sleep 1
   done
   cat "$log"
   echo "ERROR: node did not become ready within ${timeout}s (QUIP_NODE_READY_TIMEOUT)" >&2

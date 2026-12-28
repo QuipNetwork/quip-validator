@@ -391,7 +391,9 @@ browser-signer-test:
   image: $TOOLCHAIN_IMAGE
   tags: [docker, amd64]
   interruptible: true
-  timeout: 15m
+  # The node's readiness wait alone may take QUIP_NODE_READY_TIMEOUT (900 s); this leaves room
+  # for npm ci, the checks before it, the integration test and the node log on a timeout.
+  timeout: 30m
   needs:
     - job: node-build
       artifacts: true
