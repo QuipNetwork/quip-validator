@@ -2176,6 +2176,18 @@ enum Item {
 /// does: an extrinsic that fails to apply is skipped (claude_reviewer's
 /// `author_items`, A10 R8). Returns the block and each item's apply result.
 fn author_items(chain: &Chain, items: Vec<Item>) -> (Block, Vec<ApplyExtrinsicResult>) {
+    let (block, results, ()) = author_items_probed(chain, items, || ());
+    (block, results)
+}
+
+/// [`author_items`], also reading `probe` in the authored state after finalize: what the block's
+/// extrinsics actually did, which an `Ok` apply result alone doesn't show for an `eth_transact`
+/// (a reverted one is `Ok` too).
+fn author_items_probed<T>(
+    chain: &Chain,
+    items: Vec<Item>,
+    probe: impl FnOnce() -> T,
+) -> (Block, Vec<ApplyExtrinsicResult>, T) {
     let who = account_id_from_public(&chain.attacker.public());
     let mut sign_state = chain.state();
     let mut state = chain.state();
@@ -2213,12 +2225,14 @@ fn author_items(chain: &Chain, items: Vec<Item>) -> (Block, Vec<ApplyExtrinsicRe
     drop(sign_state);
     let (out, _) = chain.measured(&mut state, "BlockBuilder_finalize_block", &[]);
     let header = Header::decode(&mut &out.expect("finalize")[..]).expect("header");
+    let probed = state.execute_with(probe);
     (
         Block {
             header,
             extrinsics: xts,
         },
         results,
+        probed,
     )
 }
 
@@ -9538,12 +9552,52 @@ mod revive_census {
         chain: &Chain,
         items: Vec<Item>,
     ) -> (Vec<ApplyExtrinsicResult>, u32, u32) {
+        let (results, heap, net, ()) = in_block_probed(chain, items, || ());
+        (results, heap, net)
+    }
+
+    /// [`in_block`], also reading `probe` in the authored block's state after finalize.
+    pub(super) fn in_block_probed<T>(
+        chain: &Chain,
+        items: Vec<Item>,
+        probe: impl FnOnce() -> T,
+    ) -> (Vec<ApplyExtrinsicResult>, u32, u32, T) {
         let (empty, _) = chain.author(vec![]);
         let (_, empty_import) = chain.import(&empty);
-        let (block, results) = author_items(chain, items);
+        let (block, results, probed) = author_items_probed(chain, items, probe);
         let (ok, heap) = chain.import(&block);
         assert!(ok.is_ok(), "the block imports: {ok:?}");
-        (results, heap, heap.saturating_sub(empty_import))
+        (results, heap, heap.saturating_sub(empty_import), probed)
+    }
+
+    /// The gas limit at which `xt_for(gas)`, applied alone after `funding`, builds the longest
+    /// creation chain below `root`, and that length. The first gas that dispatches can revert
+    /// early with no chain (an `eth_transact` revert is still `Ok`), so the choice is by depth.
+    pub(super) fn deepest_create_gas(
+        chain: &Chain,
+        funding: &[RuntimeCall],
+        xt_for: impl Fn(u64) -> UncheckedExtrinsic,
+        root: sp_core::H160,
+        label: &str,
+    ) -> (u64, usize) {
+        [
+            1_000_000_000u64,
+            10_000_000_000,
+            100_000_000_000,
+            1_000_000_000_000,
+        ]
+        .into_iter()
+        .filter_map(
+            |gas| match alone(chain, funding, &xt_for(gas), || chain_length(root)) {
+                (Ok(Ok(Ok(()))), _, length) => {
+                    println!("{label} eth create, gas {gas}: chain length {length}");
+                    Some((gas, length))
+                }
+                _ => None,
+            },
+        )
+        .max_by_key(|(_, length)| *length)
+        .expect("some gas limit applies the create")
     }
 }
 
@@ -10233,24 +10287,7 @@ fn ri_revive_top_level_create_at(pages: u32) {
         ))
     };
     // The gas limit that runs the chain deepest, as row C picks it.
-    let (gas, _) = [
-        1_000_000_000u64,
-        10_000_000_000,
-        100_000_000_000,
-        1_000_000_000_000,
-    ]
-    .into_iter()
-    .filter_map(
-        |gas| match alone(&chain, &funding, &xt(gas), || chain_length(root)) {
-            (Ok(Ok(Ok(()))), _, length) => {
-                println!("(rI) [{pages} pages] eth create, gas {gas}: chain length {length}");
-                Some((gas, length))
-            }
-            _ => None,
-        },
-    )
-    .max_by_key(|(_, length)| *length)
-    .expect("some gas limit applies the create");
+    let (gas, _) = deepest_create_gas(&chain, &funding, xt, root, &format!("(rI) [{pages} pages]"));
     let (result, author, created) = alone(&chain, &funding, &xt(gas), || chain_length(root));
     println!(
         "(rI) [{pages} pages] eth create of 49,152 B initcode, 1 MiB constructor memory: dispatch \
@@ -10261,18 +10298,24 @@ fn ri_revive_top_level_create_at(pages: u32) {
         created >= 20,
         "(rI) [{pages} pages] the chain runs deep: {created} contracts"
     );
-    let (results, heap, net) = in_block(
+    let (results, heap, net, in_block_depth) = in_block_probed(
         &chain,
         vec![Item::Signed(funding[0].clone()), Item::Raw(xt(gas))],
+        || chain_length(root),
     );
     assert!(
         matches!(results.get(1), Some(Ok(Ok(())))),
         "(rI) [{pages} pages] the eth create applies: {results:?}"
     );
     println!(
-        "(rI) [{pages} pages] eth create: block import high-water {:.3} MiB (net {:.3} MiB)",
+        "(rI) [{pages} pages] eth create: chain below the root in the block {in_block_depth}, \
+         block import high-water {:.3} MiB (net {:.3} MiB)",
         mib(heap),
         mib(net)
+    );
+    assert!(
+        in_block_depth >= 20,
+        "(rI) [{pages} pages] the eth create in the block runs deep: {in_block_depth} contracts"
     );
     if at_relaunch(pages) {
         assert!(
@@ -10337,9 +10380,10 @@ fn ri_revive_top_level_create_at(pages: u32) {
         signed_created >= 20,
         "(rI) [{pages} pages] the signed chain runs deep: {signed_created} contracts"
     );
-    let (results, heap, net) = in_block(
+    let (results, heap, net, signed_in_block_depth) = in_block_probed(
         &chain,
         vec![Item::Signed(map), Item::Signed(instantiate(weight_limit))],
+        || chain_length(signed_root),
     );
     assert!(
         matches!(results.first(), Some(Ok(Ok(())))),
@@ -10350,10 +10394,15 @@ fn ri_revive_top_level_create_at(pages: u32) {
         "(rI) [{pages} pages] the signed create applies: {results:?}"
     );
     println!(
-        "(rI) [{pages} pages] signed instantiate_with_code: block import high-water {:.3} MiB (net \
-         {:.3} MiB)",
+        "(rI) [{pages} pages] signed instantiate_with_code: chain below the root in the block \
+         {signed_in_block_depth}, block import high-water {:.3} MiB (net {:.3} MiB)",
         mib(heap),
         mib(net)
+    );
+    assert!(
+        signed_in_block_depth >= 20,
+        "(rI) [{pages} pages] the signed create in the block runs deep: {signed_in_block_depth} \
+         contracts"
     );
     if at_relaunch(pages) {
         assert!(
@@ -10393,7 +10442,10 @@ fn rj_revive_top_level_create_in_the_residency_worst_block_at(pages: u32) {
             0,
         ))
     };
-    let gas = gas_that_applies(&chain, &funding, xt);
+    // The create's root is the first contract created at the signer's address. Its gas is row I's,
+    // chosen by depth: the first gas that dispatches builds no chain.
+    let root = pallet_revive::create1(&eth.address(), 0);
+    let (gas, _) = deepest_create_gas(&chain, &funding, xt, root, &format!("(rJ) [{pages} pages]"));
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: vec![0u8; p],
@@ -10407,11 +10459,12 @@ fn rj_revive_top_level_create_in_the_residency_worst_block_at(pages: u32) {
         Item::Signed(remark(2 * MIB as usize + 1024)),
     ];
     items.extend((0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))));
-    let (results, heap, net) = in_block(&chain, items);
+    let (results, heap, net, depth) = in_block_probed(&chain, items, || chain_length(root));
     let included = results.iter().filter(|r| r.is_ok()).count();
     println!(
-        "(rJ) [{pages} pages] row I's eth create + census d's residency worst: revive {:?}, big \
-         remark {:?}, {included} included: block import high-water {:.3} MiB (net {:.3} MiB)",
+        "(rJ) [{pages} pages] row I's eth create + census d's residency worst: revive {:?}, chain \
+         below the root in the block {depth}, big remark {:?}, {included} included: block import \
+         high-water {:.3} MiB (net {:.3} MiB)",
         results.get(1),
         results.get(2),
         mib(heap),
@@ -10420,6 +10473,10 @@ fn rj_revive_top_level_create_in_the_residency_worst_block_at(pages: u32) {
     assert!(
         matches!(results.get(1), Some(Ok(Ok(())))),
         "(rJ) [{pages} pages] the eth create applies"
+    );
+    assert!(
+        depth >= 20,
+        "(rJ) [{pages} pages] the eth create in the block runs deep: {depth} contracts"
     );
     assert!(
         matches!(results.get(2), Some(Ok(Ok(())))),
