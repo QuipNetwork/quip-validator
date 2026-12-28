@@ -349,7 +349,32 @@ for pallet in "${pallets[@]}"; do
 done
 template_list="$(IFS=,; echo "${template_pallets[*]}")"
 untemplated_list="$(IFS=,; echo "${untemplated_pallets[*]}")"
-run_benchmarks "$template_list" --template .maintain/frame-weight-template.hbs
+
+# Excluded benchmarks: exactly one, pallet_revive::v2_migration_step.
+# - The benchmark inserts one old-format `CodeInfoOf` entry and asserts that the step's walk of the
+#   whole map costs two step weights. Any contract at genesis adds an entry, and CreateX is at
+#   genesis, so it costs three and fails.
+# - The migration isn't wired: `Executive`'s migrations are `()` and there is no multi-block
+#   migrator. Revive is priced on `SubstrateWeight`, so the weight is unused, and run-benchmarks.sh
+#   never runs revive.
+# - The runtime test `revive_v2_migration_step_on_the_createx_genesis` runs the step natively on this
+#   genesis instead.
+# - Follow-up A in the CreateX plan forks the benchmark to clear `CodeInfoOf` first, as the v3-v6
+#   benchmarks clear their maps, and removes this exclusion and its guard.
+excluded_benchmarks=(pallet_revive::v2_migration_step)
+if [ "${#excluded_benchmarks[@]}" -ne 1 ] ||
+  [ "${excluded_benchmarks[0]}" != "pallet_revive::v2_migration_step" ]; then
+  echo "ERROR: the preflight excludes exactly pallet_revive::v2_migration_step; got: ${excluded_benchmarks[*]}" >&2
+  exit 1
+fi
+if ! awk -F', ' '$1 == "pallet_revive" && $2 == "v2_migration_step" {found = 1} END {exit !found}' \
+  "$LIST_FILE"; then
+  echo "ERROR: pallet_revive::v2_migration_step is no longer a runtime benchmark: remove its exclusion" >&2
+  exit 1
+fi
+
+run_benchmarks "$template_list" --template .maintain/frame-weight-template.hbs \
+  --exclude-extrinsics "$(IFS=,; echo "${excluded_benchmarks[*]}")"
 run_benchmarks pallet_quantum_compute_mempool --extra \
   --template .maintain/frame-weight-template.hbs
 run_benchmarks "$untemplated_list"
