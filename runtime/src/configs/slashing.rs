@@ -273,6 +273,15 @@ impl pallet_validator_admission::RootCallPolicy<crate::RuntimeCall> for CouncilR
                 {
                     Err(RootCallError::Denied)
                 }
+                // The importer budget rests on the runtime heap (owner decision R2):
+                // `:heappages` must stay at `RUNTIME_HEAP_PAGES` or above. Raising it is
+                // allowed. The other Root paths to the key (`set_storage`, `kill_storage`,
+                // `kill_prefix`) are refused outright below.
+                RuntimeCall::System(frame_system::Call::set_heap_pages { pages })
+                    if *pages < crate::RUNTIME_HEAP_PAGES =>
+                {
+                    Err(RootCallError::Denied)
+                }
                 // Grant administration is signed custody only. Root must not
                 // bypass a recipient curve or issue from an arbitrary source.
                 RuntimeCall::Vesting(

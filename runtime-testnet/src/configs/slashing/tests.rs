@@ -996,7 +996,9 @@ fn root_upgrade_and_heap_paths_remain_allowed() {
             frame_system::Call::authorize_upgrade { code_hash },
             frame_system::Call::authorize_upgrade_without_checks { code_hash },
             frame_system::Call::apply_authorized_upgrade { code },
-            frame_system::Call::set_heap_pages { pages: 64 },
+            frame_system::Call::set_heap_pages {
+                pages: crate::RUNTIME_HEAP_PAGES,
+            },
             frame_system::Call::remark { remark: vec![] },
             frame_system::Call::remark_with_event { remark: vec![] },
         ] {
@@ -1018,7 +1020,7 @@ fn root_upgrade_and_heap_paths_remain_allowed() {
         assert_ok!(crate::ValidatorAdmission::dispatch_as_root(
             council(),
             Box::new(RuntimeCall::System(frame_system::Call::set_heap_pages {
-                pages: 64
+                pages: crate::RUNTIME_HEAP_PAGES * 2
             }))
         ));
         crate::System::assert_last_event(
@@ -2711,4 +2713,94 @@ fn the_proof_check_charge_covers_every_benchmarked_case() {
             );
         }
     }
+}
+
+/// The runtime heap can't be lowered through the council (owner decision R2: the importer budget
+/// rests on `:heappages` = `RUNTIME_HEAP_PAGES`). Root reaches the chain only through
+/// `dispatch_as_root`, whose policy refuses:
+/// - `set_heap_pages` below `RUNTIME_HEAP_PAGES`, bare and nested in `utility::batch`,
+///   `utility::dispatch_as`, `proxy::proxy` and `dispatch_as_root`;
+/// - every raw-storage path to the key: `set_storage` (even raising it), `kill_storage`, and
+///   `kill_prefix` with any prefix of `:heappages` (including `:` and the empty prefix).
+///
+/// Raising the heap with `set_heap_pages` stays allowed. A refused motion leaves `:heappages` as it
+/// was.
+#[test]
+fn the_runtime_heap_cannot_be_lowered_through_the_council() {
+    use frame_support::assert_noop;
+    use sp_core::storage::well_known_keys::HEAP_PAGES;
+    ext().execute_with(|| {
+        sp_io::storage::set(HEAP_PAGES, &crate::RUNTIME_HEAP_PAGES.encode());
+        let pages = |pages: u64| RuntimeCall::System(frame_system::Call::set_heap_pages { pages });
+        let low = pages(crate::RUNTIME_HEAP_PAGES - 1);
+        assert!(!is_allowed(&pages(2048)), "set_heap_pages(2048)");
+        assert!(!is_allowed(&low), "set_heap_pages(RUNTIME_HEAP_PAGES - 1)");
+        assert!(
+            is_allowed(&pages(crate::RUNTIME_HEAP_PAGES)),
+            "at the runtime heap"
+        );
+        assert!(
+            is_allowed(&pages(crate::RUNTIME_HEAP_PAGES * 2)),
+            "raising it"
+        );
+        let nested = [
+            RuntimeCall::Utility(pallet_utility::Call::batch {
+                calls: vec![low.clone().into()],
+            }),
+            RuntimeCall::Utility(pallet_utility::Call::dispatch_as {
+                as_origin: Box::new(frame_system::RawOrigin::Root.into()),
+                call: Box::new(low.clone().into()),
+            }),
+            RuntimeCall::Proxy(pallet_proxy::Call::proxy {
+                real: sp_runtime::MultiAddress::Id(AccountId::from([7u8; 32])),
+                force_proxy_type: None,
+                call: Box::new(low.clone().into()),
+            }),
+            RuntimeCall::ValidatorAdmission(pallet_validator_admission::Call::dispatch_as_root {
+                call: Box::new(low.clone()),
+            }),
+        ];
+        for call in nested {
+            assert!(!is_allowed(&call), "nested: {call:?}");
+        }
+        let raw = [
+            RuntimeCall::System(frame_system::Call::set_storage {
+                items: vec![(
+                    HEAP_PAGES.to_vec(),
+                    (crate::RUNTIME_HEAP_PAGES * 2).encode(),
+                )],
+            }),
+            RuntimeCall::System(frame_system::Call::kill_storage {
+                keys: vec![HEAP_PAGES.to_vec()],
+            }),
+            RuntimeCall::System(frame_system::Call::kill_prefix {
+                prefix: b":".to_vec(),
+                subkeys: 1,
+            }),
+            RuntimeCall::System(frame_system::Call::kill_prefix {
+                prefix: Vec::new(),
+                subkeys: 1,
+            }),
+        ];
+        for call in raw {
+            assert!(!is_allowed(&call), "raw storage: {call:?}");
+        }
+        // End to end: the motion is refused and `:heappages` is unchanged.
+        assert_noop!(
+            crate::ValidatorAdmission::dispatch_as_root(council(), Box::new(pages(2048))),
+            pallet_validator_admission::Error::<Runtime>::RootCallDenied
+        );
+        assert_eq!(
+            sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
+            Some(crate::RUNTIME_HEAP_PAGES.encode())
+        );
+        assert_ok!(crate::ValidatorAdmission::dispatch_as_root(
+            council(),
+            Box::new(pages(crate::RUNTIME_HEAP_PAGES * 2))
+        ));
+        assert_eq!(
+            sp_io::storage::get(HEAP_PAGES).map(|v| v.to_vec()),
+            Some((crate::RUNTIME_HEAP_PAGES * 2).encode())
+        );
+    });
 }
