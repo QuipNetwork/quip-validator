@@ -16,7 +16,14 @@ Owner decision R2, 2026-12-27.
   - It reaches a chain through a genesis built by this runtime, which writes the key.
   - It must not be applied as an upgrade to a chain without the key, such as the current live testnet, unless
     the same upgrade also sets `:heappages` to 4096.
-- **Root must not lower `:heappages`** with `System::set_heap_pages` while this runtime is live.
+- **The council keeps `:heappages` within 4,096 to 8,192 pages** (`RUNTIME_HEAP_PAGES..=MAX_RUNTIME_HEAP_PAGES`).
+  - Root reaches the chain only through `dispatch_as_root`, whose policy refuses `set_heap_pages` outside that range,
+    bare or nested, and refuses every raw-storage write to the key.
+  - Below 4,096 the importer budget doesn't fit.
+  - Above 8,192 the range guards two executor limits: the executor narrows the key to 32 bits, so `2^32 + 2048` would
+    run as 2,048 pages, and import doubles the pages inside the 65,536-page Wasm32 memory, so a large enough raise
+    halts import while authors keep building.
+  - A runtime upgrade can still change the policy; review any upgrade that touches it.
 
 **For RPC and eth-rpc operators**
 - **The node now defaults its off-chain heap to 4,096 pages.** Off-chain calls (`state_call`, eth-rpc's
