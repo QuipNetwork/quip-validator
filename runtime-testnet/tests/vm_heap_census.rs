@@ -9259,6 +9259,38 @@ mod revive_census {
             .collect()
     }
 
+    /// Row E's pinned set, for row H's regression layout: places row A's recursion at `0x<tag>…` and
+    /// returns the 9 transactions at frame orders 1 MiB … 4 KiB from `eth`, at nonces 0..9 and the
+    /// smallest gas limit that applies them.
+    pub(super) fn plain_sigma(
+        chain: &mut Chain,
+        eth: &pallet_revive::evm::Account,
+        funding: &[RuntimeCall],
+        tag: u8,
+    ) -> Vec<UncheckedExtrinsic> {
+        let contract = sp_core::H160::repeat_byte(tag);
+        place(chain, vec![(contract, recursion())]);
+        let chain: &Chain = chain;
+        let call = |m: u64, gas, nonce| {
+            let input = [word(25), word(m)].concat();
+            eth_bare(payload(
+                chain,
+                eth,
+                Some(contract),
+                input,
+                Vec::new(),
+                gas,
+                nonce,
+            ))
+        };
+        let gas = gas_that_applies(chain, funding, |gas| call(FRAME_MEMORY, gas, 0));
+        (12..=20u32)
+            .rev()
+            .enumerate()
+            .map(|(nonce, bits)| call(1u64 << bits, gas, nonce as u64))
+            .collect()
+    }
+
     /// `code` padded with zero bytes to EIP-170's 24,576 B, the most a frame can load. Execution never
     /// reaches the padding.
     pub(super) fn padded(mut code: Vec<u8>) -> Vec<u8> {
@@ -10102,7 +10134,9 @@ fn rg_revive_recursion_in_the_residency_worst_block_at(pages: u32) {
     }
 }
 
-/// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow:
+/// Revive census row H: rows E, F and G in one block, as far as the block's weight and length allow.
+/// Measured in three layouts (see the body); the heaviest is the regression case with the pinned
+/// revive-Σ, the remark, the VM runs and fillers. Contents:
 /// row E's worst revive-Σ (`worst_sigma`: calldata of each order with padded code, CREATE chains at
 /// each order and a receipt-limit transaction), census k's VM runs, census d's
 /// 2 MiB + 1 KiB remark, and 2,049 B remarks to the block limit. Reports what was included of each,
@@ -10120,8 +10154,10 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
     let mut chain = Chain::new();
     revive_census::with_heap(&mut chain, pages);
     let eth = pallet_revive::evm::Account::from_secret_key([0x81; 32]);
-    let funding = [fund(&eth)];
-    let revive = worst_sigma(&mut chain, &eth, &funding, 0x21);
+    let eth_plain = pallet_revive::evm::Account::from_secret_key([0x82; 32]);
+    let (funding, funding_plain) = ([fund(&eth)], [fund(&eth_plain)]);
+    let worst = worst_sigma(&mut chain, &eth, &funding, 0x21);
+    let plain = plain_sigma(&mut chain, &eth_plain, &funding_plain, 0x11);
     let (vm_calls, _, _, _) = census_k_vm_runs(&chain, SHIPPED_CAP, max_steps());
     let remark = |p: usize| -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
@@ -10130,98 +10166,114 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
         .into()
     };
     let body0 = opaque_body_len(&chain.sign(remark(0), 0));
-    let big = || Item::Signed(remark(2 * MIB as usize + 1024));
-    let fillers = || (0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0))));
-    let revive_items = || revive.iter().cloned().map(Item::Raw);
-    let vm_items = || vm_calls.iter().cloned().map(Item::Signed);
-    // The block's weight and length don't admit the worst revive-Σ and census d's 2 MiB + 1 KiB
-    // remark together, so row H builds the block both ways and measures each: revive-Σ first (all of
-    // it, then the VM runs, the remark if it still fits, and fillers), and the remark first (then the
-    // VM runs, as much revive-Σ as fits, and fillers).
-    struct Layout {
-        name: &'static str,
-        items: Vec<Item>,
-        // (first index, count) of each group in `items`.
-        big: usize,
-        revive: (usize, usize),
-        vm: (usize, usize),
+    // The groups a layout puts in its block, in order; each records where it starts.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Group {
+        Revive,
+        Big,
+        Vm,
+        Fillers,
     }
-    let n_revive = revive.len();
-    let n_vm = vm_calls.len();
-    let layouts = vec![
-        Layout {
-            name: "revive-Σ first",
-            items: std::iter::once(Item::Signed(funding[0].clone()))
-                .chain(revive_items())
-                .chain(vm_items())
-                .chain(std::iter::once(big()))
-                .chain(fillers())
-                .collect(),
-            big: 1 + n_revive + n_vm,
-            revive: (1, n_revive),
-            vm: (1 + n_revive, n_vm),
-        },
-        Layout {
-            name: "the 2 MiB remark first",
-            items: [Item::Signed(funding[0].clone()), big()]
-                .into_iter()
-                .chain(vm_items())
-                .chain(revive_items())
-                .chain(fillers())
-                .collect(),
-            big: 1,
-            revive: (2 + n_vm, n_revive),
-            vm: (2, n_vm),
-        },
+    // Three layouts. The block's weight and length decide what fits, so each is measured:
+    // - the pinned revive-Σ (9 plain orders), then census d's 2 MiB + 1 KiB remark, the VM runs and
+    //   fillers: the mixed block that motivated R2 (f0a64ca measured 97.77 MiB), kept as a
+    //   regression case;
+    // - the worst revive-Σ first, then the VM runs, the remark and fillers;
+    // - the remark first, then the worst revive-Σ right after it, the VM runs and fillers.
+    let layouts: Vec<(&str, &[RuntimeCall], Vec<UncheckedExtrinsic>, Vec<Group>)> = vec![
+        (
+            "pinned revive-Σ, then the remark, VM runs and fillers",
+            &funding_plain,
+            plain.clone(),
+            vec![Group::Revive, Group::Big, Group::Vm, Group::Fillers],
+        ),
+        (
+            "worst revive-Σ first, then VM runs, the remark and fillers",
+            &funding,
+            worst.clone(),
+            vec![Group::Revive, Group::Vm, Group::Big, Group::Fillers],
+        ),
+        (
+            "the remark first, then the worst revive-Σ, VM runs and fillers",
+            &funding,
+            worst.clone(),
+            vec![Group::Big, Group::Revive, Group::Vm, Group::Fillers],
+        ),
     ];
-    for layout in layouts {
-        let name = layout.name;
-        let (results, heap, net) = in_block(&chain, layout.items);
-        let applied = |(start, count): (usize, usize)| {
-            results
-                .iter()
-                .skip(start)
-                .take(count)
-                .filter(|r| r.is_ok())
-                .count()
+    let mut heaviest = 0u32;
+    for (name, funding, revive, order) in layouts {
+        let mut items = vec![Item::Signed(funding[0].clone())];
+        let mut spans = Vec::new();
+        for group in &order {
+            let start = items.len();
+            match group {
+                Group::Revive => items.extend(revive.iter().cloned().map(Item::Raw)),
+                Group::Big => items.push(Item::Signed(remark(2 * MIB as usize + 1024))),
+                Group::Vm => items.extend(vm_calls.iter().cloned().map(Item::Signed)),
+                Group::Fillers => items.extend(
+                    (0..1200).map(|_| Item::Signed(remark(2049usize.saturating_sub(body0)))),
+                ),
+            }
+            spans.push((*group, start, items.len() - start));
+        }
+        let (results, heap, net) = in_block(&chain, items);
+        heaviest = heaviest.max(heap);
+        // (attempted, included, dispatched successfully) for a group. A builder that stops after
+        // `MAX_SKIPPED_TRANSACTIONS` refusals leaves the rest unattempted.
+        let tally = |group: Group| {
+            let (_, start, count) = *spans.iter().find(|(g, _, _)| *g == group).expect("group");
+            let attempted: Vec<_> = results.iter().skip(start).take(count).collect();
+            (
+                attempted.len(),
+                count,
+                attempted.iter().filter(|r| r.is_ok()).count(),
+                attempted.iter().filter(|r| matches!(r, Ok(Ok(())))).count(),
+            )
         };
-        let revive_applied = applied(layout.revive);
-        let vm_included = applied(layout.vm);
-        let big_applied = matches!(results.get(layout.big), Some(Ok(Ok(()))));
+        let (revive_try, revive_n, revive_in, revive_ok) = tally(Group::Revive);
+        let (_, _, _, big_ok) = tally(Group::Big);
+        let (vm_try, vm_n, vm_in, _) = tally(Group::Vm);
+        let (filler_try, _, filler_in, _) = tally(Group::Fillers);
         let refusals: std::collections::BTreeSet<String> = results
             .iter()
             .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
             .collect();
         println!(
-            "(rH) [{pages} pages] {name}: revive-Σ {revive_applied}/{n_revive}, big remark {big_applied}, \
-             VM runs {vm_included}/{n_vm}, {} extrinsics applied; refusals {refusals:?}: block import \
-             high-water {:.3} MiB (net {:.3} MiB)",
-            results.iter().filter(|r| r.is_ok()).count(),
+            "(rH) [{pages} pages] {name}: revive-Σ {revive_ok} dispatched / {revive_in} included / \
+             {revive_try} attempted of {revive_n}, big remark {}, VM runs {vm_in} included / {vm_try} \
+             attempted of {vm_n}, fillers {filler_in} included / {filler_try} attempted; refusals \
+             {refusals:?}: block import high-water {:.3} MiB (net {:.3} MiB)",
+            big_ok == 1,
             mib(heap),
             mib(net)
         );
-        // Each layout must carry what it leads with, and refuse only for resources (or, for revive-Σ
-        // behind a refused transaction of the same account, `Future`). With the remark first, the
-        // block's length leaves room for part of the VM runs and no revive-Σ (measured: 35 of 119 and
-        // 0 of 15), so that layout is the lighter one and only its remark is required.
-        if layout.revive.0 == 1 {
-            assert_eq!(
-                revive_applied, n_revive,
-                "(rH) {name}: every revive transaction applies"
-            );
-            assert!(
-                vm_included * 10 >= n_vm * 9,
-                "(rH) {name}: at least 90 % of the VM runs are included"
-            );
-        } else {
-            assert!(big_applied, "(rH) {name}: the big remark applies");
-        }
         assert!(
             refusals
                 .iter()
                 .all(|r| r.contains("ExhaustsResources") || r.contains("Future")),
             "(rH) {name}: only resource refusals: {refusals:?}"
         );
+        if order[0] == Group::Revive {
+            // Revive-Σ leads: all of it dispatches, and most of the VM runs follow.
+            assert_eq!(
+                revive_ok, revive_n,
+                "(rH) {name}: every revive transaction dispatches"
+            );
+            assert!(
+                vm_in * 10 >= vm_n * 9,
+                "(rH) {name}: at least 90 % of the VM runs are included"
+            );
+        } else {
+            assert_eq!(big_ok, 1, "(rH) {name}: the big remark applies");
+        }
+        if order == [Group::Revive, Group::Big, Group::Vm, Group::Fillers] {
+            // The regression case carries everything, as f0a64ca measured it.
+            assert_eq!(big_ok, 1, "(rH) {name}: the big remark applies");
+            assert!(
+                filler_in >= 100,
+                "(rH) {name}: the fillers reach the block's limit: {filler_in}"
+            );
+        }
         if at_relaunch(pages) {
             assert!(
                 mib(heap) <= HEAP_MIB * 0.75,
@@ -10231,4 +10283,8 @@ fn rh_revive_sigma_vm_worst_and_residency_in_one_block_at(pages: u32) {
             );
         }
     }
+    println!(
+        "(rH) [{pages} pages] heaviest layout: {:.3} MiB",
+        mib(heaviest)
+    );
 }
