@@ -33,7 +33,7 @@ Aliases for the public testnet: `quip_testnet`, `testnet`. A path argument loads
 
 There is **no mainnet network to join**, and no `--chain` value for it. Do not add one.
 
-The two presets in the last two rows exist in both runtime crates and are registered in the GenesisBuilder API, but they **refuse to export** until the owner supplies real inputs: the six mainnet council accounts, five validator stash accounts with BABE/GRANDPA keys, the three relaunch testnet council accounts, the vesting allocation total, recipients, custody account and tranche terms, and each network's intended launch epoch in Unix seconds. `MAINNET_LAUNCH_AT` and `TESTNET_RELAUNCH_LAUNCH_AT` remain unset; both presets return a named refusal until their launch epoch is provisioned. `quip_mainnet_config_genesis()` returns `Err` rather than emitting placeholders.
+The two presets in the last two rows exist in both runtime crates and are registered in the GenesisBuilder API, but they **refuse to export** until the owner supplies real inputs: the six mainnet council accounts, five validator stash accounts with BABE/GRANDPA keys, the three relaunch testnet council accounts, the vesting allocation total, recipients, custody account and tranche terms, and each network's intended launch epoch in Unix seconds. `MAINNET_LAUNCH_AT` remains unset, and so does the relaunch's `launch_at` in `runtime/src/relaunch-inputs.toml` (with the relaunch's other inputs); both presets return a named refusal until their launch epoch is provisioned. `quip_mainnet_config_genesis()` returns `Err` rather than emitting placeholders.
 
 To see the refusal rather than take this on faith:
 

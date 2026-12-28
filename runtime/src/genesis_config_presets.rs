@@ -78,9 +78,8 @@ fn tx_account_from_seed(seed: &str) -> AccountId {
 /// `source` is the human-readable origin (e.g. the operator hex filename); it
 /// is interpolated into the panic message so a malformed operator-supplied
 /// file is identifiable from the runtime panic alone.
-fn decode_hex(hex: &str, source: &str) -> Vec<u8> {
-    sp_core::bytes::from_hex(hex.trim())
-        .unwrap_or_else(|e| panic!("{source}: malformed hex: {e:?}"))
+fn try_decode_hex(hex: &str, source: &str) -> Result<Vec<u8>, String> {
+    sp_core::bytes::from_hex(hex.trim()).map_err(|e| format!("{source}: malformed hex: {e:?}"))
 }
 
 /// Build a BABE authority id from raw hybrid public key bytes.
@@ -90,27 +89,39 @@ fn decode_hex(hex: &str, source: &str) -> Vec<u8> {
 /// [`quip_testnet_config_genesis`] to commit operator-submitted public material
 /// directly into genesis.
 fn babe_authority_from_public_hex(hex: &str, source: &str) -> BabeId {
-    HybridBabePublic::from_slice(&decode_hex(hex, source))
-        .unwrap_or_else(|_| panic!("{source}: hybrid BABE public has wrong byte length"))
-        .into()
+    try_babe_authority_from_public_hex(hex, source).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn try_babe_authority_from_public_hex(hex: &str, source: &str) -> Result<BabeId, String> {
+    HybridBabePublic::from_slice(&try_decode_hex(hex, source)?)
+        .map(Into::into)
+        .map_err(|_| format!("{source}: hybrid BABE public has wrong byte length"))
 }
 
 /// Build a GRANDPA authority id from raw hybrid public key bytes.
 fn grandpa_authority_from_public_hex(hex: &str, source: &str) -> GrandpaId {
-    HybridGrandpaPublic::from_slice(&decode_hex(hex, source))
-        .unwrap_or_else(|_| panic!("{source}: hybrid GRANDPA public has wrong byte length"))
-        .into()
+    try_grandpa_authority_from_public_hex(hex, source).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn try_grandpa_authority_from_public_hex(hex: &str, source: &str) -> Result<GrandpaId, String> {
+    HybridGrandpaPublic::from_slice(&try_decode_hex(hex, source)?)
+        .map(Into::into)
+        .map_err(|_| format!("{source}: hybrid GRANDPA public has wrong byte length"))
 }
 
 /// Build a transaction account id from its 32-byte raw hex (the `tx_account_hex`
 /// emitted by `derive_genesis_keys`).
 fn tx_account_from_hex(hex: &str, source: &str) -> AccountId {
-    let bytes = decode_hex(hex, source);
+    try_tx_account_from_hex(hex, source).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn try_tx_account_from_hex(hex: &str, source: &str) -> Result<AccountId, String> {
+    let bytes = try_decode_hex(hex, source)?;
     let array: [u8; 32] = bytes
         .as_slice()
         .try_into()
-        .unwrap_or_else(|_| panic!("{source}: tx account hex must decode to exactly 32 bytes"));
-    AccountId::new(array)
+        .map_err(|_| format!("{source}: tx account hex must decode to exactly 32 bytes"))?;
+    Ok(AccountId::new(array))
 }
 
 // Returns the genesis config presets populated with given parameters.
@@ -701,12 +712,14 @@ fn validate_mainnet_network_keys(
     authorities: &[(AccountId, BabeId, GrandpaId)],
     accounts: &[(String, &AccountId)],
 ) -> Result<(), String> {
-    let relaunch = TESTNET_RELAUNCH_OPERATORS_TBD
-        .as_ref()
-        .map(|operators| &operators[..]);
+    // The relaunch's operators join mainnet's forbidden set once filled in. A malformed inputs file
+    // blocks mainnet too, rather than leaving those keys unchecked.
+    let relaunch = relaunch_inputs()
+        .map_err(|reason| format!("mainnet genesis blocked: relaunch inputs unreadable: {reason}"))?
+        .operators;
     check_network_keys(
         "mainnet",
-        &ForbiddenKeys::build(relaunch),
+        &ForbiddenKeys::build(relaunch.as_ref().map(|operators| &operators[..])),
         authorities,
         accounts,
     )
@@ -1146,36 +1159,140 @@ fn quip_testnet_genesis_from(authorities: Vec<(AccountId, BabeId, GrandpaId)>) -
 
 /// QUI-2080 selects this fresh genesis explicitly; the live preset is unchanged.
 pub const QUIP_TESTNET_RELAUNCH_RUNTIME_PRESET: &str = "quip-testnet-relaunch";
-/// QUI-2080 must supply three real, independently held council account IDs.
-pub const TESTNET_RELAUNCH_COUNCIL_TBD: Option<[AccountId; 3]> = None;
-/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch faucet
-/// authority is a non-operator account, chosen at release. Export is blocked until it is set.
-/// It must not be the account of any genesis BABE key.
-/// The relaunch genesis endows only the operators and the council, not this account: the
-/// council funds it right after launch. It needs a balance because `FaucetOps::mint` is a
-/// signed call. The rule is in README.md "Relaunch release inputs"; the release runbook
-/// (outside this repo, QUI-2563) must copy it. Decision 1 (amendment and correction, 2026-11-30).
-pub const TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD: Option<AccountId> = None;
-/// Release requirement (Hacken WP2 F-2026-20487, decision 1 item 2): the relaunch Ising spec
-/// builder is a non-operator account, chosen at release. Export is blocked until it is set.
-/// It must not be the account of any genesis BABE key.
-/// The relaunch genesis endows only the operators and the council, not this account: the
-/// council funds it right after launch. It needs a balance for its own signed calls (as
-/// mainnet floats its spec builder, `MAINNET_SPEC_BUILDER_FLOAT`). The rule is in README.md
-/// "Relaunch release inputs"; the release runbook (outside this repo, QUI-2563) must copy it.
-/// Decision 1 (amendment and correction, 2026-11-30).
-pub const TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD: Option<AccountId> = None;
+/// The relaunch's release-time inputs come from `relaunch-inputs.toml` (`crate::relaunch_inputs`):
+/// the three operators (stash, BABE key, GRANDPA key), the council, the faucet authority, the Ising
+/// spec builder and the launch instant. Each blocks export while unset. They are public values the
+/// holders send back (`key derive-genesis`), filled in at release; see README.md "Relaunch release
+/// inputs".
+/// - **Operators:** fresh, with no key or stash of the live testnet, the dev keyring, the bare
+///   development phrase or the pinned legacy keys (Hacken WP2 F-2026-20542, decision 6). Once
+///   filled in they join the forbidden set of later networks (mainnet).
+/// - **Faucet authority and Ising spec builder:** non-operator accounts, neither the account of a
+///   genesis BABE key (Hacken WP2 F-2026-20487, decision 1 item 2). The relaunch genesis endows only
+///   the operators and the council; the council funds these two right after launch, since both make
+///   signed calls. The rule is in README.md "Relaunch release inputs"; the release runbook (outside
+///   this repo, QUI-2563) must copy it (decision 1, amendment and correction, 2026-11-30).
+/// - **Council:** three real, independently held accounts (QUI-2080), disjoint from the operators.
+/// - **`launch_at`:** the same timing and rebuild requirements as mainnet.
+fn relaunch_inputs() -> Result<RelaunchInputs, String> {
+    relaunch_inputs_from(crate::relaunch_inputs::RELAUNCH_INPUTS)
+}
 
-/// The relaunch operators' authorities (stash, BABE key, GRANDPA key), supplied at release
-/// (Hacken WP2 F-2026-20542, decision 6). Export is blocked until set. They must be fresh: no
-/// key or stash of the live testnet, the dev keyring, the bare development phrase or the pinned
-/// legacy keys. Once filled in they join the forbidden set of later networks (mainnet).
-/// Append-only: a later relaunch adds a new constant (and forbids these keys too); it never
-/// overwrites this one, so the keys of every earlier network stay forbidden.
-pub const TESTNET_RELAUNCH_OPERATORS_TBD: Option<[(AccountId, BabeId, GrandpaId); 3]> = None;
-
-/// Intended relaunch instant; the same timing and rebuild requirements as mainnet.
-pub const TESTNET_RELAUNCH_LAUNCH_AT: Option<u64> = None;
+/// `text` (the format of `relaunch-inputs.toml`) as typed inputs. An empty value is unset. A filled
+/// value must be well formed: 0x hex of the right length, three council accounts, three operator
+/// tables, each with its stash and both publics, each `operator` equal to the table's position, and
+/// each `tx_account_ss58` encoding its `tx_account_hex` with this chain's SS58 prefix.
+fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
+    let blocked = |reason: String| format!("testnet relaunch genesis blocked: {reason}");
+    let raw = crate::relaunch_inputs::parse(text).map_err(blocked)?;
+    let account = |value: &str, source: String| -> Result<Option<AccountId>, String> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        try_tx_account_from_hex(value, &source)
+            .map(Some)
+            .map_err(blocked)
+    };
+    let council = match raw.council.len() {
+        0 => None,
+        3 => {
+            let mut seats = Vec::new();
+            for (index, value) in raw.council.iter().enumerate() {
+                seats.push(
+                    account(value, format!("relaunch-inputs.toml council[{index}]"))?
+                        .expect("a list item is not empty"),
+                );
+            }
+            Some([seats[0].clone(), seats[1].clone(), seats[2].clone()])
+        }
+        n => {
+            return Err(blocked(format!(
+                "relaunch-inputs.toml `council` lists {n} accounts, not three"
+            )))
+        }
+    };
+    let faucet_authority = account(
+        &raw.faucet_authority,
+        "relaunch-inputs.toml `faucet_authority`".into(),
+    )?;
+    let ising_spec_builder = account(
+        &raw.ising_spec_builder,
+        "relaunch-inputs.toml `ising_spec_builder`".into(),
+    )?;
+    let operators = if raw.operators.iter().all(|operator| operator.is_empty()) {
+        None
+    } else {
+        if raw.operators.len() != 3 {
+            return Err(blocked(format!(
+                "relaunch-inputs.toml lists {} [[operator]] tables, not three",
+                raw.operators.len()
+            )));
+        }
+        let ss58_prefix = crate::configs::SS58Prefix::get();
+        let mut authorities = Vec::new();
+        for (index, operator) in raw.operators.iter().enumerate() {
+            let position = index + 1;
+            let source =
+                |field: &str| format!("relaunch-inputs.toml operator {position} `{field}`");
+            if let Some(number) = operator.operator {
+                if number != position as u64 {
+                    return Err(blocked(format!(
+                        "relaunch-inputs.toml [[operator]] table {position} says operator = {number}"
+                    )));
+                }
+            }
+            for (field, value) in [
+                ("tx_account_hex", &operator.tx_account_hex),
+                ("babe_pub", &operator.babe_pub),
+                ("grandpa_pub", &operator.grandpa_pub),
+            ] {
+                if value.is_empty() {
+                    return Err(blocked(format!("{} is empty", source(field))));
+                }
+            }
+            let stash =
+                try_tx_account_from_hex(&operator.tx_account_hex, &source("tx_account_hex"))
+                    .map_err(blocked)?;
+            if !operator.tx_account_ss58.is_empty() {
+                let (prefix, encoded) =
+                    crate::relaunch_inputs::ss58_account(&operator.tx_account_ss58)
+                        .map_err(|e| blocked(format!("{}: {e}", source("tx_account_ss58"))))?;
+                if prefix != ss58_prefix {
+                    return Err(blocked(format!(
+                        "{} uses SS58 prefix {prefix}, not this chain's {ss58_prefix}",
+                        source("tx_account_ss58")
+                    )));
+                }
+                if encoded != <AccountId as AsRef<[u8; 32]>>::as_ref(&stash)[..] {
+                    return Err(blocked(format!(
+                        "{} encodes a different account than `tx_account_hex`",
+                        source("tx_account_ss58")
+                    )));
+                }
+            }
+            let babe = try_babe_authority_from_public_hex(&operator.babe_pub, &source("babe_pub"))
+                .map_err(blocked)?;
+            let grandpa = try_grandpa_authority_from_public_hex(
+                &operator.grandpa_pub,
+                &source("grandpa_pub"),
+            )
+            .map_err(blocked)?;
+            authorities.push((stash, babe, grandpa));
+        }
+        Some([
+            authorities[0].clone(),
+            authorities[1].clone(),
+            authorities[2].clone(),
+        ])
+    };
+    Ok(RelaunchInputs {
+        council,
+        operators,
+        faucet_authority,
+        ising_spec_builder,
+        launch_at: raw.launch_at,
+    })
+}
 
 /// The release-time inputs of the testnet relaunch; each blocks export while unset.
 #[derive(Clone)]
@@ -1184,7 +1301,7 @@ struct RelaunchInputs {
     operators: Option<[(AccountId, BabeId, GrandpaId); 3]>,
     faucet_authority: Option<AccountId>,
     ising_spec_builder: Option<AccountId>,
-    /// The intended launch instant (`TESTNET_RELAUNCH_LAUNCH_AT`, Aeon QUIP-01).
+    /// The intended launch instant (`relaunch-inputs.toml` `launch_at`, Aeon QUIP-01).
     launch_at: Option<u64>,
 }
 /// Finite test-currency budget, intentionally the same as the legacy testnet.
@@ -1192,7 +1309,7 @@ pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 1_000_000_000 * crate::UNIT;
 
 fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     let council = inputs.council.ok_or_else(|| String::from(
-        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_COUNCIL_TBD needs three real council account IDs provisioned through QUI-2080",
+        "testnet relaunch genesis blocked: relaunch-inputs.toml `council` needs three real council account IDs provisioned through QUI-2080",
     ))?.to_vec();
     if council.iter().collect::<BTreeSet<_>>().len() != 3 {
         return Err(
@@ -1210,7 +1327,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     let authorities = inputs
         .operators
         .ok_or_else(|| String::from(
-            "testnet relaunch genesis blocked: TESTNET_RELAUNCH_OPERATORS_TBD needs three fresh operator authorities chosen at release",
+            "testnet relaunch genesis blocked: relaunch-inputs.toml [[operator]] tables need three fresh operator authorities chosen at release",
         ))?
         .to_vec();
     validate_session_keys(&authorities)?;
@@ -1221,10 +1338,10 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     assert_council_disjoint(&council, &operators, true)
         .map_err(|reason| format!("testnet relaunch genesis blocked: {reason}"))?;
     let faucet_authority = inputs.faucet_authority.ok_or_else(|| String::from(
-        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD needs a non-operator faucet authority chosen at release",
+        "testnet relaunch genesis blocked: relaunch-inputs.toml `faucet_authority` needs a non-operator faucet authority chosen at release",
     ))?;
     let ising_spec_builder = inputs.ising_spec_builder.ok_or_else(|| String::from(
-        "testnet relaunch genesis blocked: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD needs a non-operator Ising spec builder chosen at release",
+        "testnet relaunch genesis blocked: relaunch-inputs.toml `ising_spec_builder` needs a non-operator Ising spec builder chosen at release",
     ))?;
     let privileged: Vec<(String, &AccountId)> = council
         .iter()
@@ -1247,7 +1364,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
         &privileged,
     )?;
     validate_no_babe_derived_accounts("testnet relaunch", &authorities, &privileged)?;
-    let launch_at = resolved_launch_at(inputs.launch_at, "TESTNET_RELAUNCH_LAUNCH_AT")?;
+    let launch_at = resolved_launch_at(inputs.launch_at, RELAUNCH_LAUNCH_AT)?;
     let funding = GenesisFunding {
         balances: operators
             .iter()
@@ -1276,16 +1393,14 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     ))
 }
 
-/// Refuse export until the council and intended launch instant are supplied.
+/// The name `resolved_launch_at` reports for the relaunch's launch instant.
+const RELAUNCH_LAUNCH_AT: &str = "relaunch-inputs.toml `launch_at`";
+
+/// Refuse export until `relaunch-inputs.toml` supplies every input, well formed.
 pub fn quip_testnet_relaunch_config_genesis() -> Result<Value, String> {
-    resolved_launch_at(TESTNET_RELAUNCH_LAUNCH_AT, "TESTNET_RELAUNCH_LAUNCH_AT")?;
-    testnet_relaunch_genesis(RelaunchInputs {
-        council: TESTNET_RELAUNCH_COUNCIL_TBD,
-        operators: TESTNET_RELAUNCH_OPERATORS_TBD,
-        faucet_authority: TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD,
-        ising_spec_builder: TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD,
-        launch_at: TESTNET_RELAUNCH_LAUNCH_AT,
-    })
+    let inputs = relaunch_inputs()?;
+    resolved_launch_at(inputs.launch_at, RELAUNCH_LAUNCH_AT)?;
+    testnet_relaunch_genesis(inputs)
 }
 
 /// Four-validator rehearsal with a safety floor of four; dev seeds are not
@@ -1616,10 +1731,13 @@ mod tests {
         // `account_id_from_public`. A regression in either step (hybrid public
         // wire format, account id domain separator) re-keys every operator at
         // genesis, so this assertion is the load-bearing canary.
-        let op1_babe = HybridBabePublic::from_slice(&decode_hex(
-            include_str!("genesis_quip_testnet/operator_1_babe.hex"),
-            "genesis_quip_testnet/operator_1_babe.hex",
-        ))
+        let op1_babe = HybridBabePublic::from_slice(
+            &try_decode_hex(
+                include_str!("genesis_quip_testnet/operator_1_babe.hex"),
+                "genesis_quip_testnet/operator_1_babe.hex",
+            )
+            .unwrap(),
+        )
         .expect("operator_1_babe.hex must decode to a valid hybrid BABE public");
         let derived = account_id_from_public(&op1_babe);
         let derived_hex = hex_encode(&derived.encode());
@@ -2836,7 +2954,7 @@ mod tests {
         assert!(!native);
         let reason = result.unwrap_err().to_string();
         assert!(
-            reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"),
+            reason.contains("relaunch-inputs.toml `launch_at` intended launch instant is TBD"),
             "{reason}"
         );
         let args = Some(PresetId::from("quip-mainnet")).encode();
@@ -2856,11 +2974,11 @@ mod tests {
     }
     #[test]
     fn relaunch_council_is_deferred_and_export_is_blocked() {
-        assert_eq!(TESTNET_RELAUNCH_COUNCIL_TBD, None);
+        assert_eq!(super::relaunch_inputs().unwrap().council, None);
         assert!(preset_names().contains(&PresetId::from("quip-testnet-relaunch")));
         assert!(preset_names().contains(&PresetId::from("quip-mainnet")));
         let reason = quip_testnet_relaunch_config_genesis().unwrap_err();
-        assert!(reason.contains("TESTNET_RELAUNCH_LAUNCH_AT intended launch instant is TBD"));
+        assert!(reason.contains("relaunch-inputs.toml `launch_at` intended launch instant is TBD"));
         let panic =
             std::panic::catch_unwind(|| get_preset(&PresetId::from("quip-testnet-relaunch")))
                 .unwrap_err();
@@ -2896,6 +3014,213 @@ mod tests {
             faucet_authority: Some(relaunch_faucet_authority()),
             ising_spec_builder: Some(relaunch_spec_builder()),
             launch_at: Some(FIXTURE_LAUNCH_AT),
+        }
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        format!("0x{}", hex::encode(bytes))
+    }
+
+    /// `relaunch-inputs.toml` text for `inputs`, every value filled, with each operator's
+    /// `tx_account_ss58` in this chain's format.
+    fn relaunch_inputs_text(inputs: &RelaunchInputs) -> String {
+        use sp_core::crypto::Ss58Codec;
+        let council = inputs
+            .council
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|seat| format!("\"{}\"", hex_of(seat.as_ref())))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut text = format!(
+            "launch_at = {}\ncouncil = [{council}]\nfaucet_authority = \"{}\"\nising_spec_builder = \"{}\"\n",
+            inputs.launch_at.unwrap(),
+            hex_of(inputs.faucet_authority.as_ref().unwrap().as_ref()),
+            hex_of(inputs.ising_spec_builder.as_ref().unwrap().as_ref()),
+        );
+        for (index, (stash, babe, grandpa)) in inputs.operators.as_ref().unwrap().iter().enumerate()
+        {
+            text += &format!(
+                "\n[[operator]]\noperator = {}\nhostname = \"bootnode-{}.aglais.quip.network\"\ntx_account_ss58 = \"{}\"\ntx_account_hex = \"{}\"\nbabe_pub = \"{}\"\ngrandpa_pub = \"{}\"\n",
+                index + 1,
+                index + 1,
+                stash.to_ss58check(),
+                hex_of(stash.as_ref()),
+                hex_of(babe.as_ref()),
+                hex_of(grandpa.as_ref()),
+            );
+        }
+        text
+    }
+
+    /// A fixture-filled `relaunch-inputs.toml` reads back as the fixture's typed inputs and exports
+    /// the same genesis.
+    #[test]
+    fn a_filled_relaunch_inputs_file_exports() {
+        let fixture = relaunch_inputs(fixture_council());
+        let text = relaunch_inputs_text(&fixture);
+        let parsed = super::relaunch_inputs_from(&text).expect("the filled file reads");
+        assert_eq!(parsed.council, fixture.council);
+        assert_eq!(parsed.operators, fixture.operators);
+        assert_eq!(parsed.faucet_authority, fixture.faucet_authority);
+        assert_eq!(parsed.ising_spec_builder, fixture.ising_spec_builder);
+        assert_eq!(parsed.launch_at, fixture.launch_at);
+        assert_eq!(
+            testnet_relaunch_genesis(parsed).expect("the filled file exports"),
+            testnet_relaunch_genesis(fixture).unwrap()
+        );
+    }
+
+    /// The shipped file reads, every value unset, and the preset refuses export naming what's
+    /// missing first, the launch instant.
+    #[test]
+    fn the_shipped_relaunch_inputs_block_export() {
+        let shipped = super::relaunch_inputs().expect("the shipped file reads");
+        assert!(shipped.council.is_none());
+        assert!(shipped.operators.is_none());
+        assert!(shipped.faucet_authority.is_none());
+        assert!(shipped.ising_spec_builder.is_none());
+        assert!(shipped.launch_at.is_none());
+        let reason = quip_testnet_relaunch_config_genesis().unwrap_err();
+        assert!(
+            reason.contains("relaunch-inputs.toml `launch_at`"),
+            "{reason}"
+        );
+    }
+
+    /// Each malformed value in an otherwise filled file is refused with its own error.
+    #[test]
+    fn malformed_relaunch_inputs_are_refused() {
+        use sp_core::crypto::{Ss58AddressFormat, Ss58Codec};
+        let fixture = relaunch_inputs(fixture_council());
+        let text = relaunch_inputs_text(&fixture);
+        let operators = fixture.operators.clone().unwrap();
+        let [(stash1, babe1, _), (stash2, _, _), _] = &operators;
+        let council: Vec<String> = fixture_council()
+            .iter()
+            .map(|seat| hex_of(seat.as_ref()))
+            .collect();
+        let replace_once = |from: &str, to: &str| {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text.replacen(from, to, 1)
+        };
+        let short_babe = hex_of(&AsRef::<[u8]>::as_ref(babe1)[..100]);
+        let cases: Vec<(String, String)> = vec![
+            (
+                replace_once(&format!("\"{}\", ", council[0]), ""),
+                "lists 2 accounts, not three".into(),
+            ),
+            (
+                replace_once(&council[1], "0xzz"),
+                "council[1]: malformed hex".into(),
+            ),
+            (
+                replace_once(&council[2], "0x1234"),
+                "exactly 32 bytes".into(),
+            ),
+            (
+                replace_once(&hex_of(babe1.as_ref()), &short_babe),
+                "operator 1 `babe_pub`: hybrid BABE public has wrong byte length".into(),
+            ),
+            (
+                replace_once(
+                    &format!("babe_pub = \"{}\"", hex_of(babe1.as_ref())),
+                    "babe_pub = \"\"",
+                ),
+                "operator 1 `babe_pub` is empty".into(),
+            ),
+            (
+                replace_once(&stash1.to_ss58check(), &stash2.to_ss58check()),
+                "operator 1 `tx_account_ss58` encodes a different account".into(),
+            ),
+            (
+                replace_once(
+                    &stash1.to_ss58check(),
+                    &stash1.to_ss58check_with_version(Ss58AddressFormat::custom(0)),
+                ),
+                "uses SS58 prefix 0, not this chain's 42".into(),
+            ),
+            (
+                replace_once(&stash1.to_ss58check(), &{
+                    let mut address = stash1.to_ss58check().into_bytes();
+                    let last = address.len() - 1;
+                    address[last] = if address[last] == b'2' { b'3' } else { b'2' };
+                    String::from_utf8(address).unwrap()
+                }),
+                "operator 1 `tx_account_ss58`".into(),
+            ),
+            (
+                replace_once("operator = 1\n", "operator = 2\n"),
+                "[[operator]] table 1 says operator = 2".into(),
+            ),
+            (
+                text[..text.rfind("\n[[operator]]").unwrap() + 1].to_string(),
+                "lists 2 [[operator]] tables, not three".into(),
+            ),
+            (
+                format!("nickname = \"x\"\n{text}"),
+                "unknown key `nickname`".into(),
+            ),
+        ];
+        for (case, expected) in cases {
+            let error = super::relaunch_inputs_from(&case)
+                .err()
+                .unwrap_or_else(|| panic!("accepted; expected {expected}"));
+            assert!(error.contains(&expected), "expected {expected}: {error}");
+            assert!(
+                error.starts_with("testnet relaunch genesis blocked: "),
+                "{error}"
+            );
+        }
+        // A zero launch instant reads, and the export refuses it.
+        let zero = super::relaunch_inputs_from(&replace_once(
+            &format!("launch_at = {FIXTURE_LAUNCH_AT}"),
+            "launch_at = 0",
+        ))
+        .unwrap();
+        assert!(testnet_relaunch_genesis(zero)
+            .unwrap_err()
+            .contains("nonzero Unix second"));
+    }
+
+    /// The release guards run on values read from the file: repeated council seats, a council seat
+    /// that is an operator's stash, an operator key from the live testnet, and a faucet authority
+    /// that is a BABE key's account.
+    #[test]
+    fn relaunch_inputs_file_runs_the_release_guards() {
+        let fixture = relaunch_inputs(fixture_council());
+        let operators = fixture.operators.clone().unwrap();
+        let live = quip_testnet_authorities()[0].clone();
+        let mut repeated = fixture.clone();
+        repeated.council = Some([
+            fixture_council()[0].clone(),
+            fixture_council()[0].clone(),
+            fixture_council()[2].clone(),
+        ]);
+        let mut overlapping = fixture.clone();
+        overlapping.council = Some([
+            operators[0].0.clone(),
+            fixture_council()[1].clone(),
+            fixture_council()[2].clone(),
+        ]);
+        let mut stale = fixture.clone();
+        stale.operators = Some([live, operators[1].clone(), operators[2].clone()]);
+        let mut derived = fixture.clone();
+        derived.faucet_authority = Some(operators[0].0.clone());
+        for (case, inputs) in [
+            ("repeated council seat", repeated),
+            ("council seat is an operator", overlapping),
+            ("live testnet operator", stale),
+            ("BABE-derived faucet authority", derived),
+        ] {
+            let read = super::relaunch_inputs_from(&relaunch_inputs_text(&inputs))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let error = testnet_relaunch_genesis(read).expect_err(case);
+            assert!(
+                error.starts_with("testnet relaunch genesis blocked: "),
+                "{case}: {error}"
+            );
         }
     }
 
@@ -3063,12 +3388,12 @@ mod tests {
     /// The relaunch operators are a release input that blocks export (decision 6 item 1).
     #[test]
     fn relaunch_operators_block_export_until_set() {
-        assert!(TESTNET_RELAUNCH_OPERATORS_TBD.is_none());
+        assert!(super::relaunch_inputs().unwrap().operators.is_none());
         let mut inputs = relaunch_inputs(fixture_council());
         inputs.operators = None;
         assert!(testnet_relaunch_genesis(inputs)
             .unwrap_err()
-            .contains("TESTNET_RELAUNCH_OPERATORS_TBD"));
+            .contains("relaunch-inputs.toml [[operator]] tables"));
     }
 
     /// The relaunch runs the fresh-network guard (decision 6 items 2 and 4, inverted pin): a
@@ -3141,18 +3466,19 @@ mod tests {
     /// (decision 1 item 2), like the council.
     #[test]
     fn relaunch_faucet_authority_and_spec_builder_block_export_until_set() {
-        assert_eq!(TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD, None);
-        assert_eq!(TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD, None);
+        let shipped = super::relaunch_inputs().unwrap();
+        assert_eq!(shipped.faucet_authority, None);
+        assert_eq!(shipped.ising_spec_builder, None);
         let mut inputs = relaunch_inputs(fixture_council());
         inputs.faucet_authority = None;
         assert!(testnet_relaunch_genesis(inputs)
             .unwrap_err()
-            .contains("TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD"));
+            .contains("relaunch-inputs.toml `faucet_authority`"));
         let mut inputs = relaunch_inputs(fixture_council());
         inputs.ising_spec_builder = None;
         assert!(testnet_relaunch_genesis(inputs)
             .unwrap_err()
-            .contains("TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD"));
+            .contains("relaunch-inputs.toml `ising_spec_builder`"));
     }
 
     /// The relaunch refuses a faucet authority or spec builder that is the account of a
@@ -3225,7 +3551,7 @@ mod tests {
     #[test]
     fn launch_presets_require_an_explicit_representable_epoch() {
         assert_eq!(MAINNET_LAUNCH_AT, None);
-        assert_eq!(TESTNET_RELAUNCH_LAUNCH_AT, None);
+        assert_eq!(super::relaunch_inputs().unwrap().launch_at, None);
         let fixture = ready_mainnet_fixture();
         let council = [
             AccountId::new([50; 32]),
@@ -3243,7 +3569,7 @@ mod tests {
                 ..relaunch_inputs(council.clone())
             })
             .unwrap_err()
-            .contains("TESTNET_RELAUNCH_LAUNCH_AT"));
+            .contains("relaunch-inputs.toml `launch_at`"));
         }
     }
 

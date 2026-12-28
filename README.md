@@ -571,12 +571,21 @@ compiled runtime does **not** reproduce the published live genesis.
 The unfinished `quip-mainnet` and `quip-testnet-relaunch` presets have no
 built-in node chain aliases.
 
-Relaunch release inputs: the operators' authorities
-(`TESTNET_RELAUNCH_OPERATORS_TBD`: stash, BABE and GRANDPA key per operator, all
-fresh; see "Fresh keys per network"), the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
-relaunch faucet authority (`TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD`) and Ising spec
-builder (`TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD`) are chosen at release and block
-export until set. The faucet authority and spec builder must be non-operator accounts: the preset refuses any
+Relaunch release inputs live in `runtime/src/relaunch-inputs.toml`, which is byte-identical in
+`runtime-testnet/src/` (the parity gate checks it). They are the public values the holders send
+back, with the field names `quip-network-node key derive-genesis` prints:
+- the three operators, as `[[operator]]` tables with `tx_account_hex`, `babe_pub` and `grandpa_pub`
+  (stash, BABE and GRANDPA key per operator, all fresh; see "Fresh keys per network"), plus the
+  cross-checks `operator`, `hostname` and `tx_account_ss58`;
+- `council`: three account hexes;
+- `faucet_authority` and `ising_spec_builder`;
+- `launch_at`, in Unix seconds, after the rehearsal.
+
+They are chosen at release. Every empty value keeps the `quip-testnet-relaunch` preset blocked with a
+named error, and a malformed one is refused with an error naming the field: bad hex or length, a
+`tx_account_ss58` that doesn't encode its `tx_account_hex` with prefix 42, or an `operator` number
+that isn't its table's position. `cargo test` checks the file
+(`the_shipped_relaunch_inputs_block_export`, `a_filled_relaunch_inputs_file_exports`). The faucet authority and spec builder must be non-operator accounts: the preset refuses any
 privileged account that is the account of a genesis BABE key, because whoever holds
 that key's keystore controls the account. Mainnet applies the same rule to validator
 stashes as well; the testnet keeps stash = BABE-derived account by design. The
