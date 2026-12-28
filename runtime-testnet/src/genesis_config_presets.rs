@@ -2016,6 +2016,99 @@ mod tests {
         });
     }
 
+    /// Revive's v2 migration step, run natively on the `build_state` genesis the way its benchmark
+    /// runs it (`v2_migration_step`, which the preflight excludes): one old-format `CodeInfoOf` entry
+    /// is inserted and the step runs with an unlimited meter. No bencher, no timing.
+    /// - **The step visits every `CodeInfoOf` entry,** CreateX's too, so it consumes three step
+    ///   weights (two entries, then the empty check) where the benchmark asserts two.
+    /// - **CreateX's entry moves no deposit:** the step's `transfer_on_hold` of CreateX's deposit from
+    ///   its owner succeeds, since the rewrite left deposit 0 and the pallet as owner. Without the
+    ///   rewrite it fails with `Token(Frozen)`, the preflight's log line.
+    /// - **What v2 does to CreateX's entry** is asserted: it reads new-format bytes as the old
+    ///   layout and writes `code_type` Pvm. That is one reason the migration must never be wired;
+    ///   `Executive`'s migrations are `()` and there is no multi-block migrator.
+    #[cfg(feature = "runtime-benchmarks")]
+    #[test]
+    fn revive_v2_migration_step_on_the_createx_genesis() {
+        use crate::createx::CREATEX_CODE_HASH;
+        use frame_support::{
+            migrations::SteppedMigration,
+            traits::{
+                fungible::{InspectHold, MutateHold},
+                tokens::{Fortitude, Precision, Restriction},
+            },
+            weights::WeightMeter,
+        };
+        use pallet_revive::{migrations::v2, WeightInfo as _};
+        let json = serde_json::to_vec(&crate::RuntimeGenesisConfig::default()).unwrap();
+        let mut ext = sp_io::TestExternalities::new_empty();
+        ext.execute_with(|| {
+            build_state(&json).expect("the default config builds");
+            let createx = sp_core::H256(CREATEX_CODE_HASH);
+            let before = genesis_code_info(createx).unwrap();
+            assert_eq!((before.refcount, before.deposit), (1, 0));
+            let pallet = pallet_revive::Pallet::<crate::Runtime>::account_id();
+            let reason: crate::RuntimeHoldReason =
+                pallet_revive::HoldReason::CodeUploadDepositReserve.into();
+
+            // The step's transfer for CreateX's entry, as `v2::Migration::step` makes it.
+            assert_eq!(
+                <crate::Balances as MutateHold<AccountId>>::transfer_on_hold(
+                    &reason,
+                    &before.owner,
+                    &pallet,
+                    before.deposit,
+                    Precision::Exact,
+                    Restriction::OnHold,
+                    Fortitude::Polite,
+                ),
+                Ok(0),
+                "CreateX's deposit moves nothing"
+            );
+
+            let owner = AccountId::new([5; 32]);
+            let old = v2::Migration::<crate::Runtime>::create_old_code_info(
+                owner.clone(),
+                1000u32.into(),
+                1,
+                100,
+                0,
+            );
+            v2::Migration::<crate::Runtime>::insert_old_code_info(sp_core::H256::zero(), old);
+            let held_before = crate::Balances::balance_on_hold(&reason, &pallet);
+            let mut meter = WeightMeter::new();
+            let cursor = v2::Migration::<crate::Runtime>::step(None, &mut meter).unwrap();
+            assert_eq!(cursor, None, "the step ran to the end of the map");
+            let step = <crate::Runtime as pallet_revive::Config>::WeightInfo::v2_migration_step();
+            assert_eq!(
+                meter.consumed(),
+                step * 3,
+                "two entries and the empty check; the benchmark asserts two steps"
+            );
+            assert_eq!(
+                crate::Balances::balance_on_hold(&reason, &pallet),
+                held_before + 1000,
+                "only the inserted entry's deposit moved"
+            );
+
+            let after = sp_io::storage::get(&revive_code_key(b"CodeInfoOf", createx))
+                .expect("CreateX's code info is still stored");
+            println!("CreateX's code info after v2: {}", hex::encode(&after));
+            let mut expected = before.encode();
+            // v2 reads `code_type` (Evm, 1) plus the first three bytes of `behaviour_version` as
+            // the old `behaviour_version`, then writes `code_type` Pvm (0) and that value.
+            let tail = expected.len() - 5;
+            expected.truncate(tail);
+            expected.push(0);
+            expected.extend_from_slice(&[1, 0, 0, 0]);
+            assert_eq!(
+                after.to_vec(),
+                expected,
+                "v2 rewrites CreateX's code_type as Pvm"
+            );
+        });
+    }
+
     /// The check after the build catches a genesis without CreateX: built without the placement, it
     /// fails at the account.
     #[test]
