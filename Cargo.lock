@@ -9702,6 +9702,7 @@ dependencies = [
 name = "quip-protocol-runtime"
 version = "0.5.2"
 dependencies = [
+ "blake2 0.10.6",
  "finality-grandpa",
  "frame-benchmarking",
  "frame-election-provider-support",
@@ -9783,6 +9784,7 @@ dependencies = [
 name = "quip-testnet-runtime"
 version = "0.5.2"
 dependencies = [
+ "blake2 0.10.6",
  "finality-grandpa",
  "frame-benchmarking",
  "frame-election-provider-support",

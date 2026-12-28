@@ -1,0 +1,50 @@
+# Aglais Testnet relaunch inputs: the public values the `quip-testnet-relaunch` preset needs.
+#
+# Public values only. Never put a mnemonic, a password or a keystore file here.
+# Fill it in from the holders' public bundles (`quip-network-node key derive-genesis`); see README.md
+# "Relaunch release inputs". An empty value keeps export of the preset blocked with a named error.
+# The file is byte-identical in runtime/src and runtime-testnet/src (the parity gate checks it).
+#
+# Format: a TOML subset, read by `relaunch_inputs::parse`.
+# - Comments start with `#`.
+# - Values are `"string"`, an unsigned integer, or `["string", ...]` on one line.
+# - `[[operator]]` starts an operator table; the top-level keys come before the first one.
+# - Unknown or repeated keys are refused. Hex values start with 0x.
+
+# The intended launch instant, in Unix seconds. Left empty until after the rehearsal.
+launch_at = ""
+
+# Three council accounts (their `tx_account_hex`), distinct and none an operator's stash.
+council = []
+
+# The faucet authority and the Ising spec builder (`tx_account_hex`). Each is its own account,
+# never derived from a validator mnemonic.
+faucet_authority = ""
+ising_spec_builder = ""
+
+# The three operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
+# genesis. `operator`, `hostname` and `tx_account_ss58` are cross-checks: `operator` must be the
+# table's position, and `tx_account_ss58` must encode `tx_account_hex`.
+[[operator]]
+operator = 1
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 2
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 3
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""

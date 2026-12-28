@@ -16,6 +16,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 workspace = true
 
 [dependencies]
+blake2.workspace = true
 pallet-validator-admission.workspace = true
 pallet-slash-policy.workspace = true
 pallet-collective.workspace = true
@@ -111,6 +112,7 @@ substrate-wasm-builder = { optional = true, workspace = true, default-features =
 [features]
 default = ["std"]
 std = [
+  "blake2/std",
   "pallet-election-provider-multi-block/std",
   "sp-npos-elections/std",
   "pallet-validator-admission/std",
