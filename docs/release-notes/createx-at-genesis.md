@@ -12,8 +12,10 @@ Owner decision 2026-12-27: CreateX at relaunch.
   passes, and a nested EVM `CREATE` takes no origin check.
   - Top-level instantiation (`instantiate`, `instantiate_with_code`, an `eth_transact` with no `to`) and PVM
     code (`upload_code`) stay limited to Root and the Foundation (`ReviveDeployOrigin`).
-  - The memory budget prices any EVM contract through `REVIVE_SIGMA`, so the earlier rule that a contract
-    which creates caller-supplied code must never be deployed is retired.
+  - The memory budget covers EVM contracts through `REVIVE_SIGMA`, an empirical allowance: the worst of the
+    adversarial EVM shapes the census measures, plus 25 %. It isn't a proven bound on every contract, and a shape
+    found above it means a re-measure and re-pin. The earlier rule that a contract which creates caller-supplied
+    code must never be deployed is retired.
 - **Addresses match other chains** for the same deployer, salt and init code. `deployCreate2` and
   `deployCreate3` land where CreateX's `computeCreate2Address` and `computeCreate3Address` predict, and a
   revive-created CREATE3 proxy creates its child at nonce 1, as CreateX assumes.

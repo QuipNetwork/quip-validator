@@ -772,13 +772,15 @@ parameter_types! {
 /// be instantiated from EVM: an EVM `CREATE` always builds EVM code, and an
 /// existing PVM hash is reachable only from PVM code's own `instantiate`.
 ///
-/// The memory budget prices any EVM contract through `REVIVE_SIGMA`, pinned
-/// from adversarial EVM shapes (census rows `ra`–`rh`: recursion to
-/// `CALL_STACK_DEPTH`, calldata, memory growth to `EVM_MEMORY_BYTES` per
-/// frame, `CREATE` chains). So an EVM deployment, the Foundation's included,
-/// no longer needs its own memory review. The earlier rule that a contract
-/// which `CREATE`s caller-supplied code must never be deployed is retired
-/// with CreateX.
+/// The memory budget covers EVM contracts through `REVIVE_SIGMA`, an
+/// empirical allowance: the worst of the adversarial EVM shapes the census
+/// measures (rows `ra`–`rh`: recursion to `CALL_STACK_DEPTH`, calldata, memory
+/// growth to `EVM_MEMORY_BYTES` per frame, `CREATE` chains), plus 25 %. It
+/// isn't a proven bound on every contract: opening EVM deployment rests on
+/// that measurement, not on reviewing each deployment, and a shape found
+/// above it is a re-measure and re-pin. The earlier rule that a contract which
+/// `CREATE`s caller-supplied code must never be deployed is retired with
+/// CreateX.
 ///
 /// EIP-7702 (enabled at relaunch, one authorization per transaction,
 /// `crate::MAX_EIP7702_AUTHORIZATIONS`) is a way to run any deployed code at
@@ -1786,8 +1788,11 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// a measured revive term plus limits.**
 ///
 /// **Now deployment is open:** with CreateX at genesis, anyone deploys EVM code
-/// ([`ReviveDeployOrigin`] gives the model), and the measured revive term is
-/// [`REVIVE_SIGMA`], whose census rows bound any EVM contract's memory.
+/// ([`ReviveDeployOrigin`] gives the model). The revive term is [`REVIVE_SIGMA`],
+/// an empirical allowance: the worst of the adversarial EVM shapes the census
+/// measures, plus 25 %. It isn't a proven bound on every EVM contract; a shape
+/// that measures above it trips the census STOP, and the fix is a re-measure
+/// and re-pin.
 #[doc(hidden)]
 pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 
