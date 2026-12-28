@@ -71,6 +71,8 @@ class StubGitLab:
         self.other_packages = 0  # fuzzy name matches listed before ours
         self.extra_files = []  # package file entries listed after the uploaded ones
         self.page_cap = 100  # the server's largest page, whatever per_page asks
+        self.not_found = None  # (method, path fragment) answered with 404
+        self.fuzzy_same_version = False  # a fuzzy match of our version with a same-named file
         self.uploads = {}
         self.calls = []
         stub = self
@@ -108,6 +110,8 @@ class StubGitLab:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return None
+                if stub.not_found and method == stub.not_found[0] and stub.not_found[1] in path:
+                    return self.reply(404, {"message": "404 Not Found"})
                 if stub.refuse and method == stub.refuse[0] and stub.refuse[1] in path:
                     return self.reply(403, {"message": "403 Forbidden"})
                 if method == "GET" and path.startswith("packages/generic/"):
@@ -124,7 +128,12 @@ class StubGitLab:
                         for i in range(stub.other_packages)
                     ]
                     ours = [{"id": 7, "name": "runtime-wasm", "version": version}]
-                    return paged(others + (ours if stub.uploads else []))
+                    fuzzy = [{"id": 1999, "name": "runtime-wasm-x", "version": version}]
+                    return paged(
+                        others
+                        + (fuzzy if stub.fuzzy_same_version else [])
+                        + (ours if stub.uploads else [])
+                    )
                 if method == "GET" and base.startswith("packages/1") and base.endswith("/package_files"):
                     return paged([{"file_name": "SHA256SUMS", "file_sha256": "0" * 64}])
                 if method == "GET" and base == "packages/7/package_files":
@@ -320,6 +329,56 @@ def main():
         fails("an endless list", lambda: release.publish(TAG, dist, endless), "refusing a truncated list")
         expect("nothing was uploaded", not any(c[0] == "PUT" for c in stub.calls))
         stub.close()
+
+        # Fail-closed paths: a 404 anywhere but the release lookup fails, and nothing is skipped.
+        for not_found, needle in [
+            (("GET", "packages?"), "listing the published package: HTTP 404"),
+            (("PUT", "packages/generic"), "uploading"),
+            (("GET", "assets/links"), "reading release links: HTTP 404"),
+            (("POST", "assets/links"), "linking"),
+        ]:
+            stub = StubGitLab()
+            stub.not_found = not_found
+            fails(f"a 404 on {not_found[0]} {not_found[1]}", lambda s=stub: release.publish(TAG, dist, s.api()), needle)
+            stub.close()
+        # An unreachable API fails with a ReleaseError, not as "nothing there".
+        closed = StubGitLab()
+        port = closed.server.server_address[1]
+        closed.close()
+        closed.server.server_close()
+        unreachable = release.Api(f"http://127.0.0.1:{port}/api/v4", 42, "JOB-TOKEN", "job-token")
+        fails("an unreachable API", lambda: release.publish(TAG, dist, unreachable), "listing the published package")
+        # A fuzzy match of our version with a same-named, different file is ignored.
+        stub = StubGitLab()
+        stub.fuzzy_same_version = True
+        stub.extra_files = []
+        try:
+            release.publish(TAG, dist, stub.api())
+            refused = None
+        except release.ReleaseError as error:
+            refused = error
+        expect(f"a fuzzy-matched package's files are ignored ({refused})", refused is None and sorted(stub.uploads) == sorted(names))
+        expect("its file list is never read", not any("packages/1999" in c[1] for c in stub.calls))
+        stub.close()
+        # Header selection: RELEASE_API_TOKEN wins, else CI_JOB_TOKEN, else an error.
+        import os
+        saved = {k: os.environ.get(k) for k in ("CI_API_V4_URL", "CI_PROJECT_ID", "RELEASE_API_TOKEN", "CI_JOB_TOKEN")}
+        try:
+            os.environ.update({"CI_API_V4_URL": "http://127.0.0.1:1/api/v4", "CI_PROJECT_ID": "42"})
+            os.environ.update({"RELEASE_API_TOKEN": "project", "CI_JOB_TOKEN": "job"})
+            api = release.Api.from_env()
+            expect("RELEASE_API_TOKEN goes as PRIVATE-TOKEN", (api.token_header, api.token) == ("PRIVATE-TOKEN", "project"))
+            del os.environ["RELEASE_API_TOKEN"]
+            api = release.Api.from_env()
+            expect("else CI_JOB_TOKEN goes as JOB-TOKEN", (api.token_header, api.token) == ("JOB-TOKEN", "job"))
+            del os.environ["CI_JOB_TOKEN"]
+            fails("no token", release.Api.from_env, "no token")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
         # Redirects are refused: the 3xx fails the call and nothing follows it.
         for redirect in [("POST", "releases"), ("GET", "releases/")]:
