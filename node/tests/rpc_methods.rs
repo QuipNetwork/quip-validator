@@ -4,8 +4,8 @@
 mod common;
 
 use std::{
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{ErrorKind, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -27,25 +27,40 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// One JSON-RPC call over HTTP/1.1, reading for at most 10 s; `None` while the server is not up.
+/// One JSON-RPC call over HTTP/1.1, within 10 s; `None` while the server is not up.
 fn rpc(port: u16, method: &str) -> Option<serde_json::Value> {
     rpc_within(port, method, Duration::from_secs(10))
 }
 
-/// [`rpc`] reading for at most `limit` (non-zero).
+/// [`rpc`] within `limit` of wall-clock time, end to end. Connecting, writing and every read are
+/// bounded by the time left, so a server that sends its reply in slow pieces can't hold the call
+/// past `limit`. `None` if the call isn't complete by then.
 fn rpc_within(port: u16, method: &str, limit: Duration) -> Option<serde_json::Value> {
+    let deadline = Instant::now().checked_add(limit)?;
+    let left = || Some(deadline.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
     let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(limit)).ok()?;
-    write!(
-        stream,
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), left()?).ok()?;
+    let request = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
-    .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
+    );
+    stream.set_write_timeout(Some(left()?)).ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    left()?;
+    let response = String::from_utf8(response).ok()?;
     let (_, json) = response.split_once("\r\n\r\n")?;
     serde_json::from_str::<serde_json::Value>(json)
         .ok()?
@@ -73,8 +88,8 @@ fn node_does_not_serve_babe_epoch_authorship_and_keeps_authoring() {
             .expect("node starts"),
     );
 
-    // Startup, under QUIP_NODE_READY_TIMEOUT (see `common`). Each request reads for at most the
-    // time left, and a reply that arrives after the deadline doesn't count.
+    // Startup, under QUIP_NODE_READY_TIMEOUT (see `common`). Each request, end to end, takes at
+    // most the time left, and a reply that arrives after the deadline doesn't count.
     let (deadline, timeout) = common::node_ready_deadline();
     let not_up = || {
         format!(
@@ -95,7 +110,11 @@ fn node_does_not_serve_babe_epoch_authorship_and_keeps_authoring() {
             assert!(Instant::now() < deadline, "{}", not_up());
             break methods;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500)),
+        );
     };
     let methods: Vec<&str> = methods["methods"]
         .as_array()
@@ -129,4 +148,70 @@ fn node_does_not_serve_babe_epoch_authorship_and_keeps_authoring() {
         assert!(Instant::now() < deadline, "node did not author two blocks");
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// A local stand-in for the node's RPC server: it reads one whole request, then sends a valid
+/// `rpc_methods` reply in `pieces` parts, `gap` apart, and closes.
+fn fake_rpc_server(pieces: usize, gap: Duration) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The whole request, up to its JSON body's last brace, so closing never resets the
+        // connection on unread request bytes.
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"]}") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+            request.push(byte[0]);
+        }
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"methods":["rpc_methods"]}}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for piece in reply.as_bytes().chunks(reply.len().div_ceil(pieces)) {
+            if stream
+                .write_all(piece)
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
+                return;
+            }
+            std::thread::sleep(gap);
+        }
+    });
+    (port, server)
+}
+
+/// A server that sends a complete, valid reply in small pieces, slowly enough that the whole
+/// reply takes longer than the call's limit (15 pieces 200 ms apart: 3 s against 1 s). The call
+/// gives up at the limit, before the reply ends.
+#[test]
+fn a_reply_trickled_past_the_limit_is_cut_off_at_the_limit() {
+    let (port, server) = fake_rpc_server(15, Duration::from_millis(200));
+    let start = Instant::now();
+    let reply = rpc_within(port, "rpc_methods", Duration::from_secs(1));
+    let took = start.elapsed();
+    assert_eq!(
+        reply, None,
+        "a reply finishing after the limit doesn't count"
+    );
+    assert!(
+        took < Duration::from_millis(1_500),
+        "the call ran {took:?} past a 1 s limit"
+    );
+    server.join().unwrap();
+}
+
+/// The control: the same server, sending its reply at once, is read in full.
+#[test]
+fn a_prompt_reply_within_the_limit_is_read() {
+    let (port, server) = fake_rpc_server(1, Duration::ZERO);
+    let reply = rpc_within(port, "rpc_methods", Duration::from_secs(1));
+    assert_eq!(
+        reply,
+        Some(serde_json::json!({ "methods": ["rpc_methods"] }))
+    );
+    server.join().unwrap();
 }
