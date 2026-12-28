@@ -257,13 +257,37 @@ mod tests {
     /// runtime heap in its raw genesis, `:heappages` (`0x3a686561707061676573`) = `RUNTIME_HEAP_PAGES`
     /// as a little-endian u64. The pinned live-testnet spec predates it and is unchanged.
     #[test]
-    fn preset_specs_carry_the_runtime_heap_in_raw_genesis() {
-        let expected = format!(
-            "0x{}",
-            sp_core::hexdisplay::HexDisplay::from(
-                &quip_protocol_runtime::RUNTIME_HEAP_PAGES.to_le_bytes()
-            )
-        );
+    fn preset_specs_carry_the_runtime_heap_and_createx_in_raw_genesis() {
+        use quip_protocol_runtime::createx::{
+            CREATEX_ADDRESS, CREATEX_CODE_HASH, CREATEX_RUNTIME_CODE,
+        };
+        // Every byte: `HexDisplay` shortens inputs of 1,027 bytes or more with "...".
+        let hex = |bytes: &[u8]| {
+            let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("0x{digits}")
+        };
+        let expected = hex(&quip_protocol_runtime::RUNTIME_HEAP_PAGES.to_le_bytes());
+        // CreateX (owner decision 2026-12-27), placed by the runtime's `build_state`. Revive's
+        // `PristineCode` is keyed by the code hash (identity hasher) and holds the SCALE-encoded code;
+        // `AccountInfoOf` is keyed blake2_128-concat by the address and holds the contract, whose
+        // info carries the code hash.
+        let revive = sp_io::hashing::twox_128(b"Revive");
+        let code_key = hex(&[
+            &revive[..],
+            &sp_io::hashing::twox_128(b"PristineCode"),
+            &CREATEX_CODE_HASH,
+        ]
+        .concat());
+        use sp_runtime::codec::Encode as _;
+        let mut code_value = sp_runtime::codec::Compact(CREATEX_RUNTIME_CODE.len() as u32).encode();
+        code_value.extend_from_slice(CREATEX_RUNTIME_CODE);
+        let account_key = hex(&[
+            &revive[..],
+            &sp_io::hashing::twox_128(b"AccountInfoOf"),
+            &sp_io::hashing::blake2_128(CREATEX_ADDRESS.as_bytes()),
+            CREATEX_ADDRESS.as_bytes(),
+        ]
+        .concat());
         for (name, spec) in [
             ("dev", chain_spec::development_chain_spec()),
             ("local", chain_spec::local_chain_spec()),
@@ -272,10 +296,23 @@ mod tests {
         ] {
             let raw = spec.expect("builds").as_json(true).expect("raw spec");
             let json: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            let top = &json["genesis"]["raw"]["top"];
             assert_eq!(
-                json["genesis"]["raw"]["top"]["0x3a686561707061676573"].as_str(),
+                top["0x3a686561707061676573"].as_str(),
                 Some(expected.as_str()),
                 "{name}: raw genesis `:heappages`"
+            );
+            assert_eq!(
+                top[code_key.as_str()].as_str(),
+                Some(hex(&code_value).as_str()),
+                "{name}: raw genesis CreateX code under its code hash"
+            );
+            let account = top[account_key.as_str()]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: raw genesis CreateX account"));
+            assert!(
+                account.contains(&hex(&CREATEX_CODE_HASH)[2..]),
+                "{name}: CreateX's account names its code hash: {account}"
             );
         }
     }
