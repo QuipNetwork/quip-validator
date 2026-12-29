@@ -35,7 +35,7 @@ jobs:
             file: .gitlab/ci-toolchain.Dockerfile
             arch: arm64
             platform: linux/arm64
-            runner: [self-hosted, linux, arm64, docker]
+            runner: firecracker-large
           - image: ci-pypi-publish
             file: .gitlab/ci-pypi-publish.Dockerfile
             arch: amd64

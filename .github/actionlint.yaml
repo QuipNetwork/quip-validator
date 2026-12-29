@@ -5,3 +5,5 @@ self-hosted-runner:
     - docker
     - cuda
     - macOS
+    - firecracker
+    - firecracker-large

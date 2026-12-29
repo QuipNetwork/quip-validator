@@ -93,7 +93,7 @@ jobs:
           - arch: amd64
             runner: [self-hosted, linux, amd64, docker]
           - arch: arm64
-            runner: [self-hosted, linux, arm64, docker]
+            runner: firecracker
     container:
       image: python:3.12-slim-bookworm
     steps:
