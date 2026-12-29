@@ -365,7 +365,7 @@ Every push to `main` and every git tag publishes an image to the project's
 GitLab Container Registry, so you don't have to build locally:
 
 ```sh
-docker pull registry.gitlab.com/quip.network/quip-validator/quip-network-node:latest
+docker pull ghcr.io/quipnetwork/quip-validator/quip-network-node:latest
 ```
 
 Tag scheme:
@@ -429,7 +429,7 @@ Its historical runtime and genesis storage are independent of the runtime
 compiled into a new node binary.
 
 The file is a byte-for-byte copy of the public testnet raw spec published as
-[`chain-specs/aglais-network.json`](https://gitlab.com/quip.network/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json)
+[`chain-specs/aglais-network.json`](https://github.com/QuipNetwork/nodes.quip.network/raw/main/chain-specs/aglais-network.json)
 in the `nodes.quip.network` repository. It is vendored here as
 `quip-testnet.json` because the local filename identifies the network it
 serves; the upstream name refers to the same network under its older AGLS
@@ -473,7 +473,7 @@ python3 scripts/check-live-testnet-spec.py
 
 docker run --rm -v "$PWD/chain-specs:/spec:ro" -v quip-data:/data \
   -p 9944:9944 -p 30333:30333 \
-  registry.gitlab.com/quip.network/quip-validator/quip-network-node:v0.3.0 \
+  ghcr.io/quipnetwork/quip-validator/quip-network-node:v0.3.0 \
   --chain=/spec/quip-testnet.json --base-path=/data
 ```
 
