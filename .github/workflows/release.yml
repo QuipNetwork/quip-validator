@@ -132,7 +132,7 @@ jobs:
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
       (needs.gate.outputs.enabled == 'true' || github.event_name == 'pull_request')
-    runs-on: [self-hosted, macOS, arm64]
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: read
