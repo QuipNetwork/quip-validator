@@ -1,24 +1,103 @@
 name: Toolchain images
 
+# Builds ghcr.io/quipnetwork/quip-validator/ci-toolchain from
+# .gitlab/ci-toolchain.Dockerfile for linux/amd64 and linux/arm64. The tag is
+# the first 16 hex digits of the Dockerfile's SHA-256, and every workflow pins
+# that tag. A change to the Dockerfile needs a matching change to every pin:
+#
+#     sha256sum .gitlab/ci-toolchain.Dockerfile | cut -c1-16
+#
+# The check job refuses to run when the hash and the pin disagree, and the
+# build never overwrites a tag that already exists, so a tag always names one
+# image. faucet pulls the same image on amd64 and arm64 runners, so the tag is
+# a multi-arch manifest list. On main and v0.2 the job also moves `latest` to
+# the tag, as the GitLab pipeline did.
+#
+# The workflows that use the image call this one and wait for it, so a pull
+# request that changes the Dockerfile builds its own tag before its jobs pull
+# it. ci.yml calls it on every push to main and v0.2, so it has no push
+# trigger of its own. A second trigger would race ci.yml to build the same tag.
 on:
-  push:
-    branches: [main, v0.2]
-    paths:
-      - .gitlab/ci-toolchain.Dockerfile
-      - .gitlab/ci-pypi-publish.Dockerfile
-      - .github/workflows/toolchain.yml
+  workflow_call:
   workflow_dispatch:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/quipnetwork/quip-validator/ci-toolchain
+  PINNED_TAG: 81c6367d5ad6cc3b
+
 jobs:
-  build:
-    name: ${{ matrix.image }} ${{ matrix.arch }}
+  check:
+    name: ci-toolchain check
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      present: ${{ steps.exists.outputs.present }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the image tag
+        id: pin
+        run: |
+          set -euo pipefail
+          want=$(sha256sum .gitlab/ci-toolchain.Dockerfile | cut -c1-16)
+          if [ "$want" != "$PINNED_TAG" ]; then
+            echo "Dockerfile hashes to $want. The workflows pin $PINNED_TAG." >&2
+            exit 1
+          fi
+          echo "tag=$want" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip a tag that already exists
+        id: exists
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "${IMAGE}:${TAG} already exists. Nothing to build."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Move latest to the tag
+        if: >-
+          steps.exists.outputs.present == 'true' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2')
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}:${TAG}"
+
+  build:
+    name: ci-toolchain ${{ matrix.arch }}
+    needs: [check]
+    if: needs.check.outputs.present == 'false'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
@@ -26,21 +105,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: ci-toolchain
-            file: .gitlab/ci-toolchain.Dockerfile
-            arch: amd64
+          - arch: amd64
             platform: linux/amd64
             runner: [self-hosted, linux, amd64, docker]
-          - image: ci-toolchain
-            file: .gitlab/ci-toolchain.Dockerfile
-            arch: arm64
+          - arch: arm64
             platform: linux/arm64
             runner: firecracker-large
-          - image: ci-pypi-publish
-            file: .gitlab/ci-pypi-publish.Dockerfile
-            arch: amd64
-            platform: linux/amd64
-            runner: [self-hosted, linux, amd64, docker]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,10 +121,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/quipnetwork/quip-validator/${{ matrix.image }}
+          images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=${{ github.sha }}-${{ matrix.arch }}
-            type=raw,value=latest-${{ matrix.arch }},enable={{is_default_branch}}
+            type=raw,value=${{ needs.check.outputs.tag }}-${{ matrix.arch }}
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -67,11 +136,10 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push
-        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .gitlab
-          file: ${{ matrix.file }}
+          file: .gitlab/ci-toolchain.Dockerfile
           platforms: ${{ matrix.platform }}
           push: true
           provenance: false
@@ -79,42 +147,16 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-      - name: Record digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/digest"
-          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest/digest.txt"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digest-${{ matrix.image }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digest/digest.txt
-          if-no-files-found: error
-          retention-days: 1
-
   manifest:
     name: ci-toolchain manifest
-    needs: [build]
-    if: >-
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    needs: [check, build]
+    if: needs.check.outputs.present == 'false'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Download digests
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: digest-ci-toolchain-*
-          path: digests
-          merge-multiple: false
-
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -126,13 +168,13 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Publish the multi-arch tag
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           set -euo pipefail
-          image=ghcr.io/quipnetwork/quip-validator/ci-toolchain
-          amd=$(tr -d '[:space:]' < digests/digest-ci-toolchain-amd64/digest.txt)
-          arm=$(tr -d '[:space:]' < digests/digest-ci-toolchain-arm64/digest.txt)
-          docker buildx imagetools create \
-            -t "${image}:81c6367d5ad6cc3b" \
-            -t "${image}:latest" \
-            -t "${image}:${GITHUB_SHA}" \
-            "${image}@${amd}" "${image}@${arm}"
+          set -- -t "${IMAGE}:${TAG}"
+          if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/v0.2" ]; then
+            set -- "$@" -t "${IMAGE}:latest"
+          fi
+          docker buildx imagetools create "$@" \
+            "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"

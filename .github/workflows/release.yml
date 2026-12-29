@@ -8,7 +8,18 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  toolchain:
+    name: toolchain
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/toolchain.yml
+
   gate:
     name: publish gate
     if: github.ref_type == 'tag'
@@ -34,9 +45,10 @@ jobs:
 
   build-linux:
     name: build linux wheels
-    needs: [gate]
+    needs: [toolchain, gate]
     if: >-
       always() &&
+      needs.toolchain.result == 'success' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name == 'pull_request' || needs.gate.outputs.enabled == 'true')

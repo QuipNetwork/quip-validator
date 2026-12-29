@@ -7,13 +7,25 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/v0.2' }}
 
 jobs:
+  toolchain:
+    name: toolchain
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/toolchain.yml
+
   cargo-test:
     name: cargo test
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -52,6 +64,7 @@ jobs:
 
   node-build:
     name: node build
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -98,6 +111,7 @@ jobs:
 
   scripts:
     name: ${{ matrix.name }}
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -142,7 +156,7 @@ jobs:
 
   node-consumers:
     name: ${{ matrix.name }}
-    needs: [node-build]
+    needs: [toolchain, node-build]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -200,6 +214,7 @@ jobs:
 
   weights-staleness:
     name: weights staleness
+    needs: [toolchain]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -227,6 +242,7 @@ jobs:
 
   benchmark-preflight:
     name: benchmark preflight
+    needs: [toolchain]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository

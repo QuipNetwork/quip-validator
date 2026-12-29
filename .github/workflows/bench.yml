@@ -10,9 +10,21 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  toolchain:
+    name: toolchain
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/toolchain.yml
+
   weights:
     name: benchmark weights
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -57,6 +69,7 @@ jobs:
 
   sweeps:
     name: quantum-pow sweeps
+    needs: [toolchain]
     if: >-
       inputs.sweeps &&
       (github.event_name != 'pull_request' ||
