@@ -1160,7 +1160,7 @@ fn quip_testnet_genesis_from(authorities: Vec<(AccountId, BabeId, GrandpaId)>) -
 /// QUI-2080 selects this fresh genesis explicitly; the live preset is unchanged.
 pub const QUIP_TESTNET_RELAUNCH_RUNTIME_PRESET: &str = "quip-testnet-relaunch";
 /// The relaunch's release-time inputs come from `relaunch-inputs.toml` (`crate::relaunch_inputs`):
-/// the three operators (stash, BABE key, GRANDPA key), the council, the faucet authority, the Ising
+/// the six operators (stash, BABE key, GRANDPA key), the council, the faucet authority, the Ising
 /// spec builder and the launch instant. Each blocks export while unset. They are public values the
 /// holders send back (`key derive-genesis`), filled in at release; see README.md "Relaunch release
 /// inputs".
@@ -1179,7 +1179,7 @@ fn relaunch_inputs() -> Result<RelaunchInputs, String> {
 }
 
 /// `text` (the format of `relaunch-inputs.toml`) as typed inputs. An empty value is unset. A filled
-/// value must be well formed: 0x hex of the right length, three council accounts, three operator
+/// value must be well formed: 0x hex of the right length, three council accounts, six operator
 /// tables, each with its stash and both publics, each `operator` equal to the table's position, and
 /// each `tx_account_ss58` encoding its `tx_account_hex` with this chain's SS58 prefix.
 fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
@@ -1290,9 +1290,9 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
     let operators = if raw.operators.iter().all(|operator| operator.is_empty()) {
         None
     } else {
-        if raw.operators.len() != 3 {
+        if raw.operators.len() != RELAUNCH_OPERATORS {
             return Err(blocked(format!(
-                "relaunch-inputs.toml lists {} [[operator]] tables, not three",
+                "relaunch-inputs.toml lists {} [[operator]] tables, not six",
                 raw.operators.len()
             )));
         }
@@ -1349,7 +1349,7 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
             authorities.push((stash, babe, grandpa));
         }
         // On this testnet an operator's stash is its BABE key's account (README "Relaunch release
-        // inputs"), and the three stashes are distinct. Checked here, with named errors, rather
+        // inputs"), and the six stashes are distinct. Checked here, with named errors, rather
         // than left to the genesis builder's assertion.
         for (index, (stash, babe, _)) in authorities.iter().enumerate() {
             let position = index + 1;
@@ -1373,11 +1373,7 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
                 )));
             }
         }
-        Some([
-            authorities[0].clone(),
-            authorities[1].clone(),
-            authorities[2].clone(),
-        ])
+        Some(core::array::from_fn(|index| authorities[index].clone()))
     };
     Ok(RelaunchInputs {
         council,
@@ -1392,14 +1388,20 @@ fn relaunch_inputs_from(text: &str) -> Result<RelaunchInputs, String> {
 #[derive(Clone)]
 struct RelaunchInputs {
     council: Option<[AccountId; 3]>,
-    operators: Option<[(AccountId, BabeId, GrandpaId); 3]>,
+    operators: Option<[(AccountId, BabeId, GrandpaId); RELAUNCH_OPERATORS]>,
     faucet_authority: Option<AccountId>,
     ising_spec_builder: Option<AccountId>,
     /// The intended launch instant (`relaunch-inputs.toml` `launch_at`, Aeon QUIP-01).
     launch_at: Option<u64>,
 }
-/// Finite test-currency budget, intentionally the same as the legacy testnet.
-pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 1_000_000_000 * crate::UNIT;
+/// The relaunch starts with six validators, one per operator (QUI-2873, G7).
+pub const RELAUNCH_OPERATORS: usize = 6;
+/// What each relaunch genesis account gets: the six operators and the three council seats, 450
+/// million AGLS in all (QUI-2873, G3). The development presets keep `TEST_CURRENCY_ENDOWMENT`.
+pub const TESTNET_RELAUNCH_ENDOWMENT: crate::Balance = 50_000_000 * crate::UNIT;
+/// The most the faucet can mint. With the endowments it makes the launch supply 600 million AGLS,
+/// the mainnet figure (QUI-2873, G4).
+pub const TESTNET_RELAUNCH_FAUCET_BUDGET: u128 = 150_000_000 * crate::UNIT;
 
 fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     let council = inputs.council.ok_or_else(|| String::from(
@@ -1421,7 +1423,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
     let authorities = inputs
         .operators
         .ok_or_else(|| String::from(
-            "testnet relaunch genesis blocked: relaunch-inputs.toml [[operator]] tables need three fresh operator authorities chosen at release",
+            "testnet relaunch genesis blocked: relaunch-inputs.toml [[operator]] tables need six fresh operator authorities chosen at release",
         ))?
         .to_vec();
     validate_session_keys(&authorities)?;
@@ -1464,7 +1466,7 @@ fn testnet_relaunch_genesis(inputs: RelaunchInputs) -> Result<Value, String> {
             .iter()
             .chain(&council)
             .cloned()
-            .map(|a| (a, TEST_CURRENCY_ENDOWMENT))
+            .map(|a| (a, TESTNET_RELAUNCH_ENDOWMENT))
             .collect(),
         faucet: pallet_faucet_ops::GenesisConfig {
             state: pallet_faucet_ops::FaucetState::Enabled,
@@ -3090,7 +3092,7 @@ mod tests {
 
     /// Fixture-only fresh relaunch operators (stash = BABE-derived account, the accepted
     /// testnet design), not a claim of provisioned keys.
-    fn fresh_relaunch_operators() -> [(AccountId, BabeId, GrandpaId); 3] {
+    fn fresh_relaunch_operators() -> [(AccountId, BabeId, GrandpaId); RELAUNCH_OPERATORS] {
         core::array::from_fn(|index| {
             let seed = format!("//QUI2080//RelaunchFixture//Operator{index}");
             (
@@ -3202,7 +3204,7 @@ mod tests {
         let fixture = relaunch_inputs(fixture_council());
         let text = relaunch_inputs_text(&fixture);
         let operators = fixture.operators.clone().unwrap();
-        let [(stash1, babe1, _), (stash2, _, _), _] = &operators;
+        let [(stash1, babe1, _), (stash2, _, _), ..] = &operators;
         let council: Vec<String> = fixture_council()
             .iter()
             .map(|seat| hex_of(seat.as_ref()))
@@ -3293,7 +3295,7 @@ mod tests {
             ),
             (
                 text[..text.rfind("\n[[operator]]").unwrap() + 1].to_string(),
-                "lists 2 [[operator]] tables, not three".into(),
+                "lists 5 [[operator]] tables, not six".into(),
             ),
             (
                 format!("nickname = \"x\"\n{text}"),
@@ -3394,7 +3396,9 @@ mod tests {
             fixture_council()[2].clone(),
         ]);
         let mut stale = fixture.clone();
-        stale.operators = Some([live, operators[1].clone(), operators[2].clone()]);
+        let mut with_live = operators.clone();
+        with_live[0] = live;
+        stale.operators = Some(with_live);
         let mut derived = fixture.clone();
         derived.faucet_authority = Some(operators[0].0.clone());
         // Each case names the guard that must fire (N4).
@@ -3837,7 +3841,7 @@ mod tests {
             serde_json::to_value(&council).unwrap()
         );
         let funding = funding_from_patch(&patch);
-        assert_eq!(funding.balances.len(), 6);
+        assert_eq!(funding.balances.len(), 9);
         assert_eq!(
             funding
                 .balances
@@ -3849,18 +3853,28 @@ mod tests {
         assert!(funding
             .balances
             .iter()
-            .all(|(_, amount)| *amount == 1u128 << 60));
+            .all(|(_, amount)| *amount == 50_000_000 * crate::UNIT));
         assert_eq!(
             funding.faucet.state,
             pallet_faucet_ops::FaucetState::Enabled
         );
         assert_eq!(funding.faucet.authority, Some(relaunch_faucet_authority()));
-        assert_eq!(funding.faucet_budget, 1_000_000_000 * crate::UNIT);
+        assert_eq!(funding.faucet_budget, 150_000_000 * crate::UNIT);
+        // Launch supply: nine endowments plus all the faucet can mint (QUI-2873, G3 and G4).
+        assert_eq!(
+            funding
+                .balances
+                .iter()
+                .map(|(_, amount)| amount)
+                .sum::<u128>()
+                + funding.faucet_budget,
+            600_000_000 * crate::UNIT
+        );
         assert_eq!(
             patch["quantumComputeMempool"]["defaultIsingSpecBuilder"],
             serde_json::to_value(relaunch_spec_builder()).unwrap()
         );
-        assert_launch_storage(patch, 20_033, 3, 3);
+        assert_launch_storage(patch, 20_033, 6, 3);
     }
 
     #[test]

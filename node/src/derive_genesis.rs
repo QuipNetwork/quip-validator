@@ -79,10 +79,9 @@ pub struct DeriveGenesisCmd {
     #[arg(long, conflicts_with = "operator")]
     pub account_only: bool,
 
-    /// The operator's position (1-3). Adds `operator = N` and
-    /// `hostname = "bootnode-N.aglais.quip.network"`, the cross-check fields of its
-    /// `[[operator]]` table.
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=3))]
+    /// The operator's position (1-6). Adds `operator = N`, the cross-check field of its
+    /// `[[operator]]` table, and an empty `hostname`, which the holder may fill in.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=6))]
     pub operator: Option<u8>,
 }
 
@@ -131,9 +130,8 @@ pub(crate) fn render(bundle: &Bundle, account_only: bool, operator: Option<u8>) 
     let mut out = String::new();
     if let Some(n) = operator {
         out.push_str(&format!("operator = {n}\n"));
-        out.push_str(&format!(
-            "hostname = \"bootnode-{n}.aglais.quip.network\"\n"
-        ));
+        // Each operator runs its own validator host, so the name is the holder's to fill in.
+        out.push_str("hostname = \"\"\n");
     }
     out.push_str(&format!("tx_account_ss58 = \"{}\"\n", ss58(bundle.account)));
     out.push_str(&format!("tx_account_hex = \"{}\"\n", hex(&bundle.account)));
@@ -412,7 +410,7 @@ mod tests {
             &["derive-genesis", "--generate", "--out", "d", "--suri", "f"],
             &["derive-genesis", "--account-only", "--operator", "1"],
             &["derive-genesis", "--operator", "0"],
-            &["derive-genesis", "--operator", "4"],
+            &["derive-genesis", "--operator", "7"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} parses");
         }
@@ -629,15 +627,15 @@ mod tests {
         let mut text = String::from(
             "launch_at = \"\"\ncouncil = []\nfaucet_authority = \"\"\nising_spec_builder = \"\"\n",
         );
-        for n in 1..=3u8 {
+        for n in 1..=6u8 {
             text.push_str("[[operator]]\n");
             text.push_str(&render(&bundle, false, Some(n)));
         }
         let inputs = parse(&text).unwrap();
-        assert_eq!(inputs.operators.len(), 3);
+        assert_eq!(inputs.operators.len(), 6);
         let op = &inputs.operators[1];
         assert_eq!(op.operator, Some(2));
-        assert_eq!(op.hostname, "bootnode-2.aglais.quip.network");
+        assert_eq!(op.hostname, "");
         assert_eq!(op.tx_account_hex, hex(&bundle.account));
         assert_eq!(op.babe_pub, hex(&bundle.babe_pub));
         assert_eq!(op.grandpa_pub, hex(&bundle.grandpa_pub));
