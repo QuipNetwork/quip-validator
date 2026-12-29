@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "quip-transaction-crypto-py"
-version = "0.5.2"
+version = "0.6.0-rc1"
 dependencies = [
  "pyo3",
  "quip-transaction-crypto-core",
