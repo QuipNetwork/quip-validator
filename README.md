@@ -422,9 +422,17 @@ records and escrow until settlement or reclaim. Poll results survive at least
 their TTL, and order IDs are never reused. Archive consumers must retain closed
 order history off chain before this window ends.
 
-Open-order pagination decodes only the records needed to fill a page, but still
-visits O(N) keys and sorts them in O(N log N); stale index entries can cause extra
-decodes. This residual RPC cost remains part of QUIP-15/R7.
+Open-order pagination (`QuantumComputeMempoolApi::open_order_ids`, API version 2) reads at most
+`limit` index keys per page, capped at 1,000, in storage order, and decodes only those (QUIP-15;
+residual R7 closed). A page also stops after the order that brings the encoded order bytes it has
+read to 2 MiB (`MAX_OPEN_ORDER_PAGE_BYTES`), so one anonymous `state_call` reads at most that plus
+one order, however large the orders. It returns the live ids among them and a `next` cursor; a page of stale or
+expired entries can be empty and still continue. Ids come in `OpenOrders` storage order, not
+numeric order. Version 1 returned a plain `Vec<u64>` in numeric order and enumerated and sorted
+every key; clients must switch to the page type. Storage order supports a full scan, not "orders
+newer than N": walk every page at one block hash for a consistent snapshot, since across blocks an
+order opened during the walk can land behind the cursor and be missed until the next walk. New
+orders are found from the pallet's events.
 
 Before release, run the reference-machine benchmarks for the 32 maximum-size
 solution deletions (QUIP-28), ED reserve/refund (QUIP-29), expiry fairness cursor

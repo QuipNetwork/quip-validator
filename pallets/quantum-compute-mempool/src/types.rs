@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::pallet_prelude::BoundedVec;
 use scale_info::TypeInfo;
@@ -466,4 +467,34 @@ impl WinnerPayee {
             Self::V1 { chain_id, address } => *chain_id != 0 && !address.is_zero(),
         }
     }
+}
+
+/// The most order keys one `open_order_ids` page reads (Aeon QUIP-15, residual R7).
+pub const MAX_OPEN_ORDER_PAGE: u32 = 1_000;
+
+/// The most encoded order bytes one `open_order_ids` page reads before it stops: 2 MiB. A page
+/// stops after the order that reaches it, so one call reads at most this plus one order. Without it,
+/// a page of `MAX_OPEN_ORDER_PAGE` maximum-size orders would read and decode hundreds of MiB in one
+/// anonymous `state_call`.
+pub const MAX_OPEN_ORDER_PAGE_BYTES: u32 = 2 * 1024 * 1024;
+
+/// One page of open order ids (`QuantumComputeMempoolApi::open_order_ids`, API version 2).
+///
+/// `ids` are the live open orders among the keys the page read, in `OpenOrders` storage order
+/// (`Blake2_128Concat`), not numeric order. A page stops at whichever comes first: `limit` keys
+/// (capped at `MAX_OPEN_ORDER_PAGE`), or the order that brings the encoded bytes read to
+/// `MAX_OPEN_ORDER_PAGE_BYTES`. `next` is the cursor to pass as `start_after` for the next page: the
+/// last key read, when the page stopped on either limit. A page can hold fewer than `limit` ids,
+/// even none, and still have a `next`: stale or expired keys are read but not returned, and large
+/// orders end a page early. With a positive `limit`, `next: None` means the index is exhausted. With
+/// `limit` 0 the page is empty, with `next: None`, and the index isn't read.
+///
+/// Storage order supports a full scan, not "orders newer than N": a new order lands at a
+/// pseudo-random position, possibly behind a cursor already passed. Walk every page at one block
+/// hash for a consistent snapshot; across blocks, an order opened during the walk can be missed
+/// until the next walk. New orders are found from the pallet's events.
+#[derive(Clone, Debug, Decode, Encode, Eq, PartialEq, TypeInfo)]
+pub struct OpenOrderPage {
+    pub ids: Vec<u64>,
+    pub next: Option<u64>,
 }

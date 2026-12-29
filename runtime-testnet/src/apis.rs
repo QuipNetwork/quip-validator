@@ -310,7 +310,10 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
         QuantumMempoolMinerAccounts,
         QuantumMempoolMinerTypes,
     > for Runtime {
-        fn open_order_ids(start_after: Option<u64>, limit: u32) -> Vec<u64> {
+        fn open_order_ids(
+            start_after: Option<u64>,
+            limit: u32,
+        ) -> pallet_quantum_compute_mempool::types::OpenOrderPage {
             QuantumComputeMempool::open_order_ids(start_after, limit)
         }
 
