@@ -1,0 +1,263 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, v0.2]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/v0.2' }}
+
+jobs:
+  cargo-test:
+    name: cargo test
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo registry cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git/db
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-
+      - name: Format, lint, test, and build runtimes
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --lib --bins --tests -- -D warnings
+          cargo test --workspace --lib --bins --tests
+          cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+
+  node-build:
+    name: node build
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require image tools
+        run: |
+          set -euo pipefail
+          for tool in strip wasm-pack; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool in ci-toolchain" >&2; exit 1; }
+          done
+      - name: Build the node and wasm signer
+        run: |
+          set -euo pipefail
+          cargo build -p quip-network-node
+          python3 scripts/smoke-live-testnet-spec.py target/debug/quip-network-node --log-dir live-testnet-smoke-logs
+          mkdir -p target/ci-node
+          strip --strip-all -o target/ci-node/quip-network-node target/debug/quip-network-node
+          cargo test --doc -p quip-transaction-crypto-core -p quip-transaction-crypto -p quip-transaction-crypto-wasm
+          make wasm-signer
+      - name: Upload node
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-node
+          path: |
+            target/ci-node/quip-network-node
+            live-testnet-smoke-logs/
+            js/quip-transaction-crypto-wasm/quip_transaction_crypto_wasm*
+          if-no-files-found: error
+          retention-days: 1
+
+  scripts:
+    name: ${{ matrix.name }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: live testnet spec
+            run: |
+              python3 scripts/check-live-testnet-spec.py
+              python3 scripts/test-live-testnet-spec.py
+          - name: runtime parity
+            run: |
+              bash scripts/check-runtime-parity.sh
+              bash scripts/test-runtime-parity.sh
+          - name: py signer
+            run: |
+              cargo fmt --manifest-path crates/transaction-crypto-py/Cargo.toml -- --check
+              cargo clippy -p quip-transaction-crypto-py --manifest-path crates/transaction-crypto-py/Cargo.toml --all-targets -- -D warnings
+              make py-signer-test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run
+        env:
+          BODY: ${{ matrix.run }}
+        run: |
+          set -euo pipefail
+          eval "$BODY"
+
+  node-consumers:
+    name: ${{ matrix.name }}
+    needs: [node-build]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: browser signer
+            script: |
+              npm ci --prefix js/quip-signer
+              npm run typecheck --prefix js/quip-signer
+              npm test --prefix js/quip-signer
+              bash scripts/test-browser-signer-integration.sh
+          - name: xqvm onchain
+            script: |
+              npm ci --prefix js/quip-signer
+              npm run build --prefix js/quip-signer
+              bash scripts/test-xqvm-onchain.sh
+    env:
+      QUIP_NODE_BINARY: ${{ github.workspace }}/target/ci-node/quip-network-node
+      npm_config_cache: ${{ github.workspace }}/.npm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download node
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-node
+          path: .
+      - name: Require node and npm
+        run: |
+          set -euo pipefail
+          for tool in node npm; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool in ci-toolchain" >&2; exit 1; }
+          done
+          chmod +x target/ci-node/quip-network-node
+      - name: Run
+        env:
+          BODY: ${{ matrix.script }}
+        run: |
+          set -euo pipefail
+          eval "$BODY"
+
+  weights-staleness:
+    name: weights staleness
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      CI_MERGE_REQUEST_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check weight staleness
+        run: ./scripts/check-weights-staleness.sh
+
+  benchmark-preflight:
+    name: benchmark preflight
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require benchmark compilers
+        run: |
+          set -euo pipefail
+          for tool in solc resolc; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool in ci-toolchain" >&2; exit 1; }
+          done
+          solc --version
+          resolc --version
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          ./scripts/run-benchmarks.sh --verify-regenerated-mempool pallets/quantum-compute-mempool/src/benchmark_weights.rs
+          ./scripts/run-benchmarks.sh --check-output-resolver
+          ./scripts/check-benchmark-preflight.sh --check-wrapper-guard
+          python3 scripts/test-vesting-benchmark-inventory.py
+          ./scripts/check-benchmark-preflight.sh

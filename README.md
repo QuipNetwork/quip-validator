@@ -361,11 +361,10 @@ directory between local rebuilds.
 
 #### Pre-built images
 
-Every push to `main` and every git tag publishes an image to the project's
-GitLab Container Registry, so you don't have to build locally:
+A release tag publishes an image to GHCR, so you do not have to build locally:
 
 ```sh
-docker pull registry.gitlab.com/quip.network/quip-validator/quip-network-node:latest
+docker pull ghcr.io/quipnetwork/quip-validator/quip-network-node:latest
 ```
 
 Tag scheme:
@@ -473,7 +472,7 @@ python3 scripts/check-live-testnet-spec.py
 
 docker run --rm -v "$PWD/chain-specs:/spec:ro" -v quip-data:/data \
   -p 9944:9944 -p 30333:30333 \
-  registry.gitlab.com/quip.network/quip-validator/quip-network-node:v0.3.0 \
+  ghcr.io/quipnetwork/quip-validator/quip-network-node:v0.3.0 \
   --chain=/spec/quip-testnet.json --base-path=/data
 ```
 

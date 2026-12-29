@@ -1,0 +1,171 @@
+name: Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push the images
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: ${{ matrix.image }} ${{ matrix.arch }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: quip-network-node
+            file: Dockerfile
+            arch: amd64
+            platform: linux/amd64
+            runner: [self-hosted, linux, amd64, docker]
+            build_args: SUBSTRATE_CLI_GIT_COMMIT_HASH=${{ github.sha }}
+          - image: quip-network-node
+            file: Dockerfile
+            arch: arm64
+            platform: linux/arm64
+            runner: [self-hosted, linux, arm64, docker]
+            build_args: SUBSTRATE_CLI_GIT_COMMIT_HASH=${{ github.sha }}
+          - image: quip-network-evm-sidecar
+            file: docker/revive-eth-rpc.Dockerfile
+            arch: amd64
+            platform: linux/amd64
+            runner: [self-hosted, linux, amd64, docker]
+            build_args: ""
+          - image: quip-network-evm-sidecar
+            file: docker/revive-eth-rpc.Dockerfile
+            arch: arm64
+            platform: linux/arm64
+            runner: [self-hosted, linux, arm64, docker]
+            build_args: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Floating tags
+        id: float
+        run: |
+          set -eu
+          git fetch --quiet origin main
+          floating=""
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            if grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$GITHUB_REF_NAME"; then
+              minor=$(sed -E 's/^(v[0-9]+\.[0-9]+).*/\1/' <<< "$GITHUB_REF_NAME")
+              floating="latest ${minor} stable beta"
+            elif grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$' <<< "$GITHUB_REF_NAME"; then
+              floating="beta"
+            fi
+          fi
+          echo "floating=$floating" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: github.ref_type == 'tag' || inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: ${{ matrix.platform }}
+          push: ${{ github.ref_type == 'tag' || inputs.push }}
+          provenance: false
+          sbom: false
+          tags: ghcr.io/quipnetwork/quip-validator/${{ matrix.image }}:${{ github.ref_name }}-${{ matrix.arch }}
+          build-args: ${{ matrix.build_args }}
+
+      - name: Record digest
+        if: github.ref_type == 'tag' || inputs.push
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          FLOATING: ${{ steps.float.outputs.floating }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/digest"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest/digest.txt"
+          printf '%s\n' "$FLOATING" > "$RUNNER_TEMP/digest/floating.txt"
+
+      - name: Upload digest
+        if: github.ref_type == 'tag' || inputs.push
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest/
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: manifest ${{ matrix.image }}
+    needs: [build]
+    if: >-
+      (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.push)) &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [quip-network-node, quip-network-evm-sidecar]
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: digests
+          merge-multiple: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Publish the multi-arch image
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/quipnetwork/quip-validator/${IMAGE_NAME}"
+          amd=$(tr -d '[:space:]' < "digests/digest-${IMAGE_NAME}-amd64/digest.txt")
+          arm=$(tr -d '[:space:]' < "digests/digest-${IMAGE_NAME}-arm64/digest.txt")
+          short=${GITHUB_SHA::12}
+          set -- -t "${image}:${GITHUB_REF_NAME}" -t "${image}:sha-${short}"
+          floating=$(tr '\n' ' ' < "digests/digest-${IMAGE_NAME}-amd64/floating.txt")
+          for tag in $floating; do
+            [ -n "$tag" ] || continue
+            set -- "$@" -t "${image}:${tag}"
+          done
+          docker buildx imagetools create "$@" "${image}@${amd}" "${image}@${arm}"
