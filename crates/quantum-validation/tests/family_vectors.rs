@@ -17,7 +17,7 @@ use serde_json::Value;
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const LOCKFILE: &str = include_str!("../../../Cargo.lock");
-const SOLVER_CORE_GIT: &str = "git+https://gitlab.com/quip.network/quip-solver-core.git";
+const SOLVER_CORE_GIT: &str = "git+https://github.com/QuipNetwork/quip-solver-core.git";
 const SOURCE_REV: &str = include_str!("fixtures/solver-core/SOURCE_REV");
 const REGISTRY: &str = include_str!("fixtures/solver-core/families/registry.json");
 const GOLDEN_VECTORS: &str = include_str!("fixtures/solver-core/golden_vectors.json");
