@@ -237,6 +237,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Check weight staleness
         run: ./scripts/check-weights-staleness.sh
 
