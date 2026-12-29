@@ -11,6 +11,12 @@ defaults:
   run:
     shell: bash
 
+# Each job starts in a new VM with a 40 GB disk, so nothing reuses incremental
+# state, and full debug info for this workspace fills the disk.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/v0.2' }}
@@ -30,7 +36,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, amd64, docker]
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
@@ -60,6 +66,9 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --lib --bins --tests -- -D warnings
           cargo test --workspace --lib --bins --tests
+          # The release build shares nothing with the dev profile. Free the space.
+          df -h .
+          rm -rf target/debug
           cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
 
   node-build:
@@ -69,7 +78,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, amd64, docker]
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: read
@@ -249,7 +258,7 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, amd64, docker]
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
