@@ -1,7 +1,7 @@
 use crate as pallet_miner_registry;
 use frame_support::{
     derive_impl,
-    traits::{ConstU128, ConstU32},
+    traits::{ConstU128, ConstU32, ConstU64},
 };
 use sp_runtime::BuildStorage;
 
@@ -39,6 +39,9 @@ mod runtime {
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountData = pallet_balances::AccountData<Balance>;
+    // Non-zero DB weights, so a test can tell whether `on_idle` reserves the
+    // reads it takes outside the benchmarked body (the default is zero).
+    type DbWeight = frame_support::weights::constants::RocksDbWeight;
 }
 
 impl pallet_balances::Config for Test {
@@ -51,8 +54,6 @@ impl pallet_balances::Config for Test {
     type ExistentialDeposit = ConstU128<1>;
     type AccountStore = System;
     type WeightInfo = ();
-    type FreezeIdentifier = RuntimeFreezeReason;
-    type MaxFreezes = ConstU32<0>;
     type RuntimeHoldReason = RuntimeHoldReason;
     type RuntimeFreezeReason = RuntimeFreezeReason;
     type DoneSlashHandler = ();
@@ -101,6 +102,10 @@ impl pallet_miner_registry::Config for Test {
     type MaxDockerImageBytes = ConstU32<256>;
     type DescriptorDepositBase = ConstU128<10>;
     type DescriptorDepositPerByte = ConstU128<2>;
+    // Small values so pruning tests can push qblocks out of the window and
+    // observe a many-participant qblock clearing over several blocks.
+    type ParticipationRetention = ConstU64<3>;
+    type MaxParticipationPrunePerBlock = ConstU32<2>;
     type WeightInfo = ();
 }
 

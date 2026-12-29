@@ -10,23 +10,21 @@ pub struct Cli {
 #[derive(Debug, clap::Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Subcommand {
-    /// Key management cli utilities
+    /// Key management cli utilities, and `key derive-genesis` for relaunch genesis values
     #[command(subcommand)]
-    Key(sc_cli::KeySubcommand),
+    Key(crate::derive_genesis::KeyCmd),
 
     /// Insert a hybrid post-quantum BABE or GRANDPA session key into the
     /// keystore. Derives the standard key-type id (`babe` / `gran`) from the
     /// chosen scheme; the equivalent stock command is
-    /// `key insert --scheme hybrid-(babe|grandpa)-h(344|144) --key-type ...`.
+    /// `key insert --scheme hybrid-babe-h444|hybrid-grandpa-h244 --key-type ...`.
+    ///
+    /// If the node's keystore has a password, use the same --password,
+    /// --password-filename or --password-interactive option you start the node
+    /// with: the keystore re-derives the key with that password on every
+    /// start. --password-filename is read verbatim, including a trailing
+    /// newline.
     InsertHybridKey(crate::insert_hybrid_key::InsertHybridKeyCmd),
-
-    /// Build a chain specification.
-    /// DEPRECATED: `build-spec` command will be removed after 1/04/2026. Use `export-chain-spec`
-    /// command instead.
-    #[deprecated(
-        note = "build-spec command will be removed after 1/04/2026. Use export-chain-spec command instead"
-    )]
-    BuildSpec(sc_cli::BuildSpecCmd),
 
     /// Export the chain specification.
     ExportChainSpec(sc_cli::ExportChainSpecCmd),

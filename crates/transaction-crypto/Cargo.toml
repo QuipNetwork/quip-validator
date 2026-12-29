@@ -16,6 +16,9 @@ scale-info = { features = ["derive"], workspace = true }
 sp-core.workspace = true
 sp-runtime.workspace = true
 
+[dev-dependencies]
+zeroize = { workspace = true, features = ["alloc"] }
+
 [features]
 default = ["std"]
 std = [

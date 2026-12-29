@@ -1,6 +1,9 @@
 # Rust workspace build output
 /target/
 
+# Raw benchmark results the benchmark-weights job keeps as an artifact
+/bench-artifacts/
+
 # Keep Cargo.lock tracked for this workspace.
 
 # rustfmt / editor backups

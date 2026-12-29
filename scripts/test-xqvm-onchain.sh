@@ -5,23 +5,22 @@ set -euo pipefail
 #   scripts/test-xqvm-onchain.sh
 #
 # Boots a --dev node and runs the pallet-xqvm on-chain suite against it:
-# paused PQ-signed admission, execution of governed dev fixtures, the errors that
+# a PQ-signed store_program + execute round trip, the dispatch errors that
 # guard the step and allocation budgets, and a replay of the XQuad
 # conformance vectors that assert a step count.
 #
 # The conformance vectors are not vendored. They are read from the xquad
-# repository at the tag matching the `xqvm` version this workspace pins, so
+# repository at the commit resolved by the locked `xqvm` dependency, so
 # the assertions track the toolchain instead of drifting from a copy. Set
 # XQUAD_DIR to reuse an existing checkout instead of cloning.
 #
-# Prerequisites for a local run:
+# Prerequisites (the CI job installs these; see .gitlab-ci.yml):
 #   make wasm-signer
 #   npm ci --prefix js/quip-signer && npm run build --prefix js/quip-signer
 #   cargo build -p quip-network-node
 #
-# In CI, xqvm-onchain-test takes the node and the Wasm bindings from
-# node-build's artifacts and builds the signer wrapper with npm; see
-# .gitlab-ci.yml.
+# In CI this runs in xqvm-onchain-test, on node-build's node and Wasm
+# bindings; see .gitlab-ci.yml.
 
 # CI sets CARGO_TARGET_DIR to a host volume outside the project dir, so the
 # node is resolved through it, the same way test-browser-signer-integration.sh
@@ -40,32 +39,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The pinned xqvm version names the toolchain the vectors come from: same
-# crate, same tag. The requirement is an exact pin (`=0.5.1`), so the
-# leading `=` is stripped to get the version the tag is named after.
-xqvm_version="$(
-  sed -n 's/^xqvm = { version = "=\{0,1\}\([^"]*\)".*/\1/p' Cargo.toml
-)"
-if [[ -z "$xqvm_version" ]]; then
-  echo "ERROR: could not read the pinned xqvm version from Cargo.toml" >&2
-  exit 1
-fi
-echo "== Pinned xqvm: ${xqvm_version} =="
-
-# A tag can be moved; a commit cannot. This is the commit crates.io records
-# for the published xqvm ${xqvm_version} crate (its `.cargo_vcs_info.json`),
-# so the vectors are asserted to come from exactly the source the pallet
-# links against. Update it together with the version pin in Cargo.toml.
-xquad_commit="98bbf276ff0030d3c08b5e000d28ba67c17163e2"
+# Resolve both draft git pins and their eventual registry release replacement.
+# Registry provenance comes from the published crate's .cargo_vcs_info.json;
+# no manually maintained commit constant can silently outlive a version bump.
+cargo metadata --locked --format-version 1 > "$work_dir/cargo-metadata.json"
+source_info="$(node scripts/resolve-xqvm-source.mjs "$work_dir/cargo-metadata.json")"
+IFS=$'\t' read -r xqvm_version xquad_repository xquad_commit xquad_ref <<< "$source_info"
+echo "== Pinned xqvm: ${xqvm_version} at ${xquad_commit} =="
 
 if [[ -n "${XQUAD_DIR:-}" ]]; then
   xquad_dir="$XQUAD_DIR"
   echo "== Using xquad checkout at ${xquad_dir} =="
 else
   xquad_dir="$work_dir/xquad"
-  echo "== Cloning xquad at v${xqvm_version} =="
-  git clone --quiet --depth 1 --branch "v${xqvm_version}" \
-    https://gitlab.com/quip.network/xquad.git "$xquad_dir"
+  echo "== Fetching xquad at ${xquad_ref} =="
+  git init --quiet "$xquad_dir"
+  git -C "$xquad_dir" remote add origin "$xquad_repository"
+  git -C "$xquad_dir" fetch --quiet --depth 1 origin "$xquad_ref"
+  git -C "$xquad_dir" checkout --quiet --detach FETCH_HEAD
 fi
 
 # Checked for an existing checkout too: the vectors come from whatever HEAD
@@ -78,44 +69,69 @@ if [[ "$actual_commit" != "$xquad_commit" ]]; then
   exit 1
 fi
 
-xquad_dir="$(cd "$xquad_dir" && pwd)"
 vectors_src="$xquad_dir/xqvm/tests/vectors"
 if [[ ! -d "$vectors_src" ]]; then
   echo "ERROR: no conformance vectors at $vectors_src" >&2
   exit 1
 fi
 
+# Use a disposable copy even with XQUAD_DIR: build only committed source and
+# never add the assembly adapter to a caller's checkout.
+if [[ -n "${XQUAD_DIR:-}" ]]; then
+  mkdir -p "$work_dir/xquad"
+  git -C "$xquad_dir" archive "$xquad_commit" | tar -x -C "$work_dir/xquad"
+  xquad_dir="$work_dir/xquad"
+  vectors_src="$xquad_dir/xqvm/tests/vectors"
+fi
+
 echo "== Building the assembler =="
-# The 0.5.0 toolchain removed xqcli. Use its assembler library directly in
-# a temporary helper so this gate still needs only Cargo, not a Python CLI
-# environment. The path points at the exact source commit checked above.
-assembler_dir="$work_dir/assembler"
-mkdir -p "$assembler_dir/src"
-# Escape the path for a TOML basic string (including spaces/quoted paths).
-assembler_path="${xquad_dir//\\/\\\\}/xqasm"
-assembler_path="${assembler_path//\"/\\\"}"
-cat >"$assembler_dir/Cargo.toml" <<MANIFEST
-[package]
-name = "quip-xqvm-assemble"
-version = "0.0.0"
-edition = "2024"
-publish = false
-[workspace]
-[dependencies]
-xqasm = { path = "$assembler_path" }
-MANIFEST
-cat >"$assembler_dir/src/main.rs" <<'RUST'
-fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
-    assert_eq!(args.len(), 3, "usage: quip-xqvm-assemble INPUT OUTPUT");
-    let source = std::fs::read_to_string(&args[1]).expect("read assembly");
-    let program = xqasm::assemble_source(&source).expect("assemble program");
-    std::fs::write(&args[2], program.encode()).expect("write bytecode");
+# XQuad no longer ships xqcli. Add a tiny adapter to the disposable checkout
+# so its assembler and lockfile supply the exact bytecode used by the vectors.
+mkdir -p "$xquad_dir/xqasm/examples"
+cat > "$xquad_dir/xqasm/examples/quip_onchain_assemble.rs" <<'RUST'
+//! Adapter for validator conformance: assemble and check the chain memory budget.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().ok_or("missing mode")?;
+    let input = args.next().ok_or("missing input path")?;
+    if mode == "assemble" {
+        let output = args.next().ok_or("missing output path")?;
+        let program = xqasm::assemble_source(&std::fs::read_to_string(input)?)?;
+        std::fs::write(output, program.encode())?;
+    } else if mode == "check-memory" {
+        let inputs_path = args.next().ok_or("missing vector inputs")?;
+        let memory_limit: u64 = args.next().ok_or("missing memory limit")?.parse()?;
+        let step_limit: u64 = args.next().ok_or("missing step limit")?.parse()?;
+        let inputs: serde_json::Value = serde_json::from_slice(&std::fs::read(inputs_path)?)?;
+        let calldata: Vec<i64> = serde_json::from_value(inputs["calldata"].clone())?;
+        let output_slots = inputs["output_slots"].as_u64().unwrap_or(16);
+        let program = xqvm::Program::decode(&std::fs::read(input)?)?;
+        let mut vm = xqvm::Vm::new();
+        let _ = vm.set_memory_limit(memory_limit)
+            .set_step_limit(step_limit)
+            .set_output_slots(usize::try_from(output_slots)?)
+            .set_calldata(calldata.into_iter().map(xqvm::RegVal::Int).collect());
+        // Successful vectors can exceed the chain's smaller memory budget.
+        // Only that fault is an accepted change from their recorded success.
+        let outcome = match vm.run(&program) {
+            Ok(()) => "ok",
+            Err(xqvm::Error::MemoryLimitExceeded { .. }) => "memory-limit",
+            Err(error) => return Err(error.into()),
+        };
+        use std::io::Write;
+        writeln!(std::io::stdout(), "{outcome}")?;
+    } else {
+        return Err("unknown mode".into());
+    }
+    if args.next().is_some() {
+        return Err("unexpected argument".into());
+    }
+    Ok(())
 }
 RUST
-cargo build --manifest-path "$assembler_dir/Cargo.toml" \
-  --target-dir "$assembler_dir/target"
-xquad_bin="$assembler_dir/target/debug/quip-xqvm-assemble"
+xquad_target="$work_dir/xquad-target"
+CARGO_TARGET_DIR="$xquad_target" cargo build --locked --release --manifest-path "$xquad_dir/Cargo.toml" -p xqasm --example quip_onchain_assemble
+xquad_bin="$xquad_target/release/examples/quip_onchain_assemble"
 
 # Assemble every vector that pins a step count. Those are the ones whose
 # expectations this suite can check through the chain: outputs and
@@ -127,10 +143,8 @@ count=0
 while IFS= read -r expected; do
   dir="$(dirname "$expected")"
   name="$(basename "$dir")"
-  # Preserve the full source path for the pinned memory-cap assertions.
-  printf '%s\n' "${dir#"$vectors_src/"}" >"$vectors_out/$name.path"
 
-  "$xquad_bin" "$dir/program.xqasm" "$vectors_out/$name.xqb" >/dev/null
+  "$xquad_bin" assemble "$dir/program.xqasm" "$vectors_out/$name.xqb" >/dev/null
   cp "$expected" "$vectors_out/$name.expected.json"
   cp "$dir/inputs.json" "$vectors_out/$name.inputs.json"
   count=$((count + 1))
@@ -142,68 +156,42 @@ if [[ "$count" -eq 0 ]]; then
 fi
 echo "== Assembled $count step-asserting vectors =="
 
-# Temporary admission-pause assertion; restore ordinary upload round trips
-# after the reviewed XQVM verifier fix is integrated and admission is reopened.
-printf 'HALT\n' >"$work_dir/admission_probe.xqasm"
-"$xquad_bin" "$work_dir/admission_probe.xqasm" "$vectors_out/admission_probe.xqb" >/dev/null
-
-# Control programs for the budget guards. Both are statically valid and are
-# provisioned through the dev council while admission is paused. Execution
-# must stop at the runtime bound, not at the verifier.
+# Control programs for the budget guards. Both are statically valid, so
+# they store; what must stop them is the runtime bound, not the verifier.
 cat >"$work_dir/runaway.xqasm" <<'PROGRAM'
 TARGET .0
 NOP
 JUMP .0
 PROGRAM
-"$xquad_bin" "$work_dir/runaway.xqasm" "$vectors_out/runaway.xqb" >/dev/null
+"$xquad_bin" assemble "$work_dir/runaway.xqasm" "$vectors_out/runaway.xqb" >/dev/null
 
-# One variable past the runtime's 16 MiB MaxVmMemory, at ~2.1M steps — an
-# order of magnitude inside MaxStepLimit, so the allocation budget is what
-# has to refuse it.
+# A 2,097,153-variable sample: a 16 MiB + 8 B charge, above any
+# MaxVmMemory up to 16 MiB (the runtime's is 1 MiB today; the smoke test
+# reads the live value from metadata, xqvm-onchain-smoke.mjs). At ~2.1M steps
+# it is an order of magnitude inside MaxStepLimit, so the allocation budget
+# is what has to refuse it.
 cat >"$work_dir/alloc.xqasm" <<'PROGRAM'
 PUSH 2097153
 BSMX r0
 HALT
 PROGRAM
-"$xquad_bin" "$work_dir/alloc.xqasm" "$vectors_out/alloc_over_budget.xqb" >/dev/null
+"$xquad_bin" assemble "$work_dir/alloc.xqasm" "$vectors_out/alloc_over_budget.xqb" >/dev/null
 
 echo "== Starting the node =="
 "$node_binary" --dev --tmp --no-prometheus >"$node_log" 2>&1 &
 node_pid="$!"
 
-# 300s, not the 120s a laptop needs. A CI runner starts this node while
-# still compiling the rest of the pipeline, and the node lost that race on
-# !75: it had printed only its startup banner when the window closed.
-ready=false
-for _ in $(seq 1 300); do
-  if ! kill -0 "$node_pid" 2>/dev/null; then
-    cat "$node_log"
-    echo "ERROR: node exited during startup" >&2
-    exit 1
-  fi
-
-  response="$(curl --silent --show-error \
-    --header 'content-type: application/json' \
-    --data '{"id":1,"jsonrpc":"2.0","method":"system_health","params":[]}' \
-    http://127.0.0.1:9944 2>/dev/null || true)"
-
-  if [[ "$response" == *'"result"'* ]]; then
-    ready=true
-    break
-  fi
-
-  sleep 1
-done
-
-if [[ "$ready" != true ]]; then
-  cat "$node_log"
-  echo "ERROR: node did not become ready" >&2
-  exit 1
-fi
+# A wall-clock deadline, QUIP_NODE_READY_TIMEOUT seconds (default 900), not the 120s a laptop needs:
+# a CI runner starts this node while still compiling the rest of the pipeline, and a debug node
+# builds the dev genesis in Wasm. See wait-for-dev-node.sh.
+# shellcheck source=wait-for-dev-node.sh
+. "$(dirname "${BASH_SOURCE[0]}")/wait-for-dev-node.sh"
+wait_for_dev_node "$node_pid" "$node_log"
 
 echo "== Running the on-chain suite =="
 if ! QUIP_WS_URL=ws://127.0.0.1:9944 \
   VECTORS_DIR="$vectors_out" \
+  XQVM_REFERENCE_BINARY="$xquad_bin" \
   QUIP_REPO="$PWD" \
   node js/quip-signer/test/xqvm-onchain-smoke.mjs; then
   echo "--- node log ---"

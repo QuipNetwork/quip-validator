@@ -61,11 +61,6 @@ pub fn run() -> sc_cli::Result<()> {
     match &cli.subcommand {
         Some(Subcommand::Key(cmd)) => cmd.run(&cli),
         Some(Subcommand::InsertHybridKey(cmd)) => cmd.run(&cli),
-        #[allow(deprecated)]
-        Some(Subcommand::BuildSpec(cmd)) => {
-            let runner = cli.create_runner(cmd)?;
-            runner.sync_run(|config| cmd.run(config.chain_spec, config.network))
-        }
         Some(Subcommand::CheckBlock(cmd)) => {
             let runner = cli.create_runner(cmd)?;
             runner.async_run(|config| {
@@ -129,11 +124,10 @@ pub fn run() -> sc_cli::Result<()> {
                     backend,
                     ..
                 } = service::new_partial(&config)?;
-                let aux_revert = Box::new(|client, _, blocks| {
-                    sc_consensus_grandpa::revert(client, blocks)?;
-                    Ok(())
-                });
-                Ok((cmd.run(client, backend, Some(aux_revert)), task_manager))
+                Ok((
+                    cmd.run(client, backend, Some(Box::new(service::revert_consensus))),
+                    task_manager,
+                ))
             })
         }
         Some(Subcommand::Benchmark(cmd)) => {
@@ -257,6 +251,33 @@ mod tests {
         assert!(chain_spec::local_chain_spec().is_ok());
         assert!(chain_spec::local_three_validator_chain_spec().is_ok());
         assert!(chain_spec::validator_rehearsal_chain_spec().is_ok());
+    }
+
+    /// R2 (owner decision 2026-12-27): every chain spec this binary builds from a preset carries the
+    /// runtime heap in its raw genesis, `:heappages` (`0x3a686561707061676573`) = `RUNTIME_HEAP_PAGES`
+    /// as a little-endian u64. The pinned live-testnet spec predates it and is unchanged.
+    #[test]
+    fn preset_specs_carry_the_runtime_heap_in_raw_genesis() {
+        let expected = format!(
+            "0x{}",
+            sp_core::hexdisplay::HexDisplay::from(
+                &quip_protocol_runtime::RUNTIME_HEAP_PAGES.to_le_bytes()
+            )
+        );
+        for (name, spec) in [
+            ("dev", chain_spec::development_chain_spec()),
+            ("local", chain_spec::local_chain_spec()),
+            ("local3", chain_spec::local_three_validator_chain_spec()),
+            ("rehearsal", chain_spec::validator_rehearsal_chain_spec()),
+        ] {
+            let raw = spec.expect("builds").as_json(true).expect("raw spec");
+            let json: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            assert_eq!(
+                json["genesis"]["raw"]["top"]["0x3a686561707061676573"].as_str(),
+                Some(expected.as_str()),
+                "{name}: raw genesis `:heappages`"
+            );
+        }
     }
 
     #[test]

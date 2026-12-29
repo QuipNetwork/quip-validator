@@ -11,8 +11,10 @@ from ._quip_signer import (
     account_id_from_public,
     public_from_seed,
     seed_from_mnemonic,
+    sign_extrinsic_payload_from_seed,
     sign_payload_from_seed,
     verify_envelope,
+    verify_extrinsic_envelope,
 )
 
 __all__ = [
@@ -21,6 +23,8 @@ __all__ = [
     "account_id_from_public",
     "public_from_seed",
     "seed_from_mnemonic",
+    "sign_extrinsic_payload_from_seed",
     "sign_payload_from_seed",
     "verify_envelope",
+    "verify_extrinsic_envelope",
 ]

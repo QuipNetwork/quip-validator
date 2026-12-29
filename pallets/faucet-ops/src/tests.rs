@@ -3,6 +3,32 @@ use frame_support::{assert_noop, assert_ok};
 use sp_runtime::DispatchError;
 
 #[test]
+fn genesis_sets_faucet_state_and_authority() {
+    use frame_support::traits::BuildGenesisConfig;
+    new_test_ext().execute_with(|| {
+        assert_eq!(crate::State::<Test>::get(), crate::FaucetState::Enabled);
+        assert_eq!(crate::Authority::<Test>::get(), Some(1));
+        crate::GenesisConfig::<Test>::default().build();
+        assert_eq!(
+            crate::State::<Test>::get(),
+            crate::FaucetState::PermanentlyDisabled
+        );
+        assert!(!crate::Authority::<Test>::exists());
+    });
+}
+
+#[test]
+fn absent_state_fails_closed() {
+    new_test_ext().execute_with(|| {
+        crate::State::<Test>::kill();
+        assert_noop!(
+            FaucetOps::mint(RuntimeOrigin::signed(1), 2, 1),
+            Error::<Test>::Disabled
+        );
+    });
+}
+
+#[test]
 fn authority_can_mint_to_specified_account() {
     new_test_ext().execute_with(|| {
         assert_ok!(FaucetOps::mint(RuntimeOrigin::signed(1), 2, 500));
@@ -62,7 +88,24 @@ fn root_is_not_the_faucet_authority() {
         );
     });
 }
-
+#[test]
+fn fuse_is_one_way() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(FaucetOps::disable(RuntimeOrigin::signed(1)));
+        assert_noop!(
+            FaucetOps::mint(RuntimeOrigin::signed(1), 2, 1),
+            Error::<Test>::Disabled
+        );
+        assert_noop!(
+            FaucetOps::disable(RuntimeOrigin::signed(1)),
+            Error::<Test>::Disabled
+        );
+        assert_eq!(
+            crate::State::<Test>::get(),
+            crate::FaucetState::PermanentlyDisabled
+        );
+    });
+}
 #[test]
 fn faucet_mints_only_within_controller_budget() {
     new_test_ext().execute_with(|| {

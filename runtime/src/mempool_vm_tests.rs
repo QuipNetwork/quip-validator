@@ -49,6 +49,10 @@ fn real_runtime_wiring_changes_persisted_spins() {
         let proposer = AccountId::new([1; 32]);
         let solver = AccountId::new([2; 32]);
         <Balances as Currency<AccountId>>::make_free_balance_be(&proposer, 100 * UNIT);
+        <Balances as Currency<AccountId>>::make_free_balance_be(
+            &solver,
+            2 * <Balances as Currency<AccountId>>::minimum_balance(),
+        );
         let mut b = InstructionBuilder::new();
         b.emit_push(0)
             .emit_input(Register(0))
@@ -101,7 +105,8 @@ fn real_runtime_wiring_changes_persisted_spins() {
             JobMode::Open,
             RewardResolution::SingleBest,
             10,
-            1,
+            // W3-001 C3: block_wait at MinBlockWait (4).
+            4,
             ResultDelivery::OnChainOnly
         ));
         assert_ok!(QuantumComputeMempool::submit_solution(

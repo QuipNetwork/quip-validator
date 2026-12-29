@@ -363,11 +363,11 @@ fn council_cannot_force_vesting_directly_or_through_wrappers() {
             let wrappers = [
                 denied.clone(),
                 RuntimeCall::Utility(pallet_utility::Call::batch_all {
-                    calls: vec![denied.clone()],
+                    calls: vec![denied.clone().into()],
                 }),
                 RuntimeCall::Utility(pallet_utility::Call::dispatch_as {
                     as_origin: Box::new(frame_system::RawOrigin::Root.into()),
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                 }),
                 RuntimeCall::ValidatorAdmission(pallet_validator_admission::Call::dispatch_as_root {
                     call: Box::new(denied.clone()),
@@ -375,31 +375,31 @@ fn council_cannot_force_vesting_directly_or_through_wrappers() {
                 RuntimeCall::Proxy(pallet_proxy::Call::proxy {
                     real: Address::Id(source.clone()),
                     force_proxy_type: None,
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                 }),
                 RuntimeCall::Proxy(pallet_proxy::Call::proxy_announced {
                     delegate: Address::Id(source.clone()),
                     real: Address::Id(source.clone()),
                     force_proxy_type: None,
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                 }),
                 RuntimeCall::Multisig(pallet_multisig::Call::as_multi_threshold_1 {
                     other_signatories: vec![source.clone()],
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                 }),
                 RuntimeCall::Multisig(pallet_multisig::Call::as_multi {
                     threshold: 2,
                     other_signatories: vec![source.clone()],
                     maybe_timepoint: None,
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                     max_weight: Weight::MAX,
                 }),
                 RuntimeCall::Revive(pallet_revive::Call::eth_substrate_call {
-                    call: Box::new(denied.clone()),
+                    call: Box::new(denied.clone().into()),
                     transaction_encoded: vec![],
                 }),
                 RuntimeCall::Revive(pallet_revive::Call::dispatch_as_fallback_account {
-                    call: Box::new(denied),
+                    call: Box::new(denied.into()),
                 }),
             ];
             for call in wrappers {
@@ -432,7 +432,7 @@ fn custody_multisig_issues_only_after_threshold_and_checks_inner_result() {
             2,
             vec![b.clone()],
             None,
-            Box::new(call.clone()),
+            Box::new(call.clone().into()),
             Weight::MAX
         )
         .is_err()));
@@ -443,7 +443,7 @@ fn custody_multisig_issues_only_after_threshold_and_checks_inner_result() {
             2,
             vec![b.clone()],
             None,
-            Box::new(call.clone()),
+            Box::new(call.clone().into()),
             Weight::MAX
         ));
         assert_eq!(Balances::free_balance(&custody), 100 * UNIT);
@@ -455,7 +455,7 @@ fn custody_multisig_issues_only_after_threshold_and_checks_inner_result() {
             2,
             vec![a.clone()],
             Some(pending.when),
-            Box::new(call),
+            Box::new(call.into()),
             Weight::MAX
         ));
         System::assert_last_event(
@@ -483,7 +483,7 @@ fn custody_multisig_issues_only_after_threshold_and_checks_inner_result() {
             2,
             vec![b.clone()],
             None,
-            Box::new(next),
+            Box::new(next.into()),
             Weight::MAX
         ));
         let pending = pallet_multisig::Multisigs::<Runtime>::get(&custody, next_hash).unwrap();

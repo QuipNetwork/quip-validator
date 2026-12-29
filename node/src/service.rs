@@ -12,15 +12,55 @@ use sp_consensus_babe::inherents::BabeCreateInherentDataProviders;
 use std::{sync::Arc, time::Duration};
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-type HostFunctions = sp_io::SubstrateHostFunctions;
+pub(crate) type HostFunctions = sp_io::SubstrateHostFunctions;
 
 #[cfg(feature = "runtime-benchmarks")]
-type HostFunctions = (
+pub(crate) type HostFunctions = (
     sp_io::SubstrateHostFunctions,
     frame_benchmarking::benchmarking::HostFunctions,
 );
 
 type RuntimeExecutor = sc_executor::WasmExecutor<HostFunctions>;
+
+/// The heaps the node's executor uses, `(on-chain, off-chain)`, from `--default-heap-pages`.
+///
+/// On-chain calls (authoring and import) read the chain's `:heappages`, which the relaunch genesis
+/// sets to `RUNTIME_HEAP_PAGES` (owner decision R2, 2026-12-27). Their fallback, for a chain
+/// without the key, stays the executor's default (2,048 pages), so this binary still agrees with
+/// every other node on such a chain. Off-chain calls (RPC dry runs such as eth-rpc's
+/// `eth_call`/`eth_estimateGas`, offchain workers, the pool) never read `:heappages`, so they
+/// default to `RUNTIME_HEAP_PAGES`: a contract call that fits a block also fits a dry run. An
+/// explicit `--default-heap-pages` sets both, as before.
+fn heap_strategies(
+    default_heap_pages: Option<u64>,
+) -> (
+    sc_executor::HeapAllocStrategy,
+    sc_executor::HeapAllocStrategy,
+) {
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+    let pages = |pages: u64| HeapAllocStrategy::Static {
+        extra_pages: u32::try_from(pages).unwrap_or(u32::MAX),
+    };
+    match default_heap_pages {
+        Some(given) => (pages(given), pages(given)),
+        None => (
+            DEFAULT_HEAP_ALLOC_STRATEGY,
+            pages(quip_protocol_runtime::RUNTIME_HEAP_PAGES),
+        ),
+    }
+}
+
+/// `sc_service::new_wasm_executor`, with the off-chain heap from [`heap_strategies`].
+fn wasm_executor(config: &sc_service::config::ExecutorConfiguration) -> RuntimeExecutor {
+    let (onchain, offchain) = heap_strategies(config.default_heap_pages);
+    RuntimeExecutor::builder()
+        .with_execution_method(config.wasm_method)
+        .with_onchain_heap_alloc_strategy(onchain)
+        .with_offchain_heap_alloc_strategy(offchain)
+        .with_max_runtime_instances(config.max_runtime_instances)
+        .with_runtime_cache_size(config.runtime_cache_size)
+        .build()
+}
 
 pub(crate) type FullClient = sc_service::TFullClient<Block, RuntimeApi, RuntimeExecutor>;
 type FullBackend = sc_service::TFullBackend<Block>;
@@ -35,7 +75,7 @@ pub type Service = sc_service::PartialComponents<
     FullBackend,
     FullSelectChain,
     sc_consensus::DefaultImportQueue<Block>,
-    sc_transaction_pool::TransactionPoolHandle<Block, FullClient>,
+    sc_transaction_pool::TransactionPoolHandle<Block>,
     (
         sc_consensus_babe::BabeBlockImport<
             Block,
@@ -56,6 +96,20 @@ pub type Service = sc_service::PartialComponents<
     ),
 >;
 
+/// The `revert` command's consensus hook: reverts BABE's epoch changes and fork-choice weights,
+/// then GRANDPA's authority set, above the revert point (upstream order; Hacken WP2
+/// F-2026-20546). Without the BABE part, a node reverted across an epoch boundary keeps the
+/// reverted epoch announcements and cannot re-import or author above them.
+pub fn revert_consensus(
+    client: Arc<FullClient>,
+    backend: Arc<FullBackend>,
+    blocks: sp_runtime::traits::NumberFor<Block>,
+) -> sc_cli::Result<()> {
+    sc_consensus_babe::revert(client.clone(), backend, blocks)?;
+    sc_consensus_grandpa::revert(client, blocks)?;
+    Ok(())
+}
+
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
     let telemetry = config
         .telemetry_endpoints
@@ -68,7 +122,7 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
         })
         .transpose()?;
 
-    let executor = sc_service::new_wasm_executor::<HostFunctions>(&config.executor);
+    let executor = wasm_executor(&config.executor);
     let (client, backend, keystore_container, task_manager) =
         sc_service::new_full_parts::<Block, RuntimeApi, _>(
             config,
@@ -87,16 +141,14 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 
     let select_chain = sc_consensus::LongestChain::new(backend.clone());
 
-    let transaction_pool = Arc::from(
-        sc_transaction_pool::Builder::new(
-            task_manager.spawn_essential_handle(),
-            client.clone(),
-            config.role.is_authority().into(),
-        )
-        .with_options(config.transaction_pool.clone())
-        .with_prometheus(config.prometheus_registry())
-        .build(),
-    );
+    let transaction_pool = sc_transaction_pool::Builder::new(
+        task_manager.spawn_essential_handle(),
+        client.clone(),
+        config.role.is_authority().into(),
+    )
+    .with_options(config.transaction_pool.clone())
+    .with_prometheus(config.prometheus_registry())
+    .build();
 
     let (grandpa_block_import, grandpa_link) = sc_consensus_grandpa::block_import(
         client.clone(),
@@ -251,22 +303,19 @@ pub fn new_full<
     let enable_grandpa = !config.disable_grandpa;
     let prometheus_registry = config.prometheus_registry().cloned();
 
+    // No RPC uses the BABE worker handle any more (the BABE RPC is not served, Hacken WP2
+    // F-2026-20585), but the essential `babe-worker` task ends, and stops the node, once every
+    // handle is dropped. Keep it for the node's lifetime.
+    task_manager.keep_alive(babe_worker_handle);
+
     let rpc_extensions_builder = {
         let client = client.clone();
         let pool = transaction_pool.clone();
-        let select_chain = select_chain.clone();
-        let keystore = keystore_container.keystore();
-        let babe_worker_handle = babe_worker_handle.clone();
 
         Box::new(move |_| {
             let deps = crate::rpc::FullDeps {
                 client: client.clone(),
                 pool: pool.clone(),
-                select_chain: select_chain.clone(),
-                babe: crate::rpc::BabeDeps {
-                    babe_worker_handle: babe_worker_handle.clone(),
-                    keystore: keystore.clone(),
-                },
             };
             crate::rpc::create_full(deps).map_err(Into::into)
         })
@@ -383,4 +432,25 @@ pub fn new_full<
     }
 
     Ok(task_manager)
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::heap_strategies;
+    use sc_executor::{HeapAllocStrategy, DEFAULT_HEAP_ALLOC_STRATEGY};
+
+    /// Without `--default-heap-pages`, off-chain calls get the runtime heap and on-chain calls keep the
+    /// executor's default (they read `:heappages` where a chain sets it). With the flag, both follow it.
+    #[test]
+    fn off_chain_calls_default_to_the_runtime_heap() {
+        let runtime_heap = HeapAllocStrategy::Static {
+            extra_pages: u32::try_from(quip_protocol_runtime::RUNTIME_HEAP_PAGES).unwrap(),
+        };
+        assert_eq!(
+            heap_strategies(None),
+            (DEFAULT_HEAP_ALLOC_STRATEGY, runtime_heap)
+        );
+        let given = HeapAllocStrategy::Static { extra_pages: 1024 };
+        assert_eq!(heap_strategies(Some(1024)), (given, given));
+    }
 }

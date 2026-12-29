@@ -18,8 +18,16 @@ set -euo pipefail
 #   3. Regenerates weights for every listed pallet that has a matching in-repo
 #      crate directory (pallet_foo_bar -> pallets/foo-bar). Pallets without
 #      one (frame_system, pallet_balances, ...) use upstream SubstrateWeight
-#      and are skipped, except pallet_vesting: its runtime-owned table is
-#      generated with the CLI runtime template and mirrored into both runtimes.
+#      and are skipped, except pallet_vesting and pallet_session: their
+#      runtime-owned tables are generated with the CLI runtime template and
+#      mirrored into both runtimes. pallet_session is benchmarked by the runtime
+#      itself (runtime/src/session_benchmarking.rs, precomputed hybrid keys).
+#      pallet_key_owner_proof (GregoAI 006) is a runtime-local benchmark with
+#      no crate, generated with the repo template into runtime/src/weights/
+#      and mirrored the same way. frame_system_extensions (stable2612 #14359:
+#      CheckWeight's decode_extrinsic and the other system extensions) has no
+#      crate either; its runtime-owned table is generated into
+#      runtime/src/weights/ and mirrored too.
 #   4. Measures the runtime-specific empty-block and System::remark overhead
 #      into runtime/src/weights/ using compiled Wasm, then mirrors those
 #      measurements into runtime-testnet/src/weights/ for runtime parity.
@@ -36,6 +44,21 @@ REPEAT="${REPEAT:-20}"
 OVERHEAD_WARMUP="${OVERHEAD_WARMUP:-10}"
 OVERHEAD_REPEAT="${OVERHEAD_REPEAT:-100}"
 SKIP_PALLETS="${SKIP_PALLETS:-}"
+
+# decode_extrinsic (frame_system_extensions' only component benchmark, `l`) is
+# measured on l in 0..=DECODE_EXTRINSIC_HIGH, not the SDK's 0..=100,000. The
+# SDK sizes its batch for the 16 MiB DEFAULT_MAX_CALL_SIZE; this runtime decodes
+# calls against 4 MiB, so above l of about 51,700 (Wasm: 17,244 nested empty
+# remarks at 243 B each) the batch no longer fits and the runtime's hook
+# (decode_benchmark_batch) trades nested calls for padding. The curve bends
+# there, and one line fitted across the bend charges too little near it
+# (mythos M3). Measuring only the dense, straight part keeps the bend from
+# flattening the fitted slope; the bot commit's R8 checks the fit against the
+# raw samples, the 50,001-51,731 band and the upgrade headroom. A runtime test
+# fails if this value reaches the knee.
+# Only this pallet's run may take --high: it caps component 0 of every
+# benchmark in the invocation.
+DECODE_EXTRINSIC_HIGH=50000
 
 resolve_weight_output() {
   local pallet_dir="$1"
@@ -94,7 +117,7 @@ verify_regenerated_mempool_weights() {
   fi
   # The repository template emits one trait declaration and two implementations.
   # Catch incomplete/stale regeneration even if an old composition still compiles.
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
     count="$(awk -v name="$name" '$0 ~ "fn[[:space:]]+" name "[[:space:]]*\\(" {n++} END {print n+0}' "$file")"
     if [ "$count" -ne 3 ]; then
       echo "ERROR: regenerated $name must have a trait declaration and both implementations" >&2
@@ -112,6 +135,7 @@ check_regenerated_mempool_guard() {
   local valid
   local invalid
   local name
+  local occurrence
 
   temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/quip-regenerated-guard.XXXXXX")"
   trap 'rm -rf "$temp_dir"' RETURN
@@ -119,16 +143,18 @@ check_regenerated_mempool_guard() {
   invalid="$temp_dir/incomplete.rs"
   # Synthetic syntax fixture only; these are not benchmark measurements.
   : > "$valid"
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
     printf 'fn %s() -> Weight;\nfn %s() -> Weight {}\nfn %s() -> Weight {}\n' "$name" "$name" "$name" >> "$valid"
   done
   verify_regenerated_mempool_weights "$valid"
-  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee claim_reward claim_reward_dust; do
-    awk -v name="$name" '$0 ~ "fn " name && !removed {removed=1; next} {print}' "$valid" > "$invalid"
-    if verify_regenerated_mempool_weights "$invalid" >/dev/null 2>&1; then
-      echo "ERROR: incomplete $name passed regeneration guard" >&2
-      return 1
-    fi
+  for name in propose_job_with_payee_requirement submit_solution submit_solution_with_payee submit_solution_replacement submit_solution_clear_payee submit_solution_displacement reveal_solution reveal_solution_displacement claim_reward claim_reward_dust prune_closed_orders finalise_unsolved_orders prune_unsolved_orders; do
+    for occurrence in 1 2 3; do
+      awk -v name="$name" -v occurrence="$occurrence" '$0 ~ "fn " name "\\(" {seen++; if (seen == occurrence) next} {print}' "$valid" > "$invalid"
+      if verify_regenerated_mempool_weights "$invalid" >/dev/null 2>&1; then
+        echo "ERROR: missing declaration/implementation $occurrence of $name passed regeneration guard" >&2
+        return 1
+      fi
+    done
   done
   cp "$valid" "$invalid"
   printf '%s\n' '// Provisional composition, timing pending regeneration.' >> "$invalid"
@@ -180,6 +206,7 @@ LIST_FILE="$(mktemp "${TMPDIR:-/tmp}/quip-benchmarks.XXXXXX")"
 trap 'rm -f "$LIST_FILE"' EXIT
 "$BIN" benchmark pallet --list > "$LIST_FILE"
 python3 scripts/check-vesting-weights.py --inventory "$LIST_FILE"
+python3 scripts/check-session-weights.py --inventory "$LIST_FILE"
 
 # First column, deduplicated, header dropped.
 mapfile -t pallets < <(
@@ -211,6 +238,54 @@ for pallet in "${pallets[@]}"; do
     python3 scripts/check-vesting-weights.py "$output"
     # The parity gate requires the same measured table, including its header.
     cp "$output" runtime-testnet/src/weights/pallet_vesting.rs
+    continue
+  fi
+
+  if [ "$pallet" = "pallet_session" ]; then
+    # SDK pallet, runtime-owned table (Hacken F-2026-20514): as for pallet_vesting.
+    output="runtime/src/weights/pallet_session.rs"
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" --output "$output"
+    python3 scripts/check-session-weights.py "$output"
+    cp "$output" runtime-testnet/src/weights/pallet_session.rs
+    continue
+  fi
+
+  if [ "$pallet" = "frame_system_extensions" ]; then
+    # SDK extensions and `decode_extrinsic` (stable2612 #14359), runtime-owned table: the CLI's
+    # runtime template emits `impl frame_system::ExtensionsWeightInfo for WeightInfo<T>`, which
+    # `frame_system::Config::ExtensionsWeightInfo` uses. Overwriting drops the placeholder.
+    output="runtime/src/weights/frame_system_extensions.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    # The raw observations go to bench-artifacts/ (untracked; the benchmark-weights job keeps it
+    # as an artifact) for the bot R8's check of the fit against the samples (codex R8 P2). The
+    # CLI writes the JSON in the same run.
+    mkdir -p bench-artifacts
+    raw="bench-artifacts/frame_system_extensions.json"
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" --high "$DECODE_EXTRINSIC_HIGH" --output "$output" \
+      --json-file "$raw"
+    if [ ! -s "$raw" ]; then
+      echo "ERROR: $pallet: no raw benchmark results in $raw" >&2
+      exit 1
+    fi
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/frame_system_extensions.rs
+    continue
+  fi
+
+  if [ "$pallet" = "pallet_key_owner_proof" ]; then
+    # Runtime-local benchmark (configs/key_owner_proof_benchmarking.rs). The
+    # CLI's runtime template would emit `pallet_key_owner_proof::WeightInfo`,
+    # a crate path that does not exist; the repo template defines the trait
+    # in the generated file. Overwriting the file drops its placeholder.
+    output="runtime/src/weights/pallet_key_owner_proof.rs"
+    echo "== Benchmarking $pallet -> $output =="
+    "$BIN" benchmark pallet --pallet "$pallet" --extrinsic '*' \
+      --steps "$STEPS" --repeat "$REPEAT" \
+      --template .maintain/frame-weight-template.hbs --output "$output"
+    # The parity gate requires the same measured table, including its header.
+    cp "$output" runtime-testnet/src/weights/pallet_key_owner_proof.rs
     continue
   fi
 
@@ -276,4 +351,8 @@ git diff --stat -- \
   'runtime-testnet/src/weights/block_weights.rs' \
   'runtime-testnet/src/weights/extrinsic_weights.rs' \
   'runtime/src/weights/pallet_vesting.rs' \
-  'runtime-testnet/src/weights/pallet_vesting.rs' || true
+  'runtime-testnet/src/weights/pallet_vesting.rs' \
+  'runtime/src/weights/pallet_session.rs' \
+  'runtime-testnet/src/weights/pallet_session.rs' \
+  'runtime/src/weights/pallet_key_owner_proof.rs' \
+  'runtime-testnet/src/weights/pallet_key_owner_proof.rs' || true

@@ -61,14 +61,30 @@ acct = quip_signer.account_id_from_public(pub)
 env = quip_signer.sign_payload_from_seed(seed, b"hello")
 ```
 
-Invalid input (bad seed length, malformed envelope, derivation junctions in a
-URI, …) raises `quip_signer.QuipSignerError`.
+A phrase gives the transaction suite's (H4) two component seeds, 64 bytes:
+the phrase's Substrate sr25519 seed for the classical half, and its QUIP HD v1
+post-quantum seed (`m/0x514E'/0x402'/20049'/0'/0'`, a provisional level) for
+the FN-DSA-512 half. That is the account the node and the Quip SDK derive from
+the same phrase. Secret URIs follow the node's grammar without derivation: an
+English BIP39 phrase of ASCII letters and spaces with an optional
+`///<password>`, or `0x` followed by 64 hex digits (a root seed) or 128 (the
+component seeds), which takes no password.
+
+Invalid input raises `quip_signer.QuipSignerError`, whose message names the
+problem without repeating the input. That covers a bad seed length, a malformed
+envelope, a derivation junction (an account derived with junctions can't be
+imported into the signer in this release), an empty phrase, an uppercase `0X` prefix and a
+character outside the phrase class.
+
+**Breaking in the next release:** phrase-derived keys changed (see
+CHANGELOG.md). An account imported from a phrase with an earlier release has a
+different address now; `0x` seeds are unchanged.
 
 ## Payload contract (read before signing extrinsics)
 
 `sign()` / `sign_payload_from_seed()` sign the bytes you hand them **exactly as
-given**. There is no internal hashing and no length check, so two obligations
-are yours:
+given**. The signer rejects a payload whose complete H4 frame exceeds the transcript
+length limit. Callers prepare the signing payload as follows.
 
 1. **Do not apply the H4 domain prefix yourself.** The H4 scheme frames every
    message internally as
@@ -78,28 +94,21 @@ are yours:
    pre-applying the prefix double-frames the message and the runtime rejects the
    signature.
 
-2. **Apply Substrate's >256-byte rule yourself when signing extrinsics.**
+2. **Sign extrinsic payloads with the extrinsic functions.**
    Substrate signs `SignedPayload::using_encoded`, which substitutes
    `blake2_256(payload)` for the raw bytes whenever the SCALE-encoded payload
-   exceeds **256 bytes**, and otherwise signs verbatim. This is an extrinsic
-   convention, **not** part of H4, so the binding does not do it for you. If you
-   pass a >256-byte extrinsic payload here verbatim, you get a signature the
-   runtime **silently rejects** with no useful error.
+   exceeds **256 bytes**, and otherwise signs verbatim. The binding applies this
+   rule for you in `sign_extrinsic_payload_from_seed`,
+   `HybridSigner.sign_extrinsic_payload` and `verify_extrinsic_envelope` (the
+   rule lives once, in Rust, shared with the WASM and browser signers). The raw
+   functions (`sign_payload_from_seed`, `HybridSigner.sign`, `verify_envelope`)
+   sign and verify the bytes as given: a >256-byte extrinsic payload signed with
+   them gives a signature the runtime **silently rejects**.
 
    ```python
-   from hashlib import blake2b  # blake2_256 == blake2b(digest_size=32)
-
-   MAX_UNHASHED_PAYLOAD_LEN = 256
-
-   def message_to_sign(payload: bytes) -> bytes:
-       if len(payload) > MAX_UNHASHED_PAYLOAD_LEN:
-           return blake2b(payload, digest_size=32).digest()
-       return payload
-
-   envelope = signer.sign(message_to_sign(extrinsic_payload))
+   envelope = signer.sign_extrinsic_payload(extrinsic_payload)
+   assert quip_signer.verify_extrinsic_envelope(extrinsic_payload, envelope, signer.account_id)
    ```
-
-   (This mirrors the browser signer's `messageToSign` in `js/quip-signer`.)
 
 ## Building / testing in-repo
 

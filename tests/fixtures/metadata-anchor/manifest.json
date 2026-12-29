@@ -1,0 +1,52 @@
+{
+  "capture_kind": "Native Runtime::metadata_at_version(16) and complete default-genesis top-level storage; native capture followed by embedded-Wasm verification",
+  "captured_from": "native",
+  "files": {
+    "quip-storage.json": {
+      "bytes": 9389,
+      "sha256": "50d1b51e095c709e8e1302d149309fbe3e167403279dc92d65f04c3387c6cff5"
+    },
+    "quip-testnet-storage.json": {
+      "bytes": 9405,
+      "sha256": "3fec308b121cef71d517a44e944cb0beff0c497fc1b69e93c8a7a0fb2d4131f9"
+    },
+    "quip-testnet.scale": {
+      "bytes": 318251,
+      "sha256": "347a3980e5f7434262030a55d8e9a6affceefff495451bc6c9d33670fef8249b"
+    },
+    "quip.scale": {
+      "bytes": 318256,
+      "sha256": "425fb6e02f4c64df2f922973c06d1a3b6b6f71ca61751fc3b01035b73de55fa6"
+    }
+  },
+  "metadata_version": 16,
+  "native_wasm_metadata_equal": true,
+  "provenance": {
+    "base_commit": "7f813e7 (reconcile/open-orders-page: R4, open_order_ids reads O(limit) keys, QuantumComputeMempoolApi version 2) on cf4d506",
+    "capture_command": "env -u SKIP_WASM_BUILD cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16 capture_metadata_anchor -- --ignored --exact --nocapture; then env -u SKIP_WASM_BUILD CI=1 cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16: 25 passed, 1 ignored in each runtime, wasm_metadata_matches_metadata_anchor ok in both",
+    "cargo_lock_sha256": "cc86ac9439fcfb29f413f512e22b8971ab32813c073e7f6d22f7543d42f5c791",
+    "change": "Re-anchor of the metadata for R4 (Aeon QUIP-15, residual R7). QuantumComputeMempoolApi goes from version 1 to 2: System.Version's RuntimeVersion.apis entry for it changes 01 -> 02, and open_order_ids returns pallet_quantum_compute_mempool::types::OpenOrderPage instead of Vec<u64>. Nothing else changes in either runtime; the default-genesis storage fixtures are byte-identical. The review diff is `cargo run -p metadata-surface -- OLD.scale NEW.scale` with OLD from cf4d506. The previous capture's own change: Re-anchor of the default-genesis storage only, after the anchor moved to the runtime's own GenesisBuilder::build_state (the function the node calls for every chain spec) in place of RuntimeGenesisConfig::build_storage. Exactly one key added in each runtime: :heappages (3a686561707061676573) = 0010000000000000 (4096 as u64 LE, RUNTIME_HEAP_PAGES, owner decision R2 of 2026-12-27). :code is excluded by name. Metadata (.scale) unchanged, byte for byte.",
+    "enforced": false,
+    "features": [
+      "default",
+      "std"
+    ],
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: aarch64-apple-darwin\nrelease: 1.95.0\nLLVM version: 22.1.2"
+  },
+  "storage_format": "Sorted [hex key, hex value] pairs of the top-level storage the runtime's GenesisBuilder::build_state writes for RuntimeGenesisConfig::default(), called natively; :code excluded by name; child storage must be empty",
+  "wasm_verification": {
+    "SKIP_WASM_BUILD": "unset",
+    "build_profile": "test (embedded release Wasm from substrate-wasm-builder)",
+    "command": "env -u SKIP_WASM_BUILD WASM_BUILD_TYPE=release RUSTUP_TOOLCHAIN=1.95.0 CI=true cargo test --locked -p quip-protocol-runtime -p quip-testnet-runtime --test metadata_v16",
+    "features": [
+      "default",
+      "std"
+    ],
+    "result": "Both runtimes: 24 passed, 0 failed, 1 capture test ignored; Metadata_metadata and Metadata_metadata_at_version(16) reproduce the anchor byte for byte (quip 317860 bytes, quip-testnet 317855 bytes). Run locally (aarch64-apple-darwin) at the re-anchor tree.",
+    "runtime_apis": [
+      "Metadata_metadata",
+      "Metadata_metadata_at_version(16)"
+    ],
+    "timing": "Post-capture verification against the checked-in anchor bytes"
+  }
+}

@@ -16,6 +16,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 workspace = true
 
 [dependencies]
+blake2.workspace = true
 pallet-validator-admission.workspace = true
 pallet-slash-policy.workspace = true
 pallet-collective.workspace = true
@@ -28,6 +29,7 @@ sp-npos-elections = { workspace = true, features = ["serde"] }
 sp-staking.workspace = true
 pallet-emission-controller.workspace = true
 codec = { features = ["derive"], workspace = true }
+log.workspace = true
 frame-benchmarking = { optional = true, workspace = true }
 frame-executive.workspace = true
 frame-metadata-hash-extension.workspace = true
@@ -83,14 +85,26 @@ sp-weights.workspace = true
 
 [dev-dependencies]
 metadata-surface = { path = "../crates/metadata-surface" }
-xqvm = { workspace = true, default-features = false }
+pqhybridsign.workspace = true
+xqvm.workspace = true
 finality-grandpa = "0.16.3"
 frame-metadata.workspace = true
 hex.workspace = true
 quip-transaction-crypto-core.workspace = true
 sc-executor = { workspace = true, default-features = true }
 sc-executor-common = { workspace = true, default-features = true }
+sp-maybe-compressed-blob.workspace = true
+sp-state-machine = { workspace = true, default-features = true }
 subxt-core.workspace = true
+
+# Half of the census's regression tests run the compiled Wasm through the
+# real executor, which is very slow in a debug build. `test = false` keeps
+# the file out of `cargo test --tests` (and `--all-targets`); CI's
+# cargo-test runs it in release with `--test vm_heap_census`, and lints it
+# with an explicit clippy line.
+[[test]]
+name = "vm_heap_census"
+test = false
 
 [build-dependencies]
 substrate-wasm-builder = { optional = true, workspace = true, default-features = true }
@@ -98,6 +112,7 @@ substrate-wasm-builder = { optional = true, workspace = true, default-features =
 [features]
 default = ["std"]
 std = [
+  "blake2/std",
   "pallet-election-provider-multi-block/std",
   "sp-npos-elections/std",
   "pallet-validator-admission/std",
@@ -110,6 +125,7 @@ std = [
 
   "pallet-emission-controller/std",
   "codec/std",
+  "log/std",
   "frame-benchmarking?/std",
   "frame-executive/std",
   "frame-metadata-hash-extension/std",

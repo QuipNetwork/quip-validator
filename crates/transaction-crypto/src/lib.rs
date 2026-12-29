@@ -33,9 +33,11 @@
 //! resistance. Do not change [`account_id_from_public`] without preserving
 //! the property that the full pubkey bytes feed the hash.
 
+pub mod secret_uri;
+
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use quip_crypto_primitives::substrate::sr25519_fndsa512;
-use quip_transaction_crypto_core::{account_id_from_public_bytes, HybridTxSignatureBytes};
+use quip_transaction_crypto_core::account_id_from_public_bytes;
 use scale_info::TypeInfo;
 use sp_core::Pair as _;
 use sp_runtime::{
@@ -158,22 +160,23 @@ impl HybridTxSignature {
     /// Signs the message with the given hybrid H4 pair and returns the full
     /// transaction signature envelope.
     ///
-    /// `message` is signed exactly as given. The H4 domain prefix is applied
-    /// intrinsically by the scheme (callers must not pre-apply it), and this
-    /// does not hash long messages — applying Substrate's `SignedPayload`
-    /// >256-byte `blake2_256` rule is the caller's responsibility.
+    /// The scheme applies the H4 domain prefix to `message`. When signing a
+    /// Substrate `SignedPayload`, the caller must apply `blake2_256` first if
+    /// the SCALE-encoded payload exceeds 256 bytes.
+    ///
+    /// Use [`Self::try_sign`] for caller-controlled payloads that can exceed the H4 frame limit.
     #[cfg(feature = "std")]
     pub fn sign(pair: &HybridPair, message: &[u8]) -> Self {
-        let envelope =
-            HybridTxSignatureBytes::new(pair.public().as_ref(), pair.sign(message).as_ref())
-                .expect("pair-produced public/signature bytes are valid");
+        Self::try_sign(pair, message).expect("legacy signing requires a supported H4 frame length")
+    }
 
-        Self {
-            public: HybridPublic::decode(&mut &envelope.public[..])
-                .expect("validated public bytes decode into runtime wrapper"),
-            signature: HybridSignatureBytes::decode(&mut &envelope.signature[..])
-                .expect("validated signature bytes decode into runtime wrapper"),
-        }
+    /// Sign a caller-supplied payload, reporting an unsupported H4 frame length.
+    #[cfg(feature = "std")]
+    pub fn try_sign(
+        pair: &HybridPair,
+        message: &[u8],
+    ) -> Result<Self, quip_crypto_primitives::SigningError> {
+        Ok(Self::new(pair.public(), pair.try_sign(message)?))
     }
 
     /// Returns the derived compact account id for the embedded public key.
@@ -215,8 +218,8 @@ mod tests {
     use super::*;
     use codec::Decode;
     use quip_transaction_crypto_core::{
-        master_seed_from_mnemonic, master_seed_from_secret_uri, public_key_from_seed,
-        sign_payload_from_seed,
+        checked_account_id_from_public, public_key_from_seed, seed_from_mnemonic,
+        seed_from_secret_uri, sign_payload_from_seed, HybridTxSignatureBytes,
     };
 
     const TEST_PHRASE: &str =
@@ -268,37 +271,199 @@ mod tests {
         );
     }
 
+    /// G-002 parity: the identity-half forgery (sr25519 half `A = 0`,
+    /// classical signature `R = B, s = 1`) is refused by the core envelope's
+    /// `verify` and by the runtime `Verify`, which goes through the SDK fork's
+    /// `HybridPair::verify`; the honest envelope passes both.
+    #[test]
+    fn core_and_sdk_agree_on_the_sr25519_identity_half() {
+        const RISTRETTO_BASEPOINT: &str =
+            "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76";
+        let message = b"G-002 weak classical half";
+        let pair = HybridPair::from_seed_slice(&[7u8; 32]).unwrap();
+        let honest = sign_payload_from_seed(&[7u8; 32], message).unwrap();
+
+        let mut forged = honest.clone();
+        forged.public[..32].fill(0);
+        for (index, byte) in forged.signature[..32].iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&RISTRETTO_BASEPOINT[2 * index..2 * index + 2], 16).unwrap();
+        }
+        forged.signature[32..64].fill(0);
+        forged.signature[32] = 1;
+        forged.signature[63] |= 0x80;
+
+        let runtime = |bytes: &HybridTxSignatureBytes| {
+            HybridTxSignature::new(
+                HybridPublic::decode(&mut &bytes.public[..]).unwrap(),
+                HybridSignatureBytes::decode(&mut &bytes.signature[..]).unwrap(),
+            )
+        };
+        let honest_rt = runtime(&honest);
+        assert_eq!(honest_rt.public, pair.public());
+        assert!(honest.verify(message));
+        assert!(honest_rt.verify(&message[..], &honest_rt.derived_account_id()));
+        assert!(honest_rt.public.to_suite_public().is_ok());
+
+        let forged_rt = runtime(&forged);
+        assert!(!forged.verify(message), "core accepted the identity half");
+        assert!(
+            !forged_rt.verify(&message[..], &forged_rt.derived_account_id()),
+            "the SDK accepted the identity half"
+        );
+        assert!(forged_rt.public.to_suite_public().is_err());
+    }
+
+    /// Every secret URI form the signers take: the signer positives of
+    /// Grego's QUIP HD parity file (less the decomposed password, below), plus
+    /// 64 bytes of component seeds.
+    const SIGNER_ACCEPTS: &[(&str, &str)] = &[
+        ("bare phrase", "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+        ("surrounding and doubled spaces", "  legal  winner thank year wave sausage worth useful legal winner thank yellow "),
+        ("empty password", "legal winner thank year wave sausage worth useful legal winner thank yellow///"),
+        ("password", "legal winner thank year wave sausage worth useful legal winner thank yellow///pw"),
+        ("NFKD password, precomposed", "legal winner thank year wave sausage worth useful legal winner thank yellow///caf\u{e9}"),
+        ("password containing a slash", "legal winner thank year wave sausage worth useful legal winner thank yellow///p/w"),
+        ("raw seed", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed in uppercase hex digits", "0x2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A2A"),
+    ];
+
+    /// The signer negatives of the same file, and its decomposed-password
+    /// positive: pqhybridsign 0.2.0's mnemonic code refuses a password in
+    /// decomposed form, in the node and the signers alike.
+    const SIGNER_REFUSES: &[(&str, &str)] = &[
+        ("NFKD password, decomposed", "legal winner thank year wave sausage worth useful legal winner thank yellow///cafe\u{301}"),
+        ("uppercase 0X", "0X2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed of 31 bytes", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("raw seed with an empty ///", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///"),
+        ("raw seed with ///pw", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a///pw"),
+        ("raw seed //01", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//01"),
+        ("raw seed //+1", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//+1"),
+        ("raw seed //2147483648", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//2147483648"),
+        ("raw seed soft junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a/1"),
+        ("raw seed third junction", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1//2//3"),
+        ("raw seed junction (signers take no junctions)", "0x2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a//1"),
+        ("soft junction", "legal winner thank year wave sausage worth useful legal winner thank yellow/soft"),
+        ("empty junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//"),
+        ("dev phrase, empty SURI (signers have no dev phrase)", ""),
+        ("dev phrase with ///pw (signers have no dev phrase)", "///pw"),
+        ("third junction", "legal winner thank year wave sausage worth useful legal winner thank yellow//1//2//3"),
+        ("non-canonical //01", "legal winner thank year wave sausage worth useful legal winner thank yellow//01"),
+        ("non-canonical //00", "legal winner thank year wave sausage worth useful legal winner thank yellow//00"),
+        ("plus sign //+1", "legal winner thank year wave sausage worth useful legal winner thank yellow//+1"),
+        ("//2147483648, 2^31", "legal winner thank year wave sausage worth useful legal winner thank yellow//2147483648"),
+        ("//4294967296, 2^32", "legal winner thank year wave sausage worth useful legal winner thank yellow//4294967296"),
+        ("junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//1"),
+        ("named junction (signers take no junctions)", "legal winner thank year wave sausage worth useful legal winner thank yellow//Alice"),
+        ("tab, newline and no-break space between words", "legal\twinner thank year wave sausage worth useful legal winner thank\u{a0}yellow\n"),
+        ("fi ligature in the phrase", "bottom drive obey lake curtain smoke basket hold race lonely \u{fb01}t walk"),
+        ("bad checksum", "legal winner thank year wave sausage worth useful legal winner thank legal"),
+        ("unknown word", "legal winner thank year wave sausage worth useful legal winner thank quipq"),
+    ];
+
+    /// The signers accept only what the node's H4 `Pair::from_string` accepts,
+    /// and give the node's key for it: the same component seeds and the same
+    /// public key.
+    #[test]
+    fn every_secret_uri_the_signer_accepts_gives_the_nodes_key() {
+        let components = seed_from_secret_uri(TEST_PHRASE).unwrap();
+        let components_uri = format!("0x{}", hex_lower(&components[..]));
+        let accepts = SIGNER_ACCEPTS
+            .iter()
+            .map(|(name, uri)| (*name, uri.to_string()))
+            .chain([("component seeds", components_uri)]);
+        for (name, uri) in accepts {
+            let core_seed = seed_from_secret_uri(&uri).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (pair, node_seed) = HybridPair::from_string_with_seed(&uri, None)
+                .unwrap_or_else(|e| panic!("{name}: the node refuses it: {e:?}"));
+            assert_eq!(
+                core_seed.to_vec(),
+                node_seed
+                    .expect("a junction-free URI yields a seed")
+                    .as_ref()
+                    .to_vec(),
+                "{name}: seeds"
+            );
+            assert_eq!(
+                public_key_from_seed(&core_seed[..]).unwrap().to_vec(),
+                pair.public().encode(),
+                "{name}: public key"
+            );
+        }
+    }
+
+    /// What the signers refuse, the node refuses too, unless it needs what the
+    /// signers deliberately lack: a junction or the development phrase.
+    #[test]
+    fn every_secret_uri_the_signer_refuses_is_refused_by_the_node_or_needs_a_junction() {
+        for (name, uri) in SIGNER_REFUSES {
+            assert!(
+                seed_from_secret_uri(uri).is_err(),
+                "{name}: the signer accepts it"
+            );
+            let needs_signer_gap = uri.split("///").next().unwrap_or("").contains('/')
+                || uri.split("///").next().unwrap_or("").is_empty();
+            if HybridPair::from_string(uri, None).is_ok() {
+                assert!(
+                    needs_signer_gap,
+                    "{name}: the node accepts it, the signer refuses it"
+                );
+            }
+        }
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     #[test]
     fn mnemonic_seed_matches_substrate_from_phrase() {
-        let core_seed = master_seed_from_secret_uri(TEST_PHRASE).unwrap();
+        let core_seed = seed_from_secret_uri(TEST_PHRASE).unwrap();
         let (pair, substrate_seed) = HybridPair::from_phrase(TEST_PHRASE, None).unwrap();
 
-        // The browser-derived master seed must equal the node's master seed...
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        // The browser-derived component seeds must equal the node's seeds...
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
         // ...and therefore produce the same public key and account id.
-        let public = public_key_from_seed(&core_seed).unwrap();
+        let public = public_key_from_seed(&core_seed[..]).unwrap();
         assert_eq!(pair.public().encode(), public);
     }
 
     #[test]
     fn mnemonic_password_seed_matches_substrate() {
-        let core_seed = master_seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
+        let core_seed = seed_from_mnemonic(TEST_PHRASE, Some("hunter2")).unwrap();
         let (_pair, substrate_seed) =
             HybridPair::from_phrase(TEST_PHRASE, Some("hunter2")).unwrap();
 
-        assert_eq!(core_seed.to_vec(), substrate_seed.to_vec());
+        assert_eq!(core_seed.to_vec(), substrate_seed.as_ref().to_vec());
+    }
+
+    /// An empty `///` password gives the same seed in core and in the SDK, and the same seed
+    /// as no password (Hacken WP2 F-2026-20513: core and node parse SURIs in parity).
+    #[test]
+    fn empty_secret_uri_password_matches_substrate_from_string() {
+        let uri = format!("{TEST_PHRASE}///");
+        let core_seed = seed_from_secret_uri(&uri).unwrap();
+        let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
+        assert_eq!(
+            core_seed.to_vec(),
+            substrate_seed
+                .expect("phrase without junctions yields a seed")
+                .as_ref()
+                .to_vec()
+        );
+        assert_eq!(*core_seed, *seed_from_secret_uri(TEST_PHRASE).unwrap());
     }
 
     #[test]
     fn secret_uri_password_matches_substrate_from_string() {
         let uri = format!("{TEST_PHRASE}///hunter2");
-        let core_seed = master_seed_from_secret_uri(&uri).unwrap();
+        let core_seed = seed_from_secret_uri(&uri).unwrap();
         let (_pair, substrate_seed) = HybridPair::from_string_with_seed(&uri, None).unwrap();
 
         assert_eq!(
             core_seed.to_vec(),
             substrate_seed
                 .expect("phrase without junctions yields a seed")
+                .as_ref()
                 .to_vec()
         );
     }
@@ -314,6 +479,123 @@ mod tests {
             account_id_from_public(&pair.public()).as_ref(),
             account_id_from_public_bytes(&public)
         );
+    }
+
+    /// Core's accept/reject of public key bytes equals the SDK's `to_suite_public` on the same
+    /// inputs, so the two rules cannot drift (Hacken WP2 F-2026-20516). The sr25519 identity is
+    /// compared too (F-2026-20494, CertiK QPA-02).
+    #[test]
+    fn core_account_check_matches_sdk_to_suite_public() {
+        let valid = HybridPair::from_string("//Alice", None)
+            .unwrap()
+            .public()
+            .encode();
+        let mut bad_pq = valid.clone();
+        bad_pq[32] = 0;
+        let mut not_a_point = valid.clone();
+        not_a_point[..32].fill(0xff);
+        let mut other_bad_pq = valid.clone();
+        other_bad_pq[32..].fill(0xff);
+        let mut identity = valid.clone();
+        identity[..32].fill(0);
+        for (label, bytes) in [
+            ("valid", valid),
+            ("sr25519 identity", identity),
+            ("FN-DSA header", bad_pq),
+            ("sr25519 not a point", not_a_point),
+            ("FN-DSA body", other_bad_pq),
+        ] {
+            let core = checked_account_id_from_public(&bytes).is_ok();
+            let sdk = <HybridPublic as sp_core::crypto::ByteArray>::from_slice(&bytes)
+                .map(|public| public.to_suite_public().is_ok())
+                .unwrap_or(false);
+            assert_eq!(core, sdk, "{label}");
+        }
+    }
+
+    /// Hacken WP2 F-2026-20496 / GregoAI W2-003 under pqhybridsign 0.2.0's split
+    /// derivation: a hard-derived H4 key keeps its own FN-DSA-512 half, so the child is not
+    /// fixed by the classical derivation alone.
+    /// - Phrase SURIs: the classical half is the Substrate sr25519 key of the same SURI
+    ///   (Substrate HDKD), and each junction path picks its own QUIP HD post-quantum index, so
+    ///   `//Alice`, `//Bob` and the bare development phrase have distinct FN-DSA halves.
+    /// - Raw root seeds: a hard junction derives a new root with pqhybridsign's HKDF junction,
+    ///   so `0x<root>//1` has a different FN-DSA half from `0x<root>`.
+    ///
+    /// The finding's key shape is the scalar-only child: the sr25519 HDKD seed of the SURI used
+    /// as the child's whole H4 seed, as at the audit base. For `//Alice` and `0x<root>//1` the
+    /// FN-DSA half must differ from that key's, which the inequalities above cannot show on
+    /// their own (they also hold for scalar-only children; claude_reviewer C1).
+    #[test]
+    fn a_hard_derived_h4_key_keeps_its_own_post_quantum_half() {
+        let public = |uri: &str| {
+            HybridPair::from_string(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        let pq_half = |encoded: &[u8]| encoded[32..].to_vec();
+
+        let parent = public(sp_core::crypto::DEV_PHRASE);
+        let alice = public("//Alice");
+        let bob = public("//Bob");
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&parent),
+            "//Alice shares the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&bob),
+            pq_half(&parent),
+            "//Bob shares the parent's PQ half"
+        );
+        assert_ne!(
+            pq_half(&alice),
+            pq_half(&bob),
+            "//Alice and //Bob share a PQ half"
+        );
+        for (uri, encoded) in [("//Alice", &alice), ("//Bob", &bob)] {
+            let classical = sp_core::sr25519::Pair::from_string(uri, None)
+                .unwrap()
+                .public();
+            assert_eq!(
+                &encoded[..32],
+                AsRef::<[u8]>::as_ref(&classical),
+                "{uri}: the classical half is the Substrate sr25519 key"
+            );
+        }
+
+        let root = format!("0x{}", "2a".repeat(32));
+        let root_key = public(&root);
+        let child = public(&format!("{root}//1"));
+        assert_ne!(
+            pq_half(&child),
+            pq_half(&root_key),
+            "a raw-seed hard junction shares the parent's PQ half"
+        );
+        assert_ne!(child[..32], root_key[..32]);
+
+        // Not the scalar-only child (the F-2026-20496 shape): the sr25519 HDKD seed of the
+        // same SURI, used as the whole H4 seed.
+        let scalar_only = |uri: &str| {
+            let (_, seed) = sp_core::sr25519::Pair::from_string_with_seed(uri, None)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"));
+            let seed = seed.unwrap_or_else(|| panic!("{uri}: no derived seed"));
+            HybridPair::from_seed_slice(&seed)
+                .unwrap_or_else(|e| panic!("{uri}: {e:?}"))
+                .public()
+                .encode()
+        };
+        for (uri, encoded) in [
+            ("//Alice".to_string(), &alice),
+            (format!("{root}//1"), &child),
+        ] {
+            assert_ne!(
+                pq_half(encoded),
+                pq_half(&scalar_only(&uri)),
+                "{uri}: the PQ half is the scalar-only child's (F-2026-20496)"
+            );
+        }
     }
 
     #[test]

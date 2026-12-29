@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_or_missing_anchor_pins_but_ignores_provenance() {
-        let path = super::super::native_2609_anchor_path();
+        let path = super::super::metadata_anchor_path();
         let directory = path.parent().unwrap();
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap())
@@ -184,7 +184,7 @@ mod tests {
     }
 
     fn metadata_pair() -> (Value, Value) {
-        let anchor = serde_json::to_value(super::super::native_2609_metadata()).unwrap();
+        let anchor = serde_json::to_value(super::super::anchored_metadata()).unwrap();
         let candidate = serde_json::to_value(super::super::metadata_v16()).unwrap();
         check_invariants(&anchor, &candidate).unwrap();
         (anchor, candidate)

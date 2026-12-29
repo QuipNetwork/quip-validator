@@ -585,33 +585,53 @@ mod unchecked_upgrade_tests {
     }
 }
 
-// Native metadata captured at the stable2609 port. Future changes require a
-// deliberate re-anchor, with provenance recorded alongside the SCALE files.
+// Native metadata captured at the reconciled relaunch tree (spec 122 / tx 8).
+// Future changes require a deliberate re-anchor, with provenance recorded
+// alongside the SCALE files (tests/fixtures/metadata-anchor/manifest.json).
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[path = "support/metadata_anchor.rs"]
 mod metadata_anchor;
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_anchor_path() -> std::path::PathBuf {
+fn metadata_anchor_path() -> std::path::PathBuf {
     let spec_name = quip_testnet_runtime::VERSION.spec_name;
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tests/fixtures/native-2609")
+        .join("../tests/fixtures/metadata-anchor")
         .join(format!("{spec_name}.scale"))
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_storage_path() -> std::path::PathBuf {
+fn metadata_anchor_storage_path() -> std::path::PathBuf {
     let spec_name = quip_testnet_runtime::VERSION.spec_name;
-    native_2609_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
+    metadata_anchor_path().with_file_name(format!("{spec_name}-storage.json"))
 }
 
+/// The storage `build_state` writes for the default config, then `extra` (a negative control's hook),
+/// built the way the node's genesis builder does: in `BasicExternalities`, taken out with
+/// `into_storages`, so child storage is seen as well as the top level.
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn default_genesis_storage_bytes() -> Vec<u8> {
-    let storage = RuntimeGenesisConfig::default().build_storage().unwrap();
+fn genesis_storage_after(extra: impl FnOnce()) -> sp_core::storage::Storage {
+    let json = serde_json::to_vec(&RuntimeGenesisConfig::default()).unwrap();
+    let mut ext = sp_state_machine::BasicExternalities::new_empty();
+    ext.execute_with(|| {
+        <Runtime as sp_genesis_builder::runtime_decl_for_genesis_builder::GenesisBuilder<
+            quip_testnet_runtime::Block,
+        >>::build_state(json)
+        .expect("the default config builds");
+        extra();
+    });
+    ext.into_storages()
+}
+
+/// The anchor's bytes for `storage`: the sorted top level, `:code` excluded by name. Child storage
+/// must be empty.
+#[cfg(not(feature = "runtime-benchmarks"))]
+fn anchor_bytes(mut storage: sp_core::storage::Storage) -> Vec<u8> {
     assert!(
         storage.children_default.is_empty(),
         "default genesis gained child storage; extend the anchor format deliberately"
     );
+    storage.top.remove(sp_core::storage::well_known_keys::CODE);
     let entries: Vec<_> = storage
         .top
         .into_iter()
@@ -623,9 +643,31 @@ fn default_genesis_storage_bytes() -> Vec<u8> {
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
+fn default_genesis_storage_bytes() -> Vec<u8> {
+    // The genesis storage a node builds: the runtime's own `GenesisBuilder::build_state`, the function
+    // the node calls through Wasm for every chain spec, here called natively on the default config,
+    // in `BasicExternalities` as the node's genesis builder does. So the anchor covers what that
+    // function writes beyond the pallets' genesis (`:heappages`, owner decision R2), not just
+    // `BuildStorage`. `:code` is excluded by name: the node writes it, and it would move this anchor
+    // with every runtime change.
+    anchor_bytes(genesis_storage_after(|| {}))
+}
+
+/// NC for the child-storage guard: a default genesis that gained child storage fails the anchor.
+#[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn default_genesis_storage_matches_native_2609_anchor() {
-    let anchor = std::fs::read(native_2609_storage_path())
+#[should_panic(expected = "default genesis gained child storage")]
+fn the_genesis_anchor_refuses_child_storage() {
+    let storage = genesis_storage_after(|| {
+        sp_io::default_child_storage::set(b"nc-child", b"key", b"value");
+    });
+    let _ = anchor_bytes(storage);
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn default_genesis_storage_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_storage_path())
         .expect("checked-in default-genesis storage anchor");
     assert!(
         default_genesis_storage_bytes() == anchor,
@@ -634,15 +676,15 @@ fn default_genesis_storage_matches_native_2609_anchor() {
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
-fn native_2609_metadata() -> RuntimeMetadataV16 {
-    let bytes = std::fs::read(native_2609_anchor_path()).expect("checked-in native-2609 anchor");
+fn anchored_metadata() -> RuntimeMetadataV16 {
+    let bytes = std::fs::read(metadata_anchor_path()).expect("checked-in metadata anchor");
     decode_metadata_v16(&bytes)
 }
 
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn native_2609_manifest_pins_match_anchor_files() {
-    let path = native_2609_anchor_path();
+fn metadata_anchor_manifest_pins_match_its_files() {
+    let path = metadata_anchor_path();
     let directory = path.parent().unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.join("manifest.json")).expect("anchor manifest must exist"),
@@ -659,10 +701,10 @@ fn native_2609_manifest_pins_match_anchor_files() {
 #[test]
 fn native_metadata_satisfies_anchor_invariants() {
     // Check independent invariants before requiring exact SCALE bytes.
-    let anchor = serde_json::to_value(native_2609_metadata()).unwrap();
+    let anchor = serde_json::to_value(anchored_metadata()).unwrap();
     let candidate = serde_json::to_value(metadata_v16()).unwrap();
     metadata_anchor::check_invariants(&anchor, &candidate).unwrap();
-    let anchor_bytes = std::fs::read(native_2609_anchor_path()).unwrap();
+    let anchor_bytes = std::fs::read(metadata_anchor_path()).unwrap();
     assert_metadata_bytes_match(&anchor_bytes, &metadata_v16_bytes(), "native metadata");
 }
 
@@ -684,8 +726,8 @@ fn assert_metadata_bytes_match(anchor: &[u8], bytes: &[u8], source: &str) {
 // native build. Local SKIP_WASM_BUILD iterations may skip this; CI must have Wasm.
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
-fn wasm_metadata_matches_native_2609_anchor() {
-    let anchor = std::fs::read(native_2609_anchor_path()).unwrap();
+fn wasm_metadata_matches_metadata_anchor() {
+    let anchor = std::fs::read(metadata_anchor_path()).unwrap();
     for (version, api) in [
         (None, "Metadata_metadata"),
         (Some(16), "Metadata_metadata_at_version(16)"),
@@ -707,8 +749,8 @@ fn wasm_metadata_matches_native_2609_anchor() {
 #[cfg(not(feature = "runtime-benchmarks"))]
 #[test]
 #[ignore = "capture only"]
-fn capture_native_2609_anchor() {
-    let path = native_2609_anchor_path();
+fn capture_metadata_anchor() {
+    let path = metadata_anchor_path();
     let bytes = metadata_v16_bytes();
     let metadata = serde_json::to_value(decode_metadata_v16(&bytes)).unwrap();
     metadata_anchor::check_invariants(&metadata, &metadata)
@@ -719,7 +761,7 @@ fn capture_native_2609_anchor() {
         &std::fs::read(&manifest_path).expect("capture provenance manifest must exist"),
     )
     .unwrap();
-    let storage_path = native_2609_storage_path();
+    let storage_path = metadata_anchor_storage_path();
     for (file, contents) in [
         (&path, bytes),
         (&storage_path, default_genesis_storage_bytes()),
@@ -739,4 +781,58 @@ fn capture_native_2609_anchor() {
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
     manifest_bytes.push(b'\n');
     std::fs::write(manifest_path, manifest_bytes).unwrap();
+}
+
+// The audit's reviewed metadata changes as absolute assertions (Q1 (b+)).
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[path = "support/audit_metadata.rs"]
+mod audit_metadata;
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn audit_constants_hold_their_decided_values() {
+    audit_metadata::check_constant_values(&serde_json::to_value(metadata_v16()).unwrap());
+}
+
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn audit_errors_calls_events_and_storage_are_present() {
+    audit_metadata::check_surface(&serde_json::to_value(metadata_v16()).unwrap());
+}
+
+/// Default genesis: vesting is empty (only its two version keys), the legacy
+/// genesis election charge is gone, and the audit's storage versions hold
+/// (MinerRegistry 3, W1-009; QuantumPow 7, W1-007; QuantumComputeMempool 6,
+/// W1-012 then W3-001), none with a migration.
+#[cfg(not(feature = "runtime-benchmarks"))]
+#[test]
+fn default_genesis_has_empty_vesting_no_election_charge_and_audit_versions() {
+    use frame_support::storage::storage_prefix;
+    use frame_support::traits::STORAGE_VERSION_STORAGE_KEY_POSTFIX;
+    let storage = RuntimeGenesisConfig::default().build_storage().unwrap().top;
+    let vesting: Vec<_> = storage
+        .keys()
+        .filter(|key| key.starts_with(&sp_io::hashing::twox_128(b"Vesting")))
+        .collect();
+    let release = storage_prefix(b"Vesting", b"StorageVersion");
+    let version = storage_prefix(b"Vesting", STORAGE_VERSION_STORAGE_KEY_POSTFIX);
+    assert_eq!(vesting.len(), 2, "only the two version keys");
+    assert_eq!(
+        storage.get(release.as_slice()),
+        Some(&pallet_vesting::Releases::V1.encode())
+    );
+    assert_eq!(storage.get(version.as_slice()), Some(&0u16.encode()));
+    assert!(!storage.contains_key(storage_prefix(b"System", b"BlockWeight").as_slice()));
+    for (pallet, want) in [
+        (&b"MinerRegistry"[..], 3u16),
+        (b"QuantumPow", 7),
+        (b"QuantumComputeMempool", 6),
+    ] {
+        assert_eq!(
+            storage.get(storage_prefix(pallet, STORAGE_VERSION_STORAGE_KEY_POSTFIX).as_slice()),
+            Some(&want.encode()),
+            "{}",
+            String::from_utf8_lossy(pallet)
+        );
+    }
 }
