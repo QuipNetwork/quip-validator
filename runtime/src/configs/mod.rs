@@ -751,56 +751,30 @@ parameter_types! {
     };
 }
 
-/// Who may upload or instantiate pallet-revive code (QUI-2549, owner decision
-/// `dec_20261125_185005_b31add86`): Root, owning deposits as
-/// [`ReviveRootDeployer`], or a Foundation member's own signed extrinsic, owning
-/// them itself. Every deploy path reaches this check -- `upload_code`,
-/// `instantiate`, `instantiate_with_code`, `eth_instantiate_with_code` (the
-/// `eth_transact` create path, whose origin becomes the signer),
-/// `eth_substrate_call` and `dispatch_as_fallback_account` (both dispatch their
-/// inner call signed), and the dry-run APIs. Deploy rights are inherited by
-/// anything that can dispatch as a member: a member's `Any`-type proxy, or a
-/// multisig account made a member.
+/// Who may upload pallet-revive code, and so deploy PVM code (QUI-2549, owner decision of
+/// 2026-11-25, narrowed to PVM by owner decision 2026-12-28, Linear QUI-2871 E9): Root, owning
+/// deposits as [`ReviveRootDeployer`], or a Foundation member's own
+/// signed extrinsic, owning them itself. It is pallet-revive's `UploadOrigin`, which under the
+/// SDK's Quip policy gates every top-level route to PVM code: `upload_code` (of any code),
+/// `instantiate_with_code` with PVM code, and `instantiate` of stored code (which is PVM only),
+/// also through `eth_instantiate_with_code` (the `eth_transact` create path, whose origin becomes
+/// the signer), `eth_substrate_call` and `dispatch_as_fallback_account` (both dispatch their inner
+/// call signed), and the dry-run APIs. Deploy rights are inherited by anything that can dispatch as
+/// a member: a member's `Any`-type proxy, or a multisig account made a member.
 ///
-/// Every contract the Foundation deploys is callable by anyone, and the
-/// budget has no revive term. A contract that forwards caller-supplied data or
-/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
-/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
-/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
-/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
-/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
-/// deployment needs its worst-case memory reviewed against the budget, and a
-/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
-/// deployed.
+/// EVM creation is open to any signed account: see [`ReviveInstantiateOrigin`].
 ///
-/// EIP-7702 (enabled at relaunch, one authorization per transaction,
-/// `crate::MAX_EIP7702_AUTHORIZATIONS`) is a way to run any deployed code at
-/// one's own address without `InstantiateOrigin`: an ECDSA account delegates
-/// its address to the code, and calls to the account then run that code
-/// against the account's own storage, with no constructor run. This origin
-/// still gates which code exists, not who holds an instance of it. The
-/// account's storage is keyed by its address alone and survives revocation and
-/// re-delegation, so code runs against whatever any earlier target, with any
-/// layout, wrote there. Each Foundation deployment is therefore reviewed as if
-/// anyone holds an instance of it in any storage state that deployed code can
-/// write, and in first use with no constructor run. A guard the constructor
-/// writes to storage (an owner slot, an `initialized` flag) protects nothing
-/// in a delegated instance, so a `CREATE` path behind such a guard counts as
-/// open and falls under the rule above, and so does a `CREATE` whose init code
-/// or parameters come from storage: they count as caller-supplied. What still
-/// guards a delegated instance is what storage cannot change: code constants,
-/// and immutables, which are the target's and the same in every instance
-/// (they cannot record that one instance was initialized). A check
-/// `address(this) == <immutable SELF>` refuses every delegated instance (and
-/// `DELEGATECALL`); use it in Foundation code with a `CREATE` path. Code meant
-/// as a smart account must authenticate its initializer (the caller is the
-/// account itself, or a signature by it): the relayer of a delegation chooses
-/// the outer call and could otherwise initialize it first.
+/// **PVM stays with this origin because its memory is unmeasured.** A PVM frame has its own memory
+/// shape, which no census row measures, and `REVIVE_SIGMA` is pinned from EVM shapes. A PVM contract
+/// the Foundation deploys is callable by anyone, and can instantiate any stored PVM code for any
+/// caller with no origin check; through EIP-7702 anyone can run it at their own address. So each
+/// Foundation PVM deployment needs its worst-case memory reviewed against the budget.
 ///
 /// **The memory budget assumes this origin.** `REVIVE_SIGMA` is pinned from EVM contract shapes (census
-/// rows `ra`–`rh`). PVM code reaches the chain only through `upload_code` and instantiate behind this
-/// origin, and PVM frames have their own memory shape, which no census row measures. Widening this
-/// origin beyond Root and the Foundation needs PVM census rows and a re-pin of `REVIVE_SIGMA` first.
+/// rows `ra`–`rj`): the measured worst of attacker-sized EVM workloads plus a 25 % margin, whoever
+/// deploys them. It is not a proof of a bound for every possible EVM program. PVM code reaches the chain only
+/// behind this origin. Widening it beyond Root and the Foundation needs PVM census rows and a re-pin
+/// of `REVIVE_SIGMA` first.
 ///
 /// Benchmark builds keep `EnsureSigned`: pallet-revive's benchmarks dispatch as
 /// `RawOrigin::Signed(whitelisted_caller())`. `runtime-benchmarks` is enabled
@@ -817,6 +791,24 @@ pub type ReviveDeployOrigin = frame_support::traits::EitherOf<
 /// Benchmark builds only: see the non-benchmark definition.
 #[cfg(feature = "runtime-benchmarks")]
 pub type ReviveDeployOrigin = frame_system::EnsureSigned<AccountId>;
+
+/// Who may create pallet-revive contracts: any signed account, owning the created code and paying
+/// its deposits, or Root, owning them as [`ReviveRootDeployer`] (owner decision 2026-12-28, Linear
+/// QUI-2871 E9: EVM deployment is open). It is pallet-revive's `InstantiateOrigin`. Under the SDK's Quip policy it is
+/// the only origin an EVM create checks: `instantiate_with_code` with EVM init code and an
+/// `eth_transact` create (`eth_instantiate_with_code`, signed by the Ethereum signer), also through
+/// `eth_substrate_call`, `dispatch_as_fallback_account` and the dry-run APIs. PVM creation and
+/// `instantiate` of stored code also need [`ReviveDeployOrigin`]. A contract's own
+/// `CREATE`/`CREATE2` checks no origin and always builds EVM code.
+///
+/// Open EVM deployment is within the importer budget as measured: `REVIVE_SIGMA` is the worst of
+/// attacker-sized EVM workloads (memory, calldata, code, `CREATE` chains and recursion at every
+/// order) plus a 25 % margin, not a figure for reviewed contracts. It is a measurement, not a proof
+/// for every EVM program, and it covers no PVM frame.
+pub type ReviveInstantiateOrigin = frame_support::traits::EitherOf<
+    frame_system::EnsureRootWithSuccess<AccountId, ReviveRootDeployer>,
+    frame_system::EnsureSigned<AccountId>,
+>;
 
 impl pallet_revive::Config for Runtime {
     type Time = Timestamp;
@@ -855,11 +847,11 @@ impl pallet_revive::Config for Runtime {
     type AutoMap = ConstBool<false>;
     type AddressMapper = pallet_revive::AccountId32Mapper<Runtime>;
     type AllowEVMBytecode = ConstBool<true>;
-    // QUI-2549: deployment is restricted to Root and Foundation members; see
-    // `ReviveDeployOrigin` for every path it covers and the one it cannot
-    // (a contract instantiating another contract).
+    // PVM code is restricted to Root and Foundation members (QUI-2549,
+    // `ReviveDeployOrigin`); EVM creation is open to any signed account
+    // (`ReviveInstantiateOrigin`). A contract's own CREATE checks no origin.
     type UploadOrigin = ReviveDeployOrigin;
-    type InstantiateOrigin = ReviveDeployOrigin;
+    type InstantiateOrigin = ReviveInstantiateOrigin;
     // The runtime heap, 256 MiB (`RUNTIME_HEAP_BYTES`). Revive's integrity test gives contracts half
     // of it and requires `MEMORY_REQUIRED` + `BLOCK_BUILDER_BYTES` (62.1 MiB) to fit that half.
     type RuntimeMemory = ConstU32<{ RUNTIME_HEAP_BYTES as u32 }>;
@@ -1767,8 +1759,8 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// which the census asserts.
 ///
 /// **Before that, pallet-revive contract execution was closed by origin (QUI-2549):** only
-/// Root and Foundation members may upload or instantiate code
-/// ([`ReviveDeployOrigin`]), and a fresh genesis holds no contracts. The
+/// Root and Foundation members could upload or instantiate code
+/// ([`ReviveDeployOrigin`]), and a fresh genesis held no contracts. The
 /// budget had no revive term; the closure rested on measurement: under the
 /// previous 5 MiB length, a block carrying a revive contract's recursion and a
 /// signed `set_code` of 4 MiB or more was admitted by the builder and its
@@ -1776,16 +1768,9 @@ pub const VM_SIGMA_ORDERS_PER_L: u64 = 24;
 /// unmeasured). **Opening deployment requires
 /// a measured revive term plus limits.**
 ///
-/// Every contract the Foundation deploys is callable by anyone, and the
-/// budget has no revive term. A contract that forwards caller-supplied data or
-/// calls a caller-chosen address recurses to `CALL_STACK_DEPTH`
-/// (`AllowReentry`), and one that grows memory by a caller-controlled amount
-/// reaches `EVM_MEMORY_BYTES` per frame. Either reopens the memory shape without
-/// any `CREATE` (measured: a 19-byte self-forwarder with 128 KiB calldata,
-/// 9.0 MiB; 1 MiB of memory plus recursion, 29.4 MiB). So each Foundation
-/// deployment needs its worst-case memory reviewed against the budget, and a
-/// contract that `CREATE`s/`CREATE2`s caller-supplied code must never be
-/// deployed.
+/// With that term measured, EVM deployment is open to any signed account
+/// ([`ReviveInstantiateOrigin`], 2026-12-28); PVM code stays with Root and the
+/// Foundation ([`ReviveDeployOrigin`]).
 #[doc(hidden)]
 pub const VM_BLOCK_RESIDENCY: u64 = 64 * 1024 * 1024;
 
@@ -1826,7 +1811,9 @@ pub const VM_NON_VM_BASELINE: u64 = 4 * 1024 * 1024;
 ///   calldata, padded code and a log in every frame (a review probe). The declared figure is a
 ///   margin per transaction, not a figure to budget on; the block-level term is the measured one.
 /// - **Stops:** census `re` must stay ≤ this / 1.25, each of `ra`–`rd` ≤ this, and `rg` ≤
-///   [`VM_BLOCK_RESIDENCY`] + this.
+///   [`VM_BLOCK_RESIDENCY`] + this. Open EVM deployment adds two: `ri`, a top-level create by a
+///   non-member (eth and signed), ≤ this, and `rj`, that create in census d's residency-worst
+///   block, ≤ [`VM_BLOCK_RESIDENCY`] + this.
 #[doc(hidden)]
 pub const REVIVE_SIGMA: u64 = 86 * 1024 * 1024;
 

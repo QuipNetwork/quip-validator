@@ -1,0 +1,64 @@
+# Aglais Testnet relaunch inputs: the public values the `quip-testnet-relaunch` preset needs.
+#
+# Public values only. Never put a mnemonic, a password or a keystore file here.
+# Fill it in from the holders' public bundles (`quip-network-node key derive-genesis`); see README.md
+# "Relaunch release inputs". An empty value keeps export of the preset blocked with a named error.
+# The file is byte-identical in runtime/src and runtime-testnet/src (the parity gate checks it).
+#
+# Format: a TOML subset, read by `relaunch_inputs::parse`.
+# - Comments start with `#`.
+# - Values are `"string"`, an unsigned integer, or `["string", ...]` on one line.
+# - `[[operator]]` starts an operator table; the top-level keys come before the first one.
+# - Unknown or repeated keys are refused. A hex value is 0x and exactly twice its byte length in hex
+#   digits: 64 for an account, the hybrid public key's length for `babe_pub` and `grandpa_pub`.
+# - Every account is given twice, as `..._hex` (or the list/field itself) and as its SS58 address,
+#   and the two must encode the same account with this chain's prefix (42). `key derive-genesis`
+#   prints both lines.
+#
+# Frozen once the network launches: never edit it afterwards. The launched operators' keys are
+# forbidden on mainnet through this file, so editing it would drop them. A later relaunch adds a new
+# file and keeps the earlier keys forbidden.
+
+# The intended launch instant, in Unix seconds. Left empty until after the rehearsal.
+launch_at = ""
+
+# Three council accounts (their `tx_account_hex`), distinct and none an operator's stash, and the
+# same three as SS58 addresses, in the same order.
+council = []
+council_ss58 = []
+
+# The faucet authority and the Ising spec builder (`tx_account_hex`). Each is its own account,
+# never derived from a validator mnemonic.
+faucet_authority = ""
+faucet_authority_ss58 = ""
+ising_spec_builder = ""
+ising_spec_builder_ss58 = ""
+
+# The three operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
+# genesis. `operator`, `hostname` and `tx_account_ss58` are cross-checks: `operator` must be the
+# table's position, and `tx_account_ss58` must encode `tx_account_hex`; both are required once the
+# table is filled. `tx_account_hex` must be the account of the table's own `babe_pub` (what
+# `key derive-genesis` prints), and the three stashes must be distinct.
+[[operator]]
+operator = 1
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 2
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 3
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""

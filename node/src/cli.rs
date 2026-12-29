@@ -10,9 +10,9 @@ pub struct Cli {
 #[derive(Debug, clap::Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Subcommand {
-    /// Key management cli utilities
+    /// Key management cli utilities, and `key derive-genesis` for relaunch genesis values
     #[command(subcommand)]
-    Key(sc_cli::KeySubcommand),
+    Key(crate::derive_genesis::KeyCmd),
 
     /// Insert a hybrid post-quantum BABE or GRANDPA session key into the
     /// keystore. Derives the standard key-type id (`babe` / `gran`) from the

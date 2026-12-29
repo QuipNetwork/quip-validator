@@ -346,6 +346,16 @@ balance, and the first value sent to it makes the transaction's origin pay
 its ED, which stays on the contract (upstream #14151). A signed account
 emptied to zero is still topped up by the sender (QUI-2810).
 
+**EVM deployment is open (release note).** Any signed account can create EVM contracts: an
+`eth_transact` create, or `Revive.instantiate_with_code` with EVM init code
+(`ReviveInstantiateOrigin`). The creating account owns the created code and pays its storage deposits;
+Root creates as `ReviveRootDeployer`, which governance must fund first. PVM code stays with Root and
+Foundation members (`ReviveDeployOrigin`, QUI-2549): `upload_code` of any code, PVM creation, and
+`instantiate` of a stored hash need it. Open EVM deployment is within the importer budget as
+measured: its revive term (`REVIVE_SIGMA`) is the worst of attacker-sized EVM workloads plus a 25 %
+margin, a measurement rather than a proof for every EVM program, and no PVM frame. This needs the SDK's
+instantiate-origin policy, which this tree's pin carries.
+
 We deliberately keep the SDK's permissionless `Revive.batch_map_accounts`
 call. Explicit mapping remains the default with `AutoMap = false`, but this
 batch call is not gated by that setting: any signed non-contract caller can
@@ -579,12 +589,36 @@ compiled runtime does **not** reproduce the published live genesis.
 The unfinished `quip-mainnet` and `quip-testnet-relaunch` presets have no
 built-in node chain aliases.
 
-Relaunch release inputs: the operators' authorities
-(`TESTNET_RELAUNCH_OPERATORS_TBD`: stash, BABE and GRANDPA key per operator, all
-fresh; see "Fresh keys per network"), the council (`TESTNET_RELAUNCH_COUNCIL_TBD`), the
-relaunch faucet authority (`TESTNET_RELAUNCH_FAUCET_AUTHORITY_TBD`) and Ising spec
-builder (`TESTNET_RELAUNCH_ISING_SPEC_BUILDER_TBD`) are chosen at release and block
-export until set. The faucet authority and spec builder must be non-operator accounts: the preset refuses any
+Relaunch release inputs live in `runtime/src/relaunch-inputs.toml`, which is byte-identical in
+`runtime-testnet/src/` (the parity gate checks it). They are the public values the holders send
+back, with the field names `quip-network-node key derive-genesis` prints:
+- the three operators, as `[[operator]]` tables with `tx_account_hex`, `babe_pub` and `grandpa_pub`
+  (stash, BABE and GRANDPA key per operator, all fresh; see "Fresh keys per network"), plus the
+  cross-checks `operator`, `hostname` and `tx_account_ss58`;
+- `council`: three account hexes, and `council_ss58`: the same three as SS58 addresses;
+- `faucet_authority` and `ising_spec_builder`, each with its `_ss58` companion;
+- `launch_at`, in Unix seconds, after the rehearsal.
+
+Every account is given twice, as `0x` hex and as its SS58 address, and the two must encode the same
+account with prefix 42; each operator table also needs its `operator` number. A missing companion or
+a mismatch keeps export blocked, so a mistyped hex value can't become a genesis account.
+
+Each operator's stash (`tx_account_hex`) must be the account of its own `babe_pub`, which is what
+`key derive-genesis` prints, and the three stashes must be distinct. Every hex value is `0x` and
+exactly twice its byte length in hex digits: 64 for an account, and the hybrid public key's length for
+`babe_pub` and `grandpa_pub`.
+
+They are chosen at release. Every empty value keeps the `quip-testnet-relaunch` preset blocked with a
+named error, and a malformed one is refused with an error naming the field: bad hex or length, a
+`tx_account_ss58` (or `_ss58` companion) that doesn't encode its hex value with prefix 42, a hex value
+without `0x` or with the wrong number of digits, an `operator` number that isn't its table's position,
+a stash that isn't its `babe_pub`'s account, or two operators with the same stash.
+
+**The file is frozen once the network launches.** Never edit it afterwards: the launched operators'
+keys are forbidden on mainnet through this file, so editing it would drop them from that set. A later
+relaunch adds a new inputs file and keeps the earlier keys forbidden. The commit that fills the file
+for the launch also adds a test pinning those keys into mainnet's forbidden set. `cargo test` checks the file
+(`the_shipped_relaunch_inputs_block_export`, `a_filled_relaunch_inputs_file_exports`). The faucet authority and spec builder must be non-operator accounts: the preset refuses any
 privileged account that is the account of a genesis BABE key, because whoever holds
 that key's keystore controls the account. Mainnet applies the same rule to validator
 stashes as well; the testnet keeps stash = BABE-derived account by design. The
@@ -592,6 +626,25 @@ relaunch genesis endows only the operators and the council: the council funds th
 faucet authority and the Ising spec builder right after launch, since both sign
 calls (Hacken WP2 F-2026-20487, decision 1). The relaunch release runbook (outside
 this repo) must copy this step (QUI-2563).
+
+Each holder derives their values with `quip-network-node key derive-genesis`, which prints TOML
+that pastes into the file and never prints the mnemonic:
+
+```sh
+# An operator: fresh mnemonic in ./operator-2/mnemonic (mode 600), the [[operator]] lines on stdout
+# and in ./operator-2/public.toml.
+quip-network-node key derive-genesis --generate --out ./operator-2 --operator 2
+# A council member, the faucet authority or the spec builder: the account lines only.
+quip-network-node key derive-genesis --generate --out ./council-1 --account-only
+# From an existing mnemonic file (or leave out --suri to be prompted).
+quip-network-node key derive-genesis --suri ./operator-2/mnemonic --operator 2
+```
+
+The keys are the ones `insert-hybrid-key` later files for the same mnemonic, and the account is the
+one the 0.2.0 browser and Python signers give for it. With a keystore password, add
+`--password-file` (see "Keystore password" below). The command refuses a mnemonic with a path or an
+inline password, the public development phrase, an empty password file or one with a line break, and
+existing output files.
 
 ### Quickstart (built node)
 
@@ -653,8 +706,9 @@ that takes the upgrade; see
 
 **Keystore password.** If the validator's keystore has a password, the keystore
 stores the pair (phrase, password) and re-derives the key with that password on
-every load. The genesis bundle must be derived the same way: derive from
-`"<mnemonic>///<keystore password>"` (the `derive_genesis_keys` example;
+every load. The genesis bundle must be derived the same way: run
+`key derive-genesis --password-file <file>` with the keystore's password file (or derive from
+`"<mnemonic>///<keystore password>"` with the `derive_genesis_keys` example;
 `scripts/derive-operator-keys.sh` derives from the bare mnemonic only), insert the bare mnemonic with the node's
 `--password` option, and never give `insert-hybrid-key` a `///` password together
 with `--password` (it refuses that combination). Write a `--password-filename` with
@@ -666,9 +720,9 @@ Caution: a secret passed on the command line, such as
 `"<mnemonic>///<keystore password>"`, is written to your shell history and is
 visible to other users of the host in `ps` while the command runs.
 `insert-hybrid-key --suri` also accepts a file path: put the SURI in a file
-(mode 600) and pass the path. `derive_genesis_keys` (and
-`scripts/derive-operator-keys.sh`) take the SURI only as an argument; run them
-on an offline machine and clear the shell history afterwards.
+(mode 600) and pass the path, as does `key derive-genesis --suri`. `derive_genesis_keys` (and
+`scripts/derive-operator-keys.sh`) take the SURI only as an argument; prefer `key derive-genesis`, or
+run them on an offline machine and clear the shell history afterwards.
 
 #### Fresh keys per network
 
