@@ -372,7 +372,7 @@ pass its path to `--chain`. That file is the live public testnet
 (EIP-155 `20033`).
 
 ```sh
-curl -fsSL https://gitlab.com/quip.network/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json \
+curl -fsSL https://github.com/QuipNetwork/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json \
     -o aglais-network.json
 
 # Live public testnet JSON (EIP-155 20033)
