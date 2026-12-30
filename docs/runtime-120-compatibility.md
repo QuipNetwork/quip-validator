@@ -39,10 +39,10 @@ An older spec-119/H1-H3 chain must not enact this blob merely because 121 is a
 higher number. Do not purge or replace the live chain database for this upgrade.
 
 Spec 120 / transaction 7 does not uniquely identify runtime code. The
-[`v0.4.1` release tag](https://github.com/QuipNetwork/quip-validator/-/tree/v0.4.1)
+[`v0.4.1` release tag](https://github.com/QuipNetwork/quip-validator/tree/v0.4.1)
 points to `cb09fe643630adbc503e3f5255353c098aae52e6` (`spec_name = quip`,
 spec 120 / transaction 7). Its published image is
-`registry.gitlab.com/quip.network/quip-validator/quip-network-node` at manifest-list
+`ghcr.io/quipnetwork/quip-validator/quip-network-node` at manifest-list
 digest `sha256:f3863f77c4e6ef8808e8f44ad11e0c79c8025d69603aa992005fee2ed397d198`.
 The two platform images embed different code bytes:
 
@@ -65,7 +65,7 @@ starting a node (substitute `linux/arm64` for the other image):
 ```bash
 docker run --rm --platform linux/amd64 --network none \
   --entrypoint /usr/local/bin/quip-network-node \
-  registry.gitlab.com/quip.network/quip-validator/quip-network-node@sha256:f3863f77c4e6ef8808e8f44ad11e0c79c8025d69603aa992005fee2ed397d198 \
+  ghcr.io/quipnetwork/quip-validator/quip-network-node@sha256:f3863f77c4e6ef8808e8f44ad11e0c79c8025d69603aa992005fee2ed397d198 \
   build-spec --chain dev --raw > v0.4.1-raw.json
 python3 -c 'import hashlib,json; code=bytes.fromhex(json.load(open("v0.4.1-raw.json"))["genesis"]["raw"]["top"]["0x3a636f6465"][2:]); print("0x"+hashlib.blake2b(code,digest_size=32).hexdigest())'
 ```
@@ -163,7 +163,7 @@ the published `v0.4.1` blob.
 
 The pre-vesting evidence (captured from `ba20b1e`, checked in by `b483bfb`)
 remains in git history at
-[`b483bfb:tests/fixtures/pre-vesting/manifest.json`](https://github.com/QuipNetwork/quip-validator/-/blob/b483bfb1f8fb58e0be86f72c73bdf8119de63329/tests/fixtures/pre-vesting/manifest.json).
+[`b483bfb:tests/fixtures/pre-vesting/manifest.json`](https://github.com/QuipNetwork/quip-validator/blob/b483bfb1f8fb58e0be86f72c73bdf8119de63329/tests/fixtures/pre-vesting/manifest.json).
 The original `f7da5ec` post-vesting capture is preserved in
 [`tests/fixtures/post-vesting-f7da5ec/manifest.json`](../tests/fixtures/post-vesting-f7da5ec/manifest.json);
 its validation claims predate the review corrections above. The corrected
