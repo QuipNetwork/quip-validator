@@ -86,36 +86,25 @@ if [[ ! -d "$vectors_src" ]]; then
 fi
 
 echo "== Building the assembler =="
-# The 0.5.0 toolchain removed xqcli. Use its assembler library directly in
-# a temporary helper so this gate still needs only Cargo, not a Python CLI
-# environment. The path points at the exact source commit checked above.
-assembler_dir="$work_dir/assembler"
-mkdir -p "$assembler_dir/src"
-# Escape the path for a TOML basic string (including spaces/quoted paths).
-assembler_path="${xquad_dir//\\/\\\\}/xqasm"
-assembler_path="${assembler_path//\"/\\\"}"
-cat >"$assembler_dir/Cargo.toml" <<MANIFEST
-[package]
-name = "quip-xqvm-assemble"
-version = "0.0.0"
-edition = "2024"
-publish = false
-[workspace]
-[dependencies]
-xqasm = { path = "$assembler_path" }
-MANIFEST
-cat >"$assembler_dir/src/main.rs" <<'RUST'
-fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
-    assert_eq!(args.len(), 3, "usage: quip-xqvm-assemble INPUT OUTPUT");
-    let source = std::fs::read_to_string(&args[1]).expect("read assembly");
-    let program = xqasm::assemble_source(&source).expect("assemble program");
-    std::fs::write(&args[2], program.encode()).expect("write bytecode");
-}
-RUST
-cargo build --manifest-path "$assembler_dir/Cargo.toml" \
-  --target-dir "$assembler_dir/target"
-xquad_bin="$assembler_dir/target/debug/quip-xqvm-assemble"
+# The 0.5.0 toolchain removed xqcli, so a small helper crate calls xqasm
+# directly and this gate still needs only Cargo, not a Python CLI
+# environment. The helper is committed with its own Cargo.lock and built with
+# --locked, so CI never resolves its dependencies fresh. Its xqasm and xqvm
+# pins must equal the xqvm pin above: crates.io records the commit checked
+# above as their source, so the assembler is built from the same code as the
+# vectors.
+assembler_manifest="scripts/xqvm-assemble/Cargo.toml"
+for crate in xqasm xqvm; do
+  pin="$(sed -n "s/^${crate} = \"=\([^\"]*\)\"$/\1/p" "$assembler_manifest")"
+  if [[ "$pin" != "$xqvm_version" ]]; then
+    echo "ERROR: ${assembler_manifest} pins ${crate} =${pin:-<none>}," \
+      "but Cargo.toml pins xqvm =${xqvm_version}; update them together" >&2
+    exit 1
+  fi
+done
+cargo build --locked --manifest-path "$assembler_manifest" \
+  --target-dir "$work_dir/assembler-target"
+xquad_bin="$work_dir/assembler-target/debug/quip-xqvm-assemble"
 
 # Assemble every vector that pins a step count. Those are the ones whose
 # expectations this suite can check through the chain: outputs and
