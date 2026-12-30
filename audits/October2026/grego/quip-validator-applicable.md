@@ -73,11 +73,11 @@ Each XQVM run may use 16 MiB of memory, but nothing limits the total across a bl
 
 #### Description
 
-Any signed account can store an XQVM program and run it with `execute`. Each call creates a new VM with its own 16 MiB memory budget ([lib.rs#L644-679](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L644-679)). Nothing in the pallet or the runtime counts VM memory across the calls in a block.
+Any signed account can store an XQVM program and run it with `execute`. Each call creates a new VM with its own 16 MiB memory budget ([lib.rs#L644-679](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L644-679)). Nothing in the pallet or the runtime counts VM memory across the calls in a block.
 
-The runtime sizes that budget as one eighth of the executor's 128 MiB heap, a heap its own comment calls "shared by everything the block does" ([mod.rs#L528-547](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L528-547)). The only check on it is a test that compares one call's budget with the whole heap ([mod.rs#L908-924](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L908-924)).
+The runtime sizes that budget as one eighth of the executor's 128 MiB heap, a heap its own comment calls "shared by everything the block does" ([mod.rs#L528-547](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L528-547)). The only check on it is a test that compares one call's budget with the whole heap ([mod.rs#L908-924](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L908-924)).
 
-The budget counts the bytes a program asks for, not the memory the heap hands out. `BSMX`, the opcode that creates a sample, charges 8 bytes per sample element and then allocates exactly that many ([vm.rs#L1980-1989](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L1980-1989)). The executor's heap allocator rounds every request up to the next power of two ([freeing\_bump.rs#L155](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/allocator/src/freeing_bump.rs#L155)), so a request just above a power of two occupies almost twice its charge.
+The budget counts the bytes a program asks for, not the memory the heap hands out. `BSMX`, the opcode that creates a sample, charges 8 bytes per sample element and then allocates exactly that many ([vm.rs#L1980-1989](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L1980-1989)). The executor's heap allocator rounds every request up to the next power of two ([freeing\_bump.rs#L155](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/allocator/src/freeing_bump.rs#L155)), so a request just above a power of two occupies almost twice its charge.
 
 Freed memory is only reused for a request of exactly the same rounded size. Any other request takes new space, which is never given back ([freeing\_bump.rs#L438-L441](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/allocator/src/freeing_bump.rs#L438-L441)). Calls that use different sizes therefore pile up in the heap instead of reusing it.
 
@@ -100,7 +100,7 @@ Each validator that authors next includes them too and ends up alone on its own 
 
 The attack costs about 0.38 QUIP in fees plus a refundable 0.21 QUIP program deposit. It can be repeated after any recovery.
 
-The live Aglais testnet runs this code with the default heap. It reports spec 119 and node build `bc4552a`, whose `execute` and 16 MiB budget are the same as at commit `962ea17`. The latest `main` (`1549829`) moves the pallet to xqvm 0.5.1, which charges memory the same way ([vm.rs#L1992-2001](https://gitlab.com/quip.network/xquad/-/blob/98bbf276ff0030d3c08b5e000d28ba67c17163e2/xqvm/src/vm.rs#L1992-2001)).
+The live Aglais testnet runs this code with the default heap. It reports spec 119 and node build `bc4552a`, whose `execute` and 16 MiB budget are the same as at commit `962ea17`. The latest `main` (`1549829`) moves the pallet to xqvm 0.5.1, which charges memory the same way ([vm.rs#L1992-2001](https://github.com/QuipNetwork/xquad/-/blob/98bbf276ff0030d3c08b5e000d28ba67c17163e2/xqvm/src/vm.rs#L1992-2001)).
 
 #### Impact (High)
 
@@ -109,12 +109,12 @@ Any account with less than 1 QUIP can split the validator set into single-valida
 #### Mitigation
 
 - Bound VM memory per block, not only per call: keep a block-scoped counter in `pallet_xqvm::execute` that charges each call the memory it can really occupy (every allocation rounded up to a power of two) and fails the call once the block's total would pass a cap below the heap. Keep the counter in the dispatch path so calls inside `Utility` batches count, and leave room under the cap for the block's own bytes, which importing nodes hold in the same heap.
-- Apply the same counter to the compute mempool's VM runs ([xqvm.rs#L127-131](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L127-131)), which get the same 16 MiB budget inside the same heap.
+- Apply the same counter to the compute mempool's VM runs ([xqvm.rs#L127-131](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L127-131)), which get the same 16 MiB budget inside the same heap.
 - As a safeguard on the node, have the author execute its finished block in a single runtime call, as importers do, before announcing it.
 
 #### Proof of Concept
 
-Save the test below as `runtime/tests/shared_heap_poc.rs` in [quip-validator](https://gitlab.com/quip.network/quip-validator) at commit `962ea17`. It runs the compiled runtime through `sc_executor::WasmExecutor`, the executor the node uses, with its default heap. Building the attack block the way an author does, one runtime call per transaction, applies and includes all five `execute` calls from an ordinary account. Importing the same block the way every other node does, in one `Core_execute_block` call, traps with `Failed to allocate memory: "Allocator ran out of space"`, while the same block without the fifth call imports normally and the five transactions stay valid for the pool.
+Save the test below as `runtime/tests/shared_heap_poc.rs` in [quip-validator](https://github.com/QuipNetwork/quip-validator) at commit `962ea17`. It runs the compiled runtime through `sc_executor::WasmExecutor`, the executor the node uses, with its default heap. Building the attack block the way an author does, one runtime call per transaction, applies and includes all five `execute` calls from an ordinary account. Importing the same block the way every other node does, in one `Core_execute_block` call, traps with `Failed to allocate memory: "Allocator ran out of space"`, while the same block without the fifth call imports normally and the five transactions stay valid for the pool.
 
 ```rust
 //! Five ordinary `Xqvm::execute` transactions build a block that only its
@@ -544,7 +544,7 @@ Any account can upload a small XQVM program whose verification never finishes. V
 
 #### Description
 
-`store_program` accepts bytecode from any signed account and runs `xqvm::verifier::verify` on it before it holds a deposit or writes storage ([lib.rs#L518-529](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L518-529)). The verifier therefore runs inside the extrinsic, while a validator is building a block.
+`store_program` accepts bytecode from any signed account and runs `xqvm::verifier::verify` on it before it holds a deposit or writes storage ([lib.rs#L518-529](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L518-529)). The verifier therefore runs inside the extrinsic, while a validator is building a block.
 
 The verifier first runs a register type analysis ([phase.rs#L165-L170](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/verifier/phase.rs#L165-L170)). A worklist loop re-processes the successors of every block whose state changed, and it has no step limit ([solver.rs#L118-L146](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/solver.rs#L118-L146)). The loop only stops if merging incoming states always moves values in one direction.
 
@@ -570,13 +570,13 @@ Filtering one payload does not help. A 32-byte variant passes every other verifi
 
 The transaction pool checks the transaction without dispatching the call ([executive/src/lib.rs#L955-L996](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/executive/src/lib.rs#L955-L996)). The upload is accepted, gossiped and never expires. The block builder then runs it synchronously and commits nothing until the call returns ([block-builder/src/lib.rs#L294-L319](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/block-builder/src/lib.rs#L294-L319)).
 
-The call never returns, so the slot worker eventually gives up on the proposal ([slots/src/lib.rs#L207-L222](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L207-L222)). That window is never longer than 516 seconds: 4 s of each 6 s slot plus a backoff capped at 512 s ([slots/src/lib.rs#L642-L668](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L642-L668), [service.rs#L320](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/node/src/service.rs#L320)). The block is never sealed, so the fee and nonce changes are thrown away and the same transaction waits for the next author.
+The call never returns, so the slot worker eventually gives up on the proposal ([slots/src/lib.rs#L207-L222](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L207-L222)). That window is never longer than 516 seconds: 4 s of each 6 s slot plus a backoff capped at 512 s ([slots/src/lib.rs#L642-L668](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L642-L668), [service.rs#L320](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/node/src/service.rs#L320)). The block is never sealed, so the fee and nonce changes are thrown away and the same transaction waits for the next author.
 
 Every author that picks it up hangs the same way, so no block is produced and GRANDPA finality stops. Each abandoned attempt also keeps one WebAssembly instance busy for good, and a node allows only 64 ([runtime.rs#L121-L131](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/executor/wasmtime/src/runtime.rs#L121-L131)).
 
 The same signed bytes also work against any node through the `state_call` RPC with `BlockBuilder_apply_extrinsic` ([state/mod.rs#L38-L39](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc-api/src/state/mod.rs#L38-L39)). That route needs no author and never touches the pool. Block import uses the same 64 instances, so 64 such requests stop block import and every other runtime call on that node.
 
-Both runtime crates include the pallet at index 8 ([lib.rs#L1695-1696](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/lib.rs#L1695-1696)). The compute mempool links `xqvm` 0.5.0, whose register and solver code is identical, as it is in 0.5.1.
+Both runtime crates include the pallet at index 8 ([lib.rs#L1695-1696](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/lib.rs#L1695-1696)). The compute mempool links `xqvm` 0.5.0, whose register and solver code is identical, as it is in 0.5.1.
 
 #### Impact (High)
 
@@ -593,7 +593,7 @@ Any funded account can stop block production and finality for the entire network
 
 - Add a step budget to `solve` ([solver.rs#L118-L146](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/solver.rs#L118-L146)) sized to the weight `store_program` charges, and reject the program with a verifier error when it runs out.
 - Ship the fix in both `xqvm` 0.4.0, used by `pallet-xqvm`, and 0.5.0, used by the compute mempool, and replace the unit test that pins the old row ([register.rs#L398-L405](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/register.rs#L398-L405)).
-- Until the upgrade is enacted, nodes must keep `Xqvm::store_program` (pallet 8, call 0) out of their pools and blocks, including copies wrapped in `Utility`, `Proxy` or `Multisig` calls ([lib.rs#L1719-1726](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/lib.rs#L1719-1726)).
+- Until the upgrade is enacted, nodes must keep `Xqvm::store_program` (pallet 8, call 0) out of their pools and blocks, including copies wrapped in `Utility`, `Proxy` or `Multisig` calls ([lib.rs#L1719-1726](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/lib.rs#L1719-1726)).
 - Public RPC must refuse `state_call` for `BlockBuilder_apply_extrinsic`, because `state_call` runs the runtime stored at whatever block the caller names, including blocks from before the fix ([call\_executor.rs#L108-L115](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/service/src/client/call_executor.rs#L108-L115)).
 
 #### Proof of Concept
@@ -873,11 +873,11 @@ Quip's mining check and its compute job check count every submitted row as a sep
 
 Quip pays for Ising answers in two places: block rewards for PoW proofs in `pallet-quantum-pow`, and escrowed rewards for compute orders in `pallet-quantum-compute-mempool`. Both take a set of spin rows and require a minimum number of good answers.
 
-Quip's developer guide states the intended rule: "a miner cannot pad a submission with twenty copies of the same answer: duplicates collapse to one" ([submit-a-job.md:160](https://github.com/QuipNetwork/developers.quip.network/blob/bd2d2acc5e44535f3685bc8dd485772f83a47205/docs/compute/submit-a-job.md#L160)). Quip's own solver follows that rule and counts only distinct answers before it submits ([validate.rs:347](https://github.com/QuipNetwork/quip-solver/blob/f6bf5bb0e9ee33073dbf31b01de25722238686b4/crates/quip-coordinator/src/validate.rs#L347)). Nothing on chain requires that client, since `submit_proof` accepts a proof from any registered account ([lib.rs:1046-1051](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1046-1051)).
+Quip's developer guide states the intended rule: "a miner cannot pad a submission with twenty copies of the same answer: duplicates collapse to one" ([submit-a-job.md:160](https://github.com/QuipNetwork/developers.quip.network/blob/bd2d2acc5e44535f3685bc8dd485772f83a47205/docs/compute/submit-a-job.md#L160)). Quip's own solver follows that rule and counts only distinct answers before it submits ([validate.rs:347](https://github.com/QuipNetwork/quip-solver/blob/f6bf5bb0e9ee33073dbf31b01de25722238686b4/crates/quip-coordinator/src/validate.rs#L347)). Nothing on chain requires that client, since `submit_proof` accepts a proof from any registered account ([lib.rs:1046-1051](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1046-1051)).
 
-The chain itself never removes duplicates. In the PoW path, `validate_proof` reports every row under the energy cap as a valid solution (`valid_solution_count: energy_valid_solutions.len() as u32` at [lib.rs:1529](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1529)). `submit_proof` then compares that raw row count against `min_solutions` ([lib.rs:1117](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1117)).
+The chain itself never removes duplicates. In the PoW path, `validate_proof` reports every row under the energy cap as a valid solution (`valid_solution_count: energy_valid_solutions.len() as u32` at [lib.rs:1529](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1529)). `submit_proof` then compares that raw row count against `min_solutions` ([lib.rs:1117](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1117)).
 
-The compute mempool makes the same mistake in `do_submit_solution`. It keeps every row under the energy cap ([lib.rs:1373-1393](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1373-1393)):
+The compute mempool makes the same mistake in `do_submit_solution`. It keeps every row under the energy cap ([lib.rs:1373-1393](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1373-1393)):
 
 ```rust
 for solution in &transformed_solutions {
@@ -903,19 +903,19 @@ for solution in &transformed_solutions {
 }
 ```
 
-The kept rows are then counted against the order's `min_solutions` ([lib.rs:1427](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1427)). Orders without a diversity floor skip the diversity check entirely ([lib.rs:1434](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1434)). For those orders, one answer repeated `min_solutions` times passes.
+The kept rows are then counted against the order's `min_solutions` ([lib.rs:1427](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1427)). Orders without a diversity floor skip the diversity check entirely ([lib.rs:1434](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1434)). For those orders, one answer repeated `min_solutions` times passes.
 
-A diversity floor does not catch the padding either. `calculate_diversity` averages the distance over every pair of rows ([diversity.rs:55-85](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/diversity.rs#L55-85)). A copied row only adds pairs at distance zero.
+A diversity floor does not catch the padding either. `calculate_diversity` averages the distance over every pair of rows ([diversity.rs:55-85](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/diversity.rs#L55-85)). A copied row only adds pairs at distance zero.
 
 In five rows built from two far-apart answers, A, A, B, B, B, six of the ten pairs sit at the maximum distance. That scores 300 out of a possible 500.
 
-The default PoW difficulty requires five valid rows and a diversity of at least 200 ([types.rs:60-65](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/types.rs#L60-65)). Two real answers padded to five rows therefore pass. The winning proof is then paid the block reward in `on_finalize` ([lib.rs:636](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L636)).
+The default PoW difficulty requires five valid rows and a diversity of at least 200 ([types.rs:60-65](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/types.rs#L60-65)). Two real answers padded to five rows therefore pass. The winning proof is then paid the block reward in `on_finalize` ([lib.rs:636](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L636)).
 
-In the compute mempool, the first accepted submission starts the order's closing countdown (`order.first_solution_at = Some(now);` at [lib.rs:1471](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1471)). Honest solvers then have only `block_wait` blocks left to deliver their distinct answers.
+In the compute mempool, the first accepted submission starts the order's closing countdown (`order.first_solution_at = Some(now);` at [lib.rs:1471](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1471)). Honest solvers then have only `block_wait` blocks left to deliver their distinct answers.
 
-A proposer may set `block_wait` to zero, because the only check is `block_wait <= T::MaxBlockWait::get()` ([lib.rs:1152](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1152)). The padded set then closes the order in its own block. Every later submission fails with `OrderNotOpen`, because the order counts as expired from that block on ([lifecycle.rs:25](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lifecycle.rs#L25)).
+A proposer may set `block_wait` to zero, because the only check is `block_wait <= T::MaxBlockWait::get()` ([lib.rs:1152](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1152)). The padded set then closes the order in its own block. Every later submission fails with `OrderNotOpen`, because the order counts as expired from that block on ([lifecycle.rs:25](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lifecycle.rs#L25)).
 
-At expiry, `claim_reward` pays the escrow to the ranked solver ([lib.rs:681](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L681)). The proposer cannot recover it, because `reclaim_order` requires `solution_count == 0` ([lib.rs:756](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L756)).
+At expiry, `claim_reward` pays the escrow to the ranked solver ([lib.rs:681](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L681)). The proposer cannot recover it, because `reclaim_order` requires `solution_count == 0` ([lib.rs:756](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L756)).
 
 Every order that sets both a solution count and an energy cap is exposed. Quip's SDK offers both settings to proposers as per-order options ([order.py:127-128](https://github.com/QuipNetwork/xquad/blob/98bbf276ff0030d3c08b5e000d28ba67c17163e2/xqsa/quip/order.py#L127-L128)).
 
@@ -1092,11 +1092,11 @@ Quip's mining difficulty only gets harder by about as much as the winning answer
 
 #### Description
 
-Quip pays 1 QUIP from its Ising mining pot for every block won by a mining proof. A difficulty controller sets the energy bar each proof must beat, and it aims for one win every 100 blocks ([mod.rs:625-628](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L625-628)).
+Quip pays 1 QUIP from its Ising mining pot for every block won by a mining proof. A difficulty controller sets the energy bar each proof must beat, and it aims for one win every 100 blocks ([mod.rs:625-628](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L625-628)).
 
 That rate is the controller's whole job. Even a miner that wins every round should win about one block in a hundred.
 
-After each win, `adjust_on_proof` hardens the bar toward the winning energy ([difficulty.rs:232-246](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L232-246)). The step is a fraction of the gap between the bar and that energy, at least one unit, at most 2.5% of the curve span, and never more than the gap itself:
+After each win, `adjust_on_proof` hardens the bar toward the winning energy ([difficulty.rs:232-246](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L232-246)). The step is a fraction of the gap between the bar and that energy, at least one unit, at most 2.5% of the curve span, and never more than the gap itself:
 
 ```rust
 let gap = active.max_energy_milli.saturating_sub(winning_energy_milli);
@@ -1107,13 +1107,13 @@ let delta = geometric
     .min(gap);
 ```
 
-The winning energy is just the lowest row the miner chose to send ([lib.rs:1491-1506](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1491-1506)). Nothing ties it to the best answer the miner actually found.
+The winning energy is just the lowest row the miner chose to send ([lib.rs:1491-1506](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1491-1506)). Nothing ties it to the best answer the miner actually found.
 
-Dumbing an answer down is easy. Flipping one spin changes the energy by a fixed step ([energy.rs:48](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/energy.rs#L48)), so a miner can walk a good solution up to the first value under the bar in a few flips. On the live Aglais topology (zero field, couplings of plus or minus one, an even number of edges) every energy is a multiple of 2,000 milli.
+Dumbing an answer down is easy. Flipping one spin changes the energy by a fixed step ([energy.rs:48](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/energy.rs#L48)), so a miner can walk a good solution up to the first value under the bar in a few flips. On the live Aglais topology (zero field, couplings of plus or minus one, an even number of edges) every energy is a multiple of 2,000 milli.
 
 So the weakest passing answer leaves a gap of at most 2,000, and the bar moves only 700 to 1,300 per win. An honest miner that shows its best answer moves the bar up to 24,368 per win, the cap for the live curve.
 
-When the bar reaches the miner's real limit, the miner stops submitting. After 100 quiet blocks, decay eases the bar by about 4.9% of its distance to the easy end per 100 blocks ([difficulty.rs:161-180](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L161-180)). After about 700 quiet blocks the bar sits about 254,000 milli above the miner's limit, and the miner wins roughly 254 blocks in a row walking it back down.
+When the bar reaches the miner's real limit, the miner stops submitting. After 100 quiet blocks, decay eases the bar by about 4.9% of its distance to the easy end per 100 blocks ([difficulty.rs:161-180](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L161-180)). After about 700 quiet blocks the bar sits about 254,000 milli above the miner's limit, and the miner wins roughly 254 blocks in a row walking it back down.
 
 | Same miner, same hardware      | Wins per day | Share of blocks |
 | ------------------------------ | ------------ | --------------- |
@@ -1132,7 +1132,7 @@ A miner that out-solves the rest of the network wins about 27% of blocks instead
 
 #### Mitigation
 
-- Size each win's hardening step from how fast the win came, for example a fraction of the curve span picked by the existing elapsed-block rate band, and drop the dependency on the revealed energy in [difficulty.rs:238-242](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L238-242).
+- Size each win's hardening step from how fast the win came, for example a fraction of the curve span picked by the existing elapsed-block rate band, and drop the dependency on the revealed energy in [difficulty.rs:238-242](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/difficulty.rs#L238-242).
 - This is how Bitcoin retargets: it reads block times only and never cares how far below the target a hash landed, so understating work gains nothing.
 
 #### Proof of Concept
@@ -1378,11 +1378,11 @@ A proposer on the compute mempool can lock their own account for free once a sol
 | Honest proposer    | yes               | yes               | yes         |
 | Malicious proposer | yes               | yes (locked away) | **no**      |
 
-When a job is posted, the reward is reserved inside the proposer's own account ([lib.rs:1200](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1200)). This reservation checks only the spendable balance and ignores any lock on the account.
+When a job is posted, the reward is reserved inside the proposer's own account ([lib.rs:1200](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1200)). This reservation checks only the spendable balance and ignores any lock on the account.
 
-At payout, the pallet releases the reserve and sends each winner a normal transfer from the proposer ([lib.rs:704-712](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L704-712)). A normal transfer refuses to move locked funds. If any transfer fails, the whole payout is undone.
+At payout, the pallet releases the reserve and sends each winner a normal transfer from the proposer ([lib.rs:704-712](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L704-712)). A normal transfer refuses to move locked funds. If any transfer fails, the whole payout is undone.
 
-Once one solution is accepted, the proposer can no longer reclaim the reward ([lib.rs:756](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L756)). Paying the winner is the only way to close the order.
+Once one solution is accepted, the proposer can no longer reclaim the reward ([lib.rs:756](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L756)). Paying the winner is the only way to close the order.
 
 The proposer can lock their own account for free by calling `Vesting.vested_transfer` with themselves as the receiver. The vesting pallet never checks that the sender and receiver differ ([vesting/src/lib.rs:553-590](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/vesting/src/lib.rs#L553-L590)). A transfer to yourself returns success without moving money or checking the balance ([impl\_currency.rs:399](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/balances/src/impl_currency.rs#L399)). The schedule is still written, so a lock of `u128::MAX` starting at block `u32::MAX` never unlocks.
 
@@ -1390,11 +1390,11 @@ From then on, every payout attempt fails. Sending the proposer more money does n
 
 The solution is public on chain the moment it is accepted, so the proposer keeps it. An honest proposer pays the same reward, so stiffing the solver costs nothing extra beyond a near-empty throwaway account.
 
-Quip's design notes already accept that a lock can block payout, and say the lock owner must resolve it ([quantum-compute-mempool.md:342-347](https://gitlab.com/quip.network/quip-validator/-/blob/bc4552a2cc6913bd057ecfdf9abc99197393b55c/docs/quantum-compute-mempool.md#L342-347)). Quip's own tests show a payout failing under a lock and succeeding once the lock is removed ([tests.rs:651-736](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/tests.rs#L651-736)). That assumption held when the notes were written in [MR !100](https://gitlab.com/quip.network/quip-validator/-/merge_requests/100), because the runtime had sudo and no vesting pallet.
+Quip's design notes already accept that a lock can block payout, and say the lock owner must resolve it ([quantum-compute-mempool.md:342-347](https://github.com/QuipNetwork/quip-validator/-/blob/bc4552a2cc6913bd057ecfdf9abc99197393b55c/docs/quantum-compute-mempool.md#L342-347)). Quip's own tests show a payout failing under a lock and succeeding once the lock is removed ([tests.rs:651-736](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/tests.rs#L651-736)). That assumption held when the notes were written in [MR !100](https://github.com/QuipNetwork/quip-validator/-/merge_requests/100), because the runtime had sudo and no vesting pallet.
 
-[MR !107](https://gitlab.com/quip.network/quip-validator/-/merge_requests/107) added vesting, which made the free self-lock possible, and removed sudo. The council's Root path also cannot remove vesting locks or edit storage directly ([slashing.rs:172-179](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/slashing.rs#L172-179)). Today nobody can remove the lock, and only a runtime upgrade can release the reward.
+[MR !107](https://github.com/QuipNetwork/quip-validator/-/merge_requests/107) added vesting, which made the free self-lock possible, and removed sudo. The council's Root path also cannot remove vesting locks or edit storage directly ([slashing.rs:172-179](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/slashing.rs#L172-179)). Today nobody can remove the lock, and only a runtime upgrade can release the reward.
 
-The same gap also hits honest users with no attacker involved. A holder of a vesting grant can post a job funded by locked tokens, because the reservation ignores the lock. Their solvers then cannot be paid until enough tokens vest, which under the default one year cliff and three year linear schedule ([vesting.rs:8-9](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/vesting.rs#L8-9)) can take years.
+The same gap also hits honest users with no attacker involved. A holder of a vesting grant can post a job funded by locked tokens, because the reservation ignores the lock. Their solvers then cannot be paid until enough tokens vest, which under the default one year cliff and three year linear schedule ([vesting.rs:8-9](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/vesting.rs#L8-9)) can take years.
 
 #### Impact (Medium)
 
@@ -1410,7 +1410,7 @@ A proposer can take a solver's work and make sure the earned reward is never pai
 
 The test runs on the mempool pallet's own mock runtime at commit `28e2436`, with `pallet-vesting` added using the runtime's vesting settings. The proposer self-locks after one accepted solution and before posting a second job, and the second job still collects an accepted solution. `vest`, `vest_other` and a merged schedule leave the lock at `u128::MAX`, and neither a 500,000 top-up nor a root `force_transfer` gets funds out.
 
-At blocks 2 and 1,000, `claim_reward` fails with `Frozen` and `reclaim_order` fails with `NoSolutionsAccepted`, while the solver is never paid. The mock has no council filter, so Quip's own test `council_cannot_force_vesting_directly_or_through_wrappers` ([vesting/tests.rs:345-415](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/vesting/tests.rs#L345-415)) covers the council path. Apply the patch inside `quip-validator` and run `cargo test -p pallet-quantum-compute-mempool poc_self_vested_lock`.
+At blocks 2 and 1,000, `claim_reward` fails with `Frozen` and `reclaim_order` fails with `NoSolutionsAccepted`, while the solver is never paid. The mock has no council filter, so Quip's own test `council_cannot_force_vesting_directly_or_through_wrappers` ([vesting/tests.rs:345-415](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/vesting/tests.rs#L345-415)) covers the council path. Apply the patch inside `quip-validator` and run `cargo test -p pallet-quantum-compute-mempool poc_self_vested_lock`.
 
 ```diff
 diff --git a/pallets/quantum-compute-mempool/Cargo.toml b/pallets/quantum-compute-mempool/Cargo.toml
@@ -1579,9 +1579,9 @@ To price a mining proof, the chain unpacks the entire stored mining puzzle, whic
 
 #### Description
 
-Quip stores each registered mining puzzle, a topology, as one storage value ([lib.rs#L237-239](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L237-239)). On the live Aglais testnet the default topology has 4,577 nodes and 41,514 edges and takes 350,456 bytes. Reading the value always decodes all of it.
+Quip stores each registered mining puzzle, a topology, as one storage value ([lib.rs#L237-239](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L237-239)). On the live Aglais testnet the default topology has 4,577 nodes and 41,514 edges and takes 350,456 bytes. Reading the value always decodes all of it.
 
-The weight of `submit_proof` reads that whole value only to count its nodes and edges ([lib.rs#L1040-1045](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1040-1045)):
+The weight of `submit_proof` reads that whole value only to count its nodes and edges ([lib.rs#L1040-1045](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1040-1045)):
 
 ```rust
 let (nodes, edges) = RegisteredTopologies::<T>::get(proof.topology_hash)
@@ -1611,7 +1611,7 @@ The pool does not ban these batches. It bans only transactions it finds invalid,
 
 The same decode runs in free public queries. A fee estimate (`payment_queryInfo`) computes the weight of any bytes it receives ([transaction-payment/src/lib.rs#L532-L544](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/transaction-payment/src/lib.rs#L532-L544)).
 
-For a 1,000-call batch the fee estimate takes 0.12 s and reports a fee of 0. The difficulty query (`QuantumPowApi_difficulty_for` through `state_call`) decodes the topology on every call ([lib.rs#L1419-1422](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1419-1422)). That costs 0.24 ms per call, against 0.06 ms for an unregistered hash.
+For a 1,000-call batch the fee estimate takes 0.12 s and reports a fee of 0. The difficulty query (`QuantumPowApi_difficulty_for` through `state_call`) decodes the topology on every call ([lib.rs#L1419-1422](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1419-1422)). That costs 0.24 ms per call, against 0.06 ms for an unregistered hash.
 
 A validator can also deliver the batch in a block it authors. A valid block holds at most 12 inner calls, because each declares 106.7 ms of weight.
 
@@ -1625,7 +1625,7 @@ An attacker with no account or funds can keep every node it reaches from accepti
 
 #### Mitigation
 
-- Make the weight of `submit_proof` read no storage: charge the largest allowed topology up front and refund to the registered topology's real dimensions at the end of the call, which already reads it ([lib.rs#L1064-1065](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1064-1065)). Two existing tests pin the old up-front charge and need the new expectation.
+- Make the weight of `submit_proof` read no storage: charge the largest allowed topology up front and refund to the registered topology's real dimensions at the end of the call, which already reads it ([lib.rs#L1064-1065](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1064-1065)). Two existing tests pin the old up-front charge and need the new expectation.
 
 ```diff
 --- a/pallets/quantum-pow/src/lib.rs
@@ -1664,11 +1664,11 @@ An attacker with no account or funds can keep every node it reaches from accepti
          /// Add a registered topology to the mineable whitelist. Root only.
 ```
 
-- Stop the difficulty query from decoding the full topology: store each topology's node and edge counts and its h and J value sets in a small separate entry at registration, read that in `energy_curve_for` ([lib.rs#L1419-1422](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1419-1422)), and backfill it for the topology already registered.
+- Stop the difficulty query from decoding the full topology: store each topology's node and edge counts and its h and J value sets in a small separate entry at registration, read that in `energy_curve_for` ([lib.rs#L1419-1422](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L1419-1422)), and backfill it for the topology already registered.
 
 #### Proof of Concept
 
-Save the test below as `runtime/tests/topology_decode_poc.rs` in [quip-validator](https://gitlab.com/quip.network/quip-validator) at commit `962ea17`. It runs the compiled runtime through `sc_executor::WasmExecutor`, the executor the node uses, with its default heap, and makes the node's own runtime calls. Root registers a topology with the live Aglais shape, then the test validates unsigned batches the way the transaction pool does, asks for a fee estimate and the difficulty, and builds and imports blocks the way an author and its peers do.
+Save the test below as `runtime/tests/topology_decode_poc.rs` in [quip-validator](https://github.com/QuipNetwork/quip-validator) at commit `962ea17`. It runs the compiled runtime through `sc_executor::WasmExecutor`, the executor the node uses, with its default heap, and makes the node's own runtime calls. Root registers a topology with the live Aglais shape, then the test validates unsigned batches the way the transaction pool does, asks for a fee estimate and the difficulty, and builds and imports blocks the way an author and its peers do.
 
 ```rust
 //! A fee-free unsigned batch of empty `QuantumPow::submit_proof` calls makes a
@@ -2621,7 +2621,7 @@ Any account can cheaply add permanent miner-participation rows, and a free publi
 
 #### Description
 
-`MinerRegistryApi::participants_by_qblock` pages through the miners that declared participation in a qblock. It takes a cursor and a `limit` capped at 1,000 ([lib.rs:636-660](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L636-660)).
+`MinerRegistryApi::participants_by_qblock` pages through the miners that declared participation in a qblock. It takes a cursor and a `limit` capped at 1,000 ([lib.rs:636-660](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L636-660)).
 
 It reads, decodes and sorts every row of the qblock first, and applies the cursor and the limit only at the end. The cursor and limit make the answer smaller, not the work.
 
@@ -2634,9 +2634,9 @@ entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 entries.truncate(limit);                                  // limit applied only here
 ```
 
-The rows come from `participate`, which any signed account with a stored descriptor can call once per candidate qblock ([lib.rs:579-625](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L579-625)). There is no cap on rows per qblock and no deposit for a row.
+The rows come from `participate`, which any signed account with a stored descriptor can call once per candidate qblock ([lib.rs:579-625](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L579-625)). There is no cap on rows per qblock and no deposit for a row.
 
-Nothing ever removes a row. `clear_descriptor` refunds the descriptor deposit and drops the latest-participation marker, but leaves the row in place ([lib.rs:558-572](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L558-572)). The pallet has no hooks, and the runtime blocks Root's raw storage deletion calls.
+Nothing ever removes a row. `clear_descriptor` refunds the descriptor deposit and drops the latest-participation marker, but leaves the row in place ([lib.rs:558-572](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L558-572)). The pallet has no hooks, and the runtime blocks Root's raw storage deletion calls.
 
 This also departs from Quip's on-chain miner data plan, which says to keep only each account's latest participation "so chain state grows by account, not by `(qblock_id, account)`".
 
@@ -2644,7 +2644,7 @@ One signer can create rows for many accounts. [`Utility::as_derivative`](https:/
 
 In the PoC one such extrinsic adds 568 rows for about 0.0023 QUIP each, and every deposit and transfer comes back. One extrinsic per block gives about 57,000 rows per 100-block round.
 
-The query is free and open to anyone. The runtime exports it ([apis.rs:360-366](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/apis.rs#L360-366)), and the standard `state_call` RPC runs it with no safe-mode gate and no timeout ([state/mod.rs:37-39](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc-api/src/state/mod.rs#L37-L39), [state\_full.rs:197-211](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc/src/state/state_full.rs#L197-L211)).
+The query is free and open to anyone. The runtime exports it ([apis.rs:360-366](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/apis.rs#L360-366)), and the standard `state_call` RPC runs it with no safe-mode gate and no timeout ([state/mod.rs:37-39](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc-api/src/state/mod.rs#L37-L39), [state\_full.rs:197-211](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc/src/state/state_full.rs#L197-L211)).
 
 Every runtime call holds one of 64 Wasm instance slots for its whole run, and the next caller waits with no timeout ([runtime.rs:121-130](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/executor/wasmtime/src/runtime.rs#L121-L130), [instance\_wrapper.rs:130](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/executor/wasmtime/src/instance_wrapper.rs#L130)). RPC queries share these slots with block import, block production and transaction checks.
 
@@ -2662,7 +2662,7 @@ After a one-time seeding of about 130 QUIP in fees, whose rows stay forever, any
 
 #### Mitigation
 
-- Page without collecting the whole qblock in [`participants_by_qblock`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L636-660). Iterate in storage order from the cursor's storage key, for example with `iter_prefix_from` and the last returned key as the cursor, and stop after `limit` rows, so one call reads at most `limit` rows.
+- Page without collecting the whole qblock in [`participants_by_qblock`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/miner-registry/src/lib.rs#L636-660). Iterate in storage order from the cursor's storage key, for example with `iter_prefix_from` and the last returned key as the cursor, and stop after `limit` rows, so one call reads at most `limit` rows.
 - Bound the rows. Cap participants per qblock and charge a per-row deposit, or follow the miner data plan: keep only the latest participation per account and leave per-qblock history to events.
 - Keep validator RPC private, and put public RPC nodes behind a proxy that limits concurrent requests per client.
 
@@ -3279,15 +3279,15 @@ The weight charged for a compute mempool solution submission was measured on a n
 
 #### Description
 
-`submit_solution` is always charged at the configured maxima of 5,000 nodes, 50,000 edges and 20 solutions ([lib.rs:653-669](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L653-669), [mod.rs:596-598](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L596-598)). The generated formula drops the node term ([benchmark\_weights.rs:156](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/benchmark_weights.rs#L156)), but since the charge always uses the maxima, the bigger gap is the layout of the benchmark graph.
+`submit_solution` is always charged at the configured maxima of 5,000 nodes, 50,000 edges and 20 solutions ([lib.rs:653-669](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L653-669), [mod.rs:596-598](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L596-598)). The generated formula drops the node term ([benchmark\_weights.rs:156](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/benchmark_weights.rs#L156)), but since the charge always uses the maxima, the bigger gap is the layout of the benchmark graph.
 
-Scoring looks up both endpoints of every edge in a `BTreeMap` of node positions, once per submitted solution ([validation.rs:49](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/validation.rs#L49), [energy.rs:66-71](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/energy.rs#L66-71)). At the maxima that is about 2 million lookups per call.
+Scoring looks up both endpoints of every edge in a `BTreeMap` of node positions, once per submitted solution ([validation.rs:49](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/validation.rs#L49), [energy.rs:66-71](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/energy.rs#L66-71)). At the maxima that is about 2 million lookups per call.
 
-The benchmark builds its graph as a ring, so consecutive lookups hit neighbouring entries that are already in cache ([benchmarking.rs:89-93](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/benchmarking.rs#L89-93)). Proposal validation accepts any edge whose endpoints are known nodes ([validation.rs:62-69](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/validation.rs#L62-69)), so a proposer can use scattered node IDs and random endpoints instead.
+The benchmark builds its graph as a ring, so consecutive lookups hit neighbouring entries that are already in cache ([benchmarking.rs:89-93](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/benchmarking.rs#L89-93)). Proposal validation accepts any edge whose endpoints are known nodes ([validation.rs:62-69](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/validation.rs#L62-69)), so a proposer can use scattered node IDs and random endpoints instead.
 
 With that graph, the same lookups land at random places in the map. A maximal submission then takes about 1.5 times as long as on the ring layout, against a charge of about 87 ms.
 
-Each submission is admitted at its full 5 million step VM allowance and refunded to that charge after it runs ([lib.rs:663-667](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L663-667)), so a block holds at most 14 of them.
+Each submission is admitted at its full 5 million step VM allowance and refunded to that charge after it runs ([lib.rs:663-667](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L663-667)), so a block holds at most 14 of them.
 
 #### Impact (Low)
 
@@ -3296,7 +3296,7 @@ A block of 14 worst-case submissions is charged about 1.2 s but really takes abo
 #### Mitigation
 
 - Resolve each edge's endpoint positions once per submission, then score every solution against that flat index, so the per-solution map lookups disappear.
-- Rerun the `submit_solution` benchmarks on a worst-case layout with scattered node IDs and random edges, and charge an upper bound on the result rather than the generated formula. The generated formula is a best-fit line, so it can fall below the measured cost even at the maxima; `submit_proof` already avoids this with a hand-calibrated model that keeps at least a 15% margin over every measured maximum ([weights.rs:26-42](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/weights.rs#L26-42)).
+- Rerun the `submit_solution` benchmarks on a worst-case layout with scattered node IDs and random edges, and charge an upper bound on the result rather than the generated formula. The generated formula is a best-fit line, so it can fall below the measured cost even at the maxima; `submit_proof` already avoids this with a hand-calibrated model that keeps at least a 15% margin over every measured maximum ([weights.rs:26-42](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/weights.rs#L26-42)).
 
 <a id="w1-011"></a>
 
@@ -3316,7 +3316,7 @@ The XQVM verifier matches each loop's closing instruction to a loop by its posit
 
 #### Description
 
-`store_program` accepts bytecode from any signed account and admits it only if `xqvm::verifier::verify` passes ([lib.rs#L506-555](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L506-555)). `execute` later runs stored programs without verifying them again ([lib.rs#L637-712](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L637-712)). The pallet states what this buys: an accepted program "cannot fail `execute` for a reason the verifier covers" ([lib.rs#L480-485](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L480-485)).
+`store_program` accepts bytecode from any signed account and admits it only if `xqvm::verifier::verify` passes ([lib.rs#L506-555](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L506-555)). `execute` later runs stored programs without verifying them again ([lib.rs#L637-712](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L637-712)). The pallet states what this buys: an accepted program "cannot fail `execute` for a reason the verifier covers" ([lib.rs#L480-485](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L480-485)).
 
 The verifier and the VM disagree about loops. The verifier pairs each `NEXT` with the most recent `RANGE` or `ITER` in code order and gives it a back-edge to that loop's body only ([bytecode.rs#L471-L481](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/bytecode.rs#L471-L481)). The VM advances whichever frame is on top of its loop stack and returns to the body recorded when that loop actually started ([vm.rs#L1197-L1239](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L1197-L1239), [vm.rs#L788-L794](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L788-L794)).
 
@@ -3352,9 +3352,9 @@ The gap does not need unreachable code. In the 22-byte program below, a conditio
 0x15  FF         HALT
 ```
 
-The run stops with `StackOverflow` at offset 0x08 once the stack holds 8,192 values, at step 40,960, far below the `MaxStepLimit` of 20,888,489 ([configs/mod.rs#L558-570](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L558-570)). With a loop count of 1 instead of 9,000, loop A ends after one lap and the `NEXT` at 0x14 fails with `NoActiveLoop`, another fault the verifier claims to exclude.
+The run stops with `StackOverflow` at offset 0x08 once the stack holds 8,192 values, at step 40,960, far below the `MaxStepLimit` of 20,888,489 ([configs/mod.rs#L558-570](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L558-570)). With a loop count of 1 instead of 9,000, loop A ends after one lap and the `NEXT` at 0x14 fails with `NoActiveLoop`, another fault the verifier claims to exclude.
 
-The same code ships in `xqvm` 0.5.0 ([bytecode.rs#L484-L485](https://github.com/QuipNetwork/xquad/blob/a99f7d2e8956b70453dc6d5e4c1b1705a27d9802/xqvm/src/dataflow/bytecode.rs#L484-L485), [bytecode.rs#L614](https://github.com/QuipNetwork/xquad/blob/a99f7d2e8956b70453dc6d5e4c1b1705a27d9802/xqvm/src/dataflow/bytecode.rs#L614)), which the compute mempool uses to verify job-spec transform programs at registration and to run them on every submitted solution ([xqvm.rs#L63-79](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L63-79), [xqvm.rs#L105-165](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L105-165)). It is unchanged on xquad `main` ([bytecode.rs#L614](https://github.com/QuipNetwork/xquad/blob/249fea52c8de5dabdb0b08fb1523442f701b5403/xqvm/src/dataflow/bytecode.rs#L614)), and the live testnet runtime (spec 119) contains the 0.4.0 verifier.
+The same code ships in `xqvm` 0.5.0 ([bytecode.rs#L484-L485](https://github.com/QuipNetwork/xquad/blob/a99f7d2e8956b70453dc6d5e4c1b1705a27d9802/xqvm/src/dataflow/bytecode.rs#L484-L485), [bytecode.rs#L614](https://github.com/QuipNetwork/xquad/blob/a99f7d2e8956b70453dc6d5e4c1b1705a27d9802/xqvm/src/dataflow/bytecode.rs#L614)), which the compute mempool uses to verify job-spec transform programs at registration and to run them on every submitted solution ([xqvm.rs#L63-79](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L63-79), [xqvm.rs#L105-165](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/xqvm.rs#L105-165)). It is unchanged on xquad `main` ([bytecode.rs#L614](https://github.com/QuipNetwork/xquad/blob/249fea52c8de5dabdb0b08fb1523442f701b5403/xqvm/src/dataflow/bytecode.rs#L614)), and the live testnet runtime (spec 119) contains the 0.4.0 verifier.
 
 #### Impact (Low)
 
@@ -3387,7 +3387,7 @@ Orders that split their reward among the top few solvers rank accounts, not answ
 
 A compute order can split its reward among the best `n` solvers, equally (`TopNEqual`) or by rank (`TopNWeighted`). Quip's developer guide uses `ResolutionTopNEqual(3)` in its example order ([submit-a-job.md#L107](https://github.com/QuipNetwork/developers.quip.network/blob/bd2d2acc5e44535f3685bc8dd485772f83a47205/docs/compute/submit-a-job.md#L107)).
 
-The ranking holds one entry per account, not one per answer ([rewards.rs#L14-26](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/rewards.rs#L14-26)):
+The ranking holds one entry per account, not one per answer ([rewards.rs#L14-26](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/rewards.rs#L14-26)):
 
 ```rust
 if let Some(existing) = next
@@ -3405,11 +3405,11 @@ next.sort_by_key(|entry| entry.energy_milli);
 next.truncate(limit);
 ```
 
-Each ranked account is then paid its share ([lib.rs#L1795-1804](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L1795-1804)).
+Each ranked account is then paid its share ([lib.rs#L1795-1804](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L1795-1804)).
 
-Nothing stops several accounts from submitting the same answer. The only duplicate check compares a submission with the same account's earlier one ([lib.rs#L1397-1403](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L1397-1403)).
+Nothing stops several accounts from submitting the same answer. The only duplicate check compares a submission with the same account's earlier one ([lib.rs#L1397-1403](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L1397-1403)).
 
-Extra accounts are free, because registering a solver takes no deposit ([lib.rs#L533-556](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L533-556)). The proof-of-work pallet, by contrast, reserves a deposit from every miner it registers ([lib.rs#L730-731](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L730-731)).
+Extra accounts are free, because registering a solver takes no deposit ([lib.rs#L533-556](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L533-556)). The proof-of-work pallet, by contrast, reserves a deposit from every miner it registers ([lib.rs#L730-731](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-pow/src/lib.rs#L730-731)).
 
 A solver can therefore resubmit its own answer from `n - 1` extra accounts. With the best answer, its copies fill every paid place and take the whole reward. With a weaker answer, they still push out every honest solver ranked below it.
 
@@ -3419,7 +3419,7 @@ On orders that split the reward, one solver can take the shares of every honest 
 
 #### Mitigation
 
-- Reserve a deposit in `register_solver` ([lib.rs#L533-556](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L533-556)), as `register_miner` does, so every extra account ties up funds.
+- Reserve a deposit in `register_solver` ([lib.rs#L533-556](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/quantum-compute-mempool/src/lib.rs#L533-556)), as `register_miner` does, so every extra account ties up funds.
 - Rank distinct answers, not accounts: refuse a paid place to an answer whose best vector matches or nearly matches one already ranked for the order, counting a full spin flip as a match.
 - Binding each answer to the account that commits it first does not stop this, because every attacker account commits the same answer.
 
@@ -3441,13 +3441,13 @@ Every program the chain runs gets a memory limit, but the instruction that compu
 
 #### Description
 
-Any signed account can store an XQVM program with `store_program` and run it with `execute`. Each run gets a fresh memory budget of `MaxVmMemory`, 16 MiB ([lib.rs#L675-681](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L675-681), [mod.rs#L547](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L547)).
+Any signed account can store an XQVM program with `store_program` and run it with `execute`. Each run gets a fresh memory budget of `MaxVmMemory`, 16 MiB ([lib.rs#L675-681](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L675-681), [mod.rs#L547](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L547)).
 
-The runtime sizes that budget as one eighth of the 128 MiB heap a node uses to run a block, so the rest of the block keeps its room ([mod.rs#L530-547](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L530-547)). A runtime test asserts that share ([mod.rs#L907-924](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L907-924)), and the pallet describes the budget as what a program "may ask the runtime to hold" ([lib.rs#L127-133](https://gitlab.com/quip.network/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L127-133)).
+The runtime sizes that budget as one eighth of the 128 MiB heap a node uses to run a block, so the rest of the block keeps its room ([mod.rs#L530-547](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L530-547)). A runtime test asserts that share ([mod.rs#L907-924](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/runtime/src/configs/mod.rs#L907-924)), and the pallet describes the budget as what a program "may ask the runtime to hold" ([lib.rs#L127-133](https://github.com/QuipNetwork/quip-validator/-/blob/962ea17c389ce6207e117fa21c5a61cb40cd055b/pallets/xqvm/src/lib.rs#L127-133)).
 
-The VM keeps that bound by charging the budget before it allocates, as its specification requires ([SPEC.md#L142-144](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/spec/xqvm/SPEC.md?plain=1#L142-144)). Copying instructions follow the same rule: `INPUT`, for example, charges for its copy before making it ([vm.rs#L1582-1590](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L1582-1590)).
+The VM keeps that bound by charging the budget before it allocates, as its specification requires ([SPEC.md#L142-144](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/spec/xqvm/SPEC.md?plain=1#L142-144)). Copying instructions follow the same rule: `INPUT`, for example, charges for its copy before making it ([vm.rs#L1582-1590](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L1582-1590)).
 
-`ENERGY` breaks the rule. It charges CPU steps for the work, copies the whole sample, and only afterwards checks that the sample and the model have the same size ([vm.rs#L3131-3139](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L3131-3139), [model.rs#L268-274](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/model.rs#L268-274)):
+`ENERGY` breaks the rule. It charges CPU steps for the work, copies the whole sample, and only afterwards checks that the sample and the model have the same size ([vm.rs#L3131-3139](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L3131-3139), [model.rs#L268-274](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/model.rs#L268-274)):
 
 ```rust
 self.charge_steps(pos, model_eval_steps(widen(sample_len), widen(terms)))?;
@@ -3461,7 +3461,7 @@ let RegVal::Model(m) = self.reg(model) else {
 let energy = m.energy(&sample_values).map_err(at_pos(pos))?; // the size check is in here
 ```
 
-The copy is not needed, because `energy` only reads the sample. xquad's own embedding guide lists `ENERGY` as an instruction that "Allocates nothing" ([admissibility.md#L151](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/docs/book/src/embedding/admissibility.md?plain=1#L151)).
+The copy is not needed, because `energy` only reads the sample. xquad's own embedding guide lists `ENERGY` as an instruction that "Allocates nothing" ([admissibility.md#L151](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/docs/book/src/embedding/admissibility.md?plain=1#L151)).
 
 A program can spend its whole budget on one sample, create an empty model and call `ENERGY`. The verifier accepts it. When it runs, the budget reads exactly 16 MiB while the node holds two 16 MiB buffers, and the call then fails the size check but is still included in the block.
 
@@ -3487,7 +3487,7 @@ The checker that runs when an XQVM program is uploaded treats some unreachable c
 
 #### Description
 
-`store_program` runs the xqvm verifier once, at [lib.rs:529](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L529), and `execute` runs the stored bytes without checking them again ([lib.rs:662-681](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L662-681)). The pallet documents that an accepted program "cannot fail `execute` for a reason the verifier covers" ([lib.rs:482-486](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L482-486)).
+`store_program` runs the xqvm verifier once, at [lib.rs:529](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L529), and `execute` runs the stored bytes without checking them again ([lib.rs:662-681](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L662-681)). The pallet documents that an accepted program "cannot fail `execute` for a reason the verifier covers" ([lib.rs:482-486](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L482-486)).
 
 The verifier's `build_cfg` starts a new basic block at every `TARGET` and after every jump. A block that ends in `HALT` gets no outgoing edge ([bytecode.rs:551](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/bytecode.rs#L551)), and only the block of the last `HALT` becomes the exit ([bytecode.rs:482-490](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/dataflow/bytecode.rs#L482-L490)).
 
@@ -3530,7 +3530,7 @@ At runtime the VM finds `r5` unset and returns `UnsetRegister { pos: 6, reg: 5 }
 
 The merge also works in reverse: a valid program with an unset read inside dead code is rejected. Both directions contradict the verifier spec, which says dead code after unconditional jumps is skipped ([VERIFIER.md:136-137](https://github.com/QuipNetwork/xquad/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/spec/xqvm/VERIFIER.md#L136-L137)). The existing dead-code tests only cover a dead block that falls through into a `TARGET`. That block gets an edge, so it is skipped correctly.
 
-The VM checks every register access itself, so a wrongly approved program stops with a clean error. The same code ships unchanged in `xqvm` 0.5.0, which the compute mempool uses to verify transform programs when a job spec is registered ([xqvm.rs:75](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/xqvm.rs#L75), [mod.rs:732](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L732)).
+The VM checks every register access itself, so a wrongly approved program stops with a clean error. The same code ships unchanged in `xqvm` 0.5.0, which the compute mempool uses to verify transform programs when a job spec is registered ([xqvm.rs:75](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/xqvm.rs#L75), [mod.rs:732](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L732)).
 
 #### Impact (Low)
 
@@ -3559,11 +3559,11 @@ The node's key insertion command takes the validator's secret mnemonic only on t
 
 #### Description
 
-The `insert-hybrid-key` subcommand requires the secret URI, usually the BIP39 mnemonic, as a mandatory `--suri` argument ([insert\_hybrid\_key.rs:48-49](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L48-49)).
+The `insert-hybrid-key` subcommand requires the secret URI, usually the BIP39 mnemonic, as a mandatory `--suri` argument ([insert\_hybrid\_key.rs:48-49](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L48-49)).
 
 Unlike the stock `key insert` command, it has no hidden prompt fallback ([utils.rs:42-55](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/cli/src/commands/utils.rs#L42-L55)). The only alternative to a literal secret on the command line is a file path. A literal value is visible to other local users through the process list, and it is kept in shell history and audit logs.
 
-When the SURI fails to parse, the command puts the full parser error into its own error message with `{e:?}` ([insert\_hybrid\_key.rs:91-93](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L91-93)). For any character outside `[A-Za-z0-9 ]`, the parser copies the entire raw input into that error ([address\_uri.rs:91-98](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/primitives/core/src/address_uri.rs#L91-L98)).
+When the SURI fails to parse, the command puts the full parser error into its own error message with `{e:?}` ([insert\_hybrid\_key.rs:91-93](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L91-93)). For any character outside `[A-Za-z0-9 ]`, the parser copies the entire raw input into that error ([address\_uri.rs:91-98](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/primitives/core/src/address_uri.rs#L91-L98)).
 
 Examples are a UTF-8 BOM, a line break in a multi-line file, or a quote mark. The process then prints the full mnemonic to stderr, which often ends up in journald, Docker or CI logs.
 
@@ -3574,7 +3574,7 @@ A leaked mnemonic gives full control of the operator's validator identity, funds
 #### Mitigation
 
 - Make `--suri` an `Option<String>` and fall back to a hidden `rpassword` prompt when it is omitted, matching the stock `key insert` command.
-- Replace the `{e:?}` formatting at [insert\_hybrid\_key.rs:91-93](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L91-93) and [L100-102](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L100-102) with a fixed "invalid SURI" message, so that no part of the input reaches stderr.
+- Replace the `{e:?}` formatting at [insert\_hybrid\_key.rs:91-93](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L91-93) and [L100-102](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/node/src/insert_hybrid_key.rs#L100-102) with a fixed "invalid SURI" message, so that no part of the input reaches stderr.
 
 <a id="w2-002"></a>
 
@@ -3594,9 +3594,9 @@ Quip's hybrid keys are meant to stay safe as long as either of their two halves 
 
 #### Description
 
-An H4 public key is a 32-byte sr25519 key followed by an FN-DSA-512 key. A signature is accepted when both halves verify over the same message ([composite\_delta.rs:161-193](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/composite_delta.rs#L161-193)).
+An H4 public key is a 32-byte sr25519 key followed by an FN-DSA-512 key. A signature is accepted when both halves verify over the same message ([composite\_delta.rs:161-193](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/composite_delta.rs#L161-193)).
 
-The only check on the sr25519 half is that its 32 bytes decode to a curve point ([sr25519\_fndsa512.rs:37-39](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/quip/primitives/crypto-core/src/suite/sr25519_fndsa512.rs#L37-L39)). The library's sr25519 verifier applies the same check ([sr25519.rs:74-83](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/sr25519.rs#L74-83)).
+The only check on the sr25519 half is that its 32 bytes decode to a curve point ([sr25519\_fndsa512.rs:37-39](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/quip/primitives/crypto-core/src/suite/sr25519_fndsa512.rs#L37-L39)). The library's sr25519 verifier applies the same check ([sr25519.rs:74-83](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/sr25519.rs#L74-83)).
 
 ```rust
 fn classical_public_is_valid(bytes: &[u8]) -> bool {
@@ -3608,11 +3608,11 @@ Thirty-two zero bytes decode to the identity point, which has no secret key. Sch
 
 An attacker pairs this half with its own FN-DSA key and signs each message with FN-DSA as usual. The combined signature passes [Pair::verify](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/quip/primitives/crypto/src/substrate/signature.rs#L587-L596). The runtime then dispatches transactions from the derived account, and `Session::set_keys` accepts such a key along with its proof of possession.
 
-The H2 GRANDPA suite has the same gap: it accepts small-order ed25519 keys ([ed25519\_fndsa512.rs:38-43](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/quip/primitives/crypto-core/src/suite/ed25519_fndsa512.rs#L38-L43)). The library's design document describes that ed25519 forgery, but only as a difference from strict verifiers ([DESIGN.md:171-177](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/DESIGN.md#L171-177)). Nothing documents the sr25519 case.
+The H2 GRANDPA suite has the same gap: it accepts small-order ed25519 keys ([ed25519\_fndsa512.rs:38-43](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/quip/primitives/crypto-core/src/suite/ed25519_fndsa512.rs#L38-L43)). The library's design document describes that ed25519 forgery, but only as a difference from strict verifiers ([DESIGN.md:171-177](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/DESIGN.md#L171-177)). Nothing documents the sr25519 case.
 
-The bytes-level envelope used by the browser signer calls the library verifier directly and never reaches the key check above ([lib.rs:127-137](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L127-137)). A fix placed only in that key check would leave this path accepting the empty key.
+The bytes-level envelope used by the browser signer calls the library verifier directly and never reaches the key check above ([lib.rs:127-137](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L127-137)). A fix placed only in that key check would leave this path accepting the empty key.
 
-Only keys the attacker creates are affected. The account id hashes the full 929-byte key ([lib.rs:156-166](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L156-166)). A session key's proof of possession is bound to the account that registers it. So no honest key or account can be reached this way.
+Only keys the attacker creates are affected. The account id hashes the full 929-byte key ([lib.rs:156-166](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L156-166)). A session key's proof of possession is bound to the account that registers it. So no honest key or account can be reached this way.
 
 #### Impact (Low)
 
@@ -3620,7 +3620,7 @@ Anyone can create keys whose signatures pass with only one of the two halves gen
 
 #### Mitigation
 
-- Reject the identity point in pqhybridsign's `Sr25519::verify` ([sr25519.rs:74-83](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/sr25519.rs#L74-83)) as well as in the key check, so the runtime, session keys and the browser envelope all refuse it. Ristretto has only one encoding for the identity, so a byte comparison is enough:
+- Reject the identity point in pqhybridsign's `Sr25519::verify` ([sr25519.rs:74-83](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/sr25519.rs#L74-83)) as well as in the key check, so the runtime, session keys and the browser envelope all refuse it. Ristretto has only one encoding for the identity, so a byte comparison is enough:
 
 ```diff
  fn classical_public_is_valid(bytes: &[u8]) -> bool {
@@ -3629,7 +3629,7 @@ Anyone can create keys whose signatures pass with only one of the two halves gen
  }
 ```
 
-- Reject small-order points in `Ed25519::verify` and in the H2 key check, using the `mul_by_cofactor().is_identity()` test the library already applies in its ed25519 VRF ([ed25519.rs:509-511](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/ed25519.rs#L509-511)).
+- Reject small-order points in `Ed25519::verify` and in the H2 key check, using the `mul_by_cofactor().is_identity()` test the library already applies in its ed25519 VRF ([ed25519.rs:509-511](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/classical/ed25519.rs#L509-511)).
 - Ship the change as a node release together with the runtime upgrade, because BABE and GRANDPA signatures are also verified natively in the node.
 
 <a id="w2-003"></a>
@@ -3668,17 +3668,17 @@ For a mnemonic, the parent master seed is the same 32 bytes as that mnemonic's p
 
 Junction labels are short strings or numbers. Each guess can be checked offline against the on-chain H4 public key.
 
-pqhybridsign already ships the right construction. `derive_hard_junction` derives the child from the full parent master seed with HKDF ([derive.rs:207-219](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/derive.rs#L207-219)), but nothing in the chain calls it. The library's design document says a junction "derives a new master seed, and both components derive again from it" ([DESIGN.md:818-820](https://gitlab.com/quip.network/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/DESIGN.md#L818-820)).
+pqhybridsign already ships the right construction. `derive_hard_junction` derives the child from the full parent master seed with HKDF ([derive.rs:207-219](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/crates/pqhybridsign/src/derive.rs#L207-219)), but nothing in the chain calls it. The library's design document says a junction "derives a new master seed, and both components derive again from it" ([DESIGN.md:818-820](https://github.com/QuipNetwork/pqhybridsign/-/blob/f56054cd713a21bd2fbe095a94701b765e7a0be4/DESIGN.md#L818-820)).
 
 H2 GRANDPA keys are not affected. ed25519 hard derivation hashes the parent seed, which a discrete log does not reveal ([ed25519.rs:66-69](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/primitives/core/src/ed25519.rs#L66-L69)).
 
-Path-derived H4 keys are supported, but no documented procedure creates them. `insert-hybrid-key` advertises a "derivation path like `//Alice`" ([insert\_hybrid\_key.rs:46](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/node/src/insert_hybrid_key.rs#L46)), and `key insert --scheme hybrid-babe-h444` accepts the same SURIs.
+Path-derived H4 keys are supported, but no documented procedure creates them. `insert-hybrid-key` advertises a "derivation path like `//Alice`" ([insert\_hybrid\_key.rs:46](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/node/src/insert_hybrid_key.rs#L46)), and `key insert --scheme hybrid-babe-h444` accepts the same SURIs.
 
-The operator scripts and docs use a bare mnemonic, and the onboarding runbook generates session keys with `author_rotateKeysWithOwner`. The browser and Python signers reject any `/` in the phrase ([lib.rs:205-207](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L205-207)). Only operators who add a path by hand are exposed.
+The operator scripts and docs use a bare mnemonic, and the onboarding runbook generates session keys with `author_rotateKeysWithOwner`. The browser and Python signers reject any `/` in the phrase ([lib.rs:205-207](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/transaction-crypto-core/src/lib.rs#L205-207)). Only operators who add a path by hand are exposed.
 
 A rebuilt key gives full control of whatever it is used for. On the testnet preset each operator's account id is the hash of its BABE key, so one key covers both the funds and the validator role. Before spec 120 an operator key also held sudo; spec 120 removed the sudo pallet, so a rebuilt key no longer leads to Root.
 
-A rebuilt BABE key can also be used to equivocate on the victim's behalf. With equivocation reports enabled, the victim is slashed by `(3k/n)^2` of its exposure ([equivocation.rs:93-96](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/babe/src/equivocation.rs#L93-L96)). That is 36% with five validators, deferred 27 eras ([slashing.rs:23](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/slashing.rs#L23)) and cancellable by the council.
+A rebuilt BABE key can also be used to equivocate on the victim's behalf. With equivocation reports enabled, the victim is slashed by `(3k/n)^2` of its exposure ([equivocation.rs:93-96](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/babe/src/equivocation.rs#L93-L96)). That is 36% with five validators, deferred 27 eras ([slashing.rs:23](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/slashing.rs#L23)) and cancellable by the council.
 
 #### Impact (Low)
 
@@ -3724,9 +3724,9 @@ The compute mempool pays solvers by account rank, and it never checks whether an
 
 A proposer locks a reward and posts an Ising problem. Solvers submit spin vectors, and lower energy ranks higher. At expiry the reward is paid by rank: winner-take-all under `SingleBest`, or split across the top `n` under `TopNEqual` and `TopNWeighted`.
 
-Ranking entries record only an account and an energy ([types.rs:226-238](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/types.rs#L226-238)). Nothing ties a paid slot to the answer behind it, or to the account that found that answer.
+Ranking entries record only an account and an energy ([types.rs:226-238](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/types.rs#L226-238)). Nothing ties a paid slot to the answer behind it, or to the account that found that answer.
 
-The only duplicate check compares a submission with the same account's previous one ([lib.rs:1271-1277](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1271-1277)). A fresh account has no previous submission, so it passes with any payload, including a byte-for-byte copy.
+The only duplicate check compares a submission with the same account's previous one ([lib.rs:1271-1277](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1271-1277)). A fresh account has no previous submission, so it passes with any payload, including a byte-for-byte copy.
 
 ```rust
 let previous = OrderSolutions::<T>::get(order_id, &solver);
@@ -3736,17 +3736,17 @@ ensure!(
 );
 ```
 
-New solver accounts are cheap. [`register_solver`](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L481-504) needs only a signed origin and takes no deposit.
+New solver accounts are cheap. [`register_solver`](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L481-504) needs only a signed origin and takes no deposit.
 
-A pending [`submit_solution`](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L602-608) is gossiped to every node and listed by [`author_pendingExtrinsics`](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc/src/author/mod.rs#L191-L193). Once included, the accepted payload sits in public [`OrderSolutions`](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L297-305) storage.
+A pending [`submit_solution`](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L602-608) is gossiped to every node and listed by [`author_pendingExtrinsics`](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/rpc/src/author/mod.rs#L191-L193). Once included, the accepted payload sits in public [`OrderSolutions`](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L297-305) storage.
 
-A copy has exactly the same energy as the original, so the tie rule decides who is paid. Top-N ranking uses a stable sort by energy and then truncates to `n` ([rewards.rs:14-26](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/rewards.rs#L14-26)). Equal entries keep their arrival order, and the latest arrivals are the ones cut. `SingleBest` replaces its leader only on a strictly lower energy ([lib.rs:1602-1605](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1602-1605)), so the first equal answer keeps the win.
+A copy has exactly the same energy as the original, so the tie rule decides who is paid. Top-N ranking uses a stable sort by energy and then truncates to `n` ([rewards.rs:14-26](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/rewards.rs#L14-26)). Equal entries keep their arrival order, and the latest arrivals are the ones cut. `SingleBest` replaces its leader only on a strictly lower energy ([lib.rs:1602-1605](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1602-1605)), so the first equal answer keeps the win.
 
-Payout reads only this ranking ([lib.rs:1658-1681](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1658-1681)). Settlement is permissionless, and the proposer cannot reclaim once any answer exists ([lib.rs:689](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L689)).
+Payout reads only this ranking ([lib.rs:1658-1681](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L1658-1681)). Settlement is permissionless, and the proposer cannot reclaim once any answer exists ([lib.rs:689](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L689)).
 
 Arrival order inside a block can be bought. The pool serves higher priority first ([ready.rs:55-62](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/transaction-pool/src/graph/ready.rs#L55-L62)). Priority is `(tip + 1)` times a factor from the call's weight and length ([lib.rs:871-911](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/transaction-payment/src/lib.rs#L871-L911)). A copy is the same call as the original, so one planck more of tip puts it first.
 
-The answer window closes `block_wait` blocks after the first accepted answer ([lifecycle.rs:6-26](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lifecycle.rs#L6-26)). With `block_wait = 0`, every later answer in that same block is rejected, so one front-running copy is the only answer accepted.
+The answer window closes `block_wait` blocks after the first accepted answer ([lifecycle.rs:6-26](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lifecycle.rs#L6-26)). With `block_wait = 0`, every later answer in that same block is rejected, so one front-running copy is the only answer accepted.
 
 | Variant                         | Attacker needs                                                            | Honest solver is paid           | Attacker is paid                                  |
 | ------------------------------- | ------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------- |
@@ -3754,9 +3754,9 @@ The answer window closes `block_wait` blocks after the first accepted answer ([l
 | Front-run                       | The pending answer, copied once per paid slot, with a tip 1 planck higher | 0                               | 100%                                              |
 | Front-run with `block_wait = 0` | One copy                                                                  | 0, rejected with `OrderNotOpen` | 100%                                              |
 
-Each copy costs about 0.088 QUIP in fees, because `submit_solution` is always charged at the configured maximum weight ([lib.rs:596-600](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L596-600)).
+Each copy costs about 0.088 QUIP in fees, because `submit_solution` is always charged at the configured maximum weight ([lib.rs:596-600](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-compute-mempool/src/lib.rs#L596-600)).
 
-The separate PoW pallet blocks copying by giving each miner its own puzzle, derived from a nonce bound to the miner's account ([lib.rs:1086-1103](https://gitlab.com/quip.network/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-pow/src/lib.rs#L1086-1103)). The mempool can't do that, because every solver works on the same puzzle, and it has no other bulwark against copying.
+The separate PoW pallet blocks copying by giving each miner its own puzzle, derived from a nonce bound to the miner's account ([lib.rs:1086-1103](https://github.com/QuipNetwork/quip-validator/-/blob/84d407544eddcfa2a2ed1ab4b90c9994491cc95a/pallets/quantum-pow/src/lib.rs#L1086-1103)). The mempool can't do that, because every solver works on the same puzzle, and it has no other bulwark against copying.
 
 The transaction pool and tip ordering are unmodified upstream code. The defect is the pallet's account-only ranking and its tie rule.
 
@@ -3772,7 +3772,7 @@ Any account can take most or all of the reward on every `Open` or type-filtered 
 
 #### Proof of Concept
 
-Both PoCs ran at the audit commit [`84d40754`](https://gitlab.com/quip.network/quip-validator/-/commit/84d407544eddcfa2a2ed1ab4b90c9994491cc95a), which pins the polkadot-sdk fork at `d511a17`. The three pallet tests also pass unchanged on the latest `main`, [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4).
+Both PoCs ran at the audit commit [`84d40754`](https://github.com/QuipNetwork/quip-validator/-/commit/84d407544eddcfa2a2ed1ab4b90c9994491cc95a), which pins the polkadot-sdk fork at `d511a17`. The three pallet tests also pass unchanged on the latest `main`, [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4).
 
 - The pallet tests cover the three variants with the existing mock.
   - Copy after inclusion: three copies read from storage take 750 of a 1,000 Top-4 reward and push out a weaker honest solver.
@@ -4158,7 +4158,7 @@ A new Quip chain starts both of its time-based reward schedules from the timesta
 
 The emission controller mints 30 million QUIP a year into the Ising and QVRF pots. Each block it computes the amount owed as the time since its start anchor multiplied by the annual rate.
 
-When genesis sets no start time, [`accrue`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L394-401) stores the first non-zero block timestamp it sees as the anchor:
+When genesis sets no start time, [`accrue`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L394-401) stores the first non-zero block timestamp it sees as the anchor:
 
 ```rust
 pub fn accrue(now: u64) {
@@ -4171,9 +4171,9 @@ pub fn accrue(now: u64) {
     };
 ```
 
-Every genesis preset, mainnet included, ships [`start_at: None`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L328). The only check rejects a start of exactly zero ([lib.rs:183-186](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L183-186)), even though the storage comment promises the anchor is "never Unix epoch" ([lib.rs:137](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L137)).
+Every genesis preset, mainnet included, ships [`start_at: None`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L328). The only check rejects a start of exactly zero ([lib.rs:183-186](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L183-186)), even though the storage comment promises the anchor is "never Unix epoch" ([lib.rs:137](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/emission-controller/src/lib.rs#L137)).
 
-Staking has the same anchor. `pallet_staking` sets era 0's start to block 1's timestamp ([mod.rs:972-974](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/staking/src/pallet/mod.rs#L972-974)). Quip's [`FixedStakingPayout`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/staking_rewards.rs#L27-37) pays 10 million QUIP a year in proportion to the era's length, with no cap.
+Staking has the same anchor. `pallet_staking` sets era 0's start to block 1's timestamp ([mod.rs:972-974](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/staking/src/pallet/mod.rs#L972-974)). Quip's [`FixedStakingPayout`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/staking_rewards.rs#L27-37) pays 10 million QUIP a year in proportion to the era's length, with no cap.
 
 Nothing bounds block 1's timestamp from below. `pallet_timestamp` skips its minimum-step check when the previous timestamp is zero ([lib.rs:264](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/timestamp/src/lib.rs#L264)). Its inherent check only rejects timestamps in the future or below 3,000 ms ([lib.rs:318-322](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/timestamp/src/lib.rs#L318-322)).
 
@@ -4761,7 +4761,7 @@ Quip charges almost nothing for the bytes in a transaction: 100 million times le
 
 #### Description
 
-The runtime prices transaction bytes with [`LengthToFee = IdentityFee<Balance>`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L380). Each byte costs 1 planck, which is 10^-12 QUIP.
+The runtime prices transaction bytes with [`LengthToFee = IdentityFee<Balance>`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L380). Each byte costs 1 planck, which is 10^-12 QUIP.
 
 The SDK's own [pallet-revive reference runtime](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/dev-node/runtime/src/lib.rs#L338-L350) uses the same fee setup as Quip except for this one line. It charges 10^8 planck per byte.
 
@@ -4771,19 +4771,19 @@ The SDK's own [pallet-revive reference runtime](https://github.com/QuipNetwork/p
 | SDK reference      | 10^8 planck    | 393 QUIP               |
 | Quip is cheaper by | 100,000,000x   | about 400,000x         |
 
-A block has room for about 3.93 MB of normal transactions ([block length](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L91-96)). One transaction can take all of it. The PoC uses a `transfer_allow_death` whose destination is a 3.9 MB `MultiAddress::Raw` blob. The address never resolves, so the transfer fails, but the fee is still charged and the bytes stay in the block.
+A block has room for about 3.93 MB of normal transactions ([block length](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L91-96)). One transaction can take all of it. The PoC uses a `transfer_allow_death` whose destination is a 3.9 MB `MultiAddress::Raw` blob. The address never resolves, so the transfer fails, but the fee is still charged and the bytes stay in the block.
 
 The block producer orders transactions by [priority](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/transaction-payment/src/lib.rs#L871-L911), which is the tip times how many copies of the transaction would fit in a block. For a block-sized transaction that count is 1. A 5,000 planck tip therefore outranks a zero-tip native transfer.
 
-Ethereum transactions are always built with a [zero tip](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/evm/runtime.rs#L359-L364), and a higher gas price cannot raise their priority. The stock Quip miner also submits proofs with a [zero tip](https://gitlab.com/quip.network/quip-protocol/-/blob/f6bf5bb0e9ee33073dbf31b01de25722238686b4/crates/quip-coordinator/src/chain/real.rs#L507).
+Ethereum transactions are always built with a [zero tip](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/evm/runtime.rs#L359-L364), and a higher gas price cannot raise their priority. The stock Quip miner also submits proofs with a [zero tip](https://github.com/QuipNetwork/quip-protocol/-/blob/f6bf5bb0e9ee33073dbf31b01de25722238686b4/crates/quip-coordinator/src/chain/real.rs#L507).
 
-Once the filler is in, every other normal transaction fails with `ExhaustsResources` and waits. The attacker sends a new filler every block. Fees are [burned](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L377), so the block producer gains nothing by leaving it out.
+Once the filler is in, every other normal transaction fails with `ExhaustsResources` and waits. The attacker sends a new filler every block. Fees are [burned](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L377), so the block producer gains nothing by leaving it out.
 
 Nodes keep every block body by [default](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/cli/src/params/pruning_params.rs#L60-L66). Filling every block adds about 56.6 GB per day to each node.
 
-The same censorship can steal rewards. A miner who keeps every block filled shuts out the stock miner's zero-tip proofs and includes its own [proof](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1046) with a higher tip. It then collects every [qblock reward](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L631-636) for about 0.1 QUIP of filler per 100-block round, against a 1 QUIP reward.&#x20;
+The same censorship can steal rewards. A miner who keeps every block filled shuts out the stock miner's zero-tip proofs and includes its own [proof](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1046) with a higher tip. It then collects every [qblock reward](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L631-636) for about 0.1 QUIP of filler per 100-block round, against a 1 QUIP reward.&#x20;
 
-In the compute mempool, an order closes at most [100 blocks](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L602) after its [first solution](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lifecycle.rs#L13). A solver who submits first and then censors rivals for that window is the only solver, so it takes the whole reward on a [`SingleBest`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1790-1793) order.
+In the compute mempool, an order closes at most [100 blocks](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L602) after its [first solution](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lifecycle.rs#L13). A solver who submits first and then censors rivals for that window is the only solver, so it takes the whole reward on a [`SingleBest`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1790-1793) order.
 
 #### Impact (High)
 
@@ -4804,7 +4804,7 @@ For about 14 QUIP per day, one account can block every Ethereum transaction and 
 
 #### Proof of Concept
 
-The patch adds one test to `mod tests` in `runtime/src/lib.rs`. It runs against the real runtime configuration at commit [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`.
+The patch adds one test to `mod tests` in `runtime/src/lib.rs`. It runs against the real runtime configuration at commit [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`.
 
 The test builds a 3.93 MB junk transfer, a zero-tip native transfer and a signed Ethereum transfer. It shows that the junk costs 0.000989 QUIP and has the highest priority (5,001 against 2,258 and 1,429). It then shows that once the junk is included, both transfers are rejected with `ExhaustsResources`.
 
@@ -4990,9 +4990,9 @@ Anyone can post compute jobs of up to 640 KB that stay in chain state forever. T
 
 #### Description
 
-Each job order stores its full Ising problem inline in [`JobOrders`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L304), up to about 640 KB. [`do_propose_job`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1135-1227) only [reserves the reward](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1200), and there is no storage deposit.
+Each job order stores its full Ising problem inline in [`JobOrders`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L304), up to about 640 KB. [`do_propose_job`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1135-1227) only [reserves the reward](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1200), and there is no storage deposit.
 
-No code path ever deletes a `JobOrder`. [`finalise_order`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1699-1701), [`claim_reward`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L725-727) and [`reclaim_order`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L761-763) only change the status and write the full payload back.
+No code path ever deletes a `JobOrder`. [`finalise_order`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1699-1701), [`claim_reward`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L725-727) and [`reclaim_order`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L761-763) only change the status and write the full payload back.
 
 ```rust
 // pallets/quantum-compute-mempool/src/lib.rs:1699-1701 (finalise_order, commit 28e2436e)
@@ -5001,24 +5001,24 @@ JobOrders::<T>::insert(order_id, &order);   // full 640 KB payload kept
 OpenOrders::<T>::remove(order_id);          // only the small index entry is removed
 ```
 
-Quip already charges for this kind of storage elsewhere. [`pallet-xqvm`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L542) holds a per-byte deposit at the [chain storage price](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L574-583) for stored programs. At that price a 640 KB order would lock about 6.6 QUIP, about 900x undercharging what it actually pays in fees, yet the mempool charges no deposit at all.
+Quip already charges for this kind of storage elsewhere. [`pallet-xqvm`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L542) holds a per-byte deposit at the [chain storage price](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L574-583) for stored programs. At that price a 640 KB order would lock about 6.6 QUIP, about 900x undercharging what it actually pays in fees, yet the mempool charges no deposit at all.
 
-Each max-size order costs about 0.0073 QUIP in fees, so six per block cost about 630 QUIP per day. The pallet's own [weight check](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/weights.rs#L188) guarantees that a max-size proposal fits in a block. Fees never rise under load, because the runtime uses a [constant fee multiplier](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L381).
+Each max-size order costs about 0.0073 QUIP in fees, so six per block cost about 630 QUIP per day. The pallet's own [weight check](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/weights.rs#L188) guarantees that a max-size proposal fits in a block. Fees never rise under load, because the runtime uses a [constant fee multiplier](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L381).
 
-The attacker always gets the 1 QUIP reward back. They make each order unsolvable with `Bid { miners: Some([self]) }` or `max_energy_milli = Some(i64::MIN)`, then reclaim it after expiry. The [32 orders per account](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L603) cap is no barrier, because proxies give one key as many accounts as it needs.
+The attacker always gets the 1 QUIP reward back. They make each order unsolvable with `Bid { miners: Some([self]) }` or `max_energy_milli = Some(i64::MIN)`, then reclaim it after expiry. The [32 orders per account](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L603) cap is no barrier, because proxies give one key as many accounts as it needs.
 
 | Node type                                | State added per day | 1 TB disk full in |
 | ---------------------------------------- | ------------------- | ----------------- |
 | Every full node                          | \~55 GB             | \~18 days         |
 | Archive node (how Quip's validators run) | \~220 GB            | \~4 to 5 days     |
 
-Settlement has a second, separate problem. Payouts and refunds require the `Expired` status ([here](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L690) and [here](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L753)), and only a per-block cleanup step sets it. [`finalise_expired_orders`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1654-1682) handles at most [8 orders per block](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/types.rs#L10). An attacker who posts more than 8 cheap, empty orders per block can grow this queue without limit.
+Settlement has a second, separate problem. Payouts and refunds require the `Expired` status ([here](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L690) and [here](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L753)), and only a per-block cleanup step sets it. [`finalise_expired_orders`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1654-1682) handles at most [8 orders per block](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/types.rs#L10). An attacker who posts more than 8 cheap, empty orders per block can grow this queue without limit.
 
 Until the queue catches up, honest refunds, solver payouts and proposer slots stay frozen, although nothing is lost.
 
-[`open_order_ids`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1012-1036) reads and decodes every open order before it applies its `limit`. It is a free [runtime API](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/apis.rs#L319), so one tiny request can make a node read about 3.84 GB.
+[`open_order_ids`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-compute-mempool/src/lib.rs#L1012-1036) reads and decodes every open order before it applies its `limit`. It is a free [runtime API](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/apis.rs#L319), so one tiny request can make a node read about 3.84 GB.
 
-Quip's [public RPC endpoints](https://gitlab.com/quip.network/nodes.quip.network/-/blob/49859ca7ec9c4f3eebe9cce6308a5e3f98f09b0b/README.md#L447) expose this call. Under the [official deployment](https://gitlab.com/quip.network/nodes.quip.network/-/blob/49859ca7ec9c4f3eebe9cce6308a5e3f98f09b0b/docker-compose.yml#L232-243), they are validators running in archive mode, and they make up 3 of the 9 validators in the live set. On archive nodes, `archive_v1_call` runs the scan on the node's shared async worker threads, so a few concurrent calls could stall that validator's networking.
+Quip's [public RPC endpoints](https://github.com/QuipNetwork/nodes.quip.network/-/blob/49859ca7ec9c4f3eebe9cce6308a5e3f98f09b0b/README.md#L447) expose this call. Under the [official deployment](https://github.com/QuipNetwork/nodes.quip.network/-/blob/49859ca7ec9c4f3eebe9cce6308a5e3f98f09b0b/docker-compose.yml#L232-243), they are validators running in archive mode, and they make up 3 of the 9 validators in the live set. On archive nodes, `archive_v1_call` runs the scan on the node's shared async worker threads, so a few concurrent calls could stall that validator's networking.
 
 #### Impact (Medium)
 
@@ -5033,7 +5033,7 @@ For about 630 QUIP per day, any funded account can grow every node's state by ab
 
 #### Proof of Concept
 
-The patch below adds one test to the existing `mod tests` of `runtime/src/lib.rs`. It runs against the real runtime configuration at commit [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`.
+The patch below adds one test to the existing `mod tests` of `runtime/src/lib.rs`. It runs against the real runtime configuration at commit [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`.
 
 It shows that a max-size order pays about 900 times less than the chain's storage price, that six of them fit in one block, and that a one-result `open_order_ids` call reads all 3.8 MB of them.
 
@@ -5271,13 +5271,13 @@ The runtime accepts Ethereum transactions through `pallet-revive` so that MetaMa
 
 Anyone can submit the signed bytes inside an unsigned `eth_transact` extrinsic. The runtime recovers the signer and turns the payload directly into a signed extrinsic for the signer's account `H160 || 0xEE x 12` ([runtime.rs:137-150](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/evm/runtime.rs#L137-L150), [runtime.rs:313-366](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/evm/runtime.rs#L313-L366)).
 
-This path never builds the signed payload that native extrinsics use. The genesis hash check that protects native transactions therefore never applies, because its own validation is empty ([check\_genesis.rs:56-69](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/system/src/extensions/check_genesis.rs#L56-L69)). The runtime also builds the Ethereum extension set with an immortal era ([lib.rs:415-422](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/lib.rs#L415-422)).
+This path never builds the signed payload that native extrinsics use. The genesis hash check that protects native transactions therefore never applies, because its own validation is empty ([check\_genesis.rs:56-69](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/system/src/extensions/check_genesis.rs#L56-L69)). The runtime also builds the Ethereum extension set with an immortal era ([lib.rs:415-422](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/lib.rs#L415-422)).
 
 Only two checks decide whether old bytes are accepted. The chain id must equal the stored id ([call.rs:82-94](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/evm/call.rs#L82-L94)), and the nonce must equal the account's nonce ([check\_nonce.rs:70-80](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/system/src/extensions/check_nonce.rs#L70-L80)). Nothing records which Ethereum transactions have already executed.
 
-Quip fixes the chain id per network in code. Mainnet uses `MAINNET_CHAIN_ID = 20_049` ([genesis\_config\_presets.rs:350](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L350), [genesis\_config\_presets.rs:689](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L689)). The testnet presets use `TESTNET_CHAIN_ID = 20_033` ([genesis\_config\_presets.rs:855](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L855), [genesis\_config\_presets.rs:915](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L915)).
+Quip fixes the chain id per network in code. Mainnet uses `MAINNET_CHAIN_ID = 20_049` ([genesis\_config\_presets.rs:350](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L350), [genesis\_config\_presets.rs:689](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L689)). The testnet presets use `TESTNET_CHAIN_ID = 20_033` ([genesis\_config\_presets.rs:855](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L855), [genesis\_config\_presets.rs:915](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L915)).
 
-The id lives in genesis-only storage with no setter ([evm-chain-id lib.rs:7](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L7), [lib.rs:61](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L61), [lib.rs:82-91](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L82-91)). The runtime reads it for every Ethereum transaction ([configs/mod.rs:417](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L417)).
+The id lives in genesis-only storage with no setter ([evm-chain-id lib.rs:7](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L7), [lib.rs:61](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L61), [lib.rs:82-91](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L82-91)). The runtime reads it for every Ethereum transaction ([configs/mod.rs:417](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L417)).
 
 As a result, every fresh genesis built from these presets gets the same chain id, while every account starts again at nonce 0. Both checks pass for each user's first old transaction. The rest follow in order, because each replay moves the nonce up by one.
 
@@ -5292,7 +5292,7 @@ The attacker needs no role, no key and no funds. The signed bytes are public in 
 
 The replay is not limited to payments. An old transaction to the runtime pallets address re-dispatches its runtime call as the victim ([lib.rs:1418-1450](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/frame/revive/src/lib.rs#L1418-L1450)), for example a transfer or a proxy grant. The attacker can also stop early, after an old approval or grant and before its later revocation, which leaves the grant active on the new chain.
 
-This has already happened on the testnet. The Aglais genesis of 2026-09-02 (spec 117) and the current genesis of 2026-10-15 (spec 119) both store chain id 20033 with the Ethereum path enabled. The prepared `quip-testnet-relaunch` preset uses 20033 again, and a test requires it ([genesis\_config\_presets.rs:2068](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L2068)).
+This has already happened on the testnet. The Aglais genesis of 2026-09-02 (spec 117) and the current genesis of 2026-10-15 (spec 119) both store chain id 20033 with the Ethereum path enabled. The prepared `quip-testnet-relaunch` preset uses 20033 again, and a test requires it ([genesis\_config\_presets.rs:2068](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L2068)).
 
 Mainnet runs the same code path, and its id is just as fixed. Any mainnet re-genesis would expose every user who signed Ethereum transactions before it. Examples are a restricted beta mainnet that is later relaunched, or a restart after a failed launch. A restart that carries balances into the new genesis is the worst case, because every victim is already funded from the first block.
 
@@ -5305,8 +5305,8 @@ If a network is restarted from a fresh genesis with the same chain id, anyone ca
 #### Mitigation
 
 - Give every new genesis of any network a chain id that no earlier genesis has used, and never relaunch with 20049 or 20033. Make the chain id an explicit input of the mainnet and relaunch presets instead of a shared constant.
-- Remove the 20033 fallback in [`DefaultChainId`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L26-30), so that a genesis missing the key cannot silently select an old id.
-- For the planned testnet relaunch at [genesis\_config\_presets.rs:915](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L915):
+- Remove the 20033 fallback in [`DefaultChainId`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/evm-chain-id/src/lib.rs#L26-30), so that a genesis missing the key cannot silently select an old id.
+- For the planned testnet relaunch at [genesis\_config\_presets.rs:915](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/genesis_config_presets.rs#L915):
 
 ```diff
 -        pallet_evm_chain_id::TESTNET_CHAIN_ID,
@@ -5315,7 +5315,7 @@ If a network is restarted from a fresh genesis with the same chain id, anyone ca
 
 #### Proof of Concept
 
-There are two PoCs, both run at commit [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`, which pins the polkadot-sdk fork at `d511a17` (tag `v0.3.1`).
+There are two PoCs, both run at commit [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`, which pins the polkadot-sdk fork at `d511a17` (tag `v0.3.1`).
 
 Apply the patch below from the repository root with `git apply poc.patch`. Run the test with `cargo test -p quip-protocol-runtime --lib poc_eth_tx_replays_after_regenesis_with_same_chain_id -- --nocapture | tee poc-test.log`. Then build the node with `cargo build --release -p quip-network-node` and run `poc/localnet_regenesis_replay.sh poc-test.log`, which reads the signed bytes from the test log.
 
@@ -5692,17 +5692,17 @@ Every XQVM step is charged the same small amount of weight, but the `GETLINE` in
 
 #### Description
 
-The runtime caps the work in one block by weight. A block may use 2 seconds of weight, and ordinary user transactions at most 1.5 seconds of it ([block weights](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L69-87)).
+The runtime caps the work in one block by weight. A block may use 2 seconds of weight, and ordinary user transactions at most 1.5 seconds of it ([block weights](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L69-87)).
 
-This cap is what keeps blocks inside BABE's timing. In a 6 second slot the author gets 4 seconds to build a block ([node config](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/node/src/service.rs#L320-321)). It stops adding transactions after about 3.5 seconds ([deadline](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/basic-authorship/src/basic_authorship.rs#L292)) and throws the block away at 4 seconds ([discard](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L206-L235)).
+This cap is what keeps blocks inside BABE's timing. In a 6 second slot the author gets 4 seconds to build a block ([node config](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/node/src/service.rs#L320-321)). It stops adding transactions after about 3.5 seconds ([deadline](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/basic-authorship/src/basic_authorship.rs#L292)) and throws the block away at 4 seconds ([discard](https://github.com/QuipNetwork/polkadot-sdk/blob/d511a17da276c0958047c84b6d30ae599542edef/substrate/client/consensus/slots/src/lib.rs#L206-L235)).
 
 Without this bug, paying more cannot break that cap. An attacker can pay to fill every block, but a full block still runs in about 1.5 seconds and is produced on time.
 
-`pallet-xqvm` prices execution as a flat `WeightPerStep * steps` ([execute](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L631-636)). `WeightPerStep` is twice the measured cost of one step of a `RANGE`/`NEXT` loop, about 35.9 ns ([runtime](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L521-526), [benchmark](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/benchmarking.rs#L328-347)).
+`pallet-xqvm` prices execution as a flat `WeightPerStep * steps` ([execute](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L631-636)). `WeightPerStep` is twice the measured cost of one step of a `RANGE`/`NEXT` loop, about 35.9 ns ([runtime](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L521-526), [benchmark](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/benchmarking.rs#L328-347)).
 
-A flat price is only sound if no step does much more work than another. That is why xqvm charges extra steps for opcodes whose work grows with data the program controls ([metering](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/metering.rs#L18-30)).
+A flat price is only sound if no step does much more work than another. That is why xqvm charges extra steps for opcodes whose work grows with data the program controls ([metering](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/metering.rs#L18-30)).
 
-`GETLINE` breaks that rule. It reads one coefficient from a model's `BTreeMap` but pays only the 1 base step every instruction pays ([exec\_get\_line](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L2253-2267), [lookup](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/model.rs#L154-156)). The same crate charges 3 steps for this exact lookup when the grid opcodes do it ([GRID\_CELL\_STEPS](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/metering.rs#L58-67)).
+`GETLINE` breaks that rule. It reads one coefficient from a model's `BTreeMap` but pays only the 1 base step every instruction pays ([exec\_get\_line](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/vm.rs#L2253-2267), [lookup](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/model.rs#L154-156)). The same crate charges 3 steps for this exact lookup when the grid opcodes do it ([GRID\_CELL\_STEPS](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/src/metering.rs#L58-67)).
 
 ```rust
 // xqvm 0.4.0, src/vm.rs:2253-2267
@@ -5728,7 +5728,7 @@ So the bug is not a discount on spam. It lets the same fee buy a block that phys
 
 The attacker fills each block with a small filler call and two chain calls of 19.5 million steps. The first chain ends before the 3.5 second cutoff, so the author also runs the second, and the block misses the 4 second deadline. The next slot gets an extended 8 second window and produces the block, so a single validator keeps only 1 block every 2 slots.
 
-A failed execution keeps its full fee ([no refund on error](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L709)), so the program simply loops until its step limit. Discarded blocks cost the attacker nothing, because their fees are never applied.
+A failed execution keeps its full fee ([no refund on error](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/xqvm/src/lib.rs#L709)), so the program simply loops until its step limit. Discarded blocks cost the attacker nothing, because their fees are never applied.
 
 On the repository's 3-validator `local3` network, the attacker used an ordinary non-validator account. Block production fell to 30 blocks in 81 slots, about 37 percent of normal. Validators still importing a 6 second block built on stale parents, so reorgs reached 6 blocks deep and the longest gap between blocks was 36 seconds.
 
@@ -5739,12 +5739,12 @@ Any funded account can make the chain lose every other block slot on one validat
 #### Mitigation
 
 - Charge `GETLINE` and `GETQUAD` extra steps for every read from a model. Size the charge from a maximum-size table with scattered keys, which needs on the order of 8 steps per read at today's price. Do not size it from the cache-hot 1,000-entry table the harness used for `GRID_CELL_STEPS`.
-- Add `GETLINE`, `GETQUAD` and the grid scans over a maximum-size scattered table to [`examples/metering_calibration.rs`](https://gitlab.com/quip.network/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/examples/metering_calibration.rs#L146-180), then re-freeze the constants.
+- Add `GETLINE`, `GETQUAD` and the grid scans over a maximum-size scattered table to [`examples/metering_calibration.rs`](https://github.com/QuipNetwork/xquad/-/blob/1e40da31628026e4cdd47cfae2c0119450044e6c/xqvm/examples/metering_calibration.rs#L146-180), then re-freeze the constants.
 - Benchmark the worst one-step opcode (a `GETLINE` chain on a maximum-size table) next to `execute_step`. Derive `XqvmWeightPerStep` from the larger of the two, so one underpriced opcode can no longer break the block cap.
 
 #### Proof of Concept
 
-The patch below adds a helper test that hand-assembles the XQVM programs and signs the transactions, plus a script that runs them against a real `--dev` node in compiled Wasm, the node default. It was tested at commit [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`. The affected code is identical at the audit freeze `84d4075`, whose step price is about 12 percent higher, so the overrun there is about 4.5x.
+The patch below adds a helper test that hand-assembles the XQVM programs and signs the transactions, plus a script that runs them against a real `--dev` node in compiled Wasm, the node default. It was tested at commit [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`. The affected code is identical at the audit freeze `84d4075`, whose step price is about 12 percent higher, so the overrun there is about 4.5x.
 
 Apply it from the repository root with `git apply poc.patch` and run `bash scripts/poc-xqvm-getline.sh`, which builds the release node if it is missing. It times one call of each program, then sends 10 blocks' worth of attack calls. On the EPYC machine it printed a chain call charged 0.75 s running 2.8 s (3.7 s in an earlier run) against 0.84 s for the benchmark loop, then 10 discarded proposals and 12 blocks in 22 slots.
 
@@ -6099,9 +6099,9 @@ Each block accepts at most 8 mining proofs, and the best one wins the qblock rew
 
 #### Description
 
-Each block accepts at most [8 mining proofs](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L631). Within a block, the lowest energy wins, because `submit_proof` only [replaces the stored best proof](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1138-1144) when the new energy is strictly lower. The pallet's own [test](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/tests.rs#L765-789) relies on this rule.
+Each block accepts at most [8 mining proofs](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/runtime/src/configs/mod.rs#L631). Within a block, the lowest energy wins, because `submit_proof` only [replaces the stored best proof](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1138-1144) when the new energy is strictly lower. The pallet's own [test](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/tests.rs#L765-789) relies on this rule.
 
-`submit_proof` [checks the 8-proof limit](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1052-1055) before it reads the proof. It then [increments the counter](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1146-1148) on every accepted call, even when the proof replaced nothing. Nothing records which miner or which proof has already been accepted in the block.
+`submit_proof` [checks the 8-proof limit](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1052-1055) before it reads the proof. It then [increments the counter](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1146-1148) on every accepted call, even when the proof replaced nothing. Nothing records which miner or which proof has already been accepted in the block.
 
 ```rust
 // pallets/quantum-pow/src/lib.rs:1138-1148 (submit_proof, commit 28e2436e)
@@ -6113,11 +6113,11 @@ if should_replace { BlockBestProof::<T>::put(record); }
 BlockProofCount::<T>::mutate(|count| { *count = count.saturating_add(1); }); // counts duplicates too
 ```
 
-An identical proof passes validation every time. Its [nonce](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1085-1090) is a [hash](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/ising.rs#L31-37) of the round seed, the miner and a salt. The round seed only [changes after a winning block](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L469-474).
+An identical proof passes validation every time. Its [nonce](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L1085-1090) is a [hash](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/crates/quantum-validation/src/ising.rs#L31-37) of the round seed, the miner and a salt. The round seed only [changes after a winning block](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L469-474).
 
 So a registered miner can put the same valid proof into one `Utility::batch_all` 8 times. The batch fills all 8 slots, and any later proof in that block fails with `ProofLimitReached` before its energy is read. The failed transaction is still included in the block, so the honest miner also pays its fee.
 
-[`on_finalize`](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L631-642) then pays the stored proof from the Ising subnet pot. The payout does not check that the miner is still registered, so the attacker can [register](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L723-746) and [deregister](https://gitlab.com/quip.network/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L750-759) inside the same batch and get its 1 QUIP deposit back.
+[`on_finalize`](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L631-642) then pays the stored proof from the Ising subnet pot. The payout does not check that the miner is still registered, so the attacker can [register](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L723-746) and [deregister](https://github.com/QuipNetwork/quip-validator/-/blob/28e2436e57f07057e56f25d62fb664d2714581d4/pallets/quantum-pow/src/lib.rs#L750-759) inside the same batch and get its 1 QUIP deposit back.
 
 | Order in block N | Call                                                         | Proofs counted | Stored best proof       |
 | ---------------- | ------------------------------------------------------------ | -------------- | ----------------------- |
@@ -6141,7 +6141,7 @@ Accept at most one `submit_proof` per miner per block, for example with a bounde
 
 #### Proof of Concept
 
-The patch below adds one test at the end of `pallets/quantum-pow/src/tests.rs`, using that file's existing helpers at commit [`28e2436e`](https://gitlab.com/quip.network/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`. The pallet mock uses the same 8-proof limit as the runtime.
+The patch below adds one test at the end of `pallets/quantum-pow/src/tests.rs`, using that file's existing helpers at commit [`28e2436e`](https://github.com/QuipNetwork/quip-validator/-/commit/28e2436e57f07057e56f25d62fb664d2714581d4), the latest `main`. The pallet mock uses the same 8-proof limit as the runtime.
 
 It first shows that, without duplicates, the better proof wins. It then submits one proof 8 times (the same calls a single `batch_all` dispatches) and shows the better proof rejected, the worse proof paid from the pot after the attacker deregistered, and the better proof invalid in the next block.
 

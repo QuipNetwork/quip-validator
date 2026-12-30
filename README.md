@@ -568,7 +568,7 @@ Its historical runtime and genesis storage are independent of the runtime
 compiled into a new node binary.
 
 The file is a byte-for-byte copy of the public testnet raw spec published as
-[`chain-specs/aglais-network.json`](https://gitlab.com/quip.network/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json)
+[`chain-specs/aglais-network.json`](https://github.com/QuipNetwork/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json)
 in the `nodes.quip.network` repository. It is vendored here as
 `quip-testnet.json` because the local filename identifies the network it
 serves; the upstream name refers to the same network under its older AGLS

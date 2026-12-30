@@ -3,7 +3,7 @@ import test from 'node:test';
 import { resolveXqvmSource } from './resolve-xqvm-source.mjs';
 
 const commit = '4a31c966fb46a4ae6588d5f39ca60b162059d004';
-const repository = 'https://gitlab.com/quip.network/xquad';
+const repository = 'https://github.com/QuipNetwork/xquad';
 const git = { name: 'xqvm', version: '0.5.0', source: `git+${repository}.git?rev=${commit}#${commit}` };
 const registry = {
   name: 'xqvm', version: '0.5.0', repository,

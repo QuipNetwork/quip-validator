@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const commitPattern = /^[0-9a-f]{40}$/;
-const repository = 'https://gitlab.com/quip.network/xquad';
+const repository = 'https://github.com/QuipNetwork/xquad';
 const normalizeRepository = value => value.replace(/\.git$/, '').replace(/\/$/, '');
 
 // Cargo's locked package graph supplies the actual source, independent of TOML
