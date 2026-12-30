@@ -463,6 +463,17 @@ jobs:
             echo "$CARGO_HOME/bin"
             echo "$UV_INSTALL_DIR"
           } >> "$GITHUB_PATH"
+          {
+            echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN"
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "UV_INSTALL_DIR=$UV_INSTALL_DIR"
+            echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR"
+            echo "UV_PYTHON_BIN_DIR=$UV_PYTHON_BIN_DIR"
+            echo "UV_CACHE_DIR=$UV_CACHE_DIR"
+            echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
+            echo "PYTHONDONTWRITEBYTECODE=$PYTHONDONTWRITEBYTECODE"
+          } >> "$GITHUB_ENV"
       - name: Build and smoke
         if: steps.paths.outputs.match == 'true'
         run: |
