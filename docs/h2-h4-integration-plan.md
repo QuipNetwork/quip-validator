@@ -5,7 +5,7 @@
 Replace the existing H1 (ed25519+ML-DSA-44, GRANDPA) and H3 (sr25519+ML-DSA-44, BABE + tx
 signing) schemes with **H2 (ed25519+FN-DSA-512)** and **H4 (sr25519+FN-DSA-512)** sourced from
 the `pqhybridsign` library (`/home/lazycoder/proj/quip/pqhybridsign`,
-gitlab.com/quip.network/pqhybridsign, v0.0.0-rc1).
+github.com/QuipNetwork/pqhybridsign, v0.0.0-rc1).
 
 ## Confirmed decisions
 
@@ -157,7 +157,7 @@ consumer is the VRF binding check).
   `../polkadot-sdk`, so fork changes are testable without pushing. Revert before final delivery or
   keep behind an obvious marker, per user preference at that point.
 - In `polkadot-sdk/quip/primitives/crypto-core/Cargo.toml`: add
-  `pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", tag/rev = <pin>, default-features = false }`
+  `pqhybridsign = { git = "https://github.com/QuipNetwork/pqhybridsign.git", tag/rev = <pin>, default-features = false }`
   and `pqhybridsign-core = { same git, default-features = false, features = ["alloc"] }`.
   Pin to the current rc1 commit. For local iteration use a `[patch]`/path override to
   `../pqhybridsign`.

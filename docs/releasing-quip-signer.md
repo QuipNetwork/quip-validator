@@ -93,7 +93,7 @@ The CI project coordinates the Trusted Publisher needs below:
 | Environment | `release` |
 
 (Confirm the namespace against the CI project URL —
-`gitlab.com/quip.network/quip-validator`.)
+`github.com/QuipNetwork/quip-validator`.)
 
 ### 2. TestPyPI (Phase 1)
 
