@@ -1,0 +1,110 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      sweeps:
+        description: Run quantum-pow sweeps
+        type: boolean
+        default: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  toolchain:
+    name: toolchain
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/toolchain.yml
+
+  weights:
+    name: benchmark weights
+    needs: [toolchain]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 180
+    concurrency:
+      group: reference-machine
+      cancel-in-progress: false
+    environment: bench
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      BENCH_PUSH_TOKEN: ${{ secrets.BENCH_PUSH_TOKEN }}
+      CI_MERGE_REQUEST_SOURCE_BRANCH_NAME: ${{ github.ref_name }}
+      CI_SERVER_HOST: github.com
+      CI_PROJECT_PATH: ${{ github.repository }}
+      CI_COMMIT_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Require benchmark compilers
+        run: |
+          set -euo pipefail
+          for tool in solc resolc; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "missing $tool in ci-toolchain" >&2; exit 1; }
+          done
+          solc --version
+          resolc --version
+      - name: Regenerate weights
+        run: ./scripts/run-benchmarks.sh
+      - name: Push weights
+        run: ./scripts/push-weights.sh
+
+  sweeps:
+    name: quantum-pow sweeps
+    needs: [toolchain]
+    if: >-
+      inputs.sweeps &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 180
+    concurrency:
+      group: reference-machine
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-validator/ci-toolchain:81c6367d5ad6cc3b
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sweep
+        run: |
+          set -euo pipefail
+          cargo build --release --features runtime-benchmarks -p quip-network-node
+          ./scripts/run-quantum-pow-sweeps.sh
+          test -r quantum-pow-sweeps/summary.tsv
+      - name: Upload sweep output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quantum-pow-sweeps
+          path: quantum-pow-sweeps/
+          if-no-files-found: ignore
+          retention-days: 90
