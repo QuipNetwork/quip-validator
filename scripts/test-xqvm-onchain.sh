@@ -65,7 +65,7 @@ else
   xquad_dir="$work_dir/xquad"
   echo "== Cloning xquad at v${xqvm_version} =="
   git clone --quiet --depth 1 --branch "v${xqvm_version}" \
-    https://gitlab.com/quip.network/xquad.git "$xquad_dir"
+    https://github.com/QuipNetwork/xquad.git "$xquad_dir"
 fi
 
 # Checked for an existing checkout too: the vectors come from whatever HEAD

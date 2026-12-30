@@ -39,7 +39,7 @@ An older spec-119/H1-H3 chain must not enact this blob merely because 121 is a
 higher number. Do not purge or replace the live chain database for this upgrade.
 
 Spec 120 / transaction 7 does not uniquely identify runtime code. The
-[`v0.4.1` release tag](https://gitlab.com/quip.network/quip-validator/-/tree/v0.4.1)
+[`v0.4.1` release tag](https://github.com/QuipNetwork/quip-validator/tree/v0.4.1)
 points to `cb09fe643630adbc503e3f5255353c098aae52e6` (`spec_name = quip`,
 spec 120 / transaction 7). Its published image is
 `ghcr.io/quipnetwork/quip-validator/quip-network-node` at manifest-list
@@ -163,7 +163,7 @@ the published `v0.4.1` blob.
 
 The pre-vesting evidence (captured from `ba20b1e`, checked in by `b483bfb`)
 remains in git history at
-[`b483bfb:tests/fixtures/pre-vesting/manifest.json`](https://gitlab.com/quip.network/quip-validator/-/blob/b483bfb1f8fb58e0be86f72c73bdf8119de63329/tests/fixtures/pre-vesting/manifest.json).
+[`b483bfb:tests/fixtures/pre-vesting/manifest.json`](https://github.com/QuipNetwork/quip-validator/blob/b483bfb1f8fb58e0be86f72c73bdf8119de63329/tests/fixtures/pre-vesting/manifest.json).
 The original `f7da5ec` post-vesting capture is preserved in
 [`tests/fixtures/post-vesting-f7da5ec/manifest.json`](../tests/fixtures/post-vesting-f7da5ec/manifest.json);
 its validation claims predate the review corrections above. The corrected
