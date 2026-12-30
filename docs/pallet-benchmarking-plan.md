@@ -2,7 +2,7 @@
 
 ## Context
 
-[MR !57](https://gitlab.com/quip.network/quip-validator/-/merge_requests/57)
+[MR !57](https://github.com/QuipNetwork/quip-validator/-/merge_requests/57)
 adds reference-machine CI jobs that discover benchmarkable pallets, regenerate
 their weight files on `node02`, and push the results back to the merge request
 branch.
@@ -234,7 +234,7 @@ remains Some(0).
 
 ## Permissionless settlement: reference coverage and release gate
 
-Reference job [17104770617](https://gitlab.com/quip.network/quip-validator/-/jobs/17104770617)
+Reference job [17104770617](https://github.com/QuipNetwork/quip-validator/-/jobs/17104770617)
 completed successfully on input `0e0d05e497da7ec1355fbc546b0a03aa76f4a342`,
 producing bot commit `46ab082adb5e99f572005de1ce6093b954225a05`. Its generated
 header records 2026-10-12, compiled Wasm, CLI 54.0.0, 50 steps / 20 repeats,

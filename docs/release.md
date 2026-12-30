@@ -113,7 +113,7 @@ pipelines carry no branch variable): a tag on `v0.2` publishes `:<tag>` +
 - [ ] Smoke test against the published spec:
 
   ```bash
-  curl -fsSL https://gitlab.com/quip.network/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json \
+  curl -fsSL https://github.com/QuipNetwork/nodes.quip.network/-/raw/main/chain-specs/aglais-network.json \
       -o /tmp/aglais-network.json
   docker run --rm -v /tmp:/spec \
       registry.gitlab.com/quip.network/quip-validator/quip-network-node:v<MAJOR>.<MINOR>.<PATCH> \

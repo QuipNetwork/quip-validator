@@ -3,7 +3,7 @@
 ## Context
 
 This plan addresses the remaining review findings on
-[quip-validator merge request !58](https://gitlab.com/quip.network/quip-validator/-/merge_requests/58).
+[quip-validator merge request !58](https://github.com/QuipNetwork/quip-validator/-/merge_requests/58).
 It is intentionally limited to the benchmark redirect guard, the Quantum PoW
 weight envelope, the benchmark preflight CI configuration, removing the
 redundant sweep-job `jq` installation, and retaining reproducible sweep
