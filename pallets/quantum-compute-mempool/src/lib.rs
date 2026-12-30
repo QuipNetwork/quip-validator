@@ -2137,7 +2137,7 @@ pub mod pallet {
                 valid_solutions.push(if flip {
                     solution.iter().map(|&spin| spin.saturating_neg()).collect()
                 } else {
-                    solution.as_slice().to_vec()
+                    solution.to_vec()
                 });
                 valid_energies.push(energy);
             }

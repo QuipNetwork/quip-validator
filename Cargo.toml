@@ -164,28 +164,35 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 [workspace.lints.clippy]
 all = { level = "allow", priority = 0 }
 bind_instead_of_map = { level = "allow", priority = 2 }              # stylistic
-borrowed-box = { level = "allow", priority = 2 }                     # Reasonable to fix this one
+borrowed_box = { level = "allow", priority = 2 }                     # Reasonable to fix this one
+# FRAME: #[pallet::event] and #[pallet::call] derive frame_support::CloneNoBound, which
+# emits `::core::clone::Clone::clone(field)` spanned at our field declarations, so
+# clippy after 1.95 (seen on 1.100.1 and 1.101.0) reports clone_on_copy on every Copy
+# field (BalanceOf<T>, the PhantomData marker). Our own code has no hit. Remove this once
+# frame-support-procedural allows the lint on the generated impl and the pinned SDK
+# carries that fix.
+clone_on_copy = { level = "allow", priority = 2 }
 complexity = { level = "warn", priority = 1 }
 correctness = { level = "warn", priority = 1 }
 default_constructed_unit_structs = { level = "allow", priority = 2 } # stylistic
 derivable_impls = { level = "allow", priority = 2 }                  # false positives
 eq_op = { level = "allow", priority = 2 }                            # In tests we test equality.
 erasing_op = { level = "allow", priority = 2 }                       # E.g. 0 * DOLLARS
-extra-unused-type-parameters = { level = "allow", priority = 2 }     # stylistic
-identity-op = { level = "allow", priority = 2 }                      # One case where we do 0 +
-if-same-then-else = { level = "allow", priority = 2 }
-needless-lifetimes = { level = "allow", priority = 2 }               # generated code
+extra_unused_type_parameters = { level = "allow", priority = 2 }     # stylistic
+identity_op = { level = "allow", priority = 2 }                      # One case where we do 0 +
+if_same_then_else = { level = "allow", priority = 2 }
+needless_lifetimes = { level = "allow", priority = 2 }               # generated code
 needless_option_as_deref = { level = "allow", priority = 2 }         # false positives
-nonminimal-bool = { level = "allow", priority = 2 }                  # maybe
-option-map-unit-fn = { level = "allow", priority = 2 }               # stylistic
+nonminimal_bool = { level = "allow", priority = 2 }                  # maybe
+option_map_unit_fn = { level = "allow", priority = 2 }               # stylistic
 stable_sort_primitive = { level = "allow", priority = 2 }            # prefer stable sort
-too-many-arguments = { level = "allow", priority = 2 }               # (Turning this on would lead to)
+too_many_arguments = { level = "allow", priority = 2 }               # (Turning this on would lead to)
 type_complexity = { level = "allow", priority = 2 }                  # raison d'etre
 unit_arg = { level = "allow", priority = 2 }                         # stylistic
 unnecessary_cast = { level = "allow", priority = 2 }                 # Types may change
 useless_conversion = { level = "allow", priority = 2 }               # Types may change
 while_immutable_condition = { level = "allow", priority = 2 }        # false positives
-zero-prefixed-literal = { level = "allow", priority = 2 }            # 00_1000_000
+zero_prefixed_literal = { level = "allow", priority = 2 }            # 00_1000_000
 
 # Debug builds compile the hybrid-key crypto with optimizations. Tests derive
 # H4/BABE/GRANDPA keys from dev seeds (PBKDF2, FN-DSA keygen, sr25519), and

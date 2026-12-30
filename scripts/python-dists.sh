@@ -179,8 +179,8 @@ build_macos_dists() {
 	# (drop debug info) strip the same symbols as rustc's strip and keep the table
 	# aligned, with no objcopy pass at all. Turning stripping off instead would
 	# also load, but ships ~250 KB of symbols per wheel and only hides the bug;
-	# a separate Rust pin for macOS would split the toolchain that is held at
-	# 1.95.0 for the wasm runtime. The Linux wheels are ELF, which objcopy
+	# a separate Rust pin for macOS would split the toolchain that is pinned for
+	# the wasm runtime. The Linux wheels are ELF, which objcopy
 	# writes through a separate backend, and they pass their own smoke.
 	# check_macho_alignment below fails the build if a misaligned binary ever
 	# comes back, whatever the runner's macOS: an older dyld may load it, so the

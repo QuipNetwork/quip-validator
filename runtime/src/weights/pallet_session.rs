@@ -43,8 +43,8 @@ impl<T: frame_system::Config> pallet_session::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `2159`
 		//  Estimated: `8099`
-		// Minimum execution time: 513_466_000 picoseconds.
-		Weight::from_parts(521_832_000, 0)
+		// Minimum execution time: 514_139_000 picoseconds.
+		Weight::from_parts(523_477_000, 0)
 			.saturating_add(Weight::from_parts(0, 8099))
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(5))
@@ -61,8 +61,8 @@ impl<T: frame_system::Config> pallet_session::WeightInfo for WeightInfo<T> {
 		// Proof Size summary in bytes:
 		//  Measured:  `2126`
 		//  Estimated: `5591`
-		// Minimum execution time: 56_908_000 picoseconds.
-		Weight::from_parts(58_159_000, 0)
+		// Minimum execution time: 57_408_000 picoseconds.
+		Weight::from_parts(58_710_000, 0)
 			.saturating_add(Weight::from_parts(0, 5591))
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(4))
