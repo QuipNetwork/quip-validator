@@ -227,9 +227,9 @@ cargo-test:
   timeout: 90m
   script:
     - cargo fmt --all -- --check
-    - cargo clippy --workspace --lib --bins --tests -- -D warnings
-    - cargo test --workspace --lib --bins --tests
-    - cargo build --release -p quip-protocol-runtime -p quip-testnet-runtime
+    - cargo clippy --locked --workspace --lib --bins --tests -- -D warnings
+    - cargo test --locked --workspace --lib --bins --tests
+    - cargo build --locked --release -p quip-protocol-runtime -p quip-testnet-runtime
 
 # Builds the debug node and the browser Wasm bindings once per pipeline.
 # browser-signer-test and xqvm-onchain-test start when this job finishes and
@@ -258,11 +258,11 @@ node-build:
   variables:
     IMAGE_TOOLS: strip wasm-pack
   script:
-    - cargo build -p quip-network-node
+    - cargo build --locked -p quip-network-node
     - python3 scripts/smoke-live-testnet-spec.py "$CARGO_TARGET_DIR/debug/quip-network-node" --log-dir live-testnet-smoke-logs
     - mkdir -p target/ci-node
     - strip --strip-all -o target/ci-node/quip-network-node "$CARGO_TARGET_DIR/debug/quip-network-node"
-    - cargo test --doc -p quip-transaction-crypto-core -p quip-transaction-crypto -p quip-transaction-crypto-wasm
+    - cargo test --locked --doc -p quip-transaction-crypto-core -p quip-transaction-crypto -p quip-transaction-crypto-wasm
     - make wasm-signer
   artifacts:
     when: always
@@ -502,7 +502,7 @@ py-signer-test:
   # the job out under runner contention.
   script:
     - cargo fmt --manifest-path crates/transaction-crypto-py/Cargo.toml -- --check
-    - cargo clippy -p quip-transaction-crypto-py --manifest-path crates/transaction-crypto-py/Cargo.toml --all-targets -- -D warnings
+    - cargo clippy --locked -p quip-transaction-crypto-py --manifest-path crates/transaction-crypto-py/Cargo.toml --all-targets -- -D warnings
     - make py-signer-test
 
 # Weight regeneration on the reference machine (QUI-857). Manual job on
@@ -595,10 +595,10 @@ benchmark-quantum-pow-sweeps:
     GIT_DEPTH: "0"
   cache: []
   script:
-    - cargo build --release --features runtime-benchmarks -p quip-network-node
+    - cargo build --locked --release --features runtime-benchmarks -p quip-network-node
     - ./scripts/run-quantum-pow-sweeps.sh
     - test -r "$CI_PROJECT_DIR/quantum-pow-sweeps/summary.tsv"
-    - QUANTUM_POW_SWEEP_SUMMARY=$CI_PROJECT_DIR/quantum-pow-sweeps/summary.tsv cargo test -p pallet-quantum-pow --lib tests::weight_covers_executed_sweep_with_ten_percent_floor -- --ignored --exact
+    - QUANTUM_POW_SWEEP_SUMMARY=$CI_PROJECT_DIR/quantum-pow-sweeps/summary.tsv cargo test --locked -p pallet-quantum-pow --lib tests::weight_covers_executed_sweep_with_ten_percent_floor -- --ignored --exact
   artifacts:
     when: always
     expire_in: 1 year
