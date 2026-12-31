@@ -287,7 +287,7 @@ python3 scripts/check-vesting-weights.py --self-test
 python3 scripts/check-session-weights.py --self-test
 
 echo "== Building debug node with runtime-benchmarks =="
-cargo build --features runtime-benchmarks -p quip-network-node
+cargo build --locked --features runtime-benchmarks -p quip-network-node
 
 BIN="${CARGO_TARGET_DIR:-target}/debug/quip-network-node"
 OUTPUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quip-benchmark-preflight.XXXXXX")"

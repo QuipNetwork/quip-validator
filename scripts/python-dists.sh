@@ -80,9 +80,9 @@ build_dists() {
 	rm -rf "${DIST}"
 	mkdir -p "${DIST}"
 
-	maturin build --release --manifest-path "${MANIFEST}" --out "${DIST}" \
+	maturin build --locked --release --manifest-path "${MANIFEST}" --out "${DIST}" \
 		--target x86_64-unknown-linux-gnu --zig --compatibility manylinux2014
-	maturin build --release --manifest-path "${MANIFEST}" --out "${DIST}" \
+	maturin build --locked --release --manifest-path "${MANIFEST}" --out "${DIST}" \
 		--target aarch64-unknown-linux-gnu --zig --compatibility manylinux2014
 	maturin sdist --manifest-path "${MANIFEST}" --out "${DIST}"
 
@@ -191,9 +191,9 @@ build_macos_dists() {
 	local -x CARGO_PROFILE_RELEASE_STRIP=false
 	local -x RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-x -C link-arg=-Wl,-S"
 
-	MACOSX_DEPLOYMENT_TARGET=11.0 maturin build --release --manifest-path "${MANIFEST}" \
+	MACOSX_DEPLOYMENT_TARGET=11.0 maturin build --locked --release --manifest-path "${MANIFEST}" \
 		--out "${DIST}" --target aarch64-apple-darwin
-	MACOSX_DEPLOYMENT_TARGET=10.12 maturin build --release --manifest-path "${MANIFEST}" \
+	MACOSX_DEPLOYMENT_TARGET=10.12 maturin build --locked --release --manifest-path "${MANIFEST}" \
 		--out "${DIST}" --target x86_64-apple-darwin
 
 	local tag

@@ -97,7 +97,7 @@ jobs:
       - name: Sweep
         run: |
           set -euo pipefail
-          cargo build --release --features runtime-benchmarks -p quip-network-node
+          cargo build --locked --release --features runtime-benchmarks -p quip-network-node
           ./scripts/run-quantum-pow-sweeps.sh
           test -r quantum-pow-sweeps/summary.tsv
       - name: Upload sweep output
