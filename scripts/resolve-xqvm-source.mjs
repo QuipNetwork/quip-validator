@@ -4,6 +4,10 @@ import { pathToFileURL } from 'node:url';
 
 const commitPattern = /^[0-9a-f]{40}$/;
 const repository = 'https://github.com/QuipNetwork/xquad';
+const acceptedRepositories = new Set([
+  repository,
+  'https://gitlab.com/quip.network/xquad',
+]);
 const normalizeRepository = value => value.replace(/\.git$/, '').replace(/\/$/, '');
 
 // Cargo's locked package graph supplies the actual source, independent of TOML
@@ -20,14 +24,14 @@ export function resolveXqvmSource(metadata, readJson = path => JSON.parse(readFi
     }
     url.search = '';
     url.hash = '';
-    if (normalizeRepository(url.href) !== repository) throw new Error('unexpected xqvm repository');
+    if (!acceptedRepositories.has(normalizeRepository(url.href))) throw new Error('unexpected xqvm repository');
     return { version: pkg.version, repository, commit, ref: commit };
   }
   if (pkg.source !== 'registry+https://github.com/rust-lang/crates.io-index') {
     throw new Error('unsupported xqvm source; local paths cannot establish published provenance');
   }
   if (!/^\d+\.\d+\.\d+$/.test(pkg.version)) throw new Error('registry xqvm must be a stable release');
-  if (normalizeRepository(pkg.repository ?? '') !== repository) throw new Error('unexpected xqvm repository');
+  if (!acceptedRepositories.has(normalizeRepository(pkg.repository ?? ''))) throw new Error('unexpected xqvm repository');
   const vcs = readJson(join(dirname(pkg.manifest_path), '.cargo_vcs_info.json'));
   const commit = vcs.git?.sha1;
   if (!commitPattern.test(commit ?? '')) throw new Error('published xqvm VCS commit is missing or invalid');

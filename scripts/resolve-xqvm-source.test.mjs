@@ -4,6 +4,7 @@ import { resolveXqvmSource } from './resolve-xqvm-source.mjs';
 
 const commit = '4a31c966fb46a4ae6588d5f39ca60b162059d004';
 const repository = 'https://github.com/QuipNetwork/xquad';
+const legacyRepository = 'https://gitlab.com/quip.network/xquad';
 const git = { name: 'xqvm', version: '0.5.0', source: `git+${repository}.git?rev=${commit}#${commit}` };
 const registry = {
   name: 'xqvm', version: '0.5.0', repository,
@@ -24,6 +25,18 @@ test('same-version registry source uses its own release tag and published VCS co
   }), { version: '0.5.0', repository, commit: published, ref: 'refs/tags/v0.5.0' });
 });
 
+test('legacy GitLab repository metadata resolves to the GitHub clone URL', () => {
+  const published = 'a99f7d2e8956b70453dc6d5e4c1b1705a27d9802';
+  assert.deepEqual(
+    resolveXqvmSource(graph({ ...registry, repository: legacyRepository }), () => ({ git: { sha1: published } })),
+    { version: '0.5.0', repository, commit: published, ref: 'refs/tags/v0.5.0' },
+  );
+  assert.deepEqual(
+    resolveXqvmSource(graph({ ...git, source: `git+${legacyRepository}.git?rev=${commit}#${commit}` })),
+    { version: '0.5.0', repository, commit, ref: commit },
+  );
+});
+
 test('missing or same-version split xqvm sources fail closed', () => {
   assert.equal(git.version, registry.version);
   assert.notEqual(git.source, registry.source);
@@ -38,7 +51,7 @@ test('moving refs, short revisions and mismatched lock commits are rejected', ()
 });
 
 test('foreign repositories and unproven local paths are rejected', () => {
-  assert.throws(() => resolveXqvmSource(graph({ ...git, source: git.source.replace('quip.network', 'another-group') })), /unexpected/);
+  assert.throws(() => resolveXqvmSource(graph({ ...git, source: git.source.replace('QuipNetwork', 'another-org') })), /unexpected/);
   assert.throws(() => resolveXqvmSource(graph({ ...registry, repository: 'https://example.com/xquad' })), /unexpected/);
   assert.throws(() => resolveXqvmSource(graph({ ...git, source: null })), /unsupported/);
 });

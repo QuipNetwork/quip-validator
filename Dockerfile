@@ -39,7 +39,9 @@ COPY . .
 ARG SUBSTRATE_CLI_GIT_COMMIT_HASH=""
 ENV SUBSTRATE_CLI_GIT_COMMIT_HASH=${SUBSTRATE_CLI_GIT_COMMIT_HASH}
 
-RUN cargo build --release -p quip-network-node \
+# --locked: the image must contain the dependency versions CI tested. Without
+# it an out-of-date Cargo.lock is updated here silently.
+RUN cargo build --release --locked -p quip-network-node \
  && cp target/release/quip-network-node /usr/local/bin/quip-network-node
 
 FROM debian:${DEBIAN_VERSION}-slim AS runtime
