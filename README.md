@@ -592,7 +592,7 @@ built-in node chain aliases.
 Relaunch release inputs live in `runtime/src/relaunch-inputs.toml`, which is byte-identical in
 `runtime-testnet/src/` (the parity gate checks it). They are the public values the holders send
 back, with the field names `quip-network-node key derive-genesis` prints:
-- the three operators, as `[[operator]]` tables with `tx_account_hex`, `babe_pub` and `grandpa_pub`
+- the six operators, as `[[operator]]` tables with `tx_account_hex`, `babe_pub` and `grandpa_pub`
   (stash, BABE and GRANDPA key per operator, all fresh; see "Fresh keys per network"), plus the
   cross-checks `operator`, `hostname` and `tx_account_ss58`;
 - `council`: three account hexes, and `council_ss58`: the same three as SS58 addresses;
@@ -604,7 +604,7 @@ account with prefix 42; each operator table also needs its `operator` number. A 
 a mismatch keeps export blocked, so a mistyped hex value can't become a genesis account.
 
 Each operator's stash (`tx_account_hex`) must be the account of its own `babe_pub`, which is what
-`key derive-genesis` prints, and the three stashes must be distinct. Every hex value is `0x` and
+`key derive-genesis` prints, and the six stashes must be distinct. Every hex value is `0x` and
 exactly twice its byte length in hex digits: 64 for an account, and the hybrid public key's length for
 `babe_pub` and `grandpa_pub`.
 
@@ -622,7 +622,9 @@ for the launch also adds a test pinning those keys into mainnet's forbidden set.
 privileged account that is the account of a genesis BABE key, because whoever holds
 that key's keystore controls the account. Mainnet applies the same rule to validator
 stashes as well; the testnet keeps stash = BABE-derived account by design. The
-relaunch genesis endows only the operators and the council: the council funds the
+relaunch genesis endows only the six operators and the three council seats, with 50
+million AGLS each (`TESTNET_RELAUNCH_ENDOWMENT`), and caps the faucet at 150 million
+(`TESTNET_RELAUNCH_FAUCET_BUDGET`), a launch supply of 600 million. The council funds the
 faucet authority and the Ising spec builder right after launch, since both sign
 calls (Hacken WP2 F-2026-20487, decision 1). The relaunch release runbook (outside
 this repo) must copy this step (QUI-2563).

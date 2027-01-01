@@ -281,7 +281,7 @@ mod tests {
         assert!(inputs.council.is_empty());
         assert!(inputs.faucet_authority.is_empty());
         assert!(inputs.ising_spec_builder.is_empty());
-        assert_eq!(inputs.operators.len(), 3);
+        assert_eq!(inputs.operators.len(), 6);
         for (index, operator) in inputs.operators.iter().enumerate() {
             assert_eq!(operator.operator, Some(index as u64 + 1));
             assert!(operator.is_empty());

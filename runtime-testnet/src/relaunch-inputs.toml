@@ -34,11 +34,11 @@ faucet_authority_ss58 = ""
 ising_spec_builder = ""
 ising_spec_builder_ss58 = ""
 
-# The three operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
+# The six operators' public bundles. `tx_account_hex`, `babe_pub` and `grandpa_pub` go into
 # genesis. `operator`, `hostname` and `tx_account_ss58` are cross-checks: `operator` must be the
 # table's position, and `tx_account_ss58` must encode `tx_account_hex`; both are required once the
 # table is filled. `tx_account_hex` must be the account of the table's own `babe_pub` (what
-# `key derive-genesis` prints), and the three stashes must be distinct.
+# `key derive-genesis` prints), and the six stashes must be distinct.
 [[operator]]
 operator = 1
 hostname = ""
@@ -57,6 +57,30 @@ grandpa_pub = ""
 
 [[operator]]
 operator = 3
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 4
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 5
+hostname = ""
+tx_account_ss58 = ""
+tx_account_hex = ""
+babe_pub = ""
+grandpa_pub = ""
+
+[[operator]]
+operator = 6
 hostname = ""
 tx_account_ss58 = ""
 tx_account_hex = ""
