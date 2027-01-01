@@ -55,7 +55,7 @@ jobs:
             file: Dockerfile
             arch: arm64
             platform: linux/arm64
-            runner: firecracker-large
+            runner: [self-hosted, linux, arm64, docker, 8cpu16gib]
             build_args: SUBSTRATE_CLI_GIT_COMMIT_HASH=${{ github.sha }}
           - image: quip-network-evm-sidecar
             file: docker/revive-eth-rpc.Dockerfile
@@ -67,7 +67,7 @@ jobs:
             file: docker/revive-eth-rpc.Dockerfile
             arch: arm64
             platform: linux/arm64
-            runner: firecracker-large
+            runner: [self-hosted, linux, arm64, docker, 8cpu16gib]
             build_args: ""
     steps:
       - name: Checkout
